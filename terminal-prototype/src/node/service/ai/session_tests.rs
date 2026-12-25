@@ -82,6 +82,9 @@ struct Replay {
     idle: bool,
 }
 impl Host for Replay {
+    fn validate_image(&self, url: &str) -> Result<()> {
+        capabilities::validate_image_url(url)
+    }
     fn tools(&self) -> Vec<Value> {
         self.policy.tools()
     }
@@ -173,6 +176,54 @@ impl Host for Replay {
 
 #[test]
 #[ignore = "真实 API 会计费，须显式指定本机配置"]
+fn configured_provider_picture() -> Result<()> {
+    // A synthetic 192 x 112 split-colour PNG, with no metadata or text.
+    let url="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMAAAABwCAIAAADHdOglAAACL0lEQVR4nO3NsQ0AIAAEod9/ad3AlitM6NnZvgf95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/Sfp/86/efpv07/efqv03+e/uv0n6f/Ov3n6b9O/3n6r9N/nv7r9J+n/zr95+m/Tv95+q/Tf57+6/RfdwGPH7DeD1MizAAAAABJRU5ErkJggg==";
+    let path = std::env::var_os("WEVIA_AI_EVAL_SETTINGS").context("未指定测试配置")?;
+    let settings = settings::Settings::load(std::path::Path::new(&path))?;
+    let mut cfg = settings.selected().context("缺少配置")?.config(true)?;
+    ensure!(
+        cfg["vision"] == true && cfg["remote_only"] != true,
+        "本机未启用图片"
+    );
+    cfg["max_tokens"] = json!(1024);
+    cfg["window"] = json!(16384);
+    cfg["turn_budget"] = json!({"calls":1,"extra":0,"tokens":10000});
+    let host = Arc::new(Replay {
+        policy: Policy::default(),
+        finished: AtomicBool::new(false),
+        checked: AtomicBool::new(false),
+        idle: true,
+    });
+    let rt = Assistant::open(std::path::Path::new(":memory:"))?;
+    let id=rt.request(&json!({"op":"start","text":"请按从左到右的顺序说出图中两个色块的颜色，只回答两个颜色名。","inline_images":[url]}),host.clone(),cfg.clone())?["id"].clone();
+    for _ in 0..1000 {
+        let view = rt.request(&json!({"op":"get","session":id}), host.clone(), Value::Null)?;
+        if view["state"] == "Completed" || view["state"] == "Paused" {
+            let reply = view["events"].as_array().unwrap().last().unwrap()["text"]
+                .as_str()
+                .unwrap_or_default();
+            let correct = reply
+                .find('红')
+                .zip(reply.find('蓝'))
+                .is_some_and(|(red, blue)| red < blue);
+            println!(
+                "state={} attempts={} tokens={} correct={correct}",
+                view["state"], view["budget"]["attempts"], view["budget"]["tokens"]
+            );
+            ensure!(
+                view["state"] == "Completed" && correct,
+                "模型未正确识别色块"
+            );
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    bail!("图片验证超时")
+}
+
+#[test]
+#[ignore = "真实 API 会计费，须显式指定本机配置"]
 fn configured_provider_session_replay() -> Result<()> {
     let path = std::env::var_os("WEVIA_AI_EVAL_SETTINGS").context("未指定测试配置")?;
     let settings = settings::Settings::load(std::path::Path::new(&path))?;
@@ -197,9 +248,7 @@ fn configured_provider_session_replay() -> Result<()> {
         idle,
     });
     let request = |q: Value| rt.request(&q, host.clone(), cfg.clone());
-    let id = request(
-        json!({"op":"start","text":"帮我跟踪 VPS 上 demo 项目正在运行的会话"}),
-    )?["id"]
+    let id = request(json!({"op":"start","text":"帮我跟踪 VPS 上 demo 项目正在运行的会话"}))?["id"]
         .clone();
     request(json!({"op":"append","session":id,"text":"东边的 east-vps"}))?;
     let poll = || -> Result<Value> {

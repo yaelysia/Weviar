@@ -65,6 +65,37 @@ impl Share {
 fn description(p: &Profile) -> Value {
     json!({"name":p.name,"url":p.url,"model":p.model,"effort":p.effort,"window":p.window,"max_tokens":p.max_tokens})
 }
+// A5 authorizes callers of the provider's *current* local profile. Advertise
+// only to those callers over the same authenticated exchange as A7. Always
+// derive the binding again at offer/begin/poll, never trust a cached grant.
+pub(super) fn direct_offer(
+    p: &Profile,
+    local: &mesh::Profile,
+    caller: &mesh::Profile,
+) -> Option<Share> {
+    let client = identity(caller);
+    if p.share.is_some() || !p.callers.contains(&client) || p.id.is_empty() {
+        return None;
+    }
+    let owner = identity(local);
+    let accounts = BTreeMap::from([
+        (owner.clone(), local.ssh_access.as_ref()?.user.clone()),
+        (client.clone(), caller.ssh_access.as_ref()?.user.clone()),
+    ]);
+    let descriptor = json!(["weviar.ai.direct.v1", p.id, description(p), accounts]);
+    let id = weviar_core::identity::hash(descriptor.to_string().as_bytes())[..32].to_owned();
+    Some(Share {
+        id,
+        owner,
+        local: client.clone(),
+        role: "use".into(),
+        version: 1,
+        key_version: 1,
+        roles: BTreeMap::from([(client, "use".into())]),
+        accounts,
+    })
+}
+
 fn roles(form: &Value) -> Result<BTreeMap<String, String>> {
     let map: BTreeMap<String, String> =
         serde_json::from_value(form["roles"].clone()).context("缺少设备授权")?;
@@ -250,6 +281,17 @@ pub(super) fn receive(
         settings.sync_write(&path, &before)?;
     }
     let mut rows = Vec::new();
+    if req["direct"] == true {
+        if let Some(p) = settings.selected() {
+            if let Some(share) = direct_offer(p, local, caller) {
+                rows.push(if req["known"][&share.id] == share.version {
+                    json!({"id":share.id,"unchanged":true})
+                } else {
+                    json!({"id":share.id,"share":share,"service":description(p)})
+                });
+            }
+        }
+    }
     for p in &settings.profiles {
         let Some(s) = &p.share else { continue };
         if s.role != "owner" || s.owner != owner || !s.permits(local) || !s.permits(caller) {
@@ -424,7 +466,7 @@ fn pull(node: &Node, peer_key: &str, edit: Option<(&Value, &str)>) -> Result<Val
         known[&s.id] = json!(s.version);
     }
     let (key, public) = ephemeral()?;
-    let mut req = json!({"op":"profiles","from":endpoint(&local),"to":endpoint(peer),"known":known,"reply_key":public});
+    let mut req = json!({"op":"profiles","direct":true,"from":endpoint(&local),"to":endpoint(peer),"known":known,"reply_key":public});
     if let Some((v, _)) = edit {
         before.check(v)?;
         let draft = before.draft(v, false)?;

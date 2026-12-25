@@ -83,6 +83,10 @@ async function exerciseNode() {
             else if (p.action === 'claude-open') value = {url: 'http://127.0.0.1:18776/'};
             else if (p.action === 'mesh-retire') { check(p.incarnation === 'v1' && p.endpoint === peerId, 'wrong retirement subject'); }
             else if (p.action === 'check') value = {accepted: true};
+            else if (p.action === 'route-settings') {
+                check(p.endpoint === 'local' && !p.connection,'代理地址被送往远端');
+                value = {proxy:p.proxy || '',mode:'auto'};
+            }
             else if (p.action === 'node-manage') {
                 check(p.endpoint === 'local', '没有管理能力的设备收到了管理请求');
                 value = {status: {name: local.name, custom_name: panel.custom_name, version: local.version, running: true, update: {phase: 'idle'}, capabilities: caps},
@@ -227,6 +231,11 @@ async function exerciseNode() {
     $id('management-body').querySelector('[aria-label="设备名称"]').value = 'Desk renamed';
     manageTab('连接').click();
     check(shown($id('local-link')) && $id('local-port').disabled && shown($id('disable')), 'SSH settings lost backend state');
+    const outlet=$id('management-body').querySelector('[aria-label="HTTP(S) 出口"]');
+    outlet.value='http://127.0.0.1:8080';
+    outlet.dispatchEvent(new Event('input'));
+    clickText($id('management-body'),'保存出口');
+    await until(()=>calls.some(p=>p.action==='route-settings'&&p.save&&p.proxy===outlet.value),'本机出口未保存');
     $id('disable').click();
     await confirmAction('暂停接入');
     await until(() => !operation && shown($id('enable')) && !$id('local-port').disabled, '暂停接入后仍不能改端口');
@@ -807,6 +816,14 @@ async function exerciseManagement() {
                 value={accepted:true};
             }
             else if(p.action==='refresh')value={accepted:true};
+            else if(p.action==='route-settings'||p.action==='route-probe'){
+                check(p.endpoint===endpoint&&p.connection===serverConnection,'线路请求没有绑定当前设备');
+                calls.push(p);
+                if(p.action==='route-probe'&&p.path==='member')
+                    return new Response(JSON.stringify({error:'没有可用中转'}),{status:503});
+                value=p.action==='route-probe'?{path:p.path,ms:42,reused:false,at:1700000000}:
+                    {mode:p.mode||'auto',last:{path:'direct',ms:19,reused:true,at:1700000000}};
+            }
             else if(p.action==='node-manage'){
                 calls.push(p);
                 check([endpoint,'local'].includes(p.endpoint),'Unpaired target used');
@@ -888,6 +905,12 @@ async function exerciseManagement() {
     nameField().value='未提交名称';
     click(tabs,'连接');
     await until(()=>releaseSlowConfig,'没有发起配置读取');
+    await until(()=>!body.inert&&body.textContent.includes('19 ms'),'远端端口阻塞了本机线路设置');
+    click(body,'优先代理');
+    await until(()=>calls.some(x=>x.action==='route-settings'&&x.save&&x.mode==='proxy'),'没有保存目标线路');
+    click(body,'测试四条线路');
+    await until(()=>body.textContent.includes('没有可用中转')&&body.textContent.includes('42 ms'),'某条线路失败阻塞了其他结果');
+    check(new Set(calls.filter(x=>x.action==='route-probe').map(x=>x.path)).size===4&&body.textContent.includes('19 ms'),'线路测试覆盖实际结果或漏测');
     click(tabs,'基本');
     await until(()=>!body.inert && nameField(),'慢请求阻塞了切换');
     check(statusReads()===beforeReturn && nameField().value==='未提交名称','返回节点页重复读取或丢失草稿');
@@ -1037,7 +1060,7 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
         fs.writeFileSync(page, '<!doctype html><body><iframe id="viewport" width="360" height="860" style="border:0" src="'+child+'"></iframe><script>addEventListener("message",e=>{if(e.source===document.getElementById("viewport").contentWindow)document.body.textContent=e.data;});</script></body>');
     }
     const {stdout,stderr,status,error} = spawnSync(chrome,['--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--force-prefers-reduced-motion',
-        '--window-size=1440,960','--user-data-dir='+path.join(dir,'profile'),'--virtual-time-budget=14000','--dump-dom',pathToFileURL(page).href],
+        '--window-size=1440,960','--user-data-dir='+path.join(dir,'profile'),'--virtual-time-budget='+(exercise===exerciseAiRuntime?26000:14000),'--dump-dom',pathToFileURL(page).href],
         {encoding:'utf8',timeout:35000});
     assert.ifError(error);assert.equal(status,0,stderr);
     assert.match(stdout.slice(stdout.lastIndexOf('<body')), /CONSOLE_PASS<\/body>/);
@@ -2382,9 +2405,10 @@ async function exerciseAiRuntime() {
         control.click();
     };
     const calls=[], member='a'.repeat(64);
-    const catalog=[{id:'terminal.command.run',direct_tool:'run_command',description:'执行终端命令',annotations:{readOnlyHint:false}},
+    const catalog=[{id:'device.directory.list',direct_tool:'list_devices',description:'列出设备',annotations:{readOnlyHint:true}},
+        {id:'terminal.command.run',direct_tool:'run_command',description:'执行终端命令',annotations:{readOnlyHint:false}},
         {id:'terminal.session.list',description:'列终端',annotations:{readOnlyHint:true}}];
-    const events=[{kind:'user',text:'**原文**'},{kind:'tool',text:'run_command · 已返回',receipt:{task:{id:'t1',owner_device:member}}},
+    const events=[{kind:'user',text:'**原文**'},{kind:'tool',seq:2,text:'run_command · 已返回',elapsed_ms:350,note:'命令退出码 0',receipt:{task:{id:'t1',owner_device:member}}},
         {kind:'tool',text:'inspect_agent · 已返回',device:member,finding:'capability_not_reported'},
         {kind:'assistant',text:'## 标题\n\n[织域](https://example.org) ![无图片](https://example.org/x) <img src=x>\n\n|列|\n|---|\n|值|\n\n    demo()'}];
     let mode='running', deviceTasks=[];
@@ -2406,6 +2430,10 @@ async function exerciseAiRuntime() {
                 arguments:JSON.stringify({id:'terminal.command.run',arguments:{device:member,command:'pwd'}})}}};
             result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state:states[mode]}]:[],state:states[mode],events};
             if(p.op==='settings')result=settings;
+            if(p.op==='use-profile'){
+                if (!settings.profiles.some(row=>row.id===p.id)||p.revision!==settings.revision||p.profile) throw Error('切换时不应重发模型配置');
+                settings=result={...settings,active:p.id,effective:p.id,revision:'selected'};
+            }
             if(p.op==='sync'){
                 const local=settings.profiles[0];
                 const shared={...local,name:'用户电脑上的远程模型',id:'remote',has_key:false,
@@ -2414,7 +2442,9 @@ async function exerciseAiRuntime() {
             }
             if(p.op==='models')result={models:['fixture-v1']};
             if(p.op==='probe')result={tools:true};
-            if(p.op==='get' && mode==='running')result.draft='**查询中**';
+            if (p.inline_images && options.headers['X-Weviar-Attachments']!=='1') throw Error('附图请求缺少附件标识');
+            if (p.op==='tool-detail') result={text:p.section==='arguments'?'{"command":"pwd"}':p.offset?'MORE':'<img src=bad>output',next:p.section==='result'&&!p.offset?20:null};
+            if(p.op==='get' && mode==='running') {result.draft='**查询中**';result.ongoing=[{name:'list_devices',arguments:'{"detail":"brief"}'}];}
             if(p.op==='get' && mode==='waiting')result.approval=token;
             if(p.op==='get' && mode==='uncertain')result.uncertain=token;
             if(p.op==='get' && mode==='spent')result.budget={hit:'tokens',can_answer:true,calls:22,attempts:22,tokens:253297,limits:{calls:24,attempts:32,tokens:250000}};
@@ -2464,6 +2494,7 @@ async function exerciseAiRuntime() {
     check(!permission().value&&config.querySelector('[data-cap="terminal.session.list"]').value==='allow','「只看」放开了会做改动的操作');
     permission().value='ask';permission().dispatchEvent(new Event('change',{bubbles:true}));
     input('events').checked=true;
+    input('vision').checked=true;
     input('url').value='https://api.example.com/v1';
     input('key').value='fixture-key';
     press(config,'获取模型');
@@ -2479,11 +2510,35 @@ async function exerciseAiRuntime() {
     $id('main-nav').querySelector('[data-key=home]').click();
     await until(()=>shown($id('home-compose'))&&$id('home-profile').textContent.includes('fixture-v1'),'保存后未启用配置');
     check($id('home-weave').textContent.includes('复制 照片')&&$id('home-weave').textContent.includes('Server'),'织图没有显示正在进行的复制');
+    const pastePicture = input => {
+        const canvas=document.createElement('canvas');
+        canvas.width=canvas.height=2;
+        const bytes=Uint8Array.from(atob(canvas.toDataURL().split(',')[1]),c=>c.charCodeAt(0));
+        const transfer=new DataTransfer();
+        transfer.items.add(new File([bytes],'screen.png',{type:'image/png'}));
+        input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:transfer,cancelable:true,bubbles:true}));
+    };
+    pastePicture($id('home-goal'));
+    await until(()=>$id('home-compose').querySelector('.ai-picture img'),'首页没有粘贴预览');
+    $id('home-compose').querySelector('.ai-picture button').click();
+    check(!$id('home-compose').querySelector('.ai-picture'),'未移除图片');
+    pastePicture($id('home-goal'));
     $id('home-goal').value='查询设备';
     $id('home-goal').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
     const run=$id('run-view');
     await until(()=>location.hash==='#/run/one'&&run.textContent.includes('查询中'),'未展示流式响应');
+    check(calls.find(c=>c.op==='start').inline_images?.[0]?.startsWith('data:image/png;base64,'),'图片未随文字一起提交');
     const log=run.querySelector('.talk-log');
+    check(!calls.some(c=>c.op==='tool-detail')&&run.textContent.includes('正在处理 · 查看设备列表'),'默认读取了工具正文，或缺少实时操作提示');
+    const detail=log.querySelector('.ai-tool');
+    detail.querySelector('summary').click();
+    await until(()=>detail.textContent.includes('pwd')&&detail.textContent.includes('output'),'工具参数或结果未加载');
+    check(!detail.querySelector('img')&&log.textContent.includes('350 ms'),'工具输出被解释为 HTML 或未显示耗时');
+    [...detail.querySelectorAll('button')].find(b=>b.textContent==='加载更多'&&!b.hidden).click();
+    await until(()=>detail.textContent.includes('outputMORE'),'长结果未正确续读');
+    pastePicture(run.querySelector('textarea'));
+    await until(()=>run.querySelector('.ai-picture img'),'会话中没有图片预览');
+    run.querySelector('.ai-picture button').click();
     check(log.querySelector('h2')&&log.querySelector('table')&&log.querySelector('pre .agent-copy')&&
        log.querySelector('[data-draft] strong')&&!log.querySelector('img')&&log.querySelector('a').rel==='noopener noreferrer'&&
        log.textContent.includes('**原文**'),'Markdown、原文或资源隔离异常');
@@ -2553,6 +2608,10 @@ async function exerciseAiRuntime() {
     const start=calls.filter(c=>c.op==='start').at(-1);
     check(start.session===''&&start.text==='看看谁占着显存'&&start.page?.device===member&&start.page.kind==='devices','没有另开一段对话，或没有带上正在看的设备');
     check(shown($id('side'))&&shown($id('device-view')),'从其他页面交代时离开了原来的页面');
+    await until(()=>!$id('side').querySelector('.composer textarea').disabled,'侧栏尚未结束提交');
+    pastePicture($id('side').querySelector('.composer textarea'));
+    await until(()=>$id('side').querySelector('.ai-picture img'),'侧栏没有粘贴图片');
+    $id('side').querySelector('.ai-picture button').click();
     document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     check(!shown($id('side')),'Esc 没有关闭侧栏');
 
@@ -2598,11 +2657,27 @@ async function exerciseAiRuntime() {
     check(config.querySelector('.ai-scope').textContent.includes('密钥版本 3')&&!input('events').disabled,'共享配置版本或本机权限有误');
     press(config,'测试连接');
     await until(()=>calls.filter(c=>c.op==='probe').length===2,'共享配置无法测试连接');
-    // 新设备只收到配置，须由本机决定何时启用。
-    weviarHome.apply({...settings,active:'',profiles:[settings.profiles[1]]},true);
+    // With one authorized use-only service a fresh client can ask immediately.
+    const both=settings.profiles, savesBefore=calls.filter(c=>c.op==='save').length;
+    settings={...settings,active:'',effective:'remote',profiles:[both[1]]};
+    weviarHome.apply(settings,true);
     $id('main-nav').querySelector('[data-key=home]').click();
-    await until(()=>shown($id('home-setup'))&&$id('home-setup').textContent.includes('已收到共享模型'),'首页没有提示共享模型');
-    check(!shown($id('home-compose')),'收到配置自动启用了模型');
+    await until(()=>shown($id('home-compose'))&&shown($id('home-source')),'只有共享服务时首页不可用');
+    check($id('home-source').textContent.includes('Server')&&$id('home-source').textContent.includes('不保存密钥'),'未说明服务来源和密钥边界');
+    $id('home-goal').value='使用远端模型';
+    $id('home-compose').requestSubmit();
+    await until(()=>calls.some(c=>c.op==='start'&&c.text==='使用远端模型'),'未保存本机 API 时没有提交');
+    await until(()=>location.hash==='#/run/one','没有进入共享服务会话');
+    settings={...settings,active:'',effective:null,profiles:both};
+    weviarHome.apply(settings,true);
+    $id('main-nav').querySelector('[data-key=home]').click();
+    await until(()=>shown($id('home-setup'))&&shown($id('home-select')),'多个候选模型没有选择入口');
+    check(!shown($id('home-compose')),'没有选定模型却允许发送');
+    $id('home-select').value='remote';
+    $id('home-select').dispatchEvent(new Event('change'));
+    await until(()=>shown($id('home-compose'))&&$id('home-select').value==='remote','切换共享服务失败');
+    check(calls.filter(c=>c.op==='save').length===savesBefore,'仅使用时重复保存服务');
+    check(document.documentElement.scrollWidth<=innerWidth,'共享模型区域超出页面宽度');
 }
 test('中控离开再回来不重复派单，确认、核对和停止都指向原会话', t=>browserCheck(t,'nodes.html',exerciseAiRuntime));
 test('中控在窄屏可以首次配置、交代目标和处理确认', t=>browserCheck(t,'nodes.html',exerciseAiRuntime,false,true));

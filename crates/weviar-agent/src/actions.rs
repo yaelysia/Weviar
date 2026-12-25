@@ -38,6 +38,7 @@ pub(super) fn settle_wait(s: &mut Value, wait: &Value, observation: Value) -> Re
 }
 
 pub(super) fn abandon(s: &mut Value) {
+    pictures::retire(s, true);
     if let Some(calls) = pending(s) {
         let start = s["answers"].as_array().map_or(0, Vec::len);
         for call in &calls[start..] {
@@ -72,7 +73,7 @@ fn parse(call: &Value) -> Result<Value> {
 fn name(call: &Value) -> &str {
     text(&call["function"]["name"])
 }
-fn label(call: &Value) -> String {
+pub(super) fn label(call: &Value) -> String {
     let f = name(call);
     if f == "call_capability" {
         return parse(call)
@@ -180,6 +181,8 @@ impl Runtime {
                     );
                     s["once"] = Value::Null;
                     event(&mut s, "tool", &format!("{} · 参数未通过校验", label(call)));
+                    let seq = s["events"].as_array().unwrap().len();
+                    trace::mark(&mut s, seq, start, 0, "参数未通过校验，操作未提交".into());
                     g.save(&s)?;
                     return Ok(true);
                 }
@@ -343,6 +346,7 @@ impl Runtime {
         };
         // Coalesce only identical pure lookups within this contiguous read batch.
         // Keep one response per model call ID. Never coalesce submissions or approvals.
+        let started = std::time::Instant::now();
         let results = thread::scope(|scope| {
             let mut jobs = vec![];
             let mut slots = vec![];
@@ -467,6 +471,7 @@ impl Runtime {
             };
             let task = result["task"].clone();
             let seq = s["events"].as_array().unwrap().len() + 1;
+            let note = trace::note(&op, &result);
             let reference = format!("r{seq}");
             let brief = evidence::observe(&mut s, &op, &mut result, seq);
             let body = result.to_string();
@@ -530,6 +535,14 @@ impl Runtime {
                 }
             }
             event(&mut s, "tool", &format!("{op} · {status}"));
+            let slot = s["answers"].as_array().map_or(0, Vec::len);
+            trace::mark(
+                &mut s,
+                seq,
+                slot,
+                started.elapsed().as_millis() as u64,
+                note,
+            );
             if name(call) == "inspect_agent" {
                 s["events"][seq - 1]["finding"] = result["finding"].clone();
                 s["events"][seq - 1]["provider"] = result["provider"].clone();

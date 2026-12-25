@@ -13,6 +13,22 @@ fn image_type(bytes: &[u8]) -> Option<&'static str> {
     else { None }
 }
 
+/// Browser-supplied inline media must be local data, never a URL for the provider to fetch.
+/// Callers enforce their own count and encoded size limits before decoding.
+pub(crate) fn validate_image_url(url: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!url.starts_with("data:image/gif;"),"只支持 PNG、JPEG 和 WebP 图片");
+    validate_delegated_image(url)
+}
+
+// Tool images may also contain a complete GIF returned by the MCP adapter.
+pub(crate) fn validate_delegated_image(url: &str) -> anyhow::Result<()> {
+    let (kind, data) = url.split_once(";base64,").ok_or_else(|| anyhow::anyhow!("图片必须是内联的 Base64 数据"))?;
+    let bytes = STANDARD.decode(data).map_err(|_| anyhow::anyhow!("图片 Base64 无效"))?;
+    let mime = kind.strip_prefix("data:");
+    anyhow::ensure!(mime.is_some() && image_type(&bytes) == mime,"图片类型与数据不匹配");
+    Ok(())
+}
+
 fn image(value: &Value) -> Result<Value, String> {
     let encoded = value["data"].as_str().ok_or("图片缺少完整数据")?;
     if encoded.len() > INLINE_LIMIT.div_ceil(3) * 4 {

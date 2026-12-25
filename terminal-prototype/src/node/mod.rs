@@ -447,6 +447,7 @@ pub mod components;
 pub mod peers;
 pub mod mesh;
 pub mod mesh_gateway;
+pub mod route_settings;
 mod projects;
 mod mesh_keys;
 pub mod transport;

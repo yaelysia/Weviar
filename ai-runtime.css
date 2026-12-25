@@ -1,5 +1,10 @@
 /* 中控：首页的织图、会话里的步骤和「中控 AI」设置。公共部件在 wevia-ui.css。 */
 .lead { margin-bottom: var(--space-4); font-size: var(--text-2xl) }
+.home-models { margin-bottom: var(--space-3) }
+.home-models .line { flex-wrap: wrap }
+.home-models select { min-width: 0; max-width: 100%; width: auto }
+.home-models p { overflow-wrap: anywhere; margin-top: var(--space-1) }
+#home-setup { flex-wrap: wrap }
 .weave { margin-top: 28px; container-type: inline-size }
 .weave-head, .weft, .warps { --cols: minmax(230px, 320px) repeat(var(--n), minmax(0, 1fr)) 92px; display: grid; grid-template-columns: var(--cols) }
 .weave-head { align-items: end; padding-bottom: var(--space-2) }
@@ -32,8 +37,21 @@
 .step-graph>.dot { top: 12px; left: calc(var(--k) * 22px + 5px); z-index: 2; width: 12px; height: 12px; border-radius: 4px; background: var(--c); box-shadow: 0 0 0 2px var(--surface) }
 .step-graph>.dot[data-open] { border: 3px solid var(--c); background: var(--surface) }
 .step>div, .step>.meta { padding: 7px 0 }
-.step summary { cursor: pointer }
-.step .code { margin: 6px 0 }
+.step summary { cursor: pointer; overflow-wrap: anywhere }
+.step .ai-tool[open] { margin-bottom: var(--space-2) }
+.step .ai-tool>.line { margin-top: var(--space-2) }
+.step .ai-tool>.mono { overflow-wrap: anywhere; margin-top: var(--space-1) }
+.ai-ongoing .code, .step .code { margin: 6px 0; max-height: 34vh; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap }
+.step .sub { overflow-wrap: anywhere }
+.ai-pictures { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-3) 0 }
+.ai-picture { position: relative; max-width: 100%; min-width: 64px; padding-right: var(--space-4) }
+.ai-picture img { display: block; width: 84px; height: 66px; object-fit: contain; background: var(--surface-subtle); border-radius: var(--radius-md); border: 1px solid var(--line) }
+.ai-picture button { position: absolute; top: 0; right: 0; display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--line); border-radius: var(--radius-full); background: var(--raised) }
+.ai-picture button:hover { background: var(--hover) }
+.ai-picture .i { width: 14px; height: 14px }
+.composer:has(.ai-pictures) .tag { min-width: 0; overflow: hidden; white-space: nowrap }
+.composer:has(.ai-pictures) .tag>button { flex: none }
+.composer:has(.ai-pictures) .tool:has(.cut) { flex: 0 1 auto; min-width: 0 }
 @container (max-width: 1000px) {
   .warp-head .meta { display: none }
 }

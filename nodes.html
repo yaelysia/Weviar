@@ -105,12 +105,16 @@
       <section id="home-view" class="scroll" aria-label="中控" hidden>
         <div class="page">
           <h1 class="lead" id="home-lead"></h1>
+          <div class="home-models" id="home-models" hidden>
+            <label class="line" id="home-choice"><span class="sub">当前模型</span><select class="input" id="home-select" aria-label="切换中控模型"></select></label>
+            <p class="sub" id="home-source"></p>
+          </div>
           <form class="composer" id="home-compose">
             <label class="sr" for="home-goal">交给中控的目标</label>
             <textarea id="home-goal" rows="2" placeholder="说出目标就行。例如：看看哪台设备显存最空，把训练任务放上去"></textarea>
             <div class="composer-foot"><button type="button" class="tool" id="home-run"><svg class="i" aria-hidden="true"><use href="#i-tune"/></svg><span class="cut" id="home-profile">运行设置</span></button><span class="grow"></span><button class="btn ai" id="home-send">交给中控</button></div>
           </form>
-          <div class="note" id="home-setup" hidden><span class="grow">连接一个模型服务后，就能把事情交给中控。其他功能不受影响。</span><button type="button" class="btn ai" id="home-configure">设置模型</button></div>
+          <div class="note" id="home-setup" hidden><span class="grow">连接一个模型服务后，就能把事情交给中控。其他功能不受影响。</span><button type="button" class="btn" id="home-discover">查找共享模型</button><button type="button" class="btn ai" id="home-configure">设置模型</button></div>
           <div id="home-weave"></div>
           <section class="sect" id="home-past" hidden><h2>更早的中控会话</h2><div id="home-past-list"></div></section>
         </div>

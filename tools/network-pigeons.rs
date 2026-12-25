@@ -4,9 +4,9 @@
 //! gateway. Neither QUIC identity nor connection reuse grants member access.
 use anyhow::{bail, ensure, Context, Result};
 use iroh::{Watcher, Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, TransportAddr,
-    endpoint::{presets, Connection, ReadError, RecvStream, RelayMode, SendStream},
+    endpoint::{presets, Connection, PortmapperConfig, ReadError, RecvStream, RelayMode, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router}};
-use std::{collections::HashMap, io::{self, Write}, net::Ipv4Addr, path::{Path, PathBuf},
+use std::{collections::{BTreeSet, HashMap}, io::{self, Write}, net::{Ipv4Addr, SocketAddr}, path::{Path, PathBuf},
     pin::Pin, sync::{Arc, Mutex as SyncMutex, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}}, task::{Context as TaskContext, Poll},
     time::{Duration, Instant}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -27,6 +27,14 @@ const SESSION: &[u8] = b"/weviar/pigeons/3";
 const READY: &[u8] = b"/weviar/pigeons/2";
 const MULTI: &[u8] = b"/weviar/pigeons/1";
 const MAGIC: &[u8; 4] = b"WVN1";
+// Isolated egress requests: forced HTTP(S) proxy, forced public relay, and
+// forced direct. They never share the ordinary pool or its endpoint identity.
+const PROXY_MAGIC: &[u8; 4] = b"WVP1";
+const RELAY_MAGIC: &[u8; 4] = b"WVR1";
+const DIRECT_MAGIC: &[u8; 4] = b"WVD1";
+const MAX_PROXY_URL: usize = 512;
+const PROXY_READ: Duration = Duration::from_secs(2);
+const MAX_ROUTE_POOLS: usize = 8;
 /// Set in the deadline by a caller that also wants to know whether the stream
 /// runs on our own direct path. An older broker takes it for a long deadline.
 const ASKS_PATH: u32 = 1 << 31;
@@ -160,10 +168,104 @@ impl Demand {
         self.kept
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteKind { Proxy, Relay, Direct }
+
+impl RouteKind {
+    fn label(self) -> u8 {
+        match self {
+            Self::Proxy => b'P',
+            Self::Relay => b'R',
+            Self::Direct => b'D',
+        }
+    }
+
+    /// The transport path a request on this route is allowed to use.
+    fn selected(self) -> u8 {
+        match self {
+            Self::Proxy | Self::Relay => b'R',
+            Self::Direct => b'D',
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RouteKey {
+    Proxy(String),
+    Relay,
+    Direct,
+}
+
+struct RouteEntry {
+    last: Instant,
+    pool: Arc<Pool>,
+}
+
+struct RoutePools {
+    entries: Mutex<HashMap<RouteKey, RouteEntry>>,
+    limit: usize,
+}
+
+impl Default for RoutePools {
+    fn default() -> Self {
+        Self { entries: Mutex::new(HashMap::new()), limit: MAX_ROUTE_POOLS }
+    }
+}
+
+impl RoutePools {
+    #[cfg(test)]
+    fn with_limit(limit: usize) -> Self {
+        Self { entries: Mutex::new(HashMap::new()), limit }
+    }
+
+    /// Return the reusable isolated pool for this egress. Each created pool
+    /// owns a fresh random endpoint key. Eviction only drops idle pools, so
+    /// an active stream keeps its endpoint alive until its bridge ends.
+    async fn pool(&self, kind: RouteKind, proxy: Option<&str>) -> Result<Arc<Pool>> {
+        let proxy = match kind {
+            RouteKind::Proxy => Some(parse_proxy_url(proxy.context("missing proxy URL")?.as_bytes())?),
+            RouteKind::Relay | RouteKind::Direct => None,
+        };
+        let key = match kind {
+            RouteKind::Proxy => RouteKey::Proxy(proxy.clone().context("missing proxy URL")?),
+            RouteKind::Relay => RouteKey::Relay,
+            RouteKind::Direct => RouteKey::Direct,
+        };
+        let mut entries = self.entries.lock().await;
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.last = Instant::now();
+            return Ok(entry.pool.clone());
+        }
+        if entries.len() >= self.limit {
+            let victim = entries.iter()
+                .filter(|(_, entry)| Arc::strong_count(&entry.pool) == 1)
+                .min_by_key(|(_, entry)| entry.last)
+                .map(|(key, _)| key.clone())
+                .context("all isolated route pools are busy")?;
+            if let Some(old) = entries.remove(&victim) {
+                let endpoint = old.pool.endpoint.endpoint.clone();
+                tokio::spawn(async move { endpoint.close().await });
+            }
+        }
+        let relay_map = matches!(kind, RouteKind::Proxy | RouteKind::Relay)
+            .then(|| RelayMap::try_from_iter(RELAYS).context("invalid Pigeons relay map"))
+            .transpose()?;
+        let endpoint = route_endpoint(kind, proxy.as_deref(), relay_map.as_ref()).await?;
+        let pool = Arc::new(Pool::isolated(endpoint));
+        entries.insert(key, RouteEntry { last: Instant::now(), pool: pool.clone() });
+        Ok(pool)
+    }
+}
+
 struct Pool {
     endpoint: lan_hints::Dialer,
     peers: Mutex<HashMap<EndpointId, (Instant, Arc<Slot>)>>,
     paths: session::BulkPaths,
+    // Only the ordinary resident endpoint negotiates v3 sessions. Isolated
+    // route endpoints use independent identities and direct ALPNs, whose
+    // replacement logic would need address lookup they intentionally lack.
+    session: bool,
+    routes: RoutePools,
 }
 struct Opened {
     connection: Connection,
@@ -200,7 +302,53 @@ fn priority(class: u8) -> Result<i32> {
 
 impl Pool {
     fn new(endpoint: impl Into<lan_hints::Dialer>) -> Self {
-        Self { endpoint: endpoint.into(), peers: Mutex::new(HashMap::new()), paths: session::BulkPaths::default() }
+        Self { endpoint: endpoint.into(), peers: Mutex::new(HashMap::new()), paths: session::BulkPaths::default(),
+            session: true, routes: RoutePools::default() }
+    }
+
+    fn isolated(endpoint: Endpoint) -> Self {
+        Self { endpoint: endpoint.into(), peers: Mutex::new(HashMap::new()), paths: session::BulkPaths::default(),
+            session: false, routes: RoutePools::default() }
+    }
+
+    async fn open_route(self:&Arc<Self>, kind: RouteKind, proxy: Option<&str>, target: EndpointId)
+        -> Result<(Arc<Pool>, Opened)>
+    {
+        // A fresh UDP socket cannot necessarily reproduce a punched NAT path.
+        // Use the resident stream if already direct. Never redirect it to a
+        // different path or tear it down on behalf of a comparison request.
+        if kind == RouteKind::Direct {
+            let slot = self.peers.lock().await.get(&target).map(|(_,s)|s.clone());
+            if let Some(slot) = slot {
+                let current = slot.peer.lock().await.connection.clone();
+                if let Some(conn) = current.filter(|c| c.close_reason().is_none() && route(c)==b'D') {
+                    if let Ok(opened) = Opened::start(conn, target, true, 0).await {
+                        return Ok((self.clone(), opened));
+                    }
+                }
+            }
+        }
+        let route = self.routes.pool(kind, proxy).await?;
+        let address = match kind {
+            RouteKind::Proxy | RouteKind::Relay => {
+                let relay_map = RelayMap::try_from_iter(RELAYS).context("invalid Pigeons relay map")?;
+                EndpointAddr::from_parts(target,
+                    relay_map.urls::<Vec<_>>().into_iter().map(TransportAddr::Relay))
+            }
+            RouteKind::Direct => {
+                let mut ips = BTreeSet::new();
+                direct_ips(&self.endpoint.endpoint, target, &mut ips).await;
+                direct_ips(&route.endpoint.endpoint, target, &mut ips).await;
+                direct_connection_ips(self, target, &mut ips).await;
+                direct_connection_ips(&route, target, &mut ips).await;
+                if ips.is_empty() {
+                    lookup_ips(&self.endpoint.endpoint, target, &mut ips).await;
+                }
+                EndpointAddr::from_parts(target, ips.into_iter().map(TransportAddr::Ip))
+            }
+        };
+        let opened = route.open_class(address, 0).await?;
+        Ok((route, opened))
     }
     async fn slot(&self, target: EndpointId) -> Result<Arc<Slot>> {
         let mut peers = self.peers.lock().await;
@@ -384,11 +532,107 @@ impl Pool {
                 .with_additional_alpns(vec![READY.to_vec(), MULTI.to_vec()]));
             if let Ok(Ok(connection)) = tokio::time::timeout(DIRECT_WAIT, dial).await { return Ok((connection, true)); }
         }
+        let (protocol, additional): (&'static [u8], Vec<Vec<u8>>) = if self.session {
+            (SESSION, vec![READY.to_vec(), MULTI.to_vec(), LEGACY.to_vec()])
+        } else {
+            (READY, vec![MULTI.to_vec(), LEGACY.to_vec()])
+        };
         let opts = iroh::endpoint::ConnectOptions::new()
-            .with_additional_alpns(vec![READY.to_vec(), MULTI.to_vec(), LEGACY.to_vec()]);
-        let connection = self.endpoint.begin(address, SESSION, opts).await?.await?;
+            .with_additional_alpns(additional);
+        let connection = self.endpoint.begin(address, protocol, opts).await?.await?;
         let multi = matches!(connection.alpn(), SESSION | READY | MULTI);
         Ok((connection, multi))
+    }
+}
+
+/// Builds an HTTP(S) proxy URL value without ever logging or echoing it.
+fn proxy_builder(value: &str) -> Result<iroh::endpoint::Builder> {
+    let parsed = value.parse().map_err(|_| anyhow::anyhow!("invalid HTTP(S) proxy URL"))?;
+    Ok(Endpoint::builder(presets::Minimal).proxy_url(parsed))
+}
+
+fn parse_proxy_url(raw: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(raw).context("invalid proxy URL")?;
+    ensure!(!text.is_empty() && text.len() <= MAX_PROXY_URL, "invalid proxy URL length");
+    ensure!(!text.chars().any(|c| c.is_control() || c.is_whitespace()), "invalid proxy URL");
+    let (scheme, rest) = text.split_once("://").context("invalid proxy URL")?;
+    ensure!(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
+        "proxy URL must use HTTP(S)");
+    let authority = rest.split(|c| matches!(c, '/' | '?' | '#')).next().unwrap_or("");
+    ensure!(!authority.is_empty(), "invalid proxy URL");
+    ensure!(!authority.contains('@'), "proxy URL credentials are not accepted");
+    let value = format!("{}://{rest}", scheme.to_ascii_lowercase());
+    let _ = proxy_builder(&value)?;
+    Ok(value)
+}
+
+async fn route_endpoint(kind: RouteKind, proxy: Option<&str>, relay_map: Option<&RelayMap>)
+    -> Result<Endpoint>
+{
+    let mut builder = match kind {
+        RouteKind::Proxy => proxy_builder(proxy.context("missing proxy URL")?)?,
+        RouteKind::Relay | RouteKind::Direct => Endpoint::builder(presets::Minimal),
+    };
+    builder = builder
+        .secret_key(SecretKey::generate())
+        .transport_config(lan_hints::transport())
+        .portmapper_config(PortmapperConfig::Disabled);
+    builder = match kind {
+        RouteKind::Proxy => {
+            let relay_map = relay_map.context("missing relay map")?;
+            // Clearing IP transports removes every UDP/direct path; the proxy
+            // endpoint can then reach peers only through a relay over HTTPS
+            // CONNECT. Iroh's proxy setting alone would still permit UDP.
+            builder.relay_mode(RelayMode::Custom(relay_map.clone())).clear_ip_transports()
+        }
+        RouteKind::Relay => {
+            let relay_map = relay_map.context("missing relay map")?;
+            builder.relay_mode(RelayMode::Custom(relay_map.clone())).clear_ip_transports()
+        }
+        RouteKind::Direct => builder.relay_mode(RelayMode::Disabled),
+    };
+    Ok(builder.bind().await?)
+}
+
+async fn direct_ips(endpoint: &Endpoint, target: EndpointId, ips: &mut BTreeSet<SocketAddr>) {
+    if let Some(info) = endpoint.remote_info(target).await {
+        for item in info.addrs() {
+            if let TransportAddr::Ip(addr) = item.addr() { ips.insert(*addr); }
+        }
+    }
+}
+
+/// Ask the ordinary endpoint's address lookups for direct candidates without
+/// opening a connection on it. Proxy and relay routes intentionally skip this:
+/// their egress must stay on the configured relay/proxy path.
+async fn lookup_ips(endpoint: &Endpoint, target: EndpointId, ips: &mut BTreeSet<SocketAddr>) {
+    let Ok(services) = endpoint.address_lookup() else { return };
+    let stream = services.resolve(target);
+    tokio::pin!(stream);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(Ok(item)))) => {
+                let before = ips.len();
+                for addr in item.to_endpoint_addr().addrs {
+                    if let TransportAddr::Ip(addr) = addr { ips.insert(addr); }
+                }
+                if ips.len() > before { return; }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return,
+        }
+    }
+}
+
+async fn direct_connection_ips(pool: &Pool, target: EndpointId, ips: &mut BTreeSet<SocketAddr>) {
+    let slot = pool.peers.lock().await.get(&target).map(|(_, slot)| slot.clone());
+    let Some(slot) = slot else { return };
+    let connection = slot.peer.lock().await.connection.clone();
+    if let Some(connection) = connection {
+        for path in connection.paths().iter() {
+            if let TransportAddr::Ip(addr) = path.remote_addr() { ips.insert(*addr); }
+        }
     }
 }
 
@@ -569,6 +813,15 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await??;
     let different = header[4..36].iter().zip(secret).fold(0u8, |a, (b, s)| a | (*b ^ s));
     ensure!(different == 0, "invalid local broker request");
+    let requested = match &header[..4] {
+        m if m == PROXY_MAGIC => Some(RouteKind::Proxy),
+        m if m == RELAY_MAGIC => Some(RouteKind::Relay),
+        m if m == DIRECT_MAGIC => Some(RouteKind::Direct),
+        _ => None,
+    };
+    if let Some(kind) = requested {
+        return isolated_stream(socket, pool, kind, &header).await;
+    }
     let class = match &header[..4] {
         b"WVQ1" => 3, b"WVH1" => 1, b"WVB1" => 2, m if m == MAGIC => 0,
         _ => bail!("invalid local broker request"),
@@ -610,6 +863,54 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     if let Some(ticket) = opened.ticket {
         return session::outgoing(socket, pool, opened.connection, opened.stream, ticket, class).await;
     }
+    let _connection = opened.connection;
+    bridge(socket, opened.stream).await
+}
+
+async fn isolated_stream(mut socket: TcpStream, pool: Arc<Pool>, kind: RouteKind,
+    header: &[u8; 104]) -> Result<()> {
+    let target: EndpointId = std::str::from_utf8(&header[36..100])?.parse()?;
+    ensure!(target != pool.endpoint.id(), "local broker target is self");
+    let proxy = if kind == RouteKind::Proxy {
+        let mut size = [0u8; 2];
+        tokio::time::timeout(PROXY_READ, socket.read_exact(&mut size)).await??;
+        let size = usize::from(u16::from_be_bytes(size));
+        ensure!((1..=MAX_PROXY_URL).contains(&size), "invalid proxy URL length");
+        let mut raw = vec![0u8; size];
+        tokio::time::timeout(PROXY_READ, socket.read_exact(&mut raw)).await??;
+        Some(parse_proxy_url(&raw)?)
+    } else { None };
+    let deadline = u32::from_be_bytes(header[100..].try_into().unwrap());
+    let millis = deadline & !ASKS_PATH;
+    ensure!(millis > 0, "empty broker deadline");
+    let budget = Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT);
+    // As with ordinary requests, a closed local caller or early application
+    // bytes cancel the dial instead of letting it run unattended.
+    let mut early = [0u8; 1];
+    let result = tokio::select! {
+        result = tokio::time::timeout(budget, pool.open_route(kind, proxy.as_deref(), target)) => result,
+        _ = socket.read(&mut early) => {
+            bail!("local broker client closed or sent early bytes")
+        }
+    };
+    let (route_pool, opened) = match result {
+        Ok(Ok(pair)) => pair,
+        _ => {
+            let _ = socket.write_all(b"E??").await;
+            bail!("peer connection failed");
+        }
+    };
+    if route(&opened.connection) != kind.selected() {
+        let _ = socket.write_all(b"E??").await;
+        bail!("isolated route left its selected transport");
+    }
+    socket.write_all(&[b'O', kind.label(), if opened.reused { b'1' } else { b'0' }]).await?;
+    // Keep the isolated endpoint and connection alive for the whole bridge,
+    // even if the route cache evicts this entry in the meantime.
+    if let Some(ticket) = opened.ticket {
+        return session::outgoing(socket, route_pool, opened.connection, opened.stream, ticket, 0).await;
+    }
+    let _route_pool = route_pool;
     let _connection = opened.connection;
     bridge(socket, opened.stream).await
 }
@@ -1208,6 +1509,210 @@ mod tests {
         request[..4].copy_from_slice(MAGIC);
         client.write_all(&request).await.unwrap();
         assert!(local_stream(socket, pool.clone(), [1; 32]).await.is_err());
+        assert!(pool.peers.lock().await.is_empty());
+        endpoint.close().await;
+    }
+
+    #[test]
+    fn proxy_urls_are_http_only_and_never_accept_credentials() {
+        for value in ["http://127.0.0.1:8080", "https://proxy.example:8443", "HTTP://[::1]:3128/"] {
+            assert!(parse_proxy_url(value.as_bytes()).is_ok(), "{value}");
+        }
+        assert_eq!(parse_proxy_url(b"HTTP://127.0.0.1:8080").unwrap(), "http://127.0.0.1:8080");
+        for value in ["", "socks5://127.0.0.1:1080", "http://user:secret@127.0.0.1:8080",
+            "http://user@127.0.0.1:8080", "http://", "http:///proxy", "http://127.0.0.1:8080/ x"] {
+            assert!(parse_proxy_url(value.as_bytes()).is_err(), "{value}");
+        }
+        let error = format!("{:#}", parse_proxy_url(b"http://user:secret@127.0.0.1:8080").unwrap_err());
+        assert!(!error.contains("secret") && !error.contains("user"));
+        assert!(parse_proxy_url(&vec![b'x'; MAX_PROXY_URL + 1]).is_err());
+        let prefix = "http://127.0.0.1:8080/";
+        let max = format!("{prefix}{}", "a".repeat(MAX_PROXY_URL - prefix.len()));
+        assert_eq!(max.len(), MAX_PROXY_URL);
+        assert!(parse_proxy_url(max.as_bytes()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn isolated_proxy_endpoint_uses_http_connect_and_has_no_direct_sockets() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let direct = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let direct_addr = direct.local_addr().unwrap();
+            let relay_text = format!("https://{direct_addr}/");
+            let relay_map = RelayMap::try_from_iter([relay_text.as_str()]).unwrap();
+            let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+            let endpoint = route_endpoint(RouteKind::Proxy, Some(&proxy_url), Some(&relay_map))
+                .await.unwrap();
+            assert!(endpoint.bound_sockets().is_empty(), "proxy route must not bind UDP sockets");
+            let target = SecretKey::generate().public();
+            let address = EndpointAddr::from_parts(target,
+                relay_map.urls::<Vec<_>>().into_iter().map(TransportAddr::Relay));
+            let dial = tokio::spawn({
+                let endpoint = endpoint.clone();
+                async move { endpoint.connect(address, READY).await }
+            });
+            let (mut proxy_client, _) = tokio::time::timeout(Duration::from_secs(8), proxy.accept())
+                .await.unwrap().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while request.len() < 4096 {
+                tokio::time::timeout(Duration::from_secs(3), proxy_client.read_exact(&mut byte))
+                    .await.unwrap().unwrap();
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") { break; }
+            }
+            let head = String::from_utf8_lossy(&request);
+            assert!(head.starts_with(&format!("CONNECT {direct_addr} ")), "proxy saw {head:?}");
+            assert!(matches!(tokio::time::timeout(Duration::from_millis(250), direct.accept()).await, Err(_)),
+                "proxy route opened a direct TCP connection");
+            drop(proxy_client);
+            dial.abort();
+            let _ = dial.await;
+            assert!(matches!(tokio::time::timeout(Duration::from_millis(100), direct.accept()).await, Err(_)));
+            assert!(endpoint.bound_sockets().is_empty());
+            endpoint.close().await;
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn isolated_route_pools_are_bounded_reused_and_use_fresh_keys() {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            let routes = RoutePools::with_limit(2);
+            let first = routes.pool(RouteKind::Proxy, Some("http://127.0.0.1:1")).await.unwrap();
+            let first_id = first.endpoint.id();
+            drop(first);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let relay = routes.pool(RouteKind::Relay, None).await.unwrap();
+            let relay_id = relay.endpoint.id();
+            assert_ne!(relay_id, first_id);
+            drop(relay);
+            let again = routes.pool(RouteKind::Relay, None).await.unwrap();
+            assert_eq!(again.endpoint.id(), relay_id);
+            drop(again);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let direct = routes.pool(RouteKind::Direct, None).await.unwrap();
+            let direct_id = direct.endpoint.id();
+            assert_ne!(direct_id, first_id);
+            assert_ne!(direct_id, relay_id);
+            {
+                let entries = routes.entries.lock().await;
+                assert_eq!(entries.len(), 2);
+                assert!(!entries.contains_key(&RouteKey::Proxy("http://127.0.0.1:1".into())));
+                assert!(entries.contains_key(&RouteKey::Relay));
+                assert!(entries.contains_key(&RouteKey::Direct));
+            }
+            // A held pool is busy and cannot be evicted; a new egress must fail
+            // while every cached pool is in use.
+            let relay_hold = routes.pool(RouteKind::Relay, None).await.unwrap();
+            let direct_hold = direct.clone();
+            drop(direct);
+            assert!(routes.pool(RouteKind::Proxy, Some("http://127.0.0.1:2")).await.is_err());
+            drop(relay_hold);
+            drop(direct_hold);
+            let second = routes.pool(RouteKind::Proxy, Some("http://127.0.0.1:2")).await.unwrap();
+            assert_ne!(second.endpoint.id(), first_id);
+            {
+                let entries = routes.entries.lock().await;
+                assert_eq!(entries.len(), 2);
+                assert!(entries.contains_key(&RouteKey::Proxy("http://127.0.0.1:2".into())));
+            }
+            drop(second);
+            let endpoints: Vec<_> = {
+                let mut entries = routes.entries.lock().await;
+                entries.drain().map(|(_, entry)| entry.pool.endpoint.endpoint.clone()).collect()
+            };
+            for endpoint in endpoints { endpoint.close().await; }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_direct_route_reuses_isolated_connection_and_key() {
+        use iroh::address_lookup::memory::MemoryLookup;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (router, server, echo) = fixture(true).await;
+            let lookup = MemoryLookup::from_endpoint_info([server.addr()]);
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled).address_lookup(lookup).bind().await.unwrap();
+            let main_id = endpoint.id();
+            let pool = Arc::new(Pool::new(endpoint.clone()));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            for expected in [b'0', b'1'] {
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let task = tokio::spawn(local_stream(socket, pool.clone(), [7; 32]));
+                let mut request = [0u8; 104];
+                request[..4].copy_from_slice(DIRECT_MAGIC);
+                request[4..36].fill(7);
+                request[36..100].copy_from_slice(server.id().to_string().as_bytes());
+                request[100..].copy_from_slice(&5000u32.to_be_bytes());
+                client.write_all(&request).await.unwrap();
+                let mut ack = [0u8; 3];
+                client.read_exact(&mut ack).await.unwrap();
+                assert_eq!(&ack, &[b'O', b'D', expected]);
+                client.write_all(b"direct").await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, b"direct");
+                task.await.unwrap().unwrap();
+            }
+            let route_id = {
+                let entries = pool.routes.entries.lock().await;
+                let entry = entries.get(&RouteKey::Direct).expect("direct route pool");
+                assert_eq!(entries.len(), 1);
+                entry.pool.endpoint.id()
+            };
+            assert_ne!(route_id, main_id);
+            let warm = pool.open(server.addr()).await.unwrap();
+            let (selected, direct) = pool.open_route(RouteKind::Direct, None, server.id()).await.unwrap();
+            assert!(Arc::ptr_eq(&pool, &selected));
+            assert!(direct.reused);
+            assert_eq!(direct.connection.stable_id(), warm.connection.stable_id());
+            endpoint.close().await;
+            router.shutdown().await.unwrap();
+            echo.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_route_magics_keep_auth_and_reject_invalid_proxy_urls_before_dialling() {
+        let endpoint = endpoint().await;
+        let pool = Arc::new(Pool::new(endpoint.clone()));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = SecretKey::generate().public().to_string();
+        async fn rejected(pool: Arc<Pool>, listener: &TcpListener, magic: &[u8; 4],
+            token: [u8; 32], target: &str, extension: Vec<u8>) -> bool {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 104];
+            header[..4].copy_from_slice(magic);
+            header[4..36].copy_from_slice(&token);
+            header[36..100].copy_from_slice(target.as_bytes());
+            header[100..].copy_from_slice(&5000u32.to_be_bytes());
+            client.write_all(&header).await.unwrap();
+            if !extension.is_empty() { client.write_all(&extension).await.unwrap(); }
+            let _ = client.shutdown().await;
+            let task = tokio::spawn(local_stream(socket, pool.clone(), [7; 32]));
+            let result = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+            assert!(result.is_err());
+            assert!(pool.routes.entries.lock().await.is_empty());
+            assert!(pool.peers.lock().await.is_empty());
+            true
+        }
+        fn framed(url: &str) -> Vec<u8> {
+            let mut bytes = (url.len() as u16).to_be_bytes().to_vec();
+            bytes.extend_from_slice(url.as_bytes());
+            bytes
+        }
+        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [9; 32], &target,
+            framed("http://127.0.0.1:8080")).await);
+        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], &target, [0, 0].to_vec()).await);
+        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], &target, [2, 1].to_vec()).await);
+        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], &target,
+            framed("http://u:p@127.0.0.1:8080")).await);
+        assert!(rejected(pool.clone(), &listener, RELAY_MAGIC, [9; 32], &target, Vec::new()).await);
+        assert!(rejected(pool.clone(), &listener, DIRECT_MAGIC, [9; 32], &target, Vec::new()).await);
+        assert!(pool.routes.entries.lock().await.is_empty());
         assert!(pool.peers.lock().await.is_empty());
         endpoint.close().await;
     }

@@ -11,6 +11,7 @@ mod local_http;
 mod catalog;
 pub(crate) use catalog::{ai_catalog,ai_discover,ai_discovery_schema,ai_schema,ai_validate};
 mod media;
+pub(crate) use media::{validate_delegated_image,validate_image_url};
 pub(crate) use catalog::component_action;
 pub(crate) use catalog::{panel_claude_action, panel_codex};
 pub const CLAUDE: &str = "agent.claude-code.console";

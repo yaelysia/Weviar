@@ -17,7 +17,7 @@ mod routes;
 pub use legacy::legacy_proxy;
 pub(super) use legacy::prepare_legacy;
 mod wire;
-pub use client::proxy;
+pub use client::{probe, proxy};
 pub(crate) use relay::foreground_activity;
 pub(crate) use routes::spare_candidate;
 use wire::*;

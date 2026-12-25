@@ -18,6 +18,17 @@ const nodeManagement = (() => {
         settings: [['node','基本'],['agents','Agent'],['config','连接']]
     };
     let group = 'care';
+    let routeToken = 0;
+    const routePaths = ['direct','relay','member','proxy'];
+    const routeNames = {direct:'直连',relay:'公共中继',member:'成员中继',proxy:'代理'};
+    const routeModes = [['auto','自动'],['direct','优先直连'],['proxy','优先代理'],['only','仅代理']];
+    const routeModeNames = Object.fromEntries(routeModes);
+    const routeModeHints = {
+        auto:'自动选择可用线路，失败时尝试其他线路。',
+        direct:'优先直连。失败时尝试已配置的代理和其他线路。',
+        proxy:'优先经代理，不可用时改用其他线路。',
+        only:'只经代理，不可用时不会改用其他线路。'
+    };
     const scroller = () => $m('body').closest?.('.main, dialog') || $m('body').parentElement || {};
     function resetViews(){
         positions.clear();
@@ -425,6 +436,216 @@ const nodeManagement = (() => {
             }
         };
     }
+    function routePayload(device, action, extra) {
+        const payload = {action, endpoint:device.id};
+        if (device.id !== 'local' && device.connection) payload.connection = device.connection;
+        return Object.assign(payload, extra);
+    }
+    const routeSettings = (device, extra) => api(routePayload(device, 'route-settings', extra));
+    const routeProbe = (device, path) => api(routePayload(device, 'route-probe', {path}));
+    function routeWhen(at) {
+        if (!Number.isFinite(at) || at <= 0) return null;
+        const ms = at * 1000;
+        return {text:WeviarUI.when(ms),full:WeviarUI.stamp(ms)};
+    }
+    function routeDetail(result, withPath = true) {
+        if (!result || typeof result !== 'object') return '';
+        const parts = [];
+        if (withPath) parts.push(routeNames[result.path] || '未知线路');
+        parts.push(Number.isFinite(result.ms) ? '耗时 ' + Math.round(result.ms) + ' ms' : '耗时未知');
+        if (result.reused === true) parts.push('复用已有连接');
+        else if (result.reused === false) parts.push('未复用，新建连接');
+        if (result.reason != null && String(result.reason).trim()) parts.push('回退原因：' + String(result.reason).trim());
+        const when = routeWhen(result.at);
+        if (when) parts.push(WeviarUI.glue('记录于', when.text));
+        return sentence(...parts);
+    }
+    function routePanel(device, ticket) {
+        const token = ++routeToken;
+        const alive = () => dialog.open && ticket === generation && token === routeToken;
+        if (device.id === 'local') {
+            const input = create('input', '', 'input');
+            input.type = 'text';
+            input.placeholder = 'http://127.0.0.1:7890';
+            input.setAttribute('aria-label', 'HTTP(S) 出口');
+            const save = btn('保存出口', () => saveProxy());
+            const status = create('p', 'sub');
+            status.setAttribute('role', 'status');
+            status.textContent = '正在读取线路设置…';
+            const section = el('section', '',
+                row('本机代理', '供指定的设备通过 HTTP(S) 代理访问公共中继。留空移除代理，仅代理的设备将无法建立新连接。', input, save),
+                status);
+            let proxy = '', dirty = false, saving = false, savedOnce = false, requestSeq = 0;
+            input.addEventListener('input', () => { dirty = true; });
+            const busy = value => { input.disabled = value; save.disabled = value; };
+            routeSettings(device).then(data => {
+                if (!alive() || savedOnce) return;
+                proxy = typeof data?.proxy === 'string' ? data.proxy : '';
+                input.defaultValue = proxy;
+                const draft = positions.get(page)?.fields?.get('HTTP(S) 出口');
+                if (!saving && !dirty) input.value = draft !== undefined ? draft : proxy;
+                if (!saving) status.textContent = '';
+            }, error => {
+                if (!alive() || savedOnce) return;
+                if (!saving) status.textContent = '读不到线路设置：' + error.message;
+            });
+            async function saveProxy() {
+                if (saving) return;
+                saving = true;
+                const request = ++requestSeq;
+                busy(true);
+                status.textContent = '正在保存出口…';
+                const value = input.value.trim();
+                try {
+                    const data = await routeSettings(device, {save:true,proxy:value});
+                    if (!alive() || request !== requestSeq) return;
+                    const saved = data && typeof data.proxy === 'string' ? data.proxy : value;
+                    proxy = saved;
+                    savedOnce = true;
+                    input.defaultValue = saved;
+                    input.value = saved;
+                    dirty = false;
+                    positions.get(page)?.fields?.delete('HTTP(S) 出口');
+                    status.textContent = saved ? '已保存出口。' : '已清除出口。';
+                } catch (error) {
+                    if (!alive() || request !== requestSeq) return;
+                    status.textContent = '没有保存出口：' + error.message;
+                } finally {
+                    if (alive() && request === requestSeq) {
+                        saving = false;
+                        busy(false);
+                    }
+                }
+            }
+            return section;
+        }
+        const modeHint = create('p','正在读取线路设置…');
+        const seg = el('div','seg');
+        seg.setAttribute('role','group');
+        seg.setAttribute('aria-label','线路策略');
+        const modeButtons = new Map();
+        for (const [mode, name] of routeModes) {
+            const item = create('button', name);
+            item.type = 'button';
+            item.setAttribute('aria-pressed', 'false');
+            item.addEventListener('click', () => chooseMode(mode));
+            modeButtons.set(mode, item);
+            seg.append(item);
+        }
+        const lastDetail = create('p','正在读取最近实际线路…');
+        const lastRow = el('div','row',el('div','grow',create('span','最近实际线路'),lastDetail));
+        const probeButton = btn('测试四条线路', () => startProbes());
+        const probeNote = create('p','分别测量四条线路的成员认证耗时，包含未使用代理的线路。测试不会更改连接策略。');
+        const probeHead = el('div','row',el('div','grow',create('span','对比测试线路'),probeNote),probeButton);
+        const probeRows = new Map(), probeList = el('div');
+        for (const path of routePaths) {
+            const stateNode = WeviarUI.state('未测试');
+            const detailNode = create('p','还没有测试。','sub');
+            const line = el('div','row',el('div','grow',create('span',routeNames[path]),detailNode),stateNode);
+            probeRows.set(path,{state:stateNode,detail:detailNode});
+            probeList.append(line);
+        }
+        const status = create('p','sub');
+        status.setAttribute('role','status');
+        status.textContent = '正在读取线路设置…';
+        const section = el('section','',
+            create('h3','连接线路'),
+            el('div','row',el('div','grow',create('span','线路策略'),modeHint),seg),
+            lastRow,
+            probeHead,
+            probeList,
+            status);
+        let modeState = '', saving = false, savedOnce = false, loaded = false, requestSeq = 0, probing = false, probeSeq = 0;
+        function applyMode(mode) {
+            modeState = typeof mode === 'string' && Object.hasOwn(routeModeNames, mode) ? mode : '';
+            for (const [key, item] of modeButtons) item.setAttribute('aria-pressed', String(key === modeState));
+            modeHint.textContent = modeState ? routeModeHints[modeState] : '选择连接这台设备时优先使用的线路。';
+        }
+        function applyLast(last) {
+            const value = last && typeof last === 'object' ? last : null;
+            if (value) {
+                lastDetail.textContent = routeDetail(value);
+                lastDetail.title = routeWhen(value.at)?.full || '';
+            } else {
+                lastDetail.textContent = '还没有实际线路记录。';
+                lastDetail.title = '';
+            }
+        }
+        routeSettings(device).then(data => {
+            if (!alive() || savedOnce) return;
+            loaded = true;
+            applyMode(data?.mode);
+            applyLast(data && Object.hasOwn(data,'last') ? data.last : null);
+            if (!saving) status.textContent = '';
+        }, error => {
+            if (!alive() || savedOnce) return;
+            loaded = true;
+            lastDetail.textContent = '读不到最近实际线路。';
+            lastDetail.title = '';
+            if (!saving) status.textContent = '读不到线路设置：' + error.message;
+        });
+        async function chooseMode(mode) {
+            if (saving || !Object.hasOwn(routeModeNames,mode) || mode === modeState) return;
+            saving = true;
+            const request = ++requestSeq;
+            for (const item of modeButtons.values()) item.disabled = true;
+            status.textContent = '正在保存线路策略…';
+            try {
+                const data = await routeSettings(device,{save:true,mode});
+                if (!alive() || request !== requestSeq) return;
+                savedOnce = true;
+                applyMode(data && Object.hasOwn(routeModeNames,data.mode) ? data.mode : mode);
+                if (data && Object.hasOwn(data,'last')) applyLast(data.last);
+                status.textContent = '已保存线路策略。';
+            } catch (error) {
+                if (!alive() || request !== requestSeq) return;
+                status.textContent = '没有保存线路策略：' + error.message;
+                if (!loaded) lastDetail.textContent = '还没有读取最近实际线路。';
+            } finally {
+                if (alive() && request === requestSeq) {
+                    saving = false;
+                    for (const item of modeButtons.values()) item.disabled = false;
+                }
+            }
+        }
+        function setProbe(path, label, tone, detail, title = '') {
+            const entry = probeRows.get(path);
+            entry.state.textContent = label;
+            entry.state.dataset.tone = tone;
+            entry.detail.textContent = detail;
+            entry.detail.title = title;
+        }
+        function startProbes() {
+            if (probing) return;
+            probing = true;
+            const round = ++probeSeq;
+            probeButton.disabled = true;
+            let remaining = routePaths.length;
+            const finish = () => {
+                if (!alive() || round !== probeSeq) return;
+                if (--remaining === 0) {
+                    probing = false;
+                    probeButton.disabled = false;
+                }
+            };
+            for (const path of routePaths) {
+                setProbe(path,'测试中','busy','正在测试成员认证握手…');
+                let pending;
+                try { pending = routeProbe(device,path); }
+                catch (error) { pending = Promise.reject(error); }
+                pending.then(result => {
+                    if (!alive() || round !== probeSeq) return;
+                    setProbe(path,'可用','good',routeDetail(result,false) || '已完成。',routeWhen(result?.at)?.full || '');
+                    finish();
+                }, error => {
+                    if (!alive() || round !== probeSeq) return;
+                    setProbe(path,'失败','error','测试失败：' + (error?.message || '未知错误'));
+                    finish();
+                });
+            }
+        }
+        return section;
+    }
     async function draw(ticket,reuse=false) {
         const body=$m('body');
         const device=target;
@@ -514,12 +735,26 @@ const nodeManagement = (() => {
                 el('details','fold sect',create('summary','网络接口'),create('pre',data.interfaces||'没有取得网络接口信息','management-log')));
         } else if(page==='config') {
             // 本机的接入开关和端口在本机设置里，不经过远程管理。
-            if(target.id==='local'){body.replaceChildren();return;}
-            const data=await read('config');if(ticket!==generation)return;
-            const port=field('SSH 端口',data.port,'number',true);
-            body.replaceChildren(row('SSH 端口',data.message || (data.running?'正在接受连接。':'没有启用接入。'),port,
-                control('更改端口',()=>action('receiver-port',{port:port.querySelector('input').valueAsNumber},false),
-                    {title:'更改 SSH 端口',soft:true,impact:'会核对主机密钥，并短暂断开现在的连接。'})));
+            if(target.id==='local'){
+                body.replaceChildren(routePanel(device,ticket));
+                return;
+            }
+            // The local route editor must also work when the remote port read stalls.
+            const remote=el('div','',create('p','正在读取 SSH 端口…','sub'));
+            body.replaceChildren(routePanel(device,ticket),remote);
+            if(deviceState(device.id).offline){
+                remote.textContent='设备恢复连接后可以更改 SSH 端口。';
+                return;
+            }
+            read('config').then(data=>{
+                if(ticket!==generation || remote.parentElement!==body)return;
+                const port=field('SSH 端口',data.port,'number',true);
+                const draft=positions.get('config')?.fields.get('SSH 端口');
+                if(draft!==undefined)port.querySelector('input').value=draft;
+                remote.replaceChildren(row('SSH 端口',data.message || (data.running?'正在接受连接。':'没有启用接入。'),port,
+                    control('更改端口',()=>action('receiver-port',{port:port.querySelector('input').valueAsNumber},false),
+                        {title:'更改 SSH 端口',soft:true,impact:'会核对主机密钥，并短暂断开现在的连接。'})));
+            },error=>{if(ticket===generation)remote.textContent='未能读取 SSH 端口。'+error.message;});
         } else if(page==='logs') {
             const kinds=[['node','织域'],['update','更新'],['receiver','接入'],['connections','连接'],['agent-claude','Claude Code'],['agent-codex','Codex'],['power','电源']];
             const pre=create('pre','','management-log'), select=create('select','','input'), seg=el('div','seg');
@@ -787,7 +1022,7 @@ const nodeManagement = (() => {
     /* 面板放在哪里 */
     function reset(){
         resetViews();
-        generation++;confirming=false;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);
+        generation++;routeToken++;confirming=false;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);
     }
     function shut(){
         if(!dialog.open)return;
@@ -825,7 +1060,8 @@ const nodeManagement = (() => {
     }
     // 设备页每次重画都会调用。设备、连接和分类都没变时什么也不做。返回不能管理的原因。
     function view(id,next,key){
-        const reason=unavailable(id);
+        const localRoutes=next==='settings' && key==='config' && !batchBusy() && bindTarget(id).connection;
+        const reason=localRoutes?'':unavailable(id);
         if(reason){
             if(dialog.place==='device')shut();
             return reason;

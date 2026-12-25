@@ -245,6 +245,9 @@ impl PanelHost {
     }
 }
 impl Host for PanelHost {
+    fn validate_image(&self, url: &str) -> Result<()> {
+        capabilities::validate_image_url(url)
+    }
     fn environment(&self) -> Value {
         if !self.allowed_read("device.directory.list") {
             return Value::Null;
@@ -521,7 +524,7 @@ impl Node {
         let dir = self.state.join("ai");
         crate::node::private_directory(&dir)?;
         let path = dir.join("settings.json");
-        if matches!(op, "save" | "delete") {
+        if matches!(op, "save" | "delete" | "use-profile") {
             return Ok(self.assistant_settings(sharing::save(self, v)?));
         }
         let failed = if op == "sync" {
@@ -560,11 +563,22 @@ impl Node {
                     if v.get("revision").is_some() && v["revision"] != settings.runtime_revision() {
                         settings.check(v)?
                     }
+                    if settings.selected().is_none()
+                        && settings.profiles.iter().any(|p| p.share.is_some())
+                    {
+                        bail!("请在中控首页选择要使用的共享模型");
+                    }
                     host = PanelHost::create(self, &settings)?;
-                    config = settings
-                        .selected()
-                        .unwrap()
-                        .config(!op.starts_with("memory-") && op != "append")?;
+                    // Pin only the chosen service ID on first use. Discovery of another
+                    // provider must not invalidate this turn, its approvals or its waits.
+                    if op == "start" && settings.active.is_empty() {
+                        let before = settings.clone();
+                        settings.active = settings.selected().unwrap().id.clone();
+                        settings.sync_write(&path, &before)?;
+                    }
+                    config = settings.selected().unwrap().config(
+                        !op.starts_with("memory-") && !matches!(op, "append" | "tool-detail"),
+                    )?;
                     config["revision"] = json!(settings.runtime_revision());
                 }
             }

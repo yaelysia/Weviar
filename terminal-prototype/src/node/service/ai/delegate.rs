@@ -256,7 +256,16 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
         "失效的委托目标或代次"
     );
     let settings = settings::Settings::load(&node.state.join("ai/settings.json"))?;
-    let profile = if payload["shared"].is_object() {
+    let delegated = settings
+        .selected()
+        .filter(|p| p.share.is_none() && p.callers.contains(&identity(caller)));
+    let profile = if let Some(p) = delegated.filter(|p| {
+        payload["shared"].is_null()
+            || sharing::direct_offer(p, &local, caller)
+                .is_some_and(|s| s.binding() == payload["shared"])
+    }) {
+        p
+    } else if payload["shared"].is_object() {
         let p = settings
             .profiles
             .iter()
@@ -271,10 +280,7 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
         ensure!(s.role != "use" && s.permits(caller), "此设备不能使用该模型");
         p
     } else {
-        settings
-            .selected()
-            .filter(|p| p.share.is_none() && p.callers.contains(&identity(caller)))
-            .context("本机没有授权的模型服务")?
+        bail!("本机没有授权的模型服务")
     };
     ensure!(
         payload["url"] == profile.url && payload["model"] == profile.model,
@@ -337,9 +343,22 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
             config["max_tokens"] = json!(max);
             let messages = data["messages"].as_array().context("模型输入缺失")?.clone();
             let tools = data["tools"].as_array().context("工具定义缺失")?.clone();
+            // Inline images already count against the signed transport limit.
+            // Estimate vision input the same way as the origin; base64 is not text.
+            let mut size = data.to_string().len();
+            for block in messages
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .filter_map(|m| m["content"].as_array())
+                .flatten()
+                .filter(|b| b["type"] == "image_url")
+            {
+                let url = block["image_url"]["url"].as_str().context("图片数据无效")?;
+                capabilities::validate_delegated_image(url)?;
+                size = size.saturating_sub(url.len()).saturating_add(1024);
+            }
             ensure!(
-                data.to_string().len() + max as usize
-                    <= config["window"].as_u64().unwrap_or_default() as usize,
+                size + max as usize <= config["window"].as_u64().unwrap_or_default() as usize,
                 "接单端上下文窗口不足"
             );
             job.started = true;

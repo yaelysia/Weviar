@@ -271,8 +271,13 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     if path == "/api/nodes" && data["action"] == "weviar-ai" && !owned(c).await {
         return reject(403, "请使用运行节点的本机账户访问中控 AI。");
     }
+    if path == "/api/nodes" && matches!(data["action"].as_str(), Some("route-settings" | "route-probe")) && !owned(c).await {
+        return reject(403, "请使用运行织域的本机账户管理线路。");
+    }
     let max_body=match (data["action"].as_str(),data["id"].as_str()) {
         (Some("agent-claude"),Some("agent.claude.attach")) | (Some("agent-codex"),Some("agent.codex.submit")) => LARGE,
+        (Some("weviar-ai"),_) if matches!(data["op"].as_str(),Some("start"|"append"|"correct"))
+            && data["inline_images"].is_array() => 1600 * 1024,
         (Some("android-control"|"messages-send"|"agent-claude"|"weviar-ai"),_) => weviar_core::rpc::MAX_REQUEST_BYTES,
         _=> SMALL,
     };
@@ -380,6 +385,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state" |
             "agent.claude.live" | "agent.claude.options" | "agent.claude.limits" | "agent.claude.tool" | "agent.claude.extensions")));
     let wake = wake && data["action"] != "weviar-ai";
+    let wake = wake && !(data["action"] == "route-settings" && data["save"] != true);
+    let wake = wake && data["action"] != "route-probe";
     let res = blocking(move || {
         if !target && data["action"] == "weviar-ai" {
             node.ai_request(&data)

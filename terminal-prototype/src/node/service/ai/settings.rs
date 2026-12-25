@@ -7,6 +7,10 @@ use std::{env, fs, io::Read, path::Path, time::Duration};
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Settings {
     pub(super) active: String,
+    // With no local choice the only use-only service can accept the first request.
+    // Never silently move subsequent requests after a removal or endpoint change.
+    #[serde(default)]
+    require_choice: bool,
     pub(super) revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_revision: Option<String>,
@@ -229,7 +233,15 @@ impl Settings {
         })
     }
     pub(super) fn selected(&self) -> Option<&Profile> {
-        self.profiles.iter().find(|p| p.id == self.active)
+        if !self.active.is_empty() {
+            return self.profiles.iter().find(|p| p.id == self.active);
+        }
+        match self.profiles.as_slice() {
+            [p] if !self.require_choice && p.share.as_ref().is_some_and(|s| s.role == "use") => {
+                Some(p)
+            }
+            _ => None,
+        }
     }
     pub(super) fn runtime_revision(&self) -> &str {
         self.runtime_revision.as_deref().unwrap_or(&self.revision)
@@ -242,7 +254,7 @@ impl Settings {
         Ok(())
     }
     pub(super) fn public(&self) -> Value {
-        json!({"active":self.active,"revision":self.revision,"runtime_revision":self.runtime_revision(),"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>()})
+        json!({"active":self.active,"effective":self.selected().map(|p|p.id.as_str()),"revision":self.revision,"runtime_revision":self.runtime_revision(),"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>()})
     }
     pub(super) fn draft(&self, v: &Value, models_only: bool) -> Result<Profile> {
         let form = &v["profile"];
@@ -369,12 +381,29 @@ impl Settings {
                         return Ok(self.public());
                     }
                 }
+                self.require_choice = false;
                 self.active = p.id.clone();
                 if let Some(previous) = self.profiles.iter_mut().find(|old| old.id == p.id) {
                     *previous = p;
                 } else {
                     self.profiles.push(p)
                 }
+            }
+            Some("use-profile") => {
+                let id = v["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("请指定要使用的模型")?;
+                let p = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .context("模型已变更，请刷新")?;
+                if let Some(share) = &p.share {
+                    share.check(node)?;
+                }
+                self.require_choice = false;
+                self.active = id.to_owned();
             }
             Some("delete") => {
                 let id = v["id"].as_str().context("缺少配置编号")?;
@@ -392,6 +421,7 @@ impl Settings {
                 );
                 self.profiles.remove(index);
                 if self.active == id {
+                    self.require_choice = true;
                     self.active.clear()
                 }
             }
@@ -413,6 +443,16 @@ impl Settings {
     // Discovering an unrelated service must not invalidate an in-flight tool
     // approval or a durable wait belonging to the active profile.
     pub(super) fn sync_write(&mut self, path: &Path, before: &Settings) -> Result<()> {
+        if let Some(previous) = before.selected() {
+            if !self
+                .profiles
+                .iter()
+                .any(|p| p.id == previous.id && p.url == previous.url)
+            {
+                self.active.clear();
+                self.require_choice = true;
+            }
+        }
         self.runtime_revision =
             if serde_json::to_value(self.selected())? == serde_json::to_value(before.selected())? {
                 Some(before.runtime_revision().to_owned())

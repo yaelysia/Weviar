@@ -669,6 +669,11 @@ impl Peers {
         Ok(())
     }
 
+    pub(super) fn change_route(&self, id: &str) {
+        self.pool.change_route(id);
+        self.spares.forget(Some(id));
+    }
+
     fn remove_projected(&self, reg: &mut Registry, id: &str) {
         let Some(old) = reg.pairs.shift_remove(id) else { return; };
         self.pool.forget(Some(id));

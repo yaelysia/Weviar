@@ -319,6 +319,7 @@ pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
     match log.trim_end() {
         "Weviar native path direct" => return Some("direct"),
         "Weviar native path relay" => return Some("relay"),
+        "Weviar native path proxy" => return Some("proxy"),
         _ => {},
     }
     if log.trim_end().strip_prefix("Weviar member relay ").is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -340,6 +341,7 @@ fn route_name(route: &AtomicU8) -> &'static str {
         1 => "direct",
         2 => "relay",
         3 => "member_relay",
+        4 => "proxy",
         _ => "",
     }
 }
@@ -365,6 +367,7 @@ fn route_hints(stderr: impl Read, route: &AtomicU8) {
         }
         match selected_route(&line) {
             Some("member_relay") => route.store(3, Ordering::Relaxed),
+            Some("proxy") if route.load(Ordering::Relaxed) != 3 => route.store(4, Ordering::Relaxed),
             Some("direct") if route.load(Ordering::Relaxed) != 3 => route.store(1, Ordering::Relaxed),
             Some("relay") if route.load(Ordering::Relaxed) != 3 => route.store(2, Ordering::Relaxed),
             _ => {}
@@ -486,6 +489,7 @@ impl Drop for Transport {
 
 struct State {
     transport: Option<Transport>,
+    change_route: bool,
     busy: bool,
     closed: bool,
     used_at: Instant,
@@ -501,6 +505,7 @@ impl Default for Channel {
         Self {
             state: Mutex::new(State {
                 transport: None,
+                change_route: false,
                 busy: false,
                 closed: false,
                 used_at: Instant::now(),
@@ -516,7 +521,10 @@ impl Drop for Active<'_> {
         let mut state = lock(&self.0.state);
         state.used_at = Instant::now();
         state.busy = false;
+        let previous = if std::mem::take(&mut state.change_route) { state.transport.take() } else { None };
         self.0.ready.notify_all();
+        drop(state);
+        drop(previous);
     }
 }
 
@@ -761,6 +769,19 @@ impl Pool {
         Ok(entries.channels.entry((key, lane)).or_default().clone())
     }
 
+    // A route change must not abort an in-flight write. Keep the channel
+    // registered for revocation, but retire its SSH transport before reuse.
+    pub(crate) fn change_route(&self, endpoint: &str) {
+        let mut idle = Vec::new();
+        for ((key, _), channel) in &lock(&self.0).channels {
+            if key.0 != endpoint { continue; }
+            let mut state = lock(&channel.state);
+            if state.busy { state.change_route = true; }
+            else { idle.extend(state.transport.take()); }
+        }
+        drop(idle);
+    }
+
     pub fn forget(&self, endpoint: Option<&str>) {
         let mut jobs = Vec::new();
         lock(&self.0).channels.retain(|(key, _), channel| {
@@ -916,6 +937,23 @@ while True:
     }
 
     #[test]
+    fn switching_one_route_drains_only_that_peers_active_requests() {
+        let pool = Pool::default();
+        let open = |id:&str| pool.channel((id.into(), "user".into(), "gen".into())).unwrap();
+        let first = open("a");
+        let other = open("b");
+        let active = first.acquire(Duration::from_secs(1)).unwrap();
+        let _second = other.acquire(Duration::from_secs(1)).unwrap();
+        pool.change_route("a");
+        assert!(lock(&first.state).change_route);
+        assert!(!lock(&other.state).change_route);
+        assert!(!first.is_closed());
+        drop(active);
+        assert!(!lock(&first.state).change_route);
+        assert!(Arc::ptr_eq(&open("b"), &other));
+    }
+
+    #[test]
     fn probe_and_management_lanes_reuse_independently_and_retire_together() {
         let pool = Pool::default();
         let key: Key = ("peer".into(), "owner".into(), "generation".into());
@@ -974,6 +1012,7 @@ while True:
     fn colored_pigeons_log_reports_the_last_selected_path() {
         let hints = b"iroh::_events::path::selected: network_path=Ip(fixture)\n\x1b[32miroh::_events::path::selected\x1b[0m: network_path\x1b[0m=Relay(fixture)\n";
         assert_eq!(reported_route(hints), "relay");
+        assert_eq!(reported_route(b"Weviar native path proxy\n"), "proxy");
         let forwarded = format!("Weviar member relay {}\nWeviar native path direct\n", "a".repeat(64));
         assert_eq!(reported_route(forwarded.as_bytes()), "member_relay");
     }

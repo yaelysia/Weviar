@@ -175,21 +175,14 @@ fn submission_fields(v:&Value)->Result<()> {
 fn normalize(base:&Path,v:&Value)->Result<Value> {
     submission_fields(v)?;
     if let Some(images)=v.get("inline_images") {
-        use base64::{engine::general_purpose::STANDARD,Engine};
         let items=images.as_array().context("无效图片")?;
         ensure!(items.len()<=8 && v.get("review").is_none(),"图片数量超过限制或与审查模式冲突");
         let mut total=0;
         for item in items {
-            let (media,data)=item.as_str().and_then(|s|s.split_once(";base64,")).context("无效图片")?;
-            total+=data.len();
+            let url=item.as_str().context("无效图片")?;
+            total+=url.split_once(";base64,").context("无效图片")?.1.len();
             ensure!(total<=3_000_000,"图片过大");
-            let bytes=STANDARD.decode(data)?;
-            ensure!(match media {
-                "data:image/png"=>bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-                "data:image/jpeg"=>bytes.starts_with(b"\xff\xd8\xff"),
-                "data:image/webp"=>bytes.starts_with(b"RIFF") && bytes.get(8..12)==Some(b"WEBP"),
-                _=>false
-            },"只支持 PNG、JPEG 和 WebP 图片");
+            crate::capabilities::validate_image_url(url)?;
         }
     }
     for k in ["write","ephemeral","skip_git_repo_check"] {

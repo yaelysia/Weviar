@@ -325,6 +325,86 @@ fn repeated_pages_cannot_reset_stagnation_by_changing_offset() {
 }
 
 #[test]
+fn appended_pictures_do_not_leak_into_prior_reply_or_next_turn() {
+    let mut s = fixture();
+    for i in 0..2 {
+        event(&mut s, "user", "picture");
+        let msg = pictures::message(&mut s, "picture", &[json!(format!("img{i}"))]).unwrap();
+        if i == 0 {
+            push(&mut s, msg)
+        } else {
+            s["pending"] = json!([msg]);
+        }
+    }
+    pictures::retire(&mut s, false);
+    assert_eq!(pictures::count_images(&s), 1);
+    consume(&mut s);
+    let mut input = s["messages"].as_array().unwrap().clone();
+    pictures::attach(&mut input, &s).unwrap();
+    assert_eq!(input[2]["content"][1]["image_url"]["url"], "img1");
+    assert!(input[1]["content"].is_string());
+    pictures::retire(&mut s, true);
+    assert!(s["uploads"].is_null());
+}
+
+#[test]
+fn tool_details_match_repeated_calls_and_redact_media_and_secrets() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    let calls: Vec<_> = (0..2)
+        .map(|i| {
+            json!({"id":i.to_string(),"function":{"name":"inspect_device",
+        "arguments":json!({"device":format!("demo-{i}"),"api_key":"sensitive"}).to_string()}})
+        })
+        .collect();
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    for i in 0..2 {
+        event(&mut s, "tool", "inspect_device · 已返回");
+        push(
+            &mut s,
+            json!({"role":"tool","tool_call_id":i.to_string(),"content":json!({"answer":i,
+            "image_url":"data:image/png;base64,hidden","nested":{"token":"sensitive"}}).to_string()}),
+        );
+    }
+    let g = rt.lock().unwrap();
+    for section in ["arguments", "result"] {
+        let view = trace::details(&g, &s, &json!({"seq":2,"section":section})).unwrap();
+        let content = text(&view["text"]);
+        assert!(!content.contains("sensitive") && !content.contains("base64"));
+        assert!(content.contains('1'));
+    }
+}
+
+#[test]
+fn older_mislabeled_dsml_completion_is_recoverable_without_replay() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let frame = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"call_capability\">";
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["closing"] = json!("tokens");
+    s["calls"] = json!(36);
+    push(&mut s, json!({"role":"assistant","content":frame}));
+    event(&mut s, "assistant", frame);
+    rt.lock().unwrap().save(&s).unwrap();
+    let list = rt
+        .request(&json!({"op":"list"}), Arc::new(Dummy), Value::Null)
+        .unwrap();
+    assert_eq!(list["sessions"][0]["state"], "Paused");
+    let v = rt
+        .request(
+            &json!({"op":"get","session":"a"}),
+            Arc::new(Dummy),
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(v["state"], "Paused");
+    assert_eq!(v["budget"]["can_answer"], true);
+    assert!(!v.to_string().contains("DSML"));
+    assert_eq!(budget::preview(frame), "");
+    assert!(!budget::malformed("说明 DSML 的普通文字"));
+}
+
+#[test]
 fn old_stopped_turn_can_answer_without_restarting_work() {
     let mut s = fixture();
     s["state"] = json!("Cancelled");

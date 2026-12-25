@@ -14,7 +14,7 @@ const pages = [
 const deviceTabs = [['overview', '概览'], ['terminal', '终端'], ['care', '维护'], ['settings', '设置']];
 const settingPages = [['members', '织域成员'], ['ai', '中控 AI'], ['look', '外观与输入']];
 const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS', android: 'Android'}[value] || '');
-const route = value => ({direct: '直连', relay: '经中继', member_relay: '经成员设备中转'}[value] || '');
+const route = value => ({direct: '直连', relay: '经中继', member_relay: '经成员设备中转', proxy: '经代理中继'}[value] || '');
 const time = value => WeviarUI.when(value) || '没有记录';
 const recent = stamp => {
     const age = Date.now() - Date.parse(stamp);
@@ -638,7 +638,8 @@ function renderManage(id) {
     }
     $('management-panel').hidden = Boolean(reason);
     $('manage-away').hidden = !reason;
-    updateList('manage-away', reason, () => reason ? [create('b', reason[0]), create('p', reason[1])] : []);
+    updateList('manage-away', [id,reason], () => reason ? [create('b', reason[0]), create('p', reason[1]),
+        findPeer(id)?.connection ? link('#/devices/' + id + '/settings/config', 'btn', '连接设置') : null] : []);
     const local = id === LOCAL && !reason;
     $('local-node').hidden = !local || part !== 'node';
     $('local-agents').hidden = !local || part !== 'agents';
@@ -1486,7 +1487,7 @@ async function api(payload, {signal} = {}) {
     const response = await fetch('/api/nodes', payload ? {
         method: 'POST',
         headers: {'Content-Type': 'application/json', 'X-Workbench-Node': snapshot.csrf,
-            ...(payload.id==='agent.claude.attach'||payload.arguments?.inline_images?{'X-Weviar-Attachments':'1'}:{})},
+            ...(payload.id==='agent.claude.attach'||payload.arguments?.inline_images||payload.action==='weviar-ai'&&payload.inline_images?.length?{'X-Weviar-Attachments':'1'}:{})},
         body: JSON.stringify(payload), signal
     } : {cache: 'no-store', headers: snapshot?.csrf ? {'X-Workbench-Node': snapshot.csrf} : {}});
     const value = await response.json().catch(() => null);

@@ -106,8 +106,15 @@ class AssistantTest(unittest.TestCase):
                       tool("describe_capability",group="panel.local"),
                       tool("list_capabilities",device="local",available_only=True,group="agent.claude"),
                       tool("describe_capability",ids=[allowed[0],"agent.claude.send"])]
-        self.wait(self.ai("start",text="find")["id"])
-        replies=[json.loads(body["messages"][-1]["content"]) for _,body in self.inputs[1:]]
+        sid=self.ai("start",text="find")["id"]
+        view=self.wait(sid)
+        self.assertEqual(view["budget"]["closing"],"no_progress")
+        # After the fifth discovery the final request contains plain observations only.
+        replies=[json.loads(body["messages"][-1]["content"]) for _,body in self.inputs[1:-1]]
+        latest=next(e for e in reversed(view["events"]) if e["kind"]=="tool")
+        final=json.loads(self.ai("tool-detail",session=sid,seq=latest["seq"],section="result")["text"])
+        self.assertIn(final["error_code"],json.dumps(self.inputs[-1][1]["messages"]))
+        replies.append(final)
         first=replies[0]
         self.assertEqual([r["id"] for r in first["matches"]],allowed[:2])
         self.assertEqual(first["next_cursor"],2)
@@ -119,6 +126,62 @@ class AssistantTest(unittest.TestCase):
         self.assertNotIn("operations",replies[4])
         self.assertIn("error_code",replies[4])
         self.assertIn("error",self.a.mcp("describe_capability",{"id":allowed[-1]},error=True))
+
+    @staticmethod
+    def sample_picture():
+        import base64
+        import random
+        import struct
+        import zlib
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        # A real PNG large enough to exercise the attachment header and the image token estimate.
+        pixels = random.Random(2).randbytes(192 * 3 * 128)
+        raw = b"".join(b"\0" + pixels[i:i+576] for i in range(0,len(pixels),576))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b'IHDR',struct.pack(">IIBBBBB",192,128,8,2,0,0,0)) +
+               chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+        return "data:image/png;base64," + base64.b64encode(png).decode()
+
+    def test_pasted_picture_is_bound_to_its_request_and_tool_details_are_local(self):
+        self.local()
+        self.configure(devices=True, vision=True)
+        url=self.sample_picture()
+        body=json.dumps(dict(action="weviar-ai",op="start",text="看看这张图片",inline_images=[url]))
+        headers={"Origin":self.a.origin,"X-Workbench-Node":self.a.csrf,"Content-Type":"application/json"}
+        try:
+            self.assertEqual(self.a.request("POST","/api/nodes",body,headers)[0],400)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            # Windows can close a rejected oversized request before the body finishes.
+            pass
+        self.assertFalse(self.inputs)
+        self.outputs=[dict(tool("list_devices",detail="brief"),content="正在核对设备。",
+                           reasoning_summary="需要确认目标设备。",reasoning_content="private-thinking"),
+                      {"content":"已核对"}]
+        code, reply=self.a.request("POST","/api/nodes",body,{**headers,"X-Weviar-Attachments":"1"})
+        self.assertEqual(code,200,reply[:250])
+        sid=json.loads(reply)["id"]
+        view=self.wait(sid)
+        first=self.inputs[0][1]["messages"][-1]
+        self.assertEqual(first["role"],"user")
+        self.assertEqual(first["content"][0],{"type":"text","text":"看看这张图片"})
+        self.assertTrue(first["content"][1]["image_url"]["url"]==url)
+        self.assertEqual(view["events"][0]["image_count"],1)
+        self.assertIn("需要确认目标设备。",[e["text"] for e in view["events"] if e["kind"]=="summary"])
+        later=json.dumps([view,self.inputs[1][1]])
+        self.assertNotIn("data:image/", later)
+        self.assertNotIn("private-thinking",later)
+        event=next(e for e in view["events"] if e["kind"]=="tool")
+        self.assertIn("台设备",event["note"])
+        def detail(section):
+            return json.loads(self.ai("tool-detail",session=sid,seq=event["seq"],section=section)["text"])
+        self.assertEqual(detail("arguments"),{"detail":"brief"})
+        self.assertTrue(detail("result")["devices"])
+        self.ai("tool-detail",session=sid,seq=1,section="result",status=400)
+        self.assertEqual(len(self.inputs),2)
+        self.ai("start",text="bad",inline_images=["https://example.com/x.png"],status=400)
+        self.ai("start",text="bad",inline_images=["data:image/png;base64,YQ=="],status=400)
+        self.configure(vision=False)
+        self.ai("start",text="bad",inline_images=["data:image/png;base64,iVBORw0KGgo="],status=400)
 
     def test_session_guidance_and_revocation_at_the_panel(self):
         self.local()
@@ -189,6 +252,36 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(report["finding"],"session_read_not_granted")
         self.assertNotIn("sessions_on_page",report)
 
+    def test_token_closing_rejects_literal_calls_and_retries_only_the_answer(self):
+        self.local()
+        self.configure(devices=True,turn_budget=dict(calls=100,extra=16,tokens=1000000))
+        frame='<｜DSML｜ calls>\\n<｜DSML｜ invoke name="call_capability">\\n</｜DSML｜ calls>'
+        self.outputs=[dict(tool("list_devices"),_usage={"total_tokens":881551}),
+                      {"content":frame,"_usage":{"total_tokens":44432}},
+                      {"content":"已有结果","_usage":{"total_tokens":1200}}]
+        data=self.wait(self.ai("start",text="检查状态")["id"])
+        self.assertEqual(data["budget"]["tokens"],927183)
+        self.assertEqual(len(self.inputs),3)
+        self.assertEqual(data["activity"]["tools"],1)
+        self.assertEqual(data["events"][-1]["text"],"已有结果")
+        self.assertNotIn("DSML",json.dumps(data))
+        for _,request in self.inputs[1:]:
+            self.assertNotIn("tools",request)
+            self.assertFalse(any(m["role"]=="tool" or "tool_calls" in m for m in request["messages"]))
+            self.assertNotIn("DSML",json.dumps(request))
+        self.assertNotEqual(self.inputs[1][1]["messages"][0],self.inputs[2][1]["messages"][0])
+        self.outputs=[dict(tool("list_devices"),_usage={"total_tokens":950000}),
+                      {"content":frame,"_usage":{"total_tokens":49000}}]
+        sid=self.ai("start",text="检查状态")["id"]
+        paused=self.wait(sid,"Paused")
+        self.assertTrue(paused["budget"]["can_answer"])
+        self.assertEqual(len(self.inputs),5)
+        self.outputs=[{"content":"仅按已有事实回答"}]
+        self.ai("answer",session=sid)
+        done=self.wait(sid)
+        self.assertEqual(done["activity"]["tools"],1)
+        self.assertNotIn("tools",self.inputs[-1][1])
+
     def test_budget_reserves_final_step_and_blocks_unexpected_writes(self):
         self.local()
         op = "device.lifecycle.rename"
@@ -228,7 +321,12 @@ class AssistantTest(unittest.TestCase):
             self.assertEqual(final["budget"]["calls"],2)
             self.assertEqual("tools" in self.inputs[-1][1],action=="resume")
             self.assertEqual(sum(e["kind"]=="tool" for e in final["events"]),1)
-            self.assertEqual(self.inputs[-1][1]["messages"][-1]["role"], "tool")
+            if action=="resume":
+                self.assertEqual(self.inputs[-1][1]["messages"][-1]["role"],"tool")
+            else:
+                messages=self.inputs[-1][1]["messages"]
+                self.assertFalse(any(m["role"]=="tool" or "tool_calls" in m for m in messages))
+                self.assertIn("first",json.dumps(messages))
 
     def test_authorization_is_bound_to_exact_call_and_not_reused(self):
         self.local()
@@ -407,10 +505,19 @@ class AssistantTest(unittest.TestCase):
         data = refresh()
         p = data["profiles"][0]
         self.assertFalse(data["active"])
+        self.assertEqual(data["effective"],p["id"])
         self.assertFalse(p["has_key"])
         self.assertEqual(p["grants"], {})
         self.assertEqual(p["share"]["role"], "use")
         self.ai("save",status=400,revision=data["revision"],profile={**p,"model":"untrusted"})
+        # The receiver never submits a profile or key. A real delegated turn works
+        # before opening Settings and does not inherit the provider's tools.
+        unsaved=self.wait(self.ai("start",text="no local API",revision=data["runtime_revision"])["id"])
+        self.assertEqual(unsaved["route"]["worker"],bk)
+        self.assertEqual(self.inputs[-1][0],"Bearer owner-secret")
+        self.assertNotIn("call_capability",{t["function"]["name"] for t in self.inputs[-1][1]["tools"]})
+        self.assertNotIn("owner-secret",(self.a.state / "ai/settings.json").read_text())
+        data=self.ai("settings")
         self.outputs = [tool("connection_check")]
         self.assertTrue(self.ai("probe",revision=data["revision"],profile=p)["tools"])
         self.assertEqual(self.inputs[-1][0],"Bearer owner-secret")
@@ -478,7 +585,9 @@ class AssistantTest(unittest.TestCase):
             connect(node, b)
             data = self.ai("sync", node)
             self.assertEqual(data["profiles"][0]["has_key"], node is c)
-            self.ai("save",node,revision=data["revision"],profile=data["profiles"][0])
+            # A is just a client. C can serve its copy even without picking it in its own panel.
+            if node is self.a:
+                self.assertEqual(data["effective"],data["profiles"][0]["id"])
         b.reap()
         # The synthetic SSH adapter connects one target at a time.
         self.a.forward_to(c, endpoint=c.endpoint)
@@ -490,6 +599,70 @@ class AssistantTest(unittest.TestCase):
         c.reap()
         self.wait(self.ai("start",text="all offline")["id"],"Paused",seconds=40)
         self.assertEqual(len(self.inputs),1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_direct_authorized_model_requires_no_client_configuration(self):
+        b,ak,bk=self.paired()
+        owner=self.configure(b,key="direct-owner",callers=[])
+        self.assertFalse(self.ai("sync")["profiles"])
+        owner=self.configure(b,id=owner["active"],key="",callers=[ak])
+        data=self.ai("sync")
+        remote=data["profiles"][0]
+        self.assertEqual(remote["share"]["role"],"use")
+        self.assertFalse(remote["has_key"])
+        self.assertEqual(data["effective"],remote["id"])
+        result=self.wait(self.ai("start",text="borrow")["id"])
+        self.assertEqual(result["route"]["worker"],bk)
+        self.assertEqual(self.inputs[-1][0],"Bearer direct-owner")
+        self.assertNotIn("direct-owner",(self.a.state/"ai/settings.json").read_text())
+        self.assertEqual(self.ai("settings")["active"],remote["id"])
+        self.configure(b,id=owner["active"],key="",callers=[])
+        # Removing a caller takes effect on the host even before the client syncs.
+        self.wait(self.ai("start",text="stale grant")["id"],"Paused",seconds=40)
+        self.assertEqual(len(self.inputs),1)
+        self.assertFalse(self.ai("sync")["profiles"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_remote_image_and_destination_change_require_no_secret_copy(self):
+        b,ak,bk=self.paired()
+        owner=self.configure(b,shared=True,roles={ak:"use"},key="test-secret")
+        data=self.ai("sync")
+        remote=data["profiles"][0]
+        self.ai("save",revision=data["revision"],profile={**remote,"vision":True,"shared":True,
+                "roles":remote["share"]["roles"]})
+        url=self.sample_picture()
+        code,reply=self.a.request("POST","/api/nodes",json.dumps({"action":"weviar-ai","op":"start",
+            "text":"image","inline_images":[url]}),{"Origin":self.a.origin,"X-Workbench-Node":self.a.csrf,
+            "Content-Type":"application/json","X-Weviar-Attachments":"1"})
+        self.assertEqual(code,200,reply[:150])
+        response=self.wait(json.loads(reply)["id"])
+        self.assertEqual(response["route"]["worker"],bk)
+        self.assertTrue(self.inputs[-1][1]["messages"][-1]["content"][1]["image_url"]["url"]==url)
+        self.configure(b,id=owner["active"],shared=True,roles={ak:"use"},key="new-secret",
+                       url=self.profile["url"]+"/new")
+        changed=self.ai("sync")
+        self.assertFalse(changed["effective"])
+        self.assertFalse(changed["profiles"][0]["vision"])
+        self.ai("start",text="must not send",status=400)
+        self.assertEqual(len(self.inputs),1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_choose_remote_without_overwriting_local_profile(self):
+        b,ak,bk=self.paired()
+        local=self.configure(key="own")
+        self.configure(b,shared=True,roles={ak:"use"},key="remote")
+        data=self.ai("sync")
+        self.assertEqual(data["effective"],local["active"])
+        offer=next(p for p in data["profiles"] if p["share"])
+        self.ai("use-profile",id=offer["id"],revision="stale",status=400)
+        data=self.ai("use-profile",id=offer["id"],revision=data["revision"])
+        self.assertEqual(data["effective"],offer["id"])
+        result=self.wait(self.ai("start",text="try remote")["id"])
+        self.assertEqual(result["route"]["worker"],bk)
+        self.assertEqual(self.inputs[-1][0],"Bearer remote")
+        self.ai("use-profile",id=local["active"],revision=data["revision"])
+        self.wait(self.ai("start",text="back to local")["id"])
+        self.assertEqual(self.inputs[-1][0],"Bearer own")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
     def test_signed_delegate_and_fallback_keep_origin_key_local(self):

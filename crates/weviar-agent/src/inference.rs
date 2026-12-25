@@ -25,7 +25,7 @@ impl Runtime {
         let mut error = None;
         for worker in candidates {
             host.validate()?;
-            let (stamp, closing) = {
+            let (stamp, closing, repair) = {
                 let mut inner = self.lock()?;
                 check(cancel)?;
                 let mut s = inner.load(id)?;
@@ -66,11 +66,25 @@ impl Runtime {
                 let stamp = json!({"session":id,"turn":s["turn"],"generation":s["generation"],"epoch":epoch,"attempt":s["attempts"],"input":s["checkpoint"]["through"]});
                 s["route"] = json!({"worker":worker,"epoch":epoch});
                 inner.save(&s)?;
-                (stamp, reason.is_some())
+                (stamp, reason.is_some(), s["repair_answer"] == true)
             };
-            let prompt = closing.then(|| budget::answer_prompt(messages));
+            let prompt = closing.then(|| {
+                let mut p=budget::answer_prompt(messages);
+                if repair{
+                    p[0]["content"]=json!(format!("{}\n上次没有得到有效答复。仅用自然语言写下已确认的发现及未解决的问题，不要生成任何操作语法。",text(&p[0]["content"])));
+                }
+                p
+            });
             let messages = prompt.as_deref().unwrap_or(messages);
             let tools = if closing { &[][..] } else { tools };
+            let mut limited;
+            let config = if repair {
+                limited = config.clone();
+                limited["max_tokens"] = json!(count(config, "max_tokens").min(2048));
+                &limited
+            } else {
+                config
+            };
             let request = Inference {
                 config,
                 messages,

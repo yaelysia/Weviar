@@ -52,12 +52,51 @@ impl Class {
     }
 }
 
+/// A path explicitly chosen for one connection. New brokers acknowledge the
+/// requested path; an older broker must fail instead of silently degrading it.
+#[derive(Clone, Debug)]
+pub(crate) enum Force {
+    Direct,
+    Relay,
+    Proxy(String),
+}
+
+impl Force {
+    fn magic(&self) -> &'static [u8; 4] {
+        match self { Self::Direct => b"WVD1", Self::Relay => b"WVR1", Self::Proxy(_) => b"WVP1" }
+    }
+
+    fn path(&self) -> u8 {
+        match self { Self::Direct => b'D', Self::Relay => b'R', Self::Proxy(_) => b'P' }
+    }
+}
+
+const MAX_PROXY_URL: usize = 512;
+
+fn proxy_bytes(url: &str) -> Result<Vec<u8>> {
+    let url = url.trim();
+    let bytes = url.as_bytes();
+    ensure!(!bytes.is_empty() && bytes.len() <= MAX_PROXY_URL, "HTTP(S) 代理地址长度无效。");
+    ensure!(!bytes.iter().any(|b| *b <= b' ' || *b == 0x7f), "HTTP(S) 代理地址无效。");
+    let (scheme, rest) = url.split_once("://").context("HTTP(S) 代理地址无效。")?;
+    ensure!(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
+        "仅支持 HTTP(S) 代理地址。");
+    ensure!(!rest.is_empty() && !rest.contains(['@','/','?','#','\\']),
+        "HTTP(S) 代理地址无效。");
+    Ok(bytes.to_vec())
+}
+
 /// Set in the deadline to learn whether a stream runs on the broker's own
 /// direct path. An older broker takes it for a long deadline and answers as
 /// before; closing the socket still cancels its dial in time.
 const ASKS_PATH: u32 = 1 << 31;
 
 fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4], flags: u32) -> Result<Option<TcpStream>> {
+    request_with(state,target,deadline,magic,flags,None)
+}
+
+fn request_with(state:&Path,target:&str,deadline:Instant,magic:&[u8;4],flags:u32,force:Option<&Force>)->Result<Option<TcpStream>> {
+    let proxy = match force {Some(Force::Proxy(url))=>Some(proxy_bytes(url)?),_=>None};
     let Some((port, token, supports_class)) = descriptor(state) else { return Ok(None); };
     ensure!(target.len() == 64 && target.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "织域设备地址无效。");
@@ -69,21 +108,25 @@ fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4], flags
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(remaining(deadline)?))?;
     let mut header = [0u8; 104];
-    header[..4].copy_from_slice(if supports_class { magic } else { b"WVN1" });
+    header[..4].copy_from_slice(if force.is_some() || supports_class { magic } else { b"WVN1" });
     header[4..36].copy_from_slice(&token);
     header[36..100].copy_from_slice(target.as_bytes());
     let millis = remaining(deadline)?.as_millis().clamp(1, u128::from(ASKS_PATH - 1)) as u32;
     header[100..].copy_from_slice(&(millis | flags).to_be_bytes());
     stream.write_all(&header).context("常驻网络端点未受理连接。")?;
+    if let Some(url) = proxy {
+        stream.write_all(&(url.len() as u16).to_be_bytes()).context("常驻网络端点未受理代理设置。")?;
+        stream.write_all(&url).context("常驻网络端点未受理代理设置。")?;
+    }
     stream.set_write_timeout(None)?;
     Ok(Some(stream))
 }
 
-/// The path of the connection in use: direct, a relay or unknown, and `W` for
-/// the broker's own direct path if the request asked for that.
+/// The path of the connection in use: direct, a relay, a proxy or unknown,
+/// and `W` for the broker's own direct path if the request asked for that.
 fn accepted(ack: [u8; 3]) -> Result<(u8, bool)> {
     if ack[0] == b'E' { bail!("常驻网络端点无法连接目标。"); }
-    ensure!(ack[0] == b'O' && matches!(ack[1], b'D' | b'R' | b'W' | b'?') && matches!(ack[2], b'0' | b'1'),
+    ensure!(ack[0] == b'O' && matches!(ack[1], b'D' | b'R' | b'W' | b'P' | b'?') && matches!(ack[2], b'0' | b'1'),
         "常驻网络端点响应无效。");
     Ok((ack[1], ack[2] == b'1'))
 }
@@ -98,6 +141,22 @@ pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant, class
     let (path, reused) = accepted(ack)?;
     stream.set_read_timeout(None)?;
     Ok(Some((stream, path, reused)))
+}
+
+/// Opens one explicit path. Unlike `open`, there is no independent-dialer
+/// fallback: a missing or incompatible broker is reported immediately.
+pub(in crate::node) fn open_forced(state: &Path, target: &str, deadline: Instant, force: &Force,
+    observe: impl FnOnce(&TcpStream) -> Result<()>) -> Result<(TcpStream, u8, bool)> {
+    let mut stream = request_with(state,target,deadline,force.magic(),0,Some(force))?
+        .context("常驻网络端点不可用，无法按指定线路连接。")?;
+    observe(&stream)?;
+    stream.set_read_timeout(Some(remaining(deadline)?))?;
+    let mut ack = [0u8; 3];
+    stream.read_exact(&mut ack).context("常驻网络端点未完成指定线路连接。")?;
+    let (path, reused) = accepted(ack)?;
+    ensure!(path == force.path(), "常驻网络端点未按指定线路连接。");
+    stream.set_read_timeout(None)?;
+    Ok((stream, path, reused))
 }
 
 /// Whether a stream opened now would run on the broker's own direct path. This
@@ -233,5 +292,127 @@ mod tests {
         let temp = tempfile::tempdir()?;
         assert!(open(temp.path(), &"a".repeat(64), Instant::now() + Duration::from_secs(1), Class::Bulk, |_| Ok(()))?.is_none());
         Ok(())
+    }
+
+    fn broker_fixture(version: &str) -> Result<(tempfile::TempDir, TcpListener)> {
+        let temp = tempfile::tempdir()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        std::fs::write(descriptor_path(temp.path()),
+            format!("{version} {} {}\n", listener.local_addr()?.port(), "ab".repeat(32)))?;
+        Ok((temp, listener))
+    }
+
+    #[test]
+    fn forced_direct_and_relay_use_their_magic_and_ack() -> Result<()> {
+        let (temp, listener) = broker_fixture("WVN2")?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            for (magic, ack) in [(&b"WVD1"[..], &b"OD1"[..]), (&b"WVR1"[..], &b"OR0"[..])] {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let mut request = [0u8; 104];
+                socket.read_exact(&mut request)?;
+                assert_eq!(&request[..4], magic);
+                assert_eq!(&request[4..36], &[0xab; 32]);
+                assert_eq!(&request[36..100], "a".repeat(64).as_bytes());
+                assert_eq!(u32::from_be_bytes(request[100..].try_into().unwrap()) & ASKS_PATH, 0);
+                socket.write_all(ack)?;
+            }
+            Ok(())
+        });
+        let target = "a".repeat(64);
+        let (_, path, reused) = open_forced(temp.path(), &target,
+            Instant::now() + Duration::from_secs(3), &Force::Direct, |_| Ok(()))?;
+        assert_eq!((path, reused), (b'D', true));
+        let (_, path, reused) = open_forced(temp.path(), &target,
+            Instant::now() + Duration::from_secs(3), &Force::Relay, |_| Ok(()))?;
+        assert_eq!((path, reused), (b'R', false));
+        server.join().expect("broker fixture panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn forced_proxy_sends_length_prefixed_http_url() -> Result<()> {
+        let (temp, listener) = broker_fixture("WVN2")?;
+        let url = "http://127.0.0.1:8080";
+        let expected = url.as_bytes().to_vec();
+        let checked = expected.clone();
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut request = [0u8; 104];
+            socket.read_exact(&mut request)?;
+            assert_eq!(&request[..4], b"WVP1");
+            assert_eq!(&request[4..36], &[0xab; 32]);
+            let mut length = [0u8; 2];
+            socket.read_exact(&mut length)?;
+            let length = u16::from_be_bytes(length) as usize;
+            assert_eq!(length, checked.len());
+            let mut actual = vec![0u8; length];
+            socket.read_exact(&mut actual)?;
+            assert_eq!(actual, checked);
+            socket.write_all(b"OP1")?;
+            Ok(())
+        });
+        let (_, path, reused) = open_forced(temp.path(), &"a".repeat(64),
+            Instant::now() + Duration::from_secs(3), &Force::Proxy(url.into()), |_| Ok(()))?;
+        assert_eq!((path, reused), (b'P', true));
+        server.join().expect("broker fixture panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn forced_route_rejects_silent_degradation_and_old_broker_promptly() -> Result<()> {
+        let (temp, listener) = broker_fixture("WVN2")?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            // A mismatched ACK must not be accepted as the requested path.
+            let (mut socket, _) = listener.accept()?;
+            let mut request = [0u8; 104];
+            socket.read_exact(&mut request)?;
+            assert_eq!(&request[..4], b"WVR1");
+            socket.write_all(b"OD1")?;
+            // An older broker closes on unknown magic after reading the header
+            // and the optional proxy block.
+            let (mut socket, _) = listener.accept()?;
+            let mut request = [0u8; 104];
+            socket.read_exact(&mut request)?;
+            assert_eq!(&request[..4], b"WVP1");
+            let mut length = [0u8; 2];
+            socket.read_exact(&mut length)?;
+            let mut url = vec![0u8; u16::from_be_bytes(length) as usize];
+            socket.read_exact(&mut url)?;
+            Ok(())
+        });
+        let target = "a".repeat(64);
+        let error = open_forced(temp.path(), &target, Instant::now() + Duration::from_secs(3),
+            &Force::Relay, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("指定线路"), "{error:#}");
+        let started = Instant::now();
+        let error = open_forced(temp.path(), &target, Instant::now() + Duration::from_secs(3),
+            &Force::Proxy("http://127.0.0.1:8080".into()), |_| Ok(())).unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.join().expect("broker fixture panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_urls_are_http_s_only_and_at_most_512_bytes() {
+        assert!(proxy_bytes("http://127.0.0.1:8080").is_ok());
+        assert!(proxy_bytes("HTTPS://proxy.example:443").is_ok());
+        assert!(proxy_bytes("").is_err());
+        assert!(proxy_bytes("socks5://127.0.0.1:1080").is_err());
+        assert!(proxy_bytes("http://bad host").is_err());
+        assert!(proxy_bytes("http://user:pass@127.0.0.1:8080").is_err());
+        assert!(proxy_bytes("http://").is_err());
+        assert!(proxy_bytes(&format!("http://{}", "a".repeat(505))).is_ok());
+        assert!(proxy_bytes(&format!("http://{}", "a".repeat(506))).is_err());
+    }
+
+    #[test]
+    fn forced_route_requires_broker_instead_of_silent_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = open_forced(temp.path(), &"a".repeat(64),
+            Instant::now() + Duration::from_secs(1), &Force::Direct, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("常驻网络端点"), "{error:#}");
     }
 }

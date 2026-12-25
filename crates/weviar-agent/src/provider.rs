@@ -269,6 +269,7 @@ fn read_stream(
     }
 
     let StreamState {
+        public_summary,
         content,
         tool_calls,
         usage,
@@ -319,6 +320,7 @@ fn read_stream(
 
     Ok(json!({
         "message": Value::Object(message),
+        "public_summary":public_summary,
         "usage": usage,
         "finish_reason": finish_reason,
     }))
@@ -326,6 +328,7 @@ fn read_stream(
 
 #[derive(Default)]
 struct StreamState {
+    public_summary: String,
     content: String,
     tool_calls: BTreeMap<u64, ToolCallAccum>,
     usage: Value,
@@ -389,6 +392,11 @@ fn handle_event(
         _ => return Ok(false),
     };
 
+    // Only explicit user-facing summaries; private reasoning deltas never enter the UI or history.
+    if let Some(summary) = delta.get("reasoning_summary").and_then(Value::as_str) {
+        let room = 2000usize.saturating_sub(state.public_summary.chars().count());
+        state.public_summary.extend(summary.chars().take(room));
+    }
     if let Some(text) = delta.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             check_cancel(cancel)?;

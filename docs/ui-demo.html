@@ -714,7 +714,7 @@ const composer = (id, ph, o = {}) => `<form class="composer" data-form="${id}">
   <label class="sr" for="${id}">${o.ai ? '交给中控的目标' : '消息'}</label>
   <textarea id="${id}" rows="2" placeholder="${esc(ph)}">${esc(S.draft[id] || '')}</textarea>
   <div class="composer-foot">
-    ${o.ai ? `<button type="button" class="tool" data-do="aiset">${icon('tune')}<span class="cut">示例服务</span></button>` : `<button type="button" class="tool" title="添加文件" aria-label="添加文件" data-do="toast:示例页不读取本机文件">${icon('plus')}</button>`}
+    ${o.ai ? `<button type="button" class="tool" aria-label="添加图片" data-do="toast:示例页不读取本机图片">${icon('image')}</button><button type="button" class="tool" data-do="aiset">${icon('tune')}<span class="cut">示例服务</span></button>` : `<button type="button" class="tool" title="添加文件" aria-label="添加文件" data-do="toast:示例页不读取本机文件">${icon('plus')}</button>`}
     <span class="grow"></span>${o.extra || ''}${o.send === '交给中控' ? '<button class="btn ai">交给中控</button>' : sendButton(id, o.send || '发送', o)}
   </div></form>`;
 const askButtons = (id, ai) => `<div class="line"><button class="btn ${ai ? 'ai' : 'primary'}" data-do="allow:${id}" id="allow-${id}">允许本次</button><button class="btn" data-do="deny:${id}">拒绝</button></div>`;
@@ -755,8 +755,9 @@ function home() {
   const n = waiting(), on = IDS.filter(id => D[id].st === '在线').length;
   return `<div class="scroll" data-keep="home"><div class="page">
     <h1 class="lead">${on} 台设备在线，${n ? n + ' 件事等你确认' : '没有等你处理的事'}</h1>
+    ${S.ai ? '<div class="line"><label class="sub" for="demo-model">当前模型</label><select class="input" id="demo-model"><option>示例服务 · 本机</option><option>共享模型 · lab-4090</option></select></div>' : ''}
     ${S.ai ? composer('goal', '说出目标就行。例如：把 nas-home 的训练日志拷到 lab-4090，跑一遍评估', {ai: 1, send: '交给中控'})
-      : `<div class="note"><span class="grow">连接一个模型服务后，就能把事情交给中控。其他功能不受影响。</span><a class="btn ai" href="#/settings/ai">设置模型</a></div>`}
+      : `<div class="note"><span class="grow">可以使用其他设备允许的模型，也可以在本机配置。</span><button class="btn" data-do="toast:已检查共享模型">查找共享模型</button><a class="btn ai" href="#/settings/ai">设置模型</a></div>`}
     ${weave()}
     <section class="sect"><h2>更早的中控会话</h2><div style="margin-top:8px">
       ${[['比较三台设备的空闲显存', ['desk', 'lab', 'nas'], '昨天 16:20'], ['把合同扫描件发到手机', ['desk', 'pixel'], '昨天 10:04'], ['清理 lab-4090 的旧日志', ['lab'], '12月21日']].map(([t, on, time]) =>
@@ -779,7 +780,7 @@ function run([, id]) {
     <div class="ask" data-ai><p><b>等 ${dev('vps')} 上线后继续</b></p><p class="sub">最后在线是昨天 22:10。上线后我会先核对证书到期时间，更新前再问你。</p><div class="line"><button class="btn" data-do="toast:示例页没有连接模型，继续等待">立即继续</button><button class="btn plain" data-do="toast:示例页不改变等待条件">停止等待</button></div></div>`), composer('more', '补充要求', {ai: 1}));
   if (id !== 'eval') return frame('较早的会话', state('已完成'), said('me', '示例会话') + said('中控', '<p>这里显示完整的历史对话。示例页只准备了首页最上面两件中控的事。</p><details class="fold"><summary class="meta">本轮 3 / 64 步 · 6,180 Token</summary><p class="sub">会话管理、持续跟踪 · 调用工具 2 次，其中查目录 0 次、翻页 0 次。</p></details>'), composer('more', '继续这件事', {ai: 1}));
   const list = [
-    {to: 1, t: `确认 ${dev('nas')} 和 ${dev('lab')} 在线，空间足够`, time: '14:30'},
+    {to: 1, t: `确认 ${dev('nas')} 和 ${dev('lab')} 在线，空间足够`, time: '14:30', more: '调用参数\n{"detail":"brief"}\n返回结果\n{"online":2}'},
     {to: 1, t: `在 ${dev('nas')} 找到最近一次训练的 18 个日志文件，共 4.2 GiB`, time: '14:30', more: '目录 /volume1/训练记录/run-0417\n最近修改 昨天 23:48'},
     {from: 1, to: 2, t: `从 ${dev('nas')} 复制到 ${dev('lab')} 的 /data/eval，已校验`, time: '14:31', more: '18 个文件，4.2 GiB，用时 1 分 26 秒'},
     {to: 2, t: `让 Codex 在 ${dev('lab')} 上核对脚本参数，<a class="link" href="#/sessions/args">查看会话</a>`, time: '14:33'}
@@ -848,9 +849,13 @@ function control() {
 }
 function devSettings(id, d) {
   const row = (t, s, c) => `<div class="row"><div class="grow">${t}<p>${s}</p></div>${c}</div>`;
+  const network = d.phone ? '' : d.note
+    ? row('本机代理', '仅供选择代理的设备使用。', '<input class="input" aria-label="本机代理" placeholder="http://127.0.0.1:8080"><button class="btn" data-do="toast:已保存本机代理">保存</button>')
+    : row('连接策略', '只影响本机到这台设备的新连接。', '<select class="input" aria-label="连接策略"><option>自动</option><option>优先直连</option><option>优先代理</option><option>仅代理</option></select><button class="btn" data-do="toast:已保存连接策略">保存</button><button class="btn" data-do="toast:直连 32 毫秒，代理中继 156 毫秒（示例）">对比线路</button>');
   return `<section class="sect"><h2 class="sr">设置</h2>${row('设备名称', '其他设备也会看到这个名称。', `<input class="input" id="name-${id}" aria-label="设备名称" value="${esc(d.name)}"><button class="btn" data-do="toast:已保存名称">保存</button>`)}
     ${row('织域版本', d.st === '在线' ? '1.3.0，已是最新版本。' : '恢复连接后可以更新。', '<button class="btn" data-do="toast:已是最新版本">检查更新</button>')}
     ${d.phone ? '' : row('SSH 端口', '改动后会短暂断开连接。', '<input class="input" id="port" aria-label="SSH 端口" value="22" style="width:72px"><button class="btn" data-do="confirm:port">更改端口</button>')}
+    ${network}
     ${d.note ? row('登录后自动启动', '在后台启动，不打开浏览器。', `<button class="switch" role="switch" aria-checked="${S.sw.start}" aria-label="登录后自动启动" data-do="switch:start" id="sw-start"></button>`) : ''}
     ${d.phone ? '' : row('Codex', '0.180，可以使用。', '<button class="btn" data-do="toast:Codex 已是最新版本">检查更新</button>') + row('Claude Code', '2.1，可以使用，能读取历史会话。', '<button class="btn" data-do="toast:Claude Code 已是最新版本">检查更新</button>')}
     </section>`;

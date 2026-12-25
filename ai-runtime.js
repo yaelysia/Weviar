@@ -36,7 +36,7 @@ const weviarHome = (() => {
     const details = new Map();
     const call = (op, args = {}) => request({action: 'weviar-ai', op, ...args});
     const revision = () => settings?.runtime_revision ?? settings?.revision;
-    const profile = () => settings?.profiles.find(row => row.id === settings.active);
+    const profile = () => settings?.profiles.find(row => row.id === (settings.effective || settings.active));
     const ready = () => supported && Boolean(profile()?.model);
     const catalog = () => settings?.catalog || [];
     const localId = id => !id || id === 'local' || id === selfId() ? LOCAL : id;
@@ -135,7 +135,7 @@ const weviarHome = (() => {
     function line() {
         const count = waiting(), busy = sessions.filter(row => active(row.state)).length;
         setText('ai-line', !supported ? '查看设备和进度' : count ? count + ' 件事等你确认' : busy ? '正在处理 ' + busy + ' 件事'
-            : settings && !ready() ? '还没有设置模型' : '随时可以交代');
+            : settings && !ready() ? (settings.profiles.some(p=>p.share) ? '请选择模型' : '还没有设置模型') : '随时可以交代');
         by('command-query').placeholder = ready() ? '交给中控，或搜索设备和操作' : '搜索页面、设备和操作';
     }
 
@@ -256,17 +256,63 @@ const weviarHome = (() => {
         }
     }
 
+    // Model choice is independent of editing a service or granting it local tools.
+    let modelBusy = false, choiceSignature = '';
+    function showModels() {
+        const rows = settings?.profiles || [], selected = profile(), choice = by('home-select');
+        const origin = p => p.share && p.share.role !== 'owner'
+            ? settings.members?.find(member=>member.key===p.share.owner)?.name || '共享设备' : '本机';
+        const showChoice = rows.length>1 || (!selected && rows.some(p=>p.share && p.share.role !== 'owner'));
+        const signature = JSON.stringify(rows.map(p=>[p.id,p.name,p.model,origin(p)]));
+        if (signature !== choiceSignature) {
+            const placeholder = new Option('选择一个模型…','');
+            placeholder.disabled = true;
+            choice.replaceChildren(placeholder,...rows.map(p=>new Option((p.name || p.model)+' · '+origin(p),p.id)));
+            choiceSignature = signature;
+        }
+        if (!modelBusy) choice.value = selected?.id || '';
+        by('home-choice').hidden = !showChoice;
+        const note = selected?.share?.role==='use' ?
+            '由 '+origin(selected)+' 提供，消息交给在线持钥设备推理。本机不保存密钥，操作权限由本机设置。' : '';
+        setText('home-source',note);
+        by('home-source').hidden = !note;
+        by('home-models').hidden = !supported || (!showChoice && !note);
+    }
+    async function chooseModel(id) {
+        if (modelBusy || !settings) return;
+        if (homeBusy) { by('home-select').value = profile()?.id || ''; return; }
+        const select=by('home-select'), button=by('home-discover'), before=settings;
+        modelBusy = select.disabled = button.disabled = true;
+        if (id) by('home-send').disabled = true;
+        else button.textContent='正在查找…';
+        try {
+            const data = await call(id ? 'use-profile' : 'sync', id ? {id, revision:before.revision} : {});
+            const next = settings===before ? data : await call('settings');
+            apply(next, (next.effective || next.active)!==(before.effective || before.active));
+            weviarAiSettings.receive(next);
+            if (!id && !next.profiles.some(p=>p.share && p.share.role!=='owner'))
+                WeviarUI.toast(data.failed ? '有设备未能同步，请检查连接后重试。' : '未发现共享模型。请在提供端给本机「只使用」权限。','warn');
+        } catch (e) { WeviarUI.toast(e.message,'danger'); }
+        finally {
+            modelBusy = select.disabled = button.disabled = false;
+            button.textContent='查找共享模型';
+            by('home-send').disabled=homeBusy;
+            showModels();
+        }
+    }
+
     function refresh() {
         if (request) line();
         if (!visible() || !request) return;
         const count = waiting(), online = onlineDevices().length;
         setText('home-lead', online + ' 台设备在线，' + (count ? count + ' 件事等你确认' : '没有等你处理的事'));
+        showModels();
         by('home-compose').hidden = !ready();
         by('home-setup').hidden = !supported || !settings || ready();
         if (!by('home-setup').hidden) {
             const incoming = settings.profiles.some(p => p.share && p.share.role !== 'owner');
             const tip = by('home-setup').querySelector('.grow');
-            const text = incoming ? '已收到共享模型，确认本机权限后就能使用。' : '连接一个模型服务后，就能把事情交给中控。其他功能不受影响。';
+            const text = incoming ? '已收到共享模型，请在上方选择。无需填写密钥。' : '可以查找其他设备授权的模型，或在本机设置模型。';
             if (tip.textContent !== text) tip.textContent = text;
         }
         setText('home-profile', profile()?.name || profile()?.model || '运行设置');
@@ -309,6 +355,97 @@ const weviarHome = (() => {
         return '等任务完成后继续';
     }
 
+    // Keep draft images in this tab. The same 2 MiB delegation envelope must also
+    // carry the prompt, tool schemas and any context.
+    async function picture(file) {
+        if (!['image/png','image/jpeg','image/webp'].includes(file.type)) throw Error('只支持 PNG、JPEG 和 WebP 图片。');
+        if (file.size > 32 * 1024 * 1024) throw Error('原图超过 32 MiB，请先缩小。');
+        const src = await new Promise((resolve,reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(Error('读取图片失败，请重新粘贴。'));
+            reader.readAsDataURL(file);
+        });
+        const image = new Image();
+        image.src = src;
+        try { await image.decode(); } catch { throw Error('无法打开这张图片，请检查格式。'); }
+        const w = image.naturalWidth, h = image.naturalHeight;
+        if (src.length <= 700000 && Math.max(w,h) <= 4096) return src;
+        const canvas = document.createElement('canvas');
+        let scale = Math.min(1, 3072 / Math.max(w,h));
+        for (let i=0; i<8; i++, scale*=0.8) {
+            canvas.width = Math.max(1,Math.round(w*scale));
+            canvas.height = Math.max(1,Math.round(h*scale));
+            canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
+            const url = canvas.toDataURL('image/webp',0.89);
+            if (url.startsWith('data:image/') && url.length <= 700000) return url;
+        }
+        throw Error('图片太大，请裁剪后再发送。');
+    }
+
+    function imageTray(input, changed, locked) {
+        const picker = Object.assign(make('input'), {type:'file', multiple:true, accept:'image/png,image/jpeg,image/webp',hidden:true});
+        const strip = make('div','ai-pictures');
+        strip.hidden = true;
+        const enabled = () => {
+            if (locked() || input.disabled) return false;
+            if (profile()?.vision) return true;
+            WeviarUI.toast('请先在「设置 → 中控 AI」打开「把图片交给模型」。','warn');
+            return false;
+        };
+        const pick = button('', () => { if (enabled()) picker.click(); }, 'tool');
+        pick.append(icon('image'));
+        pick.title = '添加图片，也可直接粘贴';
+        pick.setAttribute('aria-label','添加图片');
+        input.before(strip,picker);
+        input.closest('form').querySelector('.composer-foot').prepend(pick);
+        let items = [];
+        function render() {
+            strip.hidden = !items.length;
+            strip.replaceChildren(...items.map((item,i) => {
+                const drop = button('', () => { if (!locked()) { items = items.filter(v=>v!==item); render(); input.focus(); } });
+                drop.setAttribute('aria-label','移除第 ' + (i+1) + ' 张图片');
+                drop.append(icon('x'));
+                const preview = item.url ? Object.assign(make('img'),{src:item.url,alt:'待发送图片 '+(i+1)}) :
+                    create('span',item.error || '处理图片中…',item.error?'sub near':'sub');
+                return make('div','ai-picture',preview,drop);
+            }));
+            changed();
+        }
+        function add(files) {
+            if (!files.length || !enabled()) return;
+            if (items.length+files.length>2) return WeviarUI.toast('每条消息最多放两张图片。','warn');
+            for (const file of files) {
+                const item = {profile:profile().id, revision:revision()};
+                items.push(item);
+                item.ready = picture(file).then(url=>{item.url=url;},error=>{item.error=error.message;})
+                    .then(()=>{if(items.includes(item)) render();});
+            }
+            render();
+            input.focus();
+        }
+        picker.addEventListener('change',()=>{ add([...picker.files]); picker.value=''; });
+        input.addEventListener('paste',event=>{
+            const files = [...(event.clipboardData?.files || [])];
+            if (!files.length) return;
+            event.preventDefault();
+            add(files);
+        });
+        return {add, get items(){return items;}, set(list=[]) { items=list; render(); },
+            disable(value){pick.disabled=value;},
+            async urls() {
+                const batch = items;
+                if (!batch.length) return undefined;
+                await Promise.all(batch.map(i=>i.ready));
+                if (batch!==items || batch.some(i=>i.profile!==profile()?.id || i.revision!==revision()) || !profile()?.vision)
+                    throw Error('图片或模型设置已变化，请移除图片并重新添加。');
+                const failed=batch.find(item=>item.error);
+                if (failed) throw Error(failed.error);
+                return batch.map(i=>i.url);
+            }};
+    }
+
+    let homeImages, homeBusy = false;
     /* 对话 */
     const drafts = new Map();
     let talkPart;
@@ -349,7 +486,8 @@ const weviarHome = (() => {
         latest.hidden = true;
         form.addEventListener('submit', event => { event.preventDefault(); submit(sendOp()); });
         input.addEventListener('keydown', event => { if (WeviarUI.sends(event)) { event.preventDefault(); submit(sendOp()); } });
-        const markEmpty = () => send.toggleAttribute('data-empty', !input.value.trim());
+        const markEmpty = () => send.toggleAttribute('data-empty', !input.value.trim() && !pictures.items.length);
+        const pictures = imageTray(input, markEmpty, () => busy || sendOp() === 'resolve');
         input.addEventListener('input', markEmpty);
         const scroller = () => log.closest('.scroll, .body');
         const sendOp = () => data?.state === 'Paused' && data.uncertain ? 'resolve' : active(data?.state) ? 'append' : 'start';
@@ -370,13 +508,14 @@ const weviarHome = (() => {
         function controls() {
             const state = data?.state || '', uncertain = state === 'Paused' && Boolean(data.uncertain), running = active(state);
             const blocked = !ready() || state === 'WaitingUser' || state === 'WaitingEvent' || (state === 'Paused' && !uncertain);
-            input.disabled = blocked;
+            input.disabled = blocked || busy;
+            pictures.disable(blocked || busy || uncertain);
             send.disabled = busy || blocked;
             sendText.textContent = send.title = uncertain ? '提交核对结果' : running ? '追加' : '发送';
             markEmpty();
             correct.hidden = !running;
             stop.hidden = !current || uncertain || ended(state) || !state || data?.wait?.condition?.kind === 'session';
-            resume.hidden = state !== 'Paused' || uncertain || Boolean(data?.budget?.hit);
+            resume.hidden = state !== 'Paused' || uncertain || Boolean(data?.budget?.hit || data?.budget?.malformed);
             drawUsage(data?.budget);
             correct.disabled = stop.disabled = resume.disabled = busy;
             for (const control of ask.querySelectorAll('button')) control.disabled = busy;
@@ -385,10 +524,11 @@ const weviarHome = (() => {
             const [label, tone] = data ? stateOf(data) : ['', 'none'];
             status.replaceChildren(label ? badge(label, tone) : '');
             const worker = data?.route?.worker;
-            const phase = running && ({located:'已找到运行中的会话',verify:'已受理，正在核对结果',verified:'已取得验证结果',diagnosis:'已取得诊断信息',
+            const ongoing = running && data?.ongoing?.length ? '正在处理 · ' + data.ongoing.map(row=>verb(row.name)).join('、') : '';
+            const phase = running && ({no_active:'已核对项目，未找到活跃会话',located:'已找到运行中的会话',verify:'已受理，正在核对结果',verified:'已取得验证结果',diagnosis:'已取得诊断信息',
                 blocked:'上一步遇到问题，正在核对原因',discovery:'正在查找可用操作'})[data?.phase];
             hint.textContent = failure || (state === 'Paused' && !uncertain && !data.budget?.hit && data.error) || (state === 'Failed' && data.error)
-                || phase || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
+                || ongoing || phase || (state === 'WaitingModel' && !data.draft ? (data.activity?.tools ? '正在根据工具结果整理下一步' : '正在分析你的要求') : '') || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
             hint.hidden = !hint.textContent;
             hint.classList.toggle('near', Boolean(failure || state === 'Failed'));
         }
@@ -397,7 +537,7 @@ const weviarHome = (() => {
             const b = data?.budget;
             const spent = b?.hit && data.state === 'Paused' && !data.uncertain;
             if (spent || b?.can_answer) {
-                const key = [current, data.state, b.calls, b.attempts, b.tokens, b.hit].join('/');
+                const key = [current, data.state, b.calls, b.attempts, b.tokens, b.hit, b.malformed].join('/');
                 if (ask.dataset.stamp === key) return;
                 ask.dataset.stamp = key;
                 const card = make('section','ask');
@@ -405,8 +545,8 @@ const weviarHome = (() => {
                     const reason = {calls:'推理步数',attempts:'请求次数',tokens:'累计 Token'}[b.hit];
                     card.append(create('b', reason + '已达上限（' + (b.hit === 'tokens' ? used(b) : fmt(b[b.hit])) + ' / ' + fmt(b.limits[b.hit]) + '）'));
                 }
-                card.append(create('p', spent ? '可以按当前设置追加一轮预算，或只根据已有结果回答。继续调用模型可能产生费用。' : '可以只根据已有结果回答，不再执行操作。', 'sub'),
-                    make('div','line', spent ? btn('追加预算并继续', () => submit('resume'), 'ai') : null,
+                card.append(create('p', b.malformed ? '模型返回的工具指令未执行。可以重新整理已有结果，不会重发命令。' : spent ? '可以按当前设置追加一轮预算，或只根据已有结果回答。继续调用模型可能产生费用。' : '可以只根据已有结果回答，不再执行操作。', 'sub'),
+                    make('div','line', spent && !b.malformed ? btn('追加预算并继续', () => submit('resume'), 'ai') : null,
                         b.can_answer ? btn('按已有结果回答', () => submit('answer')) : null, spent ? budgetLink() : null));
                 ask.replaceChildren(card);
                 return;
@@ -457,6 +597,47 @@ const weviarHome = (() => {
             log.append(node);
             return node;
         }
+        function toolDetails(event, label, name) {
+            const view = make('details', 'ai-tool', make('summary','',...label));
+            const session = current;
+            const row = (section, title) => {
+                const pre = make('pre','code');
+                const copy = btn('复制', async () => {
+                    try { await navigator.clipboard.writeText(pre.textContent); copy.textContent='已复制'; }
+                    catch { WeviarUI.toast('浏览器不允许复制，请手动选择。','warn'); }
+                },'plain');
+                const more = btn('加载更多', loadPage, 'plain');
+                let offset=0;
+                async function loadPage() {
+                    more.disabled = copy.disabled = true;
+                    more.textContent = '读取中…';
+                    try {
+                        const data = await call('tool-detail',{session,seq:event.seq,section,offset,revision:revision()});
+                        if (!view.isConnected || session!==current) return;
+                        if (!offset) pre.textContent='';
+                        pre.append(document.createTextNode(data.text));
+                        offset = data.next;
+                        more.hidden = offset == null;
+                        more.textContent = '加载更多';
+                        copy.disabled = false;
+                    } catch (err) {
+                        if (!offset) pre.textContent = err.message;
+                        else WeviarUI.toast(err.message, 'warn');
+                        more.textContent = '重试';
+                    } finally { more.disabled = false; }
+                }
+                view.append(make('div','line',create('b',title,'grow sub'),copy),pre,more);
+                loadPage();
+            };
+            view.addEventListener('toggle', () => {
+                if (!view.open || view.dataset.loaded) return;
+                view.dataset.loaded='yes';
+                view.append(create('p',name,'meta mono'));
+                row('arguments','调用参数');
+                row('result','返回结果');
+            });
+            return view;
+        }
         function step(event) {
             const [, name, result] = /^(.*) · (.*)$/.exec(event.text) || [, event.text, ''], owner = event.receipt?.task?.owner_device || event.device;
             const at = owner ? cols.indexOf(localId(owner)) + 1 : 0, body = answer(), good = result === '已返回' || !result;
@@ -464,12 +645,6 @@ const weviarHome = (() => {
             if (!list.classList.contains('steps')) {
                 list = make('ol', 'steps');
                 body.append(list);
-            }
-            const last = list.lastElementChild, key = name + result + at + (event.finding || '') + (event.error_code || '');
-            if (last?.dataset.key === key && !event.receipt) {
-                last.dataset.count = String(Number(last.dataset.count || 1) + 1);
-                last.children[2].textContent = last.dataset.count + ' 次';
-                return;
             }
             const graph = make('span', 'step-graph', ...[0, ...cols.map((_, i) => i + 1)].map(k => {
                 const warp = create('i', '', 'warp');
@@ -484,23 +659,30 @@ const weviarHome = (() => {
             dot.toggleAttribute('data-open', !good);
             graph.append(dot);
             const label = at ? ['在 ', deviceTag(cols[at - 1]), ' 上' + verb(name)] : [verb(name)], task = event.receipt?.task;
-            const text = make('div', '', ...(task?.id ? [make('details', '', make('summary', '', ...label), create('pre', JSON.stringify(task, null, 2), 'code'))] : label));
+            const text = make('div','');
+            if (event.seq && !event.synthetic) text.append(toolDetails(event,label,name));
+            else if (task?.id) text.append(make('details','',make('summary','',...label),create('pre',JSON.stringify(task,null,2),'code')));
+            else text.append(...label);
+            if (event.note) text.append(create('p',event.note,'sub'));
             const detail = ({capability_not_reported:'设备没有提供会话入口，无法确认会话是否还在。', device_unreachable:'目前无法确认设备连接。',
                 agent_wait_timeout:'等待服务就绪超时。', session_list_read:'已读到会话目录。', no_project_selected:'没有选中项目。',
                 session_read_not_granted:'未获持续读取会话的权限。', project_read_not_granted:'未获持续读取项目的权限。'})[event.finding] ||
                 ({unavailable:'未找到当前可用的操作。',timeout:'读取超时，数据是否存在仍待核实。',binding_changed:'设备或账户已变更。',permission:'操作不可用或未获授权。',invalid_arguments:'操作参数有误。'})[event.error_code];
             if (detail) text.append(create('p', detail, 'sub'));
-            const row = make('li', 'step', graph, text, create('span', good ? '' : '没有成功', good ? 'meta' : 'meta near'));
+            const elapsed = event.elapsed_ms == null ? '' : event.elapsed_ms < 1000 ? event.elapsed_ms + ' ms' : (event.elapsed_ms/1000).toFixed(1) + ' 秒';
+            const row = make('li', 'step', graph, text, create('span', good ? elapsed : '没有成功', good ? 'meta' : 'meta near'));
             row.style.setProperty('--n', String(cols.length + 1));
-            row.dataset.key = key;
+            if (event.seq) row.dataset.seq = event.seq;
             list.append(row);
         }
         function append(event) {
             if (event.kind === 'user') {
                 const node = make('div', 'said', create('div', event.text, 'said-text'));
+                if (event.image_count) node.append(make('div','line sub',icon('image'),event.image_count+' 张图片'));
                 node.dataset.me = '';
                 log.append(node);
             } else if (event.kind === 'tool') step(event);
+            else if (event.kind === 'summary') answer().append(make('details','fold',create('summary','判断依据'),create('p',event.text,'said-text sub')));
             else if (event.kind === 'assistant') answer().append(renderAgentMarkdown(event.text));
             else {
                 const asked = /^等待单次授权 · (.*)$/.exec(event.text), text = asked ? '问过你要不要' + verb(asked[1]) : statusNotes[event.text] ?? event.text;
@@ -513,9 +695,19 @@ const weviarHome = (() => {
             const next = [...new Set((data?.events || []).map(event => event.receipt?.task?.owner_device).filter(Boolean).map(localId))];
             const events = data?.events || [];
             if (reset || events.length < shown || next.join() !== cols.join()) { log.replaceChildren(); shown = 0; cols = next; }
+            const working = log.querySelector('[data-ongoing]');
+            const keepOpen = working?.open;
+            working?.remove();
             log.querySelector('[data-draft]')?.remove();
             for (const event of events.slice(shown)) append(event);
             shown = events.length;
+            if (data?.ongoing?.length) {
+                const batch=make('details','fold ai-ongoing',create('summary','本批操作 · '+data.ongoing.length+' 项'));
+                batch.dataset.ongoing='yes';
+                batch.open=Boolean(keepOpen);
+                for (const row of data.ongoing) batch.append(create('p',verb(row.name),'sub'),create('pre',row.arguments,'code'));
+                answer().append(batch);
+            }
             if (data?.draft) {
                 const live = make('div', '', renderAgentMarkdown(data.draft));
                 live.dataset.draft = 'yes';
@@ -570,7 +762,8 @@ const weviarHome = (() => {
         async function submit(op, ticket) {
             if (busy) return;
             const writes = ['start', 'append', 'correct', 'resolve'].includes(op), text = writes ? input.value.trim() : '';
-            if (writes && !text) return input.focus();
+            if (writes && !text && (op==='resolve' || !pictures.items.length)) return input.focus();
+            if (op==='resolve' && pictures.items.length) return WeviarUI.toast('核对回执只收文字，请先移除图片。','warn');
             if (op === 'resolve') ticket = data.uncertain.ticket;
             const attached = context && op === 'start' && !current ? attachedPage : undefined;
             const seq = ++generation;
@@ -578,9 +771,11 @@ const weviarHome = (() => {
             busy = true;
             controls();
             try {
-                const value = await call(op, {session: current, revision: revision(), text, page: attached, ticket});
+                const inline_images = writes && pictures.items.length ? await pictures.urls() : undefined;
                 if (seq !== generation) return;
-                if (writes) { drafts.delete(current); input.value = ''; setContext(''); }
+                const value = await call(op, {session: current, revision: revision(), text, page: attached, ticket, inline_images});
+                if (seq !== generation) return;
+                if (writes) { drafts.delete(current); input.value = ''; pictures.set(); setContext(''); }
                 if (op === 'resolve' || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
                 const fresh = current !== value.id;
                 current = value.id;
@@ -602,10 +797,11 @@ const weviarHome = (() => {
 
         function open(id) {
             if (id === current && data) return read();
-            if (input.value.trim()) drafts.set(current, input.value); else drafts.delete(current);
+            if (input.value.trim() || pictures.items.length) drafts.set(current, {text:input.value, images:pictures.items}); else drafts.delete(current);
             current = id;
             data = details.get(id) || null;
-            input.value = drafts.get(id) || '';
+            input.value = drafts.get(id)?.text || '';
+            pictures.set(drafts.get(id)?.images);
             failure = '';
             delete ask.dataset.stamp;
             log.replaceChildren();
@@ -646,7 +842,9 @@ const weviarHome = (() => {
             open(id);
         }
         return {page, side, detach, observe, get host() { return host; }, get current() { return current; }, get running() { return active(data?.state); },
-            fill(text) { input.value = text; markEmpty(); input.focus(); }, begin(text) { input.value = text; return submit(sendOp()); }};
+            fill(text) { input.value = text; markEmpty(); input.focus(); },
+            paste(files,text) { if (text) input.setRangeText(text,input.selectionStart,input.selectionEnd,'end'); pictures.add(files); },
+            begin(text) { input.value = text; if (pictures.items.length) return input.focus(); return submit(sendOp()); }};
     })();
 
     // 中控栏在其他页面上，用一句话说明用户正在看什么。
@@ -670,16 +868,22 @@ const weviarHome = (() => {
         return '';
     }
 
-    async function begin(text) {
-        if (!text) return;
-        by('home-send').disabled = true;
+    async function begin(text, fromForm = false) {
+        const input = by('home-goal');
+        if (modelBusy || homeBusy || (!text && !homeImages.items.length)) return;
+        if (!fromForm && homeImages.items.length) { input.value=text; input.focus(); return; }
+        homeBusy = true;
+        by('home-send').disabled = input.disabled = true;
+        homeImages.disable(true);
         try {
-            const data = await call('start', {session: '', revision: revision(), text});
-            by('home-goal').value = '';
+            const inline_images = homeImages.items.length ? await homeImages.urls() : undefined;
+            const data = await call('start', {session: '', revision: revision(), text, inline_images});
+            input.value = '';
+            homeImages.set();
             move({active: HOME, run: data.id});
             sync();
         } catch (error) { WeviarUI.toast(error.message, 'danger'); }
-        finally { by('home-send').disabled = false; }
+        finally { homeBusy = false; by('home-send').disabled = input.disabled = false; homeImages.disable(false); }
     }
     // 中控栏里直接交代。侧栏已经打开时接着那段对话说，否则另开一段。
     function tell(text) {
@@ -724,8 +928,27 @@ const weviarHome = (() => {
         request = api;
         supported = on;
         WeviarUI.setAssistant({ready, tell, draft});
-        by('home-compose').addEventListener('submit', event => { event.preventDefault(); begin(by('home-goal').value.trim()); });
-        by('home-goal').addEventListener('keydown', event => { if (WeviarUI.sends(event)) { event.preventDefault(); begin(by('home-goal').value.trim()); } });
+        const goal = by('home-goal');
+        homeImages = imageTray(goal, () => {}, () => homeBusy);
+        by('home-compose').addEventListener('submit', event => { event.preventDefault(); begin(goal.value.trim(),true); });
+        goal.addEventListener('keydown', event => { if (WeviarUI.sends(event)) { event.preventDefault(); begin(goal.value.trim(),true); } });
+        by('command-query').addEventListener('paste', event => {
+            const files = [...(event.clipboardData?.files || [])];
+            if (!files.length || !ready()) return;
+            event.preventDefault();
+            const bar = event.currentTarget, text = bar.value;
+            bar.blur();
+            if (layout.active === HOME && !layout.run) {
+                if (text) goal.setRangeText(text,goal.selectionStart,goal.selectionEnd,'end');
+                homeImages.add(files);
+            } else {
+                if (layout.active !== HOME && talk().host !== 'side') talk().side('');
+                talk().paste(files,text);
+            }
+            bar.value = '';
+        });
+        by('home-select').addEventListener('change',event=>chooseModel(event.target.value));
+        by('home-discover').addEventListener('click',()=>chooseModel(''));
         for (const id of ['home-run', 'home-configure']) by(id).addEventListener('click', () => move({active: SETTINGS, setting: 'ai'}));
         by('ai-memory').addEventListener('click', () => WeviarUI.side.key === 'memory' ? WeviarUI.side.close() : memory());
         document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
@@ -806,7 +1029,7 @@ const weviarAiSettings = (() => {
         const search = Object.assign(make('input', 'input'), {type: 'search', placeholder: '筛选操作'});
         search.setAttribute('aria-label', '筛选操作');
         search.addEventListener('input', () => filter(search.value));
-        form = make('form', 'ai-form', make('h1', '', '中控 AI'), create('p', '中控把对话和获准读取的结果发送给这里设置的模型服务。共享配置首次使用时，选中后点保存。', 'sub'),
+        form = make('form', 'ai-form', make('h1', '', '中控 AI'), create('p', '中控把对话和获准读取的结果发送给这里设置的模型服务。获准的共享模型可直接在中控首页使用。保存只用于修改本机设置或服务配置。', 'sub'),
             make('section', 'sect', create('h2', '模型服务'),
                 row('配置', '可以保存几套，切换后点保存。', profiles, act('delete', '删除配置', 'plain')),
                 row('配置名称', '留空时用模型 ID。', input('label', {maxLength: 80})),
@@ -829,8 +1052,8 @@ const weviarAiSettings = (() => {
                 row('等条件满足后继续', '支持跟踪 Claude Code 会话和 Codex 任务，也可以等设备上线、Agent 就绪或到点。跟踪需要持续允许对应的项目和状态查询。等待期间不调用模型。', toggle('events', '等条件满足后继续')),
                 create('p', '', 'sub ai-watch-access'),
                 row('记住我的偏好', '随时可以查看、修改或删除。', btn('查看记忆', () => weviarHome.memory(), 'plain'), toggle('memory', '记住我的偏好')),
-                row('把图片交给模型', '包括获准读取的图片和手机截图，需要模型支持图片。', toggle('vision', '把图片交给模型'))),
-            make('details', 'fold sect', create('summary', '推理设备'), create('p', '可以让其他设备代为调用模型。对方会收到对话内容，用它自己的密钥，两边要设置相同的地址、模型和思考强度，并互相允许。', 'sub'),
+                row('把图片交给模型', '允许粘贴或选择图片，也包括已授权的工具图片和手机截图。每条消息最多两张，需要模型支持图片。', toggle('vision', '把图片交给模型'))),
+            make('details', 'fold sect', create('summary', '推理设备'), create('p', '可以让其他设备代为调用模型。对方会收到对话内容，用它自己的密钥，允许对方用本机的模型后，对方可以直接使用当前服务，不会收到密钥。若要为本机已有配置选择代推理设备，双方的地址、模型和思考强度须一致。', 'sub'),
                 row('优先交给其他设备', '失败时回到本机。', toggle('prefer_remote', '优先交给其他设备')), make('div', 'ai-members')),
             make('div', 'ai-save', Object.assign(create('p', '', 'sub grow'), {role: 'status'}), act('probe', '测试连接'), save));
         form.noValidate = true;
@@ -975,7 +1198,7 @@ const weviarAiSettings = (() => {
         if (share) {
             summary.append(replica ? (owner ? WeviarUI.dev(owner.device, owner.name) : '创建端不可用') : '本机', ' 创建 · 本机权限为' + accessNames[share.role] +
                 ' · 配置版本 ' + share.version + ' · 密钥版本 ' + share.key_version);
-        } else summary.append(shared ? '保存后，获准的电脑会自动收到配置。' : '配置只保存在这台电脑上。');
+        } else summary.append(shared ? '保存后，获准的电脑会自动收到配置。' : '密钥只由本机保管。如需共享服务，可选「织域共享」，再给其他设备「只使用」权限。');
         if (protection) summary.append(' · ' + protection);
         const rows = find('.ai-roles');
         rows.replaceChildren();
@@ -1000,7 +1223,7 @@ const weviarAiSettings = (() => {
         }
         if (!rows.childElementCount) rows.append(create('p', '还没有可共享的电脑。先在「织域成员」里加入设备。', 'sub'));
         const hint = find('.ai-sharing>p');
-        hint.textContent = editable ? '只使用会把对话交给持钥设备。保管密钥可独立推理，管理配置还可换钥和授权其他设备。操作权限与记忆由各设备分别设置。'
+        hint.textContent = editable ? '「只使用」允许对方直接使用在线持钥设备推理，不会发送密钥。保管密钥可独立推理，管理配置还可换钥和授权其他设备。操作权限与记忆由各设备分别设置。'
             : share.role === 'use' ? '本机不保存密钥。对话会交给在线的持钥设备，全部离线时暂停推理。'
             : '本机可以独立推理。模型和密钥由管理设备维护。';
         if (share?.role === 'manage') hint.textContent += ' 修改共享设置时，创建端需要在线。';
@@ -1042,10 +1265,12 @@ const weviarAiSettings = (() => {
     }
     function load(data) {
         config = {...data, catalog: data.catalog || []};
-        field('profileId').replaceChildren(...data.profiles.map(row => new Option(row.name + (row.share ? ' · ' + (row.share.role === 'owner' ? '本机共享' : (data.members || []).find(m=>m.key === row.share.owner)?.name || '共享') : '') + (row.id === data.active ? '（使用中）' : ''), row.id)), new Option('新增配置…', ''));
-        const incoming = !data.active && data.profiles.find(p => p.share && p.share.role !== 'owner');
-        select(incoming ? incoming.id : data.active);
-        if (incoming) note('已收到共享配置，确认模型和本机权限后点保存。');
+        field('profileId').replaceChildren(...data.profiles.map(row => new Option(row.name + (row.share ? ' · ' + (row.share.role === 'owner' ? '本机共享' : (data.members || []).find(m=>m.key === row.share.owner)?.name || '共享') : '') + (row.id === (data.effective || data.active) ? '（使用中）' : ''), row.id)), new Option('新增配置…', ''));
+        const current = data.effective || data.active;
+        const incoming = !current && data.profiles.find(p => p.share && p.share.role !== 'owner');
+        select(incoming ? incoming.id : current);
+        if (incoming) note('可在中控首页直接选择模型，无需重新保存。');
+        else if (current && !data.active) note('正在使用其他设备提供的模型。需要更改本机权限时再保存。');
         dirty = false;
         lock(false);
     }
@@ -1057,7 +1282,7 @@ const weviarAiSettings = (() => {
             id: field('profileId').value, name: field('label').value.trim(), url: field('url').value.trim(), model: field('model').value.trim(), key: field('key').value.trim(),
             clear_key: field('clear_key').checked, effort: field('effort').value, window: field('window').valueAsNumber, max_tokens: field('max_tokens').valueAsNumber};
     }
-    const binding = data => { const row = data.profiles.find(item => item.id === data.active); return JSON.stringify(row && [row.id, row.url, row.model, row.devices, row.projects]); };
+    const binding = data => { const row = data.profiles.find(item => item.id === (data.effective || data.active)); return JSON.stringify(row && [row.id, row.url, row.model, row.devices, row.projects]); };
 
     async function execute(op) {
         if (form.hasAttribute('inert')) return;

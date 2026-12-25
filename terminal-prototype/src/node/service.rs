@@ -730,6 +730,12 @@ impl Node {
                 self.peers
                     .operate(&json!({"action":"recheck"}), &self.local()?)
             }
+            "route-settings" | "route-probe" => super::route_settings::operate(
+                &self.state,
+                v,
+                |endpoint, expected| self.peers.selected_peer(endpoint, expected),
+                |endpoint| self.peers.change_route(endpoint),
+            ),
             "storage-sources" => self.cloud_sources(v),
             "storage-cloud-summary" => self.cloud_summary(v),
             "storage-browse" | "storage-file-info" | "storage-file-read" |
