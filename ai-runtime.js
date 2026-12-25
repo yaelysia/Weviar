@@ -31,7 +31,7 @@ const weviarHome = (() => {
         '停止后续操作，等待已提交操作的回执': '已停止后面的操作，正在等已经提交的那一步返回结果', '已按当前授权重新登记原等待条件': '已按现在的权限继续等待',
         '已取消等待': '取消了一条等待', '已开始跟踪指定会话，结束、异常或需要输入时会通知你': '开始跟踪会话，结束、异常或需要输入时会通知你',
         '已学习一条记忆，可在「记忆」中修改': '记住了一件事，可以在「记忆」里修改', '推理连接中断，从已确认进度切换推理设备': '推理中断，换一台设备从已确认的进度继续'};
-    const helpers = {find_sessions:'查找运行中的项目会话', watch_session:'跟踪会话', inspect_device:'查看设备概况和任务', inspect_agent:'检查 Agent 和会话', refresh_agent:'重新检测并验证会话', 'panel.local.detect-claude':'重新检测本机 Claude Code', wait_for_event: '等待条件', remember: '记住一件事', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
+    const helpers = {find_sessions:'查找运行中的项目会话', watch_session:'跟踪会话', inspect_device:'查看设备概况和任务', inspect_agent:'检查 Agent 和会话', refresh_agent:'重新检测并验证会话', 'panel.local.detect-claude':'重新检测本机 Claude Code', wait_for_event: '等待条件', remember: '记住一件事', recall: '查找记忆', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
 
     let request = null, supported = false, settings = null, sessions = [], reading = null, timer = null, lastTasks = 0;
     const details = new Map();
@@ -1002,30 +1002,42 @@ const weviarHome = (() => {
 
     /* 记忆 */
     function memory() {
+        const kinds = {preference: '偏好', fact: '事实', howto: '做法'};
+        const kindLabel = kind => kinds[kind] || kinds.fact;
+        const deviceText = id => {
+            if (!id) return '';
+            if (id === 'local' || id === selfId()) return deviceName('local');
+            const known = devices.get(id) || snapshot?.directory?.find(row => row.id === id);
+            return known ? known.name || id : id;
+        };
         WeviarUI.side.open('memory', '中控的记忆', root => {
             const status = create('p', '', 'sub'), list = make('div'), form = make('form', 'memory-form');
-            const name = make('input', 'input'), value = make('textarea', 'input'), save = btn('保存', () => {}, 'primary');
+            const name = make('input', 'input'), kind = make('select', 'input'), value = make('textarea', 'input'), device = make('input', 'input'), save = btn('保存', () => {}, 'primary');
             name.name = 'name'; name.required = true; name.maxLength = 50;
+            kind.name = 'kind'; kind.append(new Option('事实', 'fact'), new Option('偏好', 'preference'), new Option('做法', 'howto'));
             value.name = 'value'; value.required = true; value.maxLength = 650; value.rows = 3;
+            device.name = 'device'; device.maxLength = 200; device.placeholder = '做法适用的设备名或 ID，可留空'; device.autocomplete = 'off';
             save.type = 'submit';
-            form.append(make('label', 'field', '名称', name), make('label', 'field', '内容', value), make('div', 'line', make('span', 'grow'), save));
+            form.append(make('label', 'field', '名称', name), make('label', 'field', '类型', kind), make('label', 'field', '内容', value), make('label', 'field', '适用设备', device), make('div', 'line', make('span', 'grow'), save));
             root.append(make('div', 'body', status, list, make('h3', '', '新增或修改'), form));
             async function change(op, args = {}) {
                 try {
                     const data = await call('memory-' + op, {revision: revision(), ...args});
-                    status.textContent = data.enabled ? '中控会记住你的偏好。你保存或删除过的条目，它不会再改。' : '没有开启记忆，可以在设置的「中控 AI」里打开。';
+                    status.textContent = data.enabled ? '中控会记住你的偏好、事实和做法。你保存或删除过的条目，它不会再改。' : '没有开启记忆，可以在设置的「中控 AI」里打开。';
                     list.replaceChildren(...(data.memories.length ? data.memories : [null]).map(item => {
                         if (!item) return create('p', '还没有记忆。', 'sub');
-                        const edit = btn('修改', () => { name.value = item.name; value.value = item.value; value.focus(); }, 'plain');
+                        const edit = btn('修改', () => { name.value = item.name; value.value = item.value; kind.value = kinds[item.kind] ? item.kind : 'fact'; device.value = item.device || ''; value.focus(); }, 'plain');
                         const remove = btn('删除', async () => {
                             if (await WeviarUI.confirm({title: '删除记忆', description: '删除「' + item.name + '」？', impact: '中控之后不会自动重新记住它。', confirmLabel: '删除记忆'})) change('remove', {name: item.name});
                         }, 'plain');
-                        return make('div', 'row', make('div', 'grow', item.name, create('p', item.value), create('p', (item.pinned ? '你保存的，' : '中控记下的，') + WeviarUI.when(item.updated * 1000), 'meta')), edit, remove);
+                        const scope = item.device ? '适用设备 ' + deviceText(item.device) : (item.kind === 'howto' ? '适用设备 通用' : '');
+                        const meta = [item.pinned ? '你保存的' : '中控记下的', kindLabel(item.kind), scope, WeviarUI.when(item.updated * 1000)].filter(Boolean).join('，');
+                        return make('div', 'row', make('div', 'grow', item.name, create('p', item.value), create('p', meta, 'meta')), edit, remove);
                     }));
                     if (op !== 'list') form.reset();
                 } catch (error) { status.textContent = error.message; }
             }
-            form.addEventListener('submit', event => { event.preventDefault(); change('save', {name: name.value, value: value.value}); });
+            form.addEventListener('submit', event => { event.preventDefault(); change('save', {name: name.value, value: value.value, kind: kind.value, device: device.value}); });
             change('list');
         });
     }

@@ -2513,7 +2513,9 @@ async function exerciseAiRuntime() {
             if(p.op==='rearm'){eventRearmed=true;mode='running';}
             if(p.op==='approve'||p.op==='resolve')mode='running';
             if(p.op==='stop')mode='done';
-            if(p.op==='memory-list')result={enabled:true,memories:[{name:'偏好',value:'文本',source:'user',pinned:true,updated:1}]};
+            if(p.op==='memory-list')result={enabled:true,memories:[
+                {name:'部署步骤',value:'运行 rustup update',source:'user',pinned:true,updated:1,kind:'howto',device:sharedId},
+                {name:'退出设备偏好',value:'文本',source:'user',pinned:false,updated:1,kind:'preference',device:'gone-device-id'}]};
             if(p.op==='save') {
                 if ((!p.profile.id && p.profile.key!=='fixture-key') || p.profile.model!=='fixture-v1')throw Error('错误的模型配置');
                 const share=p.profile.shared?{owner:'me',role:'owner',local:'me',roles:p.profile.roles,version:1,key_version:1}:null;
@@ -2701,6 +2703,11 @@ async function exerciseAiRuntime() {
     Date.now=now;
     $id('ai-memory').click();
     await until(()=>$id('side').textContent.includes('你保存的'),'记忆未显示');
+    const memorySide=$id('side'), memoryForm=memorySide.querySelector('.memory-form');
+    check(memorySide.textContent.includes('做法')&&memorySide.textContent.includes('适用设备 Shared only')&&memorySide.textContent.includes('gone-device-id'),'记忆列表没有显示类型、适用设备或已退出设备 ID');
+    check(memoryForm.querySelector('[name=kind]').value==='fact'&&memoryForm.querySelector('[name=device]').value==='','记忆表单缺少类型或适用设备');
+    clickText(memorySide,'修改');
+    check(memoryForm.querySelector('[name=kind]').value==='howto'&&memoryForm.querySelector('[name=device]').value===sharedId&&memoryForm.querySelector('[name=name]').value==='部署步骤','修改记忆没有回填类型或设备');
     $id('side-close').click();
     location.hash='#/settings/ai';
     await until(()=>shown(config)&&input('model').value==='fixture-v1','设置没有保留配置');

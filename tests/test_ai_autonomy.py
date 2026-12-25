@@ -221,7 +221,8 @@ class AssistantTest(unittest.TestCase):
         self.wait(self.ai("start",session=sid,text="还有什么")["id"])
         latest=self.inputs[-1][1]
         self.assertNotIn("watch_session",{t["function"]["name"] for t in latest["tools"]})
-        self.assertNotIn("synthetic-only",json.dumps(latest["messages"]))
+        # 记忆由本节点账户共用，不随模型或授权变化隐藏；旧工具内容仍按权限隔离。
+        self.assertIn("synthetic-only",json.dumps(latest["messages"]))
         self.assertNotIn("prior-answer",json.dumps(latest["messages"]))
 
     def test_missing_console_diagnosis_and_bounded_wait(self):
@@ -618,6 +619,22 @@ class AssistantTest(unittest.TestCase):
         self.wait(sid)
         self.assertEqual(self.a.mcp("get_device_status", {"device":"local"})["name"], "test")
         self.assertIn("未获授权", self.inputs[-1][1]["messages"][-1]["content"])
+
+    def test_memory_kind_device_and_read_only_recall(self):
+        self.local()
+        self.configure(memory=True)
+        self.outputs = [tool("remember", name="部署步骤", value="运行 rustup update",
+                             kind="howto"),
+                        tool("recall", query="RUSTUP"), {"content":"done"}]
+        sid = self.ai("start", text="记住做法")["id"]
+        result = self.wait(sid)
+        self.assertEqual(result["budget"]["calls"], 3)
+        memories = self.ai("memory-list")["memories"]
+        self.assertEqual(memories[0]["kind"], "howto")
+        self.assertIsNone(memories[0]["device"])
+        found = json.loads(self.inputs[2][1]["messages"][-1]["content"])
+        self.assertEqual(found["total"], 1)
+        self.assertEqual(found["matches"][0]["name"], "部署步骤")
 
     def test_single_wake_after_restart_and_manual_memory_wins(self):
         self.local()

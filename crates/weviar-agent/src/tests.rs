@@ -1300,6 +1300,7 @@ struct ScriptHost {
     ready: Mutex<Option<Value>>,
     bind_identity: Value,
     device_names: HashMap<String, String>,
+    device_ids: HashMap<String, String>,
     tools: Vec<Value>,
     read_tools: Vec<&'static str>,
     write_tools: Vec<&'static str>,
@@ -1320,6 +1321,7 @@ impl ScriptHost {
             ready: Mutex::new(None),
             bind_identity: Value::Null,
             device_names: HashMap::new(),
+            device_ids: HashMap::new(),
             tools: vec![],
             read_tools: vec![],
             write_tools: vec![],
@@ -1392,6 +1394,13 @@ impl Host for ScriptHost {
             .get(device)
             .cloned()
             .unwrap_or_else(|| device.to_owned())
+    }
+    fn resolve_device_id(&self, device: &str) -> Result<String> {
+        if let Some(id) = self.device_ids.get(device) {
+            return Ok(id.clone());
+        }
+        ensure!(device != "local", "请使用设备名称或真实设备 ID");
+        Ok(device.to_owned())
     }
     fn recover(&self, _: &str, _: &Value) -> Option<Value> {
         self.recover_result.lock().unwrap().clone()
@@ -3267,4 +3276,576 @@ fn list_marks_waiting_problem_for_problem_or_stale_revision() {
     }
     let clean = list("new");
     assert!(clean["sessions"][0].get("waiting_problem").is_none(), "{clean}");
+}
+
+fn memory_row(
+    db: &Connection,
+    name: &str,
+    detail: &str,
+    updated: u64,
+    pinned: bool,
+    kind: &str,
+    device: Option<&str>,
+) {
+    db.execute(
+        "INSERT OR REPLACE INTO memories(name,detail,source,updated,pinned,kind,device)
+        VALUES(?,?,'user',?,?,?,?)",
+        params![name, detail, updated, pinned as i64, kind, device],
+    )
+    .unwrap();
+}
+
+#[test]
+fn old_memories_merge_in_one_transaction_and_are_idempotent() {
+    let path = temp_db("memory-migrate");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE memories(scope TEXT, name TEXT, detail TEXT, source TEXT,
+            updated INTEGER, pinned INTEGER, PRIMARY KEY(scope,name));
+            CREATE TABLE memory_access(scope TEXT, name TEXT, policy TEXT, PRIMARY KEY(scope,name));",
+        )
+        .unwrap();
+        for (scope, name, detail, source, updated, pinned) in [
+            ("m1", "user-kept", "旧自动", "s", 100, 0),
+            ("m2", "user-kept", "用户改过", "user", 50, 1),
+            ("m1", "newest-auto", "较旧", "s", 100, 0),
+            ("m2", "newest-auto", "最新", "s", 200, 0),
+            ("m1", "pinned-wins", "固定值", "s", 100, 1),
+            ("m2", "pinned-wins", "新自动", "s", 999, 0),
+            ("m1", "both-pinned", "旧固定", "user", 100, 1),
+            ("m2", "both-pinned", "新固定", "user", 200, 1),
+            ("m1", "deleted", "", "user", 50, 1),
+            ("m2", "deleted", "又自动", "s", 999, 0),
+        ] {
+            db.execute(
+                "INSERT INTO memories VALUES(?,?,?,?,?,?)",
+                params![scope, name, detail, source, updated, pinned],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO memory_access VALUES('m1','user-kept','[]')", [])
+            .unwrap();
+    }
+    let rt = Runtime::open(&path).unwrap();
+    let snapshot = {
+        let g = rt.lock().unwrap();
+        let cols: Vec<String> = g
+            .db
+            .prepare("PRAGMA table_info(memories)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(cols.contains(&"name".to_owned()));
+        assert!(cols.contains(&"kind".to_owned()) && cols.contains(&"device".to_owned()));
+        assert!(!cols.contains(&"scope".to_owned()));
+        let access: i64 = g
+            .db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_access'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(access, 0);
+        let row = |name: &str| -> (String, String, Option<String>, bool, String) {
+            g.db.query_row(
+                "SELECT detail,kind,device,pinned,source FROM memories WHERE name=?",
+                [name],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(row("user-kept").0, "用户改过");
+        assert_eq!(row("user-kept").1, "fact");
+        assert_eq!(row("newest-auto").0, "最新");
+        assert_eq!(row("pinned-wins").0, "固定值");
+        assert_eq!(row("both-pinned").0, "新固定");
+        assert_eq!(row("deleted").0, "");
+        assert!(row("deleted").3);
+        let snapshot = continuity::snapshot(&g.db).unwrap();
+        let names: Vec<&str> = snapshot
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["both-pinned", "pinned-wins", "user-kept"]);
+        snapshot
+    };
+    let host = ScriptHost::new();
+    let cfg = json!({"memory": true});
+    {
+        let g = rt.lock().unwrap();
+        let kept = continuity::learn(
+            &g.db,
+            &host,
+            &cfg,
+            "sess",
+            &json!({"name":"user-kept","value":"自动覆盖","kind":"fact"}),
+        )
+        .unwrap();
+        assert_eq!(kept["saved"], false);
+        assert_eq!(kept["user_override"], true);
+        let deleted = continuity::learn(
+            &g.db,
+            &host,
+            &cfg,
+            "sess",
+            &json!({"name":"deleted","value":"自动回来","kind":"fact"}),
+        )
+        .unwrap();
+        assert_eq!(deleted["saved"], false);
+        assert_eq!(deleted["user_override"], true);
+        assert_eq!(continuity::snapshot(&g.db).unwrap(), snapshot);
+    }
+    drop(rt);
+    let rt = Runtime::open(&path).unwrap();
+    assert_eq!(
+        continuity::snapshot(&rt.lock().unwrap().db).unwrap(),
+        snapshot
+    );
+    drop(rt);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn memory_snapshot_has_stable_order_and_90_day_rule() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let g = rt.lock().unwrap();
+    let now = continuity::now();
+    memory_row(&g.db, "b-pin", "固定乙", 100, true, "preference", None);
+    memory_row(&g.db, "a-pin", "固定甲", 100, true, "fact", None);
+    memory_row(&g.db, "p2", "偏好二", now, false, "preference", None);
+    memory_row(&g.db, "p1", "偏好一", now, false, "preference", None);
+    memory_row(&g.db, "f2", "事实二", now, false, "fact", None);
+    memory_row(&g.db, "f1", "事实一", now, false, "fact", None);
+    memory_row(&g.db, "h2", "做法二", 1, false, "howto", Some("d2"));
+    memory_row(&g.db, "h1", "做法一", 1, false, "howto", Some("d1"));
+    memory_row(
+        &g.db,
+        "old-pref",
+        "旧偏好",
+        now - 91 * 86400,
+        false,
+        "preference",
+        None,
+    );
+    memory_row(
+        &g.db,
+        "old-fact",
+        "旧事实",
+        now - 91 * 86400,
+        false,
+        "fact",
+        None,
+    );
+    let out = continuity::snapshot(&g.db).unwrap();
+    let names: Vec<&str> = out
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["a-pin", "b-pin", "p1", "p2", "f1", "f2", "h1", "h2"]);
+    let raw = out.to_string();
+    assert!(!raw.contains("old-pref") && !raw.contains("old-fact"), "{raw}");
+    assert!(!raw.contains("updated") && !raw.contains("source"), "{raw}");
+    g.db.execute("UPDATE memories SET updated=? WHERE name='p2'", params![now - 5])
+        .unwrap();
+    g.db.execute("UPDATE memories SET updated=? WHERE name='p1'", params![now + 100])
+        .unwrap();
+    assert_eq!(continuity::snapshot(&g.db).unwrap(), out);
+}
+
+#[test]
+fn memory_snapshot_caps_2000_and_lists_oversized_howto_by_name_and_device() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let g = rt.lock().unwrap();
+    let now = continuity::now();
+    memory_row(
+        &g.db,
+        "a-long",
+        &"步".repeat(4000),
+        now,
+        false,
+        "howto",
+        Some("dev-1"),
+    );
+    memory_row(&g.db, "b-short", "短步骤", now, false, "howto", Some("dev-2"));
+    memory_row(&g.db, "p", "偏好正文", now, false, "preference", None);
+    let out = continuity::snapshot(&g.db).unwrap();
+    assert!(
+        context::estimate(&out) <= 2000,
+        "estimate {}",
+        context::estimate(&out)
+    );
+    let rows = out.as_array().unwrap();
+    let long = rows.iter().find(|r| r["name"] == "a-long").unwrap();
+    assert_eq!(long["device"], "dev-1");
+    assert!(long.get("detail").is_none(), "{long}");
+    let short = rows.iter().find(|r| r["name"] == "b-short").unwrap();
+    assert_eq!(short["detail"], "短步骤");
+    let pref = rows.iter().find(|r| r["name"] == "p").unwrap();
+    assert_eq!(pref["detail"], "偏好正文");
+}
+
+#[test]
+fn recall_finds_names_and_text_ignores_90_days_and_caps_result() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let g = rt.lock().unwrap();
+    let cfg = json!({"memory": true});
+    let now = continuity::now();
+    memory_row(
+        &g.db,
+        "部署步骤",
+        "运行 rustup update",
+        now,
+        true,
+        "howto",
+        Some("dev"),
+    );
+    memory_row(
+        &g.db,
+        "日志位置",
+        "部署时看 /var/log/app.log",
+        now,
+        true,
+        "fact",
+        None,
+    );
+    memory_row(&g.db, "旧部署", "旧记录部署说明", 1, false, "fact", None);
+    let out = continuity::recall(&g.db, &cfg, &json!({"query":"部署"})).unwrap();
+    assert_eq!(out["total"], 3);
+    let matches = out["matches"].as_array().unwrap();
+    assert!(matches.iter().all(|m| m["detail"].is_string()));
+    assert!(matches.iter().any(|m| m["name"] == "旧部署"));
+    let upper = continuity::recall(&g.db, &cfg, &json!({"query":"RUSTUP"})).unwrap();
+    assert_eq!(upper["total"], 1);
+    assert_eq!(upper["matches"][0]["name"], "部署步骤");
+    for i in 0..20 {
+        memory_row(
+            &g.db,
+            &format!("批量{i:02}"),
+            &format!("{}needle", "长".repeat(400)),
+            now,
+            true,
+            "fact",
+            None,
+        );
+    }
+    let many = continuity::recall(&g.db, &cfg, &json!({"query":"needle"})).unwrap();
+    assert_eq!(many["total"], 20);
+    assert_eq!(many["truncated"], true);
+    assert!(context::estimate(&many) <= 2000);
+    let kept: Vec<&str> = many["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert!(!kept.is_empty() && kept.len() < 20);
+    assert!(kept.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn remember_tool_rejects_secrets_resolves_devices_and_keeps_one_row_per_name() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut host = ScriptHost::new();
+    host.tools = vec![tool_def("remember")];
+    host.device_ids.insert("Desk".into(), "dev-desk".into());
+    host.device_ids.insert("local".into(), "dev-local".into());
+    let cfg = json!({"memory":true,"model":"mock","url":"http://localhost"});
+    let flag = AtomicBool::new(false);
+    let mut attempt = |session: &str, call_id: &str, args: Value| -> Value {
+        let mut s = fixture();
+        s["id"] = json!(session);
+        s["state"] = json!("Completed");
+        rt.lock().unwrap().save(&s).unwrap();
+        let call = json!({"id":call_id,"function":{"name":"remember","arguments":args.to_string()}});
+        push(&mut s, json!({"role":"assistant","tool_calls":[call.clone()]}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            session,
+            &flag,
+            &cfg,
+            &host,
+            &host.tools(),
+            vec![call],
+            10000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load(session).unwrap();
+        tool_answer(&s, call_id)
+    };
+    let secret = attempt(
+        "s1",
+        "r1",
+        json!({"name":"密钥","value":"password=abc123","kind":"fact"}),
+    );
+    assert!(text(&secret["error"]).contains("密钥或敏感内容"), "{secret}");
+    assert_eq!(
+        rt.lock()
+            .unwrap()
+            .db
+            .query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let saved = attempt(
+        "s2",
+        "r2",
+        json!({"name":"部署","value":"部署前运行 rustup update","kind":"howto","device":"Desk"}),
+    );
+    assert_eq!(saved["saved"], true, "{saved}");
+    let row = |name: &str| -> (String, Option<String>) {
+        rt.lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT kind,device FROM memories WHERE name=?",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(row("部署"), ("howto".into(), Some("dev-desk".into())));
+    let updated = attempt(
+        "s3",
+        "r3",
+        json!({"name":"部署","value":"部署前运行 rustup update","kind":"preference","device":"local"}),
+    );
+    assert_eq!(updated["saved"], true, "{updated}");
+    assert_eq!(row("部署"), ("preference".into(), Some("dev-local".into())));
+    let count: i64 = rt
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT count(*) FROM memories WHERE name='部署'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    let bad = attempt(
+        "s4",
+        "r4",
+        json!({"name":"坏类型","value":"内容","kind":"weird"}),
+    );
+    assert!(text(&bad["error"]).contains("记忆类型无效"), "{bad}");
+    let g = rt.lock().unwrap();
+    let local = continuity::learn(
+        &g.db,
+        &Dummy,
+        &cfg,
+        "sess",
+        &json!({"name":"本机","value":"步骤","kind":"howto","device":"local"}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(local.contains("设备"), "{local}");
+}
+
+#[test]
+fn recall_tool_is_read_only_and_memory_tools_follow_the_toggle() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    {
+        let g = rt.lock().unwrap();
+        memory_row(
+            &g.db,
+            "部署步骤",
+            "运行 rustup update",
+            continuity::now(),
+            true,
+            "howto",
+            None,
+        );
+    }
+    let mut host = ScriptHost::new();
+    host.tools = vec![tool_def("recall")];
+    let cfg = json!({"memory":true,"model":"mock","url":"http://localhost"});
+    let mut s = fixture();
+    s["id"] = json!("r");
+    s["state"] = json!("Completed");
+    let call = json!({"id":"q1","function":{"name":"recall","arguments":json!({"query":"rustup"}).to_string()}});
+    push(&mut s, json!({"role":"assistant","tool_calls":[call.clone()]}));
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round(
+        "r",
+        &AtomicBool::new(false),
+        &cfg,
+        &host,
+        &host.tools(),
+        vec![call],
+        10000,
+    )
+    .unwrap();
+    let s = rt.lock().unwrap().load("r").unwrap();
+    let out = tool_answer(&s, "q1");
+    assert_eq!(out["total"], 1);
+    assert_eq!(out["matches"][0]["detail"], "运行 rustup update");
+    assert!(s["approval"].is_null() && s["inflight"].is_null(), "{s}");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    let plain = ScriptHost::new();
+    let off = tools_for(&plain, &json!({"memory":false,"events":false}));
+    assert!(!off
+        .iter()
+        .any(|t| matches!(t["function"]["name"].as_str(), Some("remember" | "recall"))));
+    let on = tools_for(&plain, &json!({"memory":true,"events":false}));
+    assert!(on.iter().any(|t| t["function"]["name"] == "remember"));
+    assert!(on.iter().any(|t| t["function"]["name"] == "recall"));
+}
+
+#[test]
+fn exited_device_id_is_preserved_without_resolving_on_list_snapshot_or_same_device_edit() {
+    struct NoResolve;
+    impl Host for NoResolve {
+        fn tools(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            panic!("no external call")
+        }
+        fn resolve_device_id(&self, _: &str) -> Result<String> {
+            bail!("设备已退出，不应再次解析")
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let g = rt.lock().unwrap();
+    let cfg = json!({"memory":true});
+    let host = ScriptHost::new();
+    continuity::learn(
+        &g.db,
+        &host,
+        &cfg,
+        "sess",
+        &json!({"name":"旧设备做法","value":"步骤","kind":"howto","device":"old-device-id"}),
+    )
+    .unwrap();
+    let list = continuity::manage(&g.db, &cfg, &NoResolve, &json!({"op":"memory-list"})).unwrap();
+    assert_eq!(list["memories"][0]["device"], "old-device-id");
+    let snapshot = continuity::snapshot(&g.db).unwrap();
+    assert_eq!(snapshot[0]["device"], "old-device-id");
+    let saved = continuity::manage(
+        &g.db,
+        &cfg,
+        &NoResolve,
+        &json!({"op":"memory-save","name":"旧设备做法","value":"新步骤","kind":"howto","device":"old-device-id"}),
+    )
+    .unwrap();
+    assert_eq!(saved["memories"][0]["value"], "新步骤");
+    assert_eq!(saved["memories"][0]["device"], "old-device-id");
+}
+
+#[test]
+fn memories_are_shared_across_models_and_context_delta_reports_changes() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let cfg1 = json!({"memory":true,"model":"m1","url":"http://localhost","profile":"p1"});
+    let cfg2 = json!({"memory":true,"model":"m2","url":"http://localhost","profile":"p2"});
+    {
+        let g = rt.lock().unwrap();
+        continuity::manage(
+            &g.db,
+            &cfg1,
+            &Dummy,
+            &json!({"op":"memory-save","name":"部署步骤","value":"旧步骤","kind":"howto","device":"dev"}),
+        )
+        .unwrap();
+        continuity::manage(
+            &g.db,
+            &cfg1,
+            &Dummy,
+            &json!({"op":"memory-save","name":"偏好","value":"深色","kind":"preference"}),
+        )
+        .unwrap();
+        let situation = situation(&g.db, &fixture(), &cfg2, &Value::Null).unwrap();
+        assert_eq!(situation["memory"].as_array().unwrap().len(), 2);
+        let list =
+            continuity::manage(&g.db, &cfg2, &Dummy, &json!({"op":"memory-list"})).unwrap();
+        assert_eq!(list["memories"].as_array().unwrap().len(), 2);
+    }
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["messages"] = json!([{"role":"system","content":SYSTEM},{"role":"user","content":"起点"}]);
+    {
+        let mut g = rt.lock().unwrap();
+        g.save(&s).unwrap();
+        g.jobs.insert(
+            "a".to_owned(),
+            Active {
+                cancel: Arc::new(AtomicBool::new(false)),
+                draft: String::new(),
+            },
+        );
+    }
+    let append = |input: &str| {
+        rt.request(
+            &json!({"op":"append","session":"a","text":input}),
+            Arc::new(Dummy),
+            cfg2.clone(),
+        )
+        .unwrap();
+    };
+    append("第一次");
+    {
+        let g = rt.lock().unwrap();
+        continuity::manage(
+            &g.db,
+            &cfg1,
+            &Dummy,
+            &json!({"op":"memory-save","name":"部署步骤","value":"新步骤","kind":"howto","device":"dev"}),
+        )
+        .unwrap();
+        continuity::manage(
+            &g.db,
+            &cfg1,
+            &Dummy,
+            &json!({"op":"memory-remove","name":"偏好"}),
+        )
+        .unwrap();
+    }
+    append("第二次");
+    {
+        let g = rt.lock().unwrap();
+        continuity::manage(
+            &g.db,
+            &cfg1,
+            &Dummy,
+            &json!({"op":"memory-remove","name":"部署步骤"}),
+        )
+        .unwrap();
+    }
+    append("第三次");
+    let pending = rt.lock().unwrap().load("a").unwrap()["pending"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(pending.len(), 3);
+    let first = pending[0]["context"]["memory"].to_string();
+    assert!(first.contains("旧步骤") && first.contains("深色"), "{first}");
+    let second = pending[1]["context"]["memory"].to_string();
+    assert!(second.contains("新步骤") && !second.contains("旧步骤"), "{second}");
+    assert!(!second.contains("深色"), "{second}");
+    let messages = context::model_messages(&pending, "", "");
+    let delta = |message: &Value| -> Value {
+        let content = message["content"].as_str().unwrap();
+        let (_, json) = content.split_once("【当前情况】").expect("situation suffix");
+        serde_json::from_str(json).unwrap()
+    };
+    let d0 = delta(&messages[0]);
+    assert!(d0["memory"].to_string().contains("旧步骤"), "{d0}");
+    let d1 = delta(&messages[1]);
+    assert!(d1["memory"].to_string().contains("新步骤"), "{d1}");
+    assert!(!d1["memory"].to_string().contains("旧步骤"), "{d1}");
+    let d2 = delta(&messages[2]);
+    assert_eq!(d2["memory"], Value::Null);
 }

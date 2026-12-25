@@ -220,7 +220,9 @@ impl Runtime {
                 return Access::Deny;
             }
             match f {
-                "read_result" | "list_capabilities" | "describe_capability" => Access::Read,
+                "read_result" | "list_capabilities" | "describe_capability" | "recall" => {
+                    Access::Read
+                }
                 "wait_for_event" | "watch_session" | "remember" => Access::Write,
                 _ => match parse(call).and_then(|args| host.canonical(f, &args)) {
                     Ok((id, params)) => host.access(&id, &params),
@@ -272,6 +274,14 @@ impl Runtime {
             }
             if s["hide_pending"] == true && matches!(mode, Access::Write | Access::Ask) {
                 record(&mut s, call, json!({"error":"权限已变化，未执行旧请求"}));
+                g.save(&s)?;
+                return Ok(true);
+            }
+            if name(call) == "recall" && mode == Access::Read {
+                let result = parse(call)
+                    .and_then(|args| continuity::recall(&g.db, config, &args))
+                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                record(&mut s, call, result);
                 g.save(&s)?;
                 return Ok(true);
             }
@@ -366,7 +376,7 @@ impl Runtime {
                 }
                 if name(call) == "remember" {
                     let result = parse(call)
-                        .and_then(|args| continuity::learn(&g.db, config, id, &args))
+                        .and_then(|args| continuity::learn(&g.db, host, config, id, &args))
                         .unwrap_or_else(|e| json!({"error":e.to_string()}));
                     if result["saved"] == true {
                         event(&mut s, "status", "已学习一条记忆，可在「记忆」中修改")

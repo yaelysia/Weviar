@@ -85,6 +85,11 @@ pub trait Host: Send + Sync + 'static {
     fn device_name(&self, device: &str) -> String {
         device.to_owned()
     }
+    // Resolve a device name or "local" to the stored device ID for memories.
+    fn resolve_device_id(&self, device: &str) -> Result<String> {
+        ensure!(device != "local", "请使用设备名称或真实设备 ID");
+        Ok(device.to_owned())
+    }
     // Shared terminal/waiting-input rule for task observations and receipts.
     fn task_observation(&self, task: &Value, result: &Value) -> Option<Value> {
         let phase = ["phase", "dispatch_phase", "state"]
@@ -304,7 +309,7 @@ impl Runtime {
             return Ok(json!({"sessions":rows}));
         }
         if op.starts_with("memory-") {
-            return continuity::manage(&inner.db, &config, req);
+            return continuity::manage(&inner.db, &config, host.as_ref(), req);
         }
         let mut s = if id.is_empty() && op == "start" {
             id = inner
@@ -478,7 +483,7 @@ impl Runtime {
                     s["pending"] = json!([])
                 }
                 let mut entry = pictures::message(&mut s, input, uploads)?;
-                entry["context"] = situation(&inner.db, &s, &config, host.as_ref(), &environment)?;
+                entry["context"] = situation(&inner.db, &s, &config, &environment)?;
                 s["pending"].as_array_mut().unwrap().push(entry);
                 inner.save(&s)?;
                 return Ok(json!({"id":id}));
@@ -499,7 +504,7 @@ impl Runtime {
                 s["turn_start"] = json!(s["messages"].as_array().unwrap().len());
             }
             let mut message = pictures::message(&mut s, input, uploads)?;
-            message["context"] = situation(&inner.db, &s, &config, host.as_ref(), &environment)?;
+            message["context"] = situation(&inner.db, &s, &config, &environment)?;
             push(&mut s, message);
         }
         s["state"] = json!("Running");
@@ -919,7 +924,6 @@ fn situation(
     db: &Connection,
     s: &Value,
     config: &Value,
-    host: &dyn Host,
     environment: &Value,
 ) -> Result<Value> {
     let mut object = serde_json::Map::new();
@@ -930,13 +934,7 @@ fn situation(
         object.insert("environment".into(), environment.clone());
     }
     if config["memory"] == true {
-        let tools = tools_for(host, config);
-        let window = config["window"].as_u64().unwrap_or(32768) as usize;
-        let budget = history_budget(config, &tools, window);
-        let used = s["messages"]
-            .as_array()
-            .map_or(0, |messages| messages.iter().map(context::estimate).sum());
-        let memory = continuity::snapshot(db, config, budget, used)?;
+        let memory = continuity::snapshot(db)?;
         if !memory.is_null() {
             object.insert("memory".into(), memory);
         }

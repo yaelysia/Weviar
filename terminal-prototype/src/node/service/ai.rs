@@ -377,6 +377,16 @@ fn device_label(rows: &[Value], device: &str) -> String {
         .to_owned()
 }
 
+fn resolve_device_ref(rows: &[Value], device: &str) -> Result<String> {
+    let target = diagnostics::target(rows, device, true)?;
+    let id = target["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .context("设备缺少 ID")?;
+    ensure!(id != "local", "本机尚未加入织域，无法取得真实设备 ID");
+    Ok(id.to_owned())
+}
+
 fn default_connection(rows: &[Value], params: &Value) -> Option<String> {
     let device = call_device(params)?;
     if device == "local" {
@@ -814,6 +824,10 @@ impl Host for PanelHost {
             .map(|rows| device_label(&rows, device))
             .unwrap_or_else(|_| device.to_owned())
     }
+    fn resolve_device_id(&self, device: &str) -> Result<String> {
+        let rows = mcp::snapshot(&self.node)?;
+        resolve_device_ref(&rows, device)
+    }
     fn preflight(&self, id: &str, params: &Value) -> Result<()> {
         if matches!(
             id,
@@ -823,6 +837,7 @@ impl Host for PanelHost {
                 | "wait_for_event"
                 | "watch_session"
                 | "remember"
+                | "recall"
                 | "find_sessions"
                 | "inspect_device"
                 | "inspect_agent"
@@ -1587,5 +1602,26 @@ mod tests {
         assert_eq!(device_label(&rows, &"a".repeat(64)), "Desk");
         assert_eq!(device_label(&rows, &"b".repeat(64)), "Server");
         assert_eq!(device_label(&rows, "missing"), "missing");
+    }
+
+    #[test]
+    fn device_refs_resolve_names_local_and_report_ambiguous_or_missing() {
+        let rows = snapshot_rows();
+        assert_eq!(resolve_device_ref(&rows, "local").unwrap(), "a".repeat(64));
+        assert_eq!(
+            resolve_device_ref(&rows, "Phone").unwrap(),
+            "e".repeat(64)
+        );
+        assert_eq!(
+            resolve_device_ref(&rows, "desk").unwrap(),
+            "a".repeat(64)
+        );
+        let ambiguous = resolve_device_ref(&rows, "Server").unwrap_err().to_string();
+        assert!(ambiguous.contains("设备名称不唯一"), "{ambiguous}");
+        let missing = resolve_device_ref(&rows, "missing").unwrap_err().to_string();
+        assert!(missing.contains("没有找到指定设备"), "{missing}");
+        let solo = vec![json!({"id":"local","name":"Solo","local":true})];
+        let unresolved = resolve_device_ref(&solo, "local").unwrap_err().to_string();
+        assert!(unresolved.contains("尚未加入织域"), "{unresolved}");
     }
 }
