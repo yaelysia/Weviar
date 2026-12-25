@@ -286,7 +286,7 @@ fn configured_provider_session_replay() -> Result<()> {
     if idle {
         ensure!(
             s["state"] == "Completed"
-                && s["wait"].is_null()
+                && s["waits"].as_array().is_some_and(Vec::is_empty)
                 && s["events"].as_array().unwrap().iter().any(|e| e["text"]
                     .as_str()
                     .is_some_and(|x| x.starts_with("find_sessions · 已返回"))),
@@ -295,17 +295,22 @@ fn configured_provider_session_replay() -> Result<()> {
         return Ok(());
     }
     ensure!(
-        s["state"] == "WaitingEvent" && s["wait"]["condition"]["kind"] == "session",
+        s["state"] == "Completed"
+            && s["waits"].as_array().is_some_and(|w| w.len() == 1)
+            && s["waits"][0]["condition"]["kind"] == "session",
         "未建立实际会话等待"
     );
-    rt.wake(id.as_str().unwrap(), &s["wait"], host.clone(), cfg.clone())?;
+    let wait = s["waits"][0].clone();
+    rt.wake(id.as_str().unwrap(), &wait, host.clone(), cfg.clone())?;
     let still = request(json!({"op":"get","session":id}))?;
     ensure!(
-        still["state"] == "WaitingEvent" && still["budget"] == s["budget"],
+        still["state"] == "Completed"
+            && still["waits"].as_array().is_some_and(|w| w.len() == 1)
+            && still["budget"] == s["budget"],
         "静默等待产生新请求"
     );
     host.finished.store(true, Ordering::Release);
-    rt.wake(id.as_str().unwrap(), &s["wait"], host.clone(), cfg.clone())?;
+    rt.wake(id.as_str().unwrap(), &wait, host.clone(), cfg.clone())?;
     let end = poll()?;
     ensure!(
         end["state"] == "Completed" && end["tracking"] == "ended",

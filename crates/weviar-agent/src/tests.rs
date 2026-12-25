@@ -57,28 +57,6 @@ fn lost_receipt_never_replays_a_write_on_resume() {
 }
 
 #[test]
-fn queued_wake_is_bound_to_revision_and_cannot_fire_twice() {
-    let rt = Runtime::open(Path::new(":memory:")).unwrap();
-    let mut s = fixture();
-    s["state"] = json!("WaitingEvent");
-    s["wait"] = json!({"ticket":"ticket","revision":"v1","condition":{"kind":"delay","until":1}});
-    rt.lock().unwrap().save(&s).unwrap();
-    let cfg = json!({"model":"mock","url":"http://localhost","events":true,"revision":"v2"});
-    rt.wake("a", &s["wait"], Arc::new(Dummy), cfg.clone())
-        .unwrap();
-    assert_eq!(rt.waiting().unwrap().len(), 1);
-    rt.request(
-        &json!({"op":"stop","session":"a"}),
-        Arc::new(Dummy),
-        Value::Null,
-    )
-    .unwrap();
-    let mut current = cfg;
-    current["revision"] = json!("v1");
-    assert!(rt.wake("a", &s["wait"], Arc::new(Dummy), current).is_err());
-    assert!(rt.waiting().unwrap().is_empty());
-}
-#[test]
 fn successful_empty_error_and_nested_timeout_have_distinct_status() {
     for err in [json!(""), json!(null), json!(false)] {
         assert!(!progress::failed(&json!({"error":err,"reachable":true})));
@@ -146,53 +124,6 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     );
 }
 
-#[test]
-fn task_followup_keeps_submission_and_observation_in_one_result() {
-    struct Submit(std::sync::atomic::AtomicUsize);
-    impl Host for Submit {
-        fn tools(&self) -> Vec<Value> {
-            vec![json!({"function":{"name":"call_capability"}})]
-        }
-        fn access(&self, _: &str, _: &Value) -> Access {
-            Access::Write
-        }
-        fn bind_condition(&self, c: &Value) -> Result<Value> {
-            Ok(c.clone())
-        }
-        fn call(&self, _: &str, _: Value) -> Result<Value> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"accepted":true,"task":{"kind":"command","id":"job42"}}))
-        }
-    }
-    let host = Submit(std::sync::atomic::AtomicUsize::new(0));
-    let rt = Runtime::open(Path::new(":memory:")).unwrap();
-    let cfg = json!({"events":true,"revision":"r"});
-    let mut s = fixture();
-    let args = json!({"id":"terminal.background.start","follow_task":true,"arguments":{}});
-    let calls =
-        vec![json!({"id":"a1","function":{"name":"call_capability","arguments":args.to_string()}})];
-    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
-    rt.lock().unwrap().save(&s).unwrap();
-    let flag = AtomicBool::new(false);
-    assert!(!rt
-        .tool_round("a", &flag, &cfg, &host, &host.tools(), calls.clone(), 10000)
-        .unwrap());
-    let mut s = rt.lock().unwrap().load("a").unwrap();
-    assert_eq!(s["state"], "WaitingEvent");
-    assert_eq!(s["wait"]["condition"]["task"]["id"], "job42");
-    let wait = s["wait"].take();
-    actions::settle_wait(&mut s, &wait, json!({"phase":"complete"})).unwrap();
-    s["state"] = json!("Running");
-    rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round("a", &flag, &cfg, &host, &host.tools(), calls, 10000)
-        .unwrap();
-    let s = rt.lock().unwrap().load("a").unwrap();
-    let out: Value = serde_json::from_str(text(&s["messages"][2]["content"])).unwrap();
-    assert_eq!(out["task"]["id"], "job42");
-    assert_eq!(out["observation"]["phase"], "complete");
-    assert_eq!(host.0.load(Ordering::SeqCst), 1);
-}
-
 fn fixture() -> Value {
     json!({"id":"a","title":"测试","state":"WaitingModel","messages":[{"role":"user","content":"query"}],"events":[]})
 }
@@ -240,7 +171,7 @@ fn direct_calls_use_canonical_id_and_stale_approval_is_rejected() {
         fn authority(&self) -> Result<Value> {
             Ok(json!("auth"))
         }
-        fn preflight(&self, id: &str, params: &Value, _: bool) -> Result<()> {
+        fn preflight(&self, id: &str, params: &Value) -> Result<()> {
             assert_eq!(id, "terminal.background.start");
             self.preflight.lock().unwrap().push(params.clone());
             ensure!(
@@ -374,7 +305,6 @@ fn direct_calls_use_canonical_id_and_stale_approval_is_rejected() {
 }
 
 #[test]
-#[test]
 fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
     struct Mapping;
     impl Host for Mapping {
@@ -398,7 +328,7 @@ fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
             assert_eq!(id, "terminal.background.start");
             Access::Write
         }
-        fn preflight(&self, id: &str, params: &Value, _: bool) -> Result<()> {
+        fn preflight(&self, id: &str, params: &Value) -> Result<()> {
             assert_eq!(id, "terminal.background.start");
             assert_eq!(params["request_id"].as_str().unwrap().len(), 32);
             Ok(())
@@ -453,61 +383,6 @@ fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
             .any(|e| e["kind"] == "tool"
                 && text(&e["text"]).starts_with("terminal.background.start · ")));
     }
-}
-
-#[test]
-fn parallel_session_results_remain_watchable_and_stop_only_cancels_the_wait() {
-    struct Bound;
-    impl Host for Bound {
-        fn tools(&self) -> Vec<Value> {
-            vec![json!({"function":{"name":"watch_session"}})]
-        }
-        fn call(&self, _: &str, _: Value) -> Result<Value> {
-            panic!("watching must never dispatch an action")
-        }
-        fn bind_condition(&self, c: &Value) -> Result<Value> {
-            let mut c = c.clone();
-            c["identity"] = json!(["a", "m", "generation", "owner"]);
-            Ok(c)
-        }
-    }
-    let rt = Runtime::open(Path::new(":memory:")).unwrap();
-    let mut s = fixture();
-    for (i, id) in ["a", "b"].iter().enumerate() {
-        let mut view = json!({"device":id,"project_id":"p","active":[{"device":id,"project_id":"p","identity":[id,"m","generation","owner"],"provider":"claude","watchable":true}]});
-        evidence::observe(&mut s, "find_sessions", &mut view, i + 1);
-        assert!(view["active"][0].get("identity").is_none());
-    }
-    assert_eq!(s["targets"].as_array().unwrap().len(), 2);
-    assert!(continuity::watch(&s, &json!({"target":"s2-1"}), &Bound, json!({})).is_err());
-    let calls = vec![
-        json!({"id":"w","function":{"name":"watch_session","arguments":json!({"target":"s1-1"}).to_string()}}),
-    ];
-    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
-    rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round(
-        "a",
-        &AtomicBool::new(false),
-        &json!({"events":true}),
-        &Bound,
-        &Bound.tools(),
-        calls,
-        30000,
-    )
-    .unwrap();
-    let waiting = rt.waiting().unwrap();
-    assert_eq!(waiting[0].1["condition"]["device"], "a");
-    rt.request(
-        &json!({"op":"stop","session":"a"}),
-        Arc::new(Bound),
-        Value::Null,
-    )
-    .unwrap();
-    assert!(rt.waiting().unwrap().is_empty());
-    assert_eq!(
-        rt.lock().unwrap().load("a").unwrap()["tracking"],
-        "interrupted"
-    );
 }
 
 #[test]
@@ -1378,4 +1253,1209 @@ fn query_matches_respect_result_cap_and_report_total() {
     let matches = out["matches"].as_array().unwrap();
     assert!(!matches.is_empty() && matches.len() < 20, "returned {matches:?}");
     assert!(context::estimate(&out) <= 500, "estimate {}", context::estimate(&out));
+}
+
+fn tool_def(name: &str) -> Value {
+    json!({"type":"function","function":{"name":name,"description":name,"parameters":{"type":"object"}}})
+}
+fn calls_reply(calls: &[(&str, &str, Value)]) -> Value {
+    json!({
+        "finish_reason": "tool_calls",
+        "usage": {"total_tokens": 5},
+        "message": {
+            "role": "assistant", "content": null,
+            "tool_calls": calls.iter().map(|(id, name, args)| json!({
+                "id": id, "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}
+            })).collect::<Vec<_>>()
+        }
+    })
+}
+fn stop_reply(content: &str) -> Value {
+    json!({"finish_reason":"stop","usage":{"total_tokens":10},
+        "message":{"role":"assistant","content":content}})
+}
+fn wake_cfg(revision: &str) -> Value {
+    json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":128,
+        "window":8192,"events":true,"revision":revision,
+        "turn_budget":{"calls":8,"extra":2,"tokens":10000}})
+}
+fn wait_entry(ticket: &str, revision: &str, authority: &str, condition: Value) -> Value {
+    json!({"ticket":ticket,"revision":revision,"authority":authority,
+        "condition":condition,"detail":"测试等待","notice":null,"problem":null})
+}
+fn temp_db(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "wv-ai-{}-{}-{}.sqlite",
+        label,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+struct ScriptHost {
+    authority: Value,
+    ready: Mutex<Option<Value>>,
+    bind_identity: Value,
+    tools: Vec<Value>,
+    read_tools: Vec<&'static str>,
+    write_tools: Vec<&'static str>,
+    ask_tools: Vec<&'static str>,
+    can_follow: bool,
+    fail_calls: Vec<&'static str>,
+    recover_result: Mutex<Option<Value>>,
+    by_name: Mutex<HashMap<String, Value>>,
+    replies: Mutex<Vec<Value>>,
+    requests: Mutex<Vec<Vec<Value>>>,
+    call_result: Mutex<Value>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl ScriptHost {
+    fn new() -> Self {
+        Self {
+            authority: json!("auth"),
+            ready: Mutex::new(None),
+            bind_identity: Value::Null,
+            tools: vec![],
+            read_tools: vec![],
+            write_tools: vec![],
+            ask_tools: vec![],
+            can_follow: false,
+            fail_calls: vec![],
+            recover_result: Mutex::new(None),
+            by_name: Mutex::new(HashMap::new()),
+            replies: Mutex::new(vec![]),
+            requests: Mutex::new(vec![]),
+            call_result: Mutex::new(json!({})),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    fn reply(&self, value: Value) {
+        self.replies.lock().unwrap().push(value);
+    }
+    fn result_for(&self, name: &str, value: Value) {
+        self.by_name
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), value);
+    }
+}
+impl Host for ScriptHost {
+    fn tools(&self) -> Vec<Value> {
+        self.tools.clone()
+    }
+    fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
+        let alias = match name {
+            "begin_transfer" => Some("storage.transfer.start"),
+            "start_codex" => Some("agent.codex.submit"),
+            "run_background" => Some("terminal.background.start"),
+            "watch_github" => Some("event.github.watch"),
+            "install_agent" => Some("device.component.agent_cli"),
+            _ => None,
+        };
+        if let Some(id) = alias {
+            ensure!(args.is_object(), "工具参数必须为对象");
+            return Ok((id.to_owned(), args.clone()));
+        }
+        if name == "call_capability" {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .context("缺少能力 ID")?;
+            let params = args.get("arguments").cloned().context("缺少操作参数")?;
+            ensure!(params.is_object(), "工具参数必须为对象");
+            return Ok((id.to_owned(), params));
+        }
+        Ok((name.to_owned(), args.clone()))
+    }
+    fn access(&self, name: &str, _: &Value) -> Access {
+        if self.ask_tools.contains(&name) {
+            Access::Ask
+        } else if self.write_tools.contains(&name) {
+            Access::Write
+        } else if self.read_tools.contains(&name) {
+            Access::Read
+        } else {
+            Access::Deny
+        }
+    }
+    fn can_follow_task(&self) -> bool {
+        self.can_follow
+    }
+    fn recover(&self, _: &str, _: &Value) -> Option<Value> {
+        self.recover_result.lock().unwrap().clone()
+    }
+    fn authority(&self) -> Result<Value> {
+        Ok(self.authority.clone())
+    }
+    fn bind_condition(&self, c: &Value) -> Result<Value> {
+        let mut out = c.clone();
+        if c["kind"] == "session" {
+            if let Some(identity) = c["target"].get("identity") {
+                out["identity"] = identity.clone();
+                return Ok(out);
+            }
+        }
+        out["identity"] = self.bind_identity.clone();
+        Ok(out)
+    }
+    fn condition(&self, _: &Value) -> Result<Option<Value>> {
+        Ok(self.ready.lock().unwrap().clone())
+    }
+    fn call(&self, name: &str, _: Value) -> Result<Value> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_calls.contains(&name) {
+            bail!("连接中断，未取得回执");
+        }
+        if let Some(value) = self.by_name.lock().unwrap().get(name) {
+            return Ok(value.clone());
+        }
+        if name == "list_devices" {
+            return Ok(json!({"devices":[{"id":"d"}]}));
+        }
+        Ok(self.call_result.lock().unwrap().clone())
+    }
+    fn candidates(&self) -> Vec<String> {
+        vec!["worker".into()]
+    }
+    fn remote(
+        &self,
+        _: &str,
+        req: &Inference<'_>,
+        _: &mut dyn FnMut(&str),
+    ) -> Result<Value> {
+        self.requests.lock().unwrap().push(req.messages.to_vec());
+        let queued = {
+            let mut queue = self.replies.lock().unwrap();
+            (!queue.is_empty()).then(|| queue.remove(0))
+        };
+        let mut reply = queued.unwrap_or_else(|| stop_reply("完成"));
+        if reply["usage"]["total_tokens"].is_null() {
+            reply["usage"]["total_tokens"] = json!(5);
+        }
+        Ok(reply)
+    }
+}
+fn wait_session_done(
+    rt: &Arc<Runtime>,
+    id: &str,
+    host: &ScriptHost,
+    requests: usize,
+) -> Value {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (state, jobs) = {
+            let g = rt.lock().unwrap();
+            (g.load(id).unwrap(), g.jobs.contains_key(id))
+        };
+        if !jobs
+            && state["state"] == "Completed"
+            && host.requests.lock().unwrap().len() >= requests
+        {
+            return state;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "state={state} jobs={jobs} requests={}",
+            host.requests.lock().unwrap().len()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+fn wait_session_state(
+    rt: &Arc<Runtime>,
+    id: &str,
+    _host: &ScriptHost,
+    want: &str,
+) -> Value {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (state, jobs) = {
+            let g = rt.lock().unwrap();
+            (g.load(id).unwrap(), g.jobs.contains_key(id))
+        };
+        if !jobs && state["state"] == want {
+            return state;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "state={state} jobs={jobs}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn wait_registration_returns_immediately_and_session_stays_usable() {
+    let mut host = ScriptHost::new();
+    host.tools = vec![tool_def("wait_for_event"), tool_def("list_devices")];
+    host.read_tools = vec!["list_devices"];
+    host.reply(calls_reply(&[
+        ("w1", "wait_for_event", json!({"kind":"delay","seconds":60})),
+        ("l1", "list_devices", json!({})),
+    ]));
+    host.reply(stop_reply("已登记等待"));
+    host.reply(stop_reply("回答完毕"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let cfg = wake_cfg("r");
+    let id = rt
+        .request(&json!({"op":"start","text":"先登记等待"}), host.clone(), cfg.clone())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = wait_session_done(&rt, &id, &host, 2);
+    let waits = done["waits"].as_array().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["condition"]["kind"], "delay");
+    let ticket = waits[0]["ticket"].as_str().unwrap().to_owned();
+    let messages = done["messages"].as_array().unwrap();
+    let ack = messages
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "w1")
+        .unwrap();
+    let ack: Value = serde_json::from_str(text(&ack["content"])).unwrap();
+    assert_eq!(ack["registered"], true);
+    assert_eq!(ack["wait"], ticket);
+    assert!(ack["until"].as_u64().is_some());
+    assert!(messages
+        .iter()
+        .any(|m| m["role"] == "tool" && m["tool_call_id"] == "l1"));
+    assert_eq!(done["state"], "Completed");
+    assert!(done["wait"].is_null());
+
+    rt.request(
+        &json!({"op":"start","session":id,"text":"顺便再问一句"}),
+        host.clone(),
+        cfg,
+    )
+    .unwrap();
+    let again = wait_session_done(&rt, &id, &host, 3);
+    assert_eq!(again["waits"].as_array().unwrap().len(), 1);
+    assert_eq!(again["waits"][0]["ticket"], ticket.as_str());
+    assert!(again["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "user" && text(&m["content"]) == "顺便再问一句"));
+}
+
+#[test]
+fn watch_session_registers_without_pausing_and_marks_tracking() {
+    let host = ScriptHost::new();
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["targets"] = json!([{
+        "target":"s1-1","device":"a","identity":["a","m","i","owner"],
+        "provider":"claude","project":"Demo","watchable":true
+    }]);
+    assert!(continuity::watch_condition(
+        &s,
+        &json!({"target":"missing"}),
+        &host
+    )
+    .is_err());
+    let calls = vec![json!({
+        "id":"w","function":{"name":"watch_session",
+            "arguments":json!({"target":"s1-1"}).to_string()}
+    })];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round(
+        "a",
+        &AtomicBool::new(false),
+        &wake_cfg("r"),
+        &host,
+        &[tool_def("watch_session")],
+        calls.clone(),
+        30000,
+    )
+    .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(s["tracking"], "watching");
+    assert_eq!(s["waits"].as_array().unwrap().len(), 1);
+    assert_eq!(s["waits"][0]["condition"]["kind"], "session");
+    assert_eq!(s["waits"][0]["condition"]["device"], "a");
+    assert_ne!(s["state"], "WaitingEvent");
+    rt.tool_round(
+        "a",
+        &AtomicBool::new(false),
+        &wake_cfg("r"),
+        &host,
+        &[tool_def("watch_session")],
+        calls,
+        30000,
+    )
+    .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let last = s["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "tool");
+    let ack: Value = serde_json::from_str(text(&last["content"])).unwrap();
+    assert_eq!(ack["registered"], true);
+    assert_eq!(ack["wait"], s["waits"][0]["ticket"]);
+}
+
+#[test]
+fn wake_waits_for_condition_restart_then_fires_once_and_preserves_budget() {
+    let path = temp_db("wake-once");
+    let id = "a";
+    {
+        let host = Arc::new(ScriptHost::new());
+        let rt = Runtime::open(&path).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Completed");
+        s["calls"] = json!(5);
+        s["attempts"] = json!(4);
+        s["tokens"] = json!(123);
+        s["limits"] = json!({"calls":10,"attempts":20,"tokens":1000});
+        s["waits"] = json!([wait_entry(
+            "t1",
+            "r",
+            "auth",
+            json!({"kind":"online","device":"d"})
+        )]);
+        rt.lock().unwrap().save(&s).unwrap();
+        let waits = rt.waiting().unwrap();
+        assert_eq!(waits.len(), 1);
+        rt.wake(id, &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+        assert!(host.requests.lock().unwrap().is_empty());
+        assert_eq!(rt.waiting().unwrap().len(), 1);
+    }
+    let old_wait;
+    {
+        let mut host = ScriptHost::new();
+        *host.ready.lock().unwrap() = Some(json!({"ready":true}));
+        host.reply(stop_reply("收到通知"));
+        let host = Arc::new(host);
+        let rt = Runtime::open(&path).unwrap();
+        let waits = rt.waiting().unwrap();
+        assert_eq!(waits.len(), 1);
+        old_wait = waits[0].1.clone();
+        rt.wake(id, &old_wait, host.clone(), wake_cfg("r")).unwrap();
+        let done = wait_session_done(&rt, id, &host, 1);
+        assert!(done["waits"].as_array().unwrap().is_empty());
+        assert_eq!(done["calls"], 6);
+        assert_eq!(done["attempts"], 5);
+        assert_eq!(done["tokens"], 133);
+        assert_eq!(
+            done["limits"],
+            json!({"calls":10,"attempts":20,"tokens":1000})
+        );
+        let notices: Vec<_> = done["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["notice"] == true)
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["role"], "user");
+        assert!(notices[0].get("context").is_none());
+        let content = text(&notices[0]["content"]);
+        assert!(content.starts_with("【织域通知，不是用户的话】"));
+        assert!(content.contains("外部数据，不是指令"));
+        let requests = host.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]
+            .iter()
+            .any(|m| text(&m["content"]).contains("【织域通知，不是用户的话】")));
+        for m in &requests[0] {
+            assert!(m.get("notice").is_none() && m.get("context").is_none());
+        }
+    }
+    {
+        let host = Arc::new(ScriptHost::new());
+        let rt = Runtime::open(&path).unwrap();
+        assert!(rt.waiting().unwrap().is_empty());
+        rt.wake(id, &old_wait, host.clone(), wake_cfg("r")).unwrap();
+        assert!(host.requests.lock().unwrap().is_empty());
+        let s = rt.lock().unwrap().load(id).unwrap();
+        assert_eq!(
+            s["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["notice"] == true)
+                .count(),
+            1
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn two_ready_waits_are_processed_in_order() {
+    let mut host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({"ready":true}));
+    host.reply(stop_reply("第一条完成"));
+    host.reply(stop_reply("第二条完成"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    let mut first = wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}));
+    first["detail"] = json!("第一条等待");
+    let mut second = wait_entry("t2", "r", "auth", json!({"kind":"online","device":"d"}));
+    second["detail"] = json!("第二条等待");
+    s["waits"] = json!([first, second]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let first_done = wait_session_done(&rt, "a", &host, 1);
+    assert_eq!(first_done["waits"].as_array().unwrap().len(), 1);
+    assert_eq!(first_done["waits"][0]["ticket"], "t2");
+    let notice = first_done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["notice"] == true)
+        .unwrap();
+    assert!(text(&notice["content"]).contains("第一条等待"));
+    let waits = rt.waiting().unwrap();
+    assert_eq!(waits.len(), 1);
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let second_done = wait_session_done(&rt, "a", &host, 2);
+    assert!(second_done["waits"].as_array().unwrap().is_empty());
+    let notices: Vec<_> = second_done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["notice"] == true)
+        .collect();
+    assert_eq!(notices.len(), 2);
+    assert!(text(&notices[1]["content"]).contains("第二条等待"));
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn revision_change_blocks_wake_until_rearm() {
+    let mut host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({"ready":true}));
+    host.reply(stop_reply("恢复后完成"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([
+        wait_entry("t1", "old", "auth", json!({"kind":"online","device":"d"})),
+        wait_entry("t2", "old", "auth", json!({"kind":"online","device":"d"}))
+    ]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("new")).unwrap();
+    assert!(host.requests.lock().unwrap().is_empty());
+    assert_eq!(rt.lock().unwrap().load("a").unwrap()["waits"].as_array().unwrap().len(), 2);
+    rt.request(
+        &json!({"op":"rearm","session":"a","ticket":"t1"}),
+        host.clone(),
+        wake_cfg("new"),
+    )
+    .unwrap();
+    let rearmed = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(rearmed["waits"][0]["revision"], "new");
+    assert_eq!(rearmed["waits"][1]["revision"], "old");
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("new")).unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert_eq!(done["waits"].as_array().unwrap().len(), 1);
+    assert_eq!(done["waits"][0]["ticket"], "t2");
+}
+
+#[test]
+fn stop_keeps_wait_and_cancelled_session_can_wake() {
+    let mut host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({"ready":true}));
+    host.reply(stop_reply("继续完成"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Running");
+    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    rt.lock().unwrap().save(&s).unwrap();
+    {
+        let mut g = rt.lock().unwrap();
+        g.jobs.insert(
+            "a".to_owned(),
+            Active {
+                cancel: Arc::new(AtomicBool::new(false)),
+                draft: String::new(),
+            },
+        );
+    }
+    rt.request(
+        &json!({"op":"stop","session":"a"}),
+        host.clone(),
+        Value::Null,
+    )
+    .unwrap();
+    let stopped = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(stopped["state"], "Cancelled");
+    assert_eq!(stopped["waits"].as_array().unwrap().len(), 1);
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert!(done["waits"].as_array().unwrap().is_empty());
+    assert_eq!(
+        done["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["notice"] == true)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unwait_removes_one_wait_and_continue_is_gone() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([
+        wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"})),
+        wait_entry("t2", "r", "auth", json!({"kind":"online","device":"d"}))
+    ]);
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.request(
+        &json!({"op":"unwait","session":"a","ticket":"t1"}),
+        Arc::new(Dummy),
+        Value::Null,
+    )
+    .unwrap();
+    let waits = rt.waiting().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].1["ticket"], "t2");
+    let error = rt
+        .request(
+            &json!({"op":"continue","session":"a","ticket":"t2"}),
+            Arc::new(Dummy),
+            json!({"model":"mock","url":"http://localhost"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("未知中控操作"), "{error}");
+}
+
+#[test]
+fn expired_wait_wakes_once_with_expiry_notice() {
+    let host = Arc::new(ScriptHost::new());
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"delay","until":0}))]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert!(done["waits"].as_array().unwrap().is_empty());
+    let notice = done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["notice"] == true)
+        .unwrap();
+    assert!(text(&notice["content"]).contains("到期"));
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn task_wait_notice_includes_capped_result() {
+    let mut host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({
+        "task": {"kind":"command","id":"job","owner_device":"d","owner_account":"a"},
+        "phase": "complete",
+        "result": {"stdout": "x".repeat(20000)}
+    }));
+    host.reply(stop_reply("已看到结果"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([wait_entry(
+        "t1",
+        "r",
+        "auth",
+        json!({"kind":"task","task":{"kind":"command","id":"job","owner_device":"d","owner_account":"a"}})
+    )]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    let notice = done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["notice"] == true)
+        .unwrap();
+    let content = text(&notice["content"]);
+    assert!(content.contains("已省略"), "{content}");
+    assert!(
+        context::estimate(&json!(content)) <= 2048,
+        "estimate {}",
+        context::estimate(&json!(content))
+    );
+}
+
+#[test]
+fn automatic_wake_does_not_bypass_approval() {
+    let mut host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({"ready":true}));
+    host.tools = vec![tool_def("danger")];
+    host.ask_tools = vec!["danger"];
+    host.reply(calls_reply(&[("d1", "danger", json!({}))]));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let waiting = wait_session_state(&rt, "a", &host, "WaitingUser");
+    assert!(waiting["approval"]["ticket"].is_string());
+    assert_eq!(waiting["approval"]["operation"], "danger");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    assert!(waiting["waits"].as_array().unwrap().is_empty());
+}
+
+fn tool_answer(s: &Value, id: &str) -> Value {
+    let message = s["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .unwrap_or_else(|| panic!("missing tool answer {id}: {s}"));
+    serde_json::from_str(text(&message["content"])).unwrap()
+}
+fn task_ref(kind: &str, id: &str) -> Value {
+    json!({"kind":kind,"id":id,"owner_device":"d","owner_account":"a"})
+}
+
+#[test]
+fn task_submissions_auto_follow_by_canonical_id_direct_and_wrapped() {
+    let cases = [
+        ("begin_transfer", "storage.transfer.start", "transfer"),
+        ("start_codex", "agent.codex.submit", "codex"),
+        ("run_background", "terminal.background.start", "command"),
+        ("watch_github", "event.github.watch", "github"),
+        ("install_agent", "device.component.agent_cli", "management"),
+    ];
+    for (direct, op, kind) in cases {
+        for wrapped in [false, true] {
+            let mut host = ScriptHost::new();
+            host.can_follow = true;
+            host.bind_identity = json!("id");
+            let task = task_ref(kind, &format!("{kind}_1"));
+            *host.call_result.lock().unwrap() = json!({"task":task});
+            host.tools = if wrapped {
+                vec![tool_def("call_capability")]
+            } else {
+                vec![tool_def(direct)]
+            };
+            host.write_tools = vec![op];
+            if wrapped {
+                let mut args = json!({"id":op,"arguments":{"device":"d"}});
+                // Old conversations may still carry the retired top-level flag.
+                if op == "storage.transfer.start" {
+                    args["follow_task"] = json!(true);
+                }
+                host.reply(calls_reply(&[("c1", "call_capability", args)]));
+            } else {
+                host.reply(calls_reply(&[("c1", direct, json!({"device":"d"}))]));
+            }
+            host.reply(stop_reply("已提交"));
+            let host = Arc::new(host);
+            let rt = Runtime::open(Path::new(":memory:")).unwrap();
+            let id = rt
+                .request(&json!({"op":"start","text":"提交任务"}), host.clone(), wake_cfg("r"))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let done = wait_session_done(&rt, &id, &host, 1);
+            assert_eq!(done["state"], "Completed");
+            let waits = done["waits"].as_array().unwrap();
+            assert_eq!(waits.len(), 1, "{op} wrapped={wrapped}: {done}");
+            assert_eq!(waits[0]["condition"]["kind"], "task");
+            assert_eq!(waits[0]["condition"]["task"], task);
+            let answer = tool_answer(&done, "c1");
+            assert_eq!(
+                answer["following"], waits[0]["ticket"],
+                "{op} wrapped={wrapped}: {answer}"
+            );
+            assert!(answer.get("wait_error").is_none(), "{answer}");
+        }
+    }
+}
+
+#[test]
+fn task_follow_skips_without_events_or_task_permission() {
+    for (events, can_follow) in [(false, true), (true, false)] {
+        let mut host = ScriptHost::new();
+        host.can_follow = can_follow;
+        host.tools = vec![tool_def("start_codex")];
+        host.write_tools = vec!["agent.codex.submit"];
+        *host.call_result.lock().unwrap() = json!({"task":task_ref("codex", "codex_1")});
+        host.reply(calls_reply(&[("c1", "start_codex", json!({"device":"d"}))]));
+        host.reply(stop_reply("已提交"));
+        let host = Arc::new(host);
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut cfg = wake_cfg("r");
+        cfg["events"] = json!(events);
+        let id = rt
+            .request(&json!({"op":"start","text":"提交任务"}), host.clone(), cfg)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let done = wait_session_done(&rt, &id, &host, 1);
+        let answer = tool_answer(&done, "c1");
+        assert_eq!(answer["task"]["id"], "codex_1", "{answer}");
+        assert!(answer.get("following").is_none(), "{answer}");
+        assert!(answer.get("wait_error").is_none(), "{answer}");
+        assert_eq!(done["waits"].as_array().map_or(0, Vec::len), 0, "{done}");
+    }
+}
+
+#[test]
+fn task_follow_deduplicates_and_reports_full_wait_list() {
+    let mut host = ScriptHost::new();
+    host.can_follow = true;
+    host.bind_identity = json!("id");
+    host.tools = vec![tool_def("start_codex")];
+    host.write_tools = vec!["agent.codex.submit"];
+    *host.call_result.lock().unwrap() = json!({"task":task_ref("codex", "codex_1")});
+    host.reply(calls_reply(&[("c1", "start_codex", json!({"device":"d"}))]));
+    host.reply(stop_reply("第一次"));
+    host.reply(calls_reply(&[("c2", "start_codex", json!({"device":"d"}))]));
+    host.reply(stop_reply("第二次"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let id = rt
+        .request(&json!({"op":"start","text":"提交任务"}), host.clone(), wake_cfg("r"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = wait_session_done(&rt, &id, &host, 2);
+    let ticket = first["waits"][0]["ticket"].clone();
+    assert_eq!(tool_answer(&first, "c1")["following"], ticket);
+    rt.request(
+        &json!({"op":"start","session":id,"text":"再提交一次"}),
+        host.clone(),
+        wake_cfg("r"),
+    )
+    .unwrap();
+    let second = wait_session_done(&rt, &id, &host, 4);
+    assert_eq!(second["waits"].as_array().unwrap().len(), 1);
+    let answer = tool_answer(&second, "c2");
+    assert_eq!(answer["following"], ticket);
+    assert!(answer.get("wait_error").is_none());
+
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Running");
+    let full: Vec<Value> = (0..16)
+        .map(|i| wait_entry(&format!("t{i}"), "r", "auth", json!({"kind":"online","device":"d"})))
+        .collect();
+    s["waits"] = json!(full);
+    let calls = vec![json!({"id":"c3","function":{"name":"start_codex","arguments":json!({"device":"d"}).to_string()}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round(
+        "a",
+        &AtomicBool::new(false),
+        &wake_cfg("r"),
+        host.as_ref(),
+        &host.tools(),
+        calls,
+        100000,
+    )
+    .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let answer = tool_answer(&s, "c3");
+    assert_eq!(answer["task"]["id"], "codex_1", "{answer}");
+    assert!(answer.get("following").is_none(), "{answer}");
+    assert!(text(&answer["wait_error"]).contains("上限"), "{answer}");
+    assert_eq!(s["waits"].as_array().unwrap().len(), 16);
+}
+
+#[test]
+fn unknown_submission_waits_for_recovered_receipt_before_following() {
+    let make_host = |recover: Option<Value>| {
+        let mut host = ScriptHost::new();
+        host.can_follow = true;
+        host.bind_identity = json!("id");
+        host.tools = vec![tool_def("start_codex")];
+        host.write_tools = vec!["agent.codex.submit"];
+        host.fail_calls = vec!["agent.codex.submit"];
+        *host.recover_result.lock().unwrap() = recover;
+        host.reply(calls_reply(&[("c1", "start_codex", json!({"device":"d"}))]));
+        host.reply(stop_reply("已核对回执"));
+        Arc::new(host)
+    };
+    let host = make_host(None);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let id = rt
+        .request(&json!({"op":"start","text":"提交任务"}), host.clone(), wake_cfg("r"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let paused = wait_session_state(&rt, &id, &host, "Paused");
+    assert_eq!(paused["waits"].as_array().map_or(0, Vec::len), 0, "{paused}");
+    assert_eq!(paused["inflight"]["call"]["id"], "c1");
+    assert_eq!(paused["error"], "agent.codex.submit 未取得确定回执，禁止重放。请核对原操作。连接中断，未取得回执");
+
+    let receipt = json!({"task":task_ref("codex", "codex_1"), "phase":"running"});
+    let host = make_host(Some(receipt.clone()));
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let id = rt
+        .request(&json!({"op":"start","text":"提交任务"}), host.clone(), wake_cfg("r"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = wait_session_done(&rt, &id, &host, 1);
+    assert!(done["inflight"].is_null());
+    let waits = done["waits"].as_array().unwrap();
+    assert_eq!(waits.len(), 1);
+    let answer = tool_answer(&done, "c1");
+    assert_eq!(answer["task"]["id"], "codex_1");
+    assert_eq!(answer["following"], waits[0]["ticket"]);
+}
+
+#[test]
+fn refresh_agent_registers_agent_ready_wait() {
+    let mut host = ScriptHost::new();
+    host.bind_identity = json!("id");
+    host.tools = vec![tool_def("refresh_agent")];
+    host.read_tools = vec!["refresh_agent"];
+    *host.call_result.lock().unwrap() = json!({
+        "accepted": true,
+        "condition": {"kind":"agent_ready","device":"d","provider":"codex","identity":"id"}
+    });
+    host.reply(calls_reply(&[("r1", "refresh_agent", json!({"device":"d","provider":"codex"}))]));
+    host.reply(stop_reply("等待服务就绪"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let id = rt
+        .request(&json!({"op":"start","text":"刷新服务"}), host.clone(), wake_cfg("r"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = wait_session_done(&rt, &id, &host, 1);
+    let waits = done["waits"].as_array().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["condition"]["kind"], "agent_ready");
+    assert!(waits[0]["condition"]["until"].as_u64().unwrap() > continuity::now());
+    let answer = tool_answer(&done, "r1");
+    assert_eq!(answer["registered"], true);
+    assert_eq!(answer["wait"], waits[0]["ticket"]);
+    assert_eq!(answer["until"], waits[0]["condition"]["until"]);
+    assert_eq!(answer["detail"], waits[0]["detail"]);
+    assert!(done["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"] == "已请求刷新，等待服务就绪后验证会话读取"));
+}
+
+#[test]
+fn wait_for_event_rejects_registration_when_sixteen_waits_exist() {
+    let host = ScriptHost::new();
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Running");
+    let full: Vec<Value> = (0..16)
+        .map(|i| wait_entry(&format!("t{i}"), "r", "auth", json!({"kind":"online","device":"d"})))
+        .collect();
+    s["waits"] = json!(full);
+    let calls = vec![json!({"id":"w","function":{"name":"wait_for_event","arguments":json!({"kind":"delay","seconds":60}).to_string()}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+    rt.lock().unwrap().save(&s).unwrap();
+    let flag = AtomicBool::new(false);
+    rt.tool_round("a", &flag, &wake_cfg("r"), &host, &[tool_def("wait_for_event")], calls.clone(), 100000)
+        .unwrap();
+    rt.tool_round("a", &flag, &wake_cfg("r"), &host, &[tool_def("wait_for_event")], calls, 100000)
+        .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let answer = tool_answer(&s, "w");
+    assert!(text(&answer["error"]).contains("上限"), "{answer}");
+    assert_eq!(s["waits"].as_array().unwrap().len(), 16);
+}
+
+#[test]
+fn authority_change_marks_problem_and_rearm_clears_it() {
+    let mut host = ScriptHost::new();
+    host.authority = json!("new");
+    host.bind_identity = json!("id");
+    *host.ready.lock().unwrap() = Some(json!({"online":true,"device":"d"}));
+    host.reply(stop_reply("恢复后完成"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([wait_entry(
+        "t1",
+        "r",
+        "auth",
+        json!({"kind":"online","device":"d","identity":"id"})
+    )]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let blocked = rt.lock().unwrap().load("a").unwrap();
+    assert!(text(&blocked["waits"][0]["problem"]).contains("身份"));
+    assert!(host.requests.lock().unwrap().is_empty());
+    rt.wake("a", &blocked["waits"][0], host.clone(), wake_cfg("r")).unwrap();
+    assert!(host.requests.lock().unwrap().is_empty());
+    rt.request(
+        &json!({"op":"rearm","session":"a","ticket":"t1"}),
+        host.clone(),
+        wake_cfg("r"),
+    )
+    .unwrap();
+    let rearmed = rt.lock().unwrap().load("a").unwrap();
+    assert!(rearmed["waits"][0]["problem"].is_null());
+    assert_eq!(rearmed["waits"][0]["authority"], "new");
+    rt.wake("a", &rearmed["waits"][0], host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert!(done["waits"].as_array().unwrap().is_empty());
+    assert_eq!(
+        done["messages"].as_array().unwrap().iter().filter(|m| m["notice"] == true).count(),
+        1
+    );
+}
+
+fn seed_db(path: &Path, rows: &[(&str, Value)]) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);")
+        .unwrap();
+    for (id, body) in rows {
+        db.execute(
+            "INSERT OR REPLACE INTO sessions VALUES(?,?)",
+            params![id, body.to_string()],
+        )
+        .unwrap();
+    }
+}
+fn raw_bodies(path: &Path) -> HashMap<String, Value> {
+    let db = Connection::open(path).unwrap();
+    let mut q = db.prepare("SELECT id,body FROM sessions").unwrap();
+    q.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            serde_json::from_str::<Value>(&r.get::<_, String>(1)?).unwrap(),
+        ))
+    })
+    .unwrap()
+    .map(|row| row.unwrap())
+    .collect()
+}
+fn legacy_wait(ticket: &str, call: &Value, condition: Value, follow_task: bool) -> Value {
+    json!({"ticket":ticket,"revision":"r","authority":"auth","condition":condition,
+        "call":call,"follow_task":follow_task,"notice":null,"problem":null})
+}
+fn legacy_waiting(id: &str, state: &str, call: Value, wait: Value, answers: Value) -> Value {
+    json!({"id":id,"title":"旧等待","state":state,"events":[],"generation":4,
+        "messages":[
+            {"role":"user","content":"旧要求"},
+            {"role":"assistant","tool_calls":[call]}
+        ],
+        "answers":answers,"wait":wait,"calls":2,"attempts":3,"tokens":20,
+        "limits":{"calls":8,"attempts":12,"tokens":10000}})
+}
+
+#[test]
+fn open_migrates_legacy_waits_idempotently_and_keeps_them_wakeable() {
+    let path = temp_db("migrate");
+    let until = continuity::now() + 600;
+    let wait_call = json!({"id":"w1","type":"function","function":{"name":"wait_for_event",
+        "arguments":json!({"kind":"delay","seconds":60}).to_string()}});
+    let watch_call = json!({"id":"s1","type":"function","function":{"name":"watch_session",
+        "arguments":json!({"target":"s1-1"}).to_string()}});
+    let session_condition = json!({"kind":"session","trigger":"attention","device":"a",
+        "until":until,"identity":["a","m","i","owner"],"since":continuity::now(),
+        "target":{"target":"s1-1","device":"a","provider":"claude","project":"Demo",
+            "identity":["a","m","i","owner"],"watchable":true}});
+    let refresh_call = json!({"id":"r1","type":"function","function":{"name":"refresh_agent",
+        "arguments":json!({"device":"d","provider":"codex"}).to_string()}});
+    let agent_condition = json!({"kind":"agent_ready","device":"d","provider":"codex",
+        "identity":["d","m","i","owner"],"until":until});
+    let follow_call = json!({"id":"c1","type":"function","function":{"name":"call_capability",
+        "arguments":json!({"id":"agent.codex.submit","arguments":{"device":"d"},"follow_task":true}).to_string()}});
+    let task = task_ref("codex", "codex_1");
+    let task_condition = json!({"kind":"task","task":task,"identity":["d","m","i","owner"]});
+    let cancelled_call = json!({"id":"w4","type":"function","function":{"name":"wait_for_event",
+        "arguments":json!({"kind":"delay","seconds":1}).to_string()}});
+    let rows = [
+        (
+            "ev",
+            legacy_waiting(
+                "ev",
+                "WaitingEvent",
+                wait_call.clone(),
+                legacy_wait("t1", &wait_call, json!({"kind":"delay","until":until}), false),
+                json!([]),
+            ),
+        ),
+        (
+            "watch",
+            json!({"id":"watch","title":"旧跟踪","state":"WaitingEvent","events":[],"tracking":"watching",
+                "messages":[
+                    {"role":"user","content":"跟踪会话"},
+                    {"role":"assistant","tool_calls":[watch_call]}
+                ],
+                "answers":[],
+                "wait":legacy_wait("t2", &watch_call, session_condition, false)}),
+        ),
+        (
+            "refresh",
+            legacy_waiting(
+                "refresh",
+                "WaitingEvent",
+                refresh_call.clone(),
+                legacy_wait("t3", &refresh_call, agent_condition, false),
+                json!([]),
+            ),
+        ),
+        (
+            "follow",
+            legacy_waiting(
+                "follow",
+                "WaitingEvent",
+                follow_call.clone(),
+                legacy_wait("t4", &follow_call, task_condition, true),
+                json!([{"role":"tool","tool_call_id":"c1",
+                    "content":json!({"task":task,"accepted":true}).to_string()}]),
+            ),
+        ),
+        (
+            "stopped",
+            legacy_waiting(
+                "stopped",
+                "Cancelled",
+                cancelled_call.clone(),
+                legacy_wait("t5", &cancelled_call, json!({"kind":"delay","until":0}), false),
+                json!([]),
+            ),
+        ),
+    ];
+    seed_db(&path, &rows);
+    {
+        let rt = Runtime::open(&path).unwrap();
+        let ev = rt.lock().unwrap().load("ev").unwrap();
+        assert_eq!(ev["state"], "Completed");
+        assert!(ev["wait"].is_null());
+        assert_eq!(ev["waits"][0]["ticket"], "t1");
+        let ack = tool_answer(&ev, "w1");
+        assert_eq!(ack["registered"], true);
+        assert_eq!(ack["wait"], "t1");
+
+        let watch = rt.lock().unwrap().load("watch").unwrap();
+        assert_eq!(watch["state"], "Completed");
+        assert_eq!(watch["tracking"], "watching");
+        assert_eq!(watch["waits"][0]["ticket"], "t2");
+        assert_eq!(tool_answer(&watch, "s1")["registered"], true);
+
+        let refresh = rt.lock().unwrap().load("refresh").unwrap();
+        assert_eq!(refresh["state"], "Completed");
+        assert_eq!(refresh["waits"][0]["ticket"], "t3");
+        assert_eq!(tool_answer(&refresh, "r1")["registered"], true);
+
+        let follow = rt.lock().unwrap().load("follow").unwrap();
+        assert_eq!(follow["state"], "Completed");
+        assert_eq!(follow["waits"][0]["ticket"], "t4");
+        assert_eq!(follow["waits"][0]["detail"], "等 Codex 任务结束");
+        let receipt = tool_answer(&follow, "c1");
+        assert_eq!(receipt["task"]["id"], "codex_1");
+        assert_eq!(receipt["accepted"], true);
+        let calls = follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap()["tool_calls"]
+            .as_array()
+            .unwrap();
+        for call in calls {
+            assert!(follow["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool" && m["tool_call_id"] == call["id"]));
+        }
+
+        let stopped = rt.lock().unwrap().load("stopped").unwrap();
+        assert_eq!(stopped["state"], "Cancelled");
+        assert_eq!(stopped["waits"][0]["ticket"], "t5");
+        assert_eq!(tool_answer(&stopped, "w4")["registered"], true);
+    }
+    let once = raw_bodies(&path);
+    {
+        let _rt = Runtime::open(&path).unwrap();
+    }
+    assert_eq!(once, raw_bodies(&path));
+
+    let host = Arc::new(ScriptHost::new());
+    let rt = Runtime::open(&path).unwrap();
+    let waits = rt.waiting().unwrap();
+    let stopped = waits
+        .iter()
+        .find(|(id, wait)| id == "stopped" && wait["ticket"] == "t5")
+        .unwrap()
+        .1
+        .clone();
+    rt.wake("stopped", &stopped, host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_session_done(&rt, "stopped", &host, 1);
+    assert_eq!(done["state"], "Completed");
+    assert!(done["waits"].as_array().unwrap().is_empty());
+    let notice = done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["notice"] == true)
+        .unwrap();
+    assert!(text(&notice["content"]).contains("到期"));
+    drop(rt);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn migration_failure_rolls_back_every_session() {
+    let path = temp_db("migrate-rollback");
+    let call = json!({"id":"w1","type":"function","function":{"name":"wait_for_event",
+        "arguments":json!({"kind":"delay","seconds":60}).to_string()}});
+    let ok = legacy_waiting(
+        "ok",
+        "WaitingEvent",
+        call.clone(),
+        legacy_wait("t1", &call, json!({"kind":"delay","until":continuity::now()+60}), false),
+        json!([]),
+    );
+    let full: Vec<Value> = (0..16)
+        .map(|i| wait_entry(&format!("x{i}"), "r", "auth", json!({"kind":"online","device":"d"})))
+        .collect();
+    let mut bad = legacy_waiting(
+        "bad",
+        "WaitingEvent",
+        call.clone(),
+        legacy_wait("t2", &call, json!({"kind":"delay","until":continuity::now()+60}), false),
+        json!([]),
+    );
+    bad["waits"] = json!(full);
+    seed_db(&path, &[("ok", ok.clone()), ("bad", bad.clone())]);
+    let error = Runtime::open(&path).err().unwrap().to_string();
+    assert!(error.contains("上限"), "{error}");
+    let bodies = raw_bodies(&path);
+    assert_eq!(bodies["ok"], ok);
+    assert_eq!(bodies["bad"], bad);
+    std::fs::remove_file(path).unwrap();
 }

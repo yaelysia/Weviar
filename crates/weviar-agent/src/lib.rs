@@ -75,8 +75,11 @@ pub trait Host: Send + Sync + 'static {
     // Fill runtime-known defaults (for example the current remote connection)
     // into the assistant tool call before the message is persisted.
     fn prepare_message(&self, _message: &mut Value) {}
-    fn preflight(&self, _id: &str, _params: &Value, _follow: bool) -> Result<()> {
+    fn preflight(&self, _id: &str, _params: &Value) -> Result<()> {
         Ok(())
+    }
+    fn can_follow_task(&self) -> bool {
+        false
     }
     fn recover(&self, _id: &str, _params: &Value) -> Option<Value> {
         None
@@ -147,6 +150,19 @@ impl Inner {
         Ok(())
     }
 }
+fn attach_job(g: &mut Inner, id: &str) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(old) = g.jobs.insert(
+        id.to_owned(),
+        Active {
+            cancel: cancel.clone(),
+            draft: String::new(),
+        },
+    ) {
+        old.cancel.store(true, Ordering::Release)
+    }
+    cancel
+}
 impl Runtime {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let mut db = Connection::open(path)?;
@@ -156,7 +172,7 @@ impl Runtime {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));
         UPDATE sessions SET body=json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复') WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+        continuity::migrate(&tx)?;
         tx.commit()?;
         Ok(Arc::new(Self(Mutex::new(Inner {
             db,
@@ -189,10 +205,13 @@ impl Runtime {
         let mut inner = self.lock()?;
         let mut id = text(&req["session"]).to_owned();
         if op == "list" {
-            let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END FROM sessions ORDER BY rowid DESC LIMIT 200")?;
+            let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END, CASE WHEN json_type(body,'$.waits')='array' THEN json_array_length(body,'$.waits') ELSE 0 END FROM sessions ORDER BY rowid DESC LIMIT 200")?;
             let rows = q
                 .query_map([], |r| {
-                    Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"state":if r.get::<_,Option<String>>(3)?.is_some_and(|s|budget::malformed(&s)){"Paused".to_owned()}else{r.get::<_,String>(2)?}}))
+                    let mut row=json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"state":if r.get::<_,Option<String>>(3)?.is_some_and(|s|budget::malformed(&s)){"Paused".to_owned()}else{r.get::<_,String>(2)?}});
+                    let waiting=r.get::<_,i64>(4)?;
+                    if waiting>0{row["waiting"]=json!(waiting);}
+                    Ok(row)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             return Ok(json!({"sessions":rows}));
@@ -209,21 +228,15 @@ impl Runtime {
             inner.load(&id)?
         };
         if op == "get" {
-            let mut activity = s["activity"].clone();
-            if s["state"] == "WaitingEvent" {
-                if !activity.is_object() {
-                    activity = json!({})
-                }
-                activity["tools"] = json!(count(&activity, "tools") + 1);
-            }
+            let waits = s["waits"].as_array().cloned().unwrap_or_default();
             return Ok(
-                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"activity":activity,"ongoing":trace::ongoing(host.as_ref(), &s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
+                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"waits":waits,"uncertain":s["inflight"],"budget":budget::report(&s),"activity":s["activity"],"ongoing":trace::ongoing(host.as_ref(), &s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
             );
         }
         let active = inner.jobs.contains_key(&id);
         if op == "stop" {
             ensure!(
-                active || matches!(text(&s["state"]), "Paused" | "WaitingUser" | "WaitingEvent"),
+                active || matches!(text(&s["state"]), "Paused" | "WaitingUser"),
                 "当前没有可停止的任务"
             );
             if !s["inflight"].is_null() && active {
@@ -241,6 +254,24 @@ impl Runtime {
             if let Some(j) = inner.jobs.remove(&id) {
                 j.cancel.store(true, Ordering::Release)
             }
+            return Ok(json!({"id":id}));
+        }
+        if op == "unwait" {
+            let ticket = text(&req["ticket"]);
+            ensure!(!ticket.is_empty(), "缺少等待票据");
+            let removed = {
+                let waits = s["waits"].as_array_mut().context("等待已变化")?;
+                let index = waits.iter().position(|w| w["ticket"] == ticket).context("等待已变化")?;
+                waits.remove(index)
+            };
+            let still_watching = s["waits"]
+                .as_array()
+                .is_some_and(|waits| waits.iter().any(|w| w["condition"]["kind"] == "session"));
+            if removed["condition"]["kind"] == "session" && !still_watching {
+                s["tracking"] = json!("interrupted");
+            }
+            event(&mut s, "status", "已取消等待");
+            inner.save(&s)?;
             return Ok(json!({"id":id}));
         }
         ensure!(
@@ -324,85 +355,35 @@ impl Runtime {
             }
         }
         if op == "rearm" {
-            ensure!(
-                !active
-                    && config["events"] == true
-                    && s["state"] == "WaitingEvent"
-                    && s["wait"]["ticket"].is_string()
-                    && s["wait"]["ticket"] == req["ticket"],
-                "等待或授权已变化"
-            );
-            let condition = &s["wait"]["condition"];
+            ensure!(config["events"] == true, "等待条件未开启");
+            let ticket = text(&req["ticket"]);
+            let index = s["waits"]
+                .as_array()
+                .and_then(|waits| waits.iter().position(|w| w["ticket"] == ticket))
+                .context("等待或授权已变化")?;
+            let condition = s["waits"][index]["condition"].clone();
             if condition["kind"] != "delay" {
                 ensure!(
-                    host.bind_condition(condition)?["identity"] == condition["identity"],
+                    host.bind_condition(&condition)?["identity"] == condition["identity"],
                     "等待对象身份变化，请重新指定"
                 );
             }
-            s["wait"]["problem"] = Value::Null;
-            s["wait"]["notice"] = Value::Null;
-            s["wait"]["revision"] = config["revision"].clone();
-            s["wait"]["authority"] = host.authority()?;
+            let authority = host.authority()?;
+            {
+                let wait = &mut s["waits"].as_array_mut().unwrap()[index];
+                wait["problem"] = Value::Null;
+                wait["notice"] = Value::Null;
+                wait["revision"] = config["revision"].clone();
+                wait["authority"] = authority;
+            }
             event(&mut s, "status", "已按当前授权重新登记原等待条件");
             inner.save(&s)?;
             return Ok(json!({"id":id}));
         }
-        if op == "continue" {
-            ensure!(
-                !active && s["state"] == "WaitingEvent" && s["wait"]["ticket"] == req["ticket"],
-                "等待已变化"
-            );
-            let wait = s["wait"].take();
-            if wait["condition"]["kind"] == "session" {
-                s["tracking"] = json!("interrupted")
-            }
-            actions::settle_wait(
-                &mut s,
-                &wait,
-                json!({"interrupted":"用户要求立即继续，条件未确认"}),
-            )?;
-        }
-        if op == "wake" {
-            ensure!(
-                !active
-                    && s["state"] == "WaitingEvent"
-                    && s["wait"]["ticket"].is_string()
-                    && s["wait"]["ticket"] == req["ticket"]
-                    && s["wait"]["revision"] == config["revision"]
-                    && s["wait"]["authority"] == host.authority()?,
-                "等待条件或授权已变化"
-            );
-            let wait = s["wait"].take();
-            if wait["condition"]["kind"] == "session" {
-                s["tracking"] = json!("ended");
-                s["targets"] = Value::Null;
-                event(&mut s, "status", "本次会话跟踪已结束，正在整理结果");
-            }
-            event(&mut s, "status", "等待条件已触发，继续执行");
-            if wait["condition"]["kind"] == "agent_ready" {
-                let observation = progress::normalize(req["observation"].clone());
-                let status = if progress::failed(&observation)
-                    || observation["finding"] == "agent_wait_timeout"
-                {
-                    "未执行或失败"
-                } else {
-                    "已返回"
-                };
-                event(&mut s, "tool", &format!("inspect_agent · {status}"));
-                let e = s["events"].as_array_mut().unwrap().last_mut().unwrap();
-                e["synthetic"] = json!(true);
-                e["device"] = wait["condition"]["device"].clone();
-                e["provider"] = wait["condition"]["provider"].clone();
-                e["finding"] = observation["finding"].clone();
-                e["error_code"] = observation["error_code"].clone();
-            }
-            actions::settle_wait(&mut s, &wait, req["observation"].clone())?;
-        }
         match op {
             "start" => {
                 ensure!(
-                    !active
-                        && !matches!(text(&s["state"]), "Paused" | "WaitingEvent" | "WaitingUser"),
+                    !active && !matches!(text(&s["state"]), "Paused" | "WaitingUser"),
                     "请先恢复或停止当前轮次"
                 );
                 s["turn"] = json!(count(&s, "turn") + 1);
@@ -419,7 +400,7 @@ impl Runtime {
                 budget::grant(&mut s, &config, false)?;
             }
             "append" | "correct" => ensure!(active, "当前没有运行中的轮次"),
-            "approve" | "deny" | "resolve" | "wake" | "continue" => {}
+            "approve" | "deny" | "resolve" => {}
             "resume" => {
                 ensure!(!active && s["state"] == "Paused", "当前不可恢复");
                 if budget::exhausted(&s) {
@@ -479,18 +460,13 @@ impl Runtime {
         s["error"] = Value::Null;
         s["generation"] = json!(count(&s, "generation") + 1);
         inner.save(&s)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(old) = inner.jobs.insert(
-            id.clone(),
-            Active {
-                cancel: cancel.clone(),
-                draft: String::new(),
-            },
-        ) {
-            old.cancel.store(true, Ordering::Release)
-        }
+        let cancel = attach_job(&mut inner, &id);
+        drop(inner);
+        self.spawn_job(id.clone(), cancel, config, host);
+        Ok(json!({"id":id}))
+    }
+    fn spawn_job(self: &Arc<Self>, key: String, cancel: Arc<AtomicBool>, config: Value, host: Arc<dyn Host>) {
         let rt = self.clone();
-        let key = id.clone();
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rt.run(&key, &cancel, &config, &*host)
@@ -509,7 +485,6 @@ impl Runtime {
                 }
             }
         });
-        Ok(json!({"id":id}))
     }
 
     // Only completed turns can enter a rolling summary. The first goal and all

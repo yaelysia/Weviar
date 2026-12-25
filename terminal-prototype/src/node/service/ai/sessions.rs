@@ -7,7 +7,7 @@ pub(super) fn tools(watch: bool) -> Vec<Value> {
         "parameters":{"type":"object","properties":{"device":{"type":"string"},"project":{"type":"string","description":"织域项目名或项目 ID，不是目录或原生 ID"}},"required":["project"],"additionalProperties":false}}})];
     if watch {
         v.push(json!({"type":"function","function":{"name":"watch_session",
-            "description":"跟踪 find_sessions 返回的唯一指定 target。登记一次持久等待，无需模型轮询。消息正文先向用户说明对象和当前状态。默认等到结束、异常或需要输入，可额外选择进展或断连。必须单独调用。idle 只表示不再运行，缺少结果时不能声称成功；唤醒后按实际事件报告，不自行重复登记。",
+            "description":"跟踪 find_sessions 返回的唯一指定 target。登记一次持久等待后立即返回，可与其他调用同批，无需模型轮询。消息正文先向用户说明对象和当前状态。默认等到结束、异常或需要输入，可额外选择进展或断连。idle 只表示不再运行，缺少结果时不能声称成功；唤醒后按实际事件报告，不自行重复登记。",
             "parameters":{"type":"object","properties":{"target":{"type":"string"},"trigger":{"enum":["attention","progress","disconnect"],"type":"string"},"seconds":{"type":"integer","minimum":1,"maximum":2592000,"description":"最长等待时间，默认一天"}},"required":["target"],"additionalProperties":false}}}));
     }
     v

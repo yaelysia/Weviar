@@ -2461,7 +2461,7 @@ async function exerciseAiRuntime() {
     const events=[{kind:'user',text:'**原文**'},{kind:'tool',seq:2,text:'run_command · 已返回',elapsed_ms:350,note:'命令退出码 0',receipt:{task:{id:'t1',owner_device:member}}},
         {kind:'tool',text:'inspect_agent · 已返回',device:member,finding:'capability_not_reported'},
         {kind:'assistant',text:'## 标题\n\n[织域](https://example.org) ![无图片](https://example.org/x) <img src=x>\n\n|列|\n|---|\n|值|\n\n    demo()'}];
-    let mode='running', deviceTasks=[];
+    let mode='running', deviceTasks=[], eventRearmed=false;
     const members=[{device:member,name:'Server',account:'demo',key:'a'.repeat(96),sharing:true}];
     let settings={active:'',profiles:[],revision:'',catalog,members};
     window.EventSource=class {addEventListener(){} close(){}};
@@ -2475,12 +2475,13 @@ async function exerciseAiRuntime() {
         if (p.action==='node-manage') result={jobs:deviceTasks,total:deviceTasks.length};
         if (p.action==='weviar-ai') {
             calls.push(p);
-            const states={running:'WaitingModel',waiting:'WaitingUser',event:'WaitingEvent',tracking:'WaitingEvent',uncertain:'Paused',spent:'Paused',done:'Completed'};
+            const states={running:'WaitingModel',waiting:'WaitingUser',uncertain:'Paused',spent:'Paused',done:'Completed'};
             const directToken={operation:'terminal.command.run',ticket:'only-once',revision:'one',call:{function:{name:'run_command',
                 arguments:JSON.stringify({device:member,command:'pwd'})}}};
             const token={operation:'terminal.command.run',ticket:'only-once',revision:'one',call:{function:{name:'call_capability',
                 arguments:JSON.stringify({id:'terminal.command.run',arguments:{device:member,command:'pwd'}})}}};
-            result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state:states[mode]}]:[],state:states[mode],events};
+            const state=states[mode]||'Completed';
+            result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state,...(mode==='tracking'||mode==='event'?{waiting:1}:{})}]:[],state,events};
             if(p.op==='settings')result=settings;
             if(p.op==='use-profile'){
                 if (!settings.profiles.some(row=>row.id===p.id)||p.revision!==settings.revision||p.profile) throw Error('切换时不应重发模型配置');
@@ -2503,9 +2504,14 @@ async function exerciseAiRuntime() {
             if(p.op==='resume'||p.op==='answer')mode='running';
             if(p.op==='get' && mode==='tracking') Object.assign(result,{
                 activity:{tools:2},budget:{calls:2,attempts:2,tokens:3000,limits:{calls:64,attempts:80,tokens:1000000}},
-                wait:{ticket:'watch',revision:'one',condition:{kind:'session',device:member,trigger:'progress',until:Math.floor(Date.now()/1000)+90,target:{provider:'claude',project:'Demo',session_ref:{session:'fixture-session'}}}}});
-            if(p.op==='get' && mode==='event')result.wait={ticket:'wait-1',revision:'old',condition:{kind:'agent_ready',provider:'claude',until:Math.floor(Date.now()/1000)+45,device:member}};
-            if(p.op==='approve'||p.op==='resolve'||p.op==='rearm')mode='running';
+                waits:[{ticket:'watch',revision:'one',authority:'auth',detail:'跟踪 Claude Code 会话',notice:null,problem:null,
+                    condition:{kind:'session',device:member,trigger:'progress',until:Math.floor(Date.now()/1000)+90,target:{provider:'claude',project:'Demo',session_ref:{session:'fixture-session'}}}}]});
+            if(p.op==='get' && mode==='event') result.waits=[{ticket:'wait-1',revision:eventRearmed?'one':'old',authority:'auth',
+                detail:'等 Claude Code 就绪后验证会话',notice:null,problem:null,
+                condition:{kind:'agent_ready',provider:'claude',until:Math.floor(Date.now()/1000)+45,device:member}}];
+            if(p.op==='unwait'||p.op==='rearm')result={id:'one'};
+            if(p.op==='rearm'){eventRearmed=true;mode='running';}
+            if(p.op==='approve'||p.op==='resolve')mode='running';
             if(p.op==='stop')mode='done';
             if(p.op==='memory-list')result={enabled:true,memories:[{name:'偏好',value:'文本',source:'user',pinned:true,updated:1}]};
             if(p.op==='save') {
@@ -2625,15 +2631,28 @@ async function exerciseAiRuntime() {
     await until(()=>calls.some(p=>p.op==='resolve'&&p.ticket==='only-once'&&p.text==='已经执行，输出正常'),'核对结果没有绑定原操作');
 
     mode='tracking';
-    await until(()=>act('停止跟踪'),'会话跟踪没有专用停止按钮');
-    check(run.querySelector('.ask').textContent.includes('Demo')&&run.textContent.includes('有新进展')&&run.textContent.includes('调用工具 2 次'),'目标、触发条件或使用详情缺失');
-    check(run.querySelector('.ask a').getAttribute('href')==='#/sessions/'+member+'/claude/fixture-session','原会话链接指向错误对象');
-    check(run.scrollWidth<=run.clientWidth+1,'跟踪卡片超出视口');
+    const waitCard = ticket => [...run.querySelectorAll('[data-wait]')].find(card => !ticket || card.dataset.wait === ticket);
+    await until(()=>waitCard('watch'),'等待中的事没有列在对话末尾');
+    const tracking = waitCard('watch').textContent;
+    check(tracking.includes('Demo')&&tracking.includes('有新进展')&&tracking.includes('最晚等到'),'等待说明、目标、触发条件或最晚时间缺失');
+    check(waitCard('watch').querySelector('a').getAttribute('href')==='#/sessions/'+member+'/claude/fixture-session','原会话链接指向错误对象');
+    check(run.textContent.includes('调用工具 2 次'),'使用详情缺失');
+    check(!run.querySelector('textarea').disabled,'等待时输入框不可用');
+    check(![...run.querySelectorAll('button')].some(b=>['立即继续','停止跟踪','停止等待'].includes(b.textContent.trim())),'仍在显示已删除的等待操作');
+    check(run.scrollWidth<=run.clientWidth+1,'等待列表超出视口');
+    $id('main-nav').querySelector('[data-key=home]').click();
+    await until(()=>$id('home-weave').querySelector('[data-row="ai/one"]')?.textContent.includes('跟踪中'),'首页没有显示跟踪中');
+    location.hash='#/run/one';
+    await until(()=>waitCard('watch')?.textContent.includes('取消'),'返回会话后等待列表缺失');
+    press(waitCard('watch'),'取消');
+    await until(()=>calls.some(p=>p.op==='unwait'&&p.ticket==='watch'),'取消等待没有绑定票据');
     // 权限改过以后，等待要按现在的权限重新登记。
     mode='event';
-    await until(()=>act('按当前权限恢复等待'),'权限变化后没有提示恢复等待');
-    check(run.querySelector('.ask').textContent.includes('Claude Code 就绪后验证会话'),'没有说明正在等哪个服务');
-    act('按当前权限恢复等待').click();
+    await until(()=>waitCard('wait-1')?.textContent.includes('按当前权限恢复'),'权限变化后没有提示恢复等待');
+    const stale = waitCard('wait-1').textContent;
+    check(stale.includes('Claude Code 就绪后验证会话')&&stale.includes('权限已经改过'),'没有说明等待对象或暂停自动继续的原因');
+    check(!stale.includes('立即继续')&&!stale.includes('停止等待'),'仍在显示已删除的等待操作');
+    press(waitCard('wait-1'),'按当前权限恢复');
     await until(()=>calls.some(p=>p.op==='rearm'&&p.ticket==='wait-1'),'恢复等待没有绑定原条件');
     await until(()=>[...run.querySelectorAll('button')].some(b=>b.textContent==='停止'&&shown(b)&&!b.disabled),'运行中没有停止按钮');
     mode='spent';

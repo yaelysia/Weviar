@@ -16,27 +16,6 @@ pub(super) fn record(s: &mut Value, call: &Value, result: Value) {
         .unwrap()
         .push(json!({"role":"tool","tool_call_id":call["id"],"content":progress::normalize(result).to_string()}));
 }
-pub(super) fn settle_wait(s: &mut Value, wait: &Value, observation: Value) -> Result<()> {
-    if wait["follow_task"] == true {
-        // The submission is already durably answered. Append the observation
-        // to that same result so a restart cannot dispatch the task again.
-        let prior = s["answers"]
-            .as_array_mut()
-            .and_then(|a| a.last_mut())
-            .context("缺少原任务的受理记录")?;
-        ensure!(
-            prior["tool_call_id"] == wait["call"]["id"],
-            "等待对象与原调用不匹配"
-        );
-        let mut result: Value = serde_json::from_str(text(&prior["content"]))?;
-        result["observation"] = observation;
-        prior["content"] = json!(result.to_string());
-    } else {
-        record(s, &wait["call"], observation);
-    }
-    Ok(())
-}
-
 pub(super) fn abandon(s: &mut Value) {
     pictures::retire(s, true);
     if let Some(calls) = pending(s) {
@@ -53,7 +32,7 @@ pub(super) fn abandon(s: &mut Value) {
         s[key] = Value::Null
     }
 }
-fn finish(s: &mut Value) {
+pub(super) fn finish(s: &mut Value) {
     if let Value::Array(mut answers) = s["answers"].take() {
         if s["hide_pending"] != true {
             progress::complete(s, &mut answers);
@@ -191,15 +170,7 @@ impl Runtime {
                 if let Err(e) = parse(call).and_then(|args| {
                     let raw = name(call);
                     let (id, params) = host.canonical(raw, &args)?;
-                    let follow = raw == "call_capability" && args["follow_task"] == true;
-                    if follow {
-                        ensure!(
-                            config["events"] == true && calls.len() == 1,
-                            "需单独提交要等待的任务，并启用事件等待"
-                        );
-                        token["authority"] = host.authority()?;
-                    }
-                    host.preflight(&id, &params, follow)
+                    host.preflight(&id, &params)
                 }) {
                     record(
                         &mut s,
@@ -254,44 +225,45 @@ impl Runtime {
                     return Ok(true);
                 }
                 if matches!(name(call), "wait_for_event" | "watch_session") {
-                    if calls.len() != 1 {
-                        record(
-                            &mut s,
-                            call,
-                            json!({"error":"等待必须是本次响应的最后一个操作，请单独调用"}),
-                        );
-                        g.save(&s)?;
-                        return Ok(true);
-                    }
-                    match parse(call).and_then(|args| {
-                        if name(call) == "watch_session" {
-                            continuity::watch(&s, &args, host, token.clone())
+                    let result = parse(call).and_then(|args| {
+                        ensure!(config["events"] == true, "等待条件未开启");
+                        let condition = if name(call) == "watch_session" {
+                            continuity::watch_condition(&s, &args, host)?
                         } else {
-                            continuity::wait(&args, host, token.clone())
+                            continuity::condition(&args, host)?
+                        };
+                        let wait = continuity::wait_record(
+                            text(&token["ticket"]),
+                            config["revision"].clone(),
+                            token["authority"].clone(),
+                            condition,
+                        );
+                        continuity::add_wait(&mut s, wait.clone())?;
+                        if name(call) == "watch_session" {
+                            s["tracking"] = json!("watching");
+                            event(
+                                &mut s,
+                                "status",
+                                "已开始跟踪指定会话，结束、异常或需要输入时会通知你",
+                            );
                         }
-                    }) {
-                        Ok(wait) => {
-                            if name(call) == "watch_session" {
-                                s["tracking"] = json!("watching");
-                                event(
-                                    &mut s,
-                                    "status",
-                                    "已开始跟踪指定会话，结束、异常或需要输入时会通知你",
-                                );
-                            }
-                            s["wait"] = wait;
-                            s["state"] = json!("WaitingEvent");
-                            event(&mut s, "status", "已登记等待条件，期间不调用模型");
-                            g.save(&s)?;
-                            drop_job(g, id);
-                            return Ok(false);
-                        }
-                        Err(e) => {
-                            record(&mut s, call, json!({"error":e.to_string()}));
-                            g.save(&s)?;
-                            return Ok(true);
-                        }
-                    }
+                        Ok(continuity::registration_ack(&wait))
+                    });
+                    let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    let op = label(host, call);
+                    let failed = progress::failed(&result);
+                    let result = progress::normalize(result);
+                    let seq = s["events"].as_array().unwrap().len() + 1;
+                    let slot = s["answers"].as_array().map_or(0, Vec::len);
+                    event(
+                        &mut s,
+                        "tool",
+                        &format!("{op} · {}", if failed { "未执行或失败" } else { "已返回" }),
+                    );
+                    trace::mark(&mut s, seq, slot, 0, trace::note(&op, &result));
+                    record(&mut s, call, result);
+                    g.save(&s)?;
+                    return Ok(true);
                 }
                 if name(call) == "remember" {
                     let result = parse(call)
@@ -412,24 +384,6 @@ impl Runtime {
         let mut g = self.lock()?;
         check(cancel)?;
         let mut s = g.load(id)?;
-        if name(&calls[start]) == "refresh_agent" && mode == Access::Read {
-            if let Ok(response) = &results[0] {
-                if response["accepted"] == true
-                    && response["condition"]["kind"] == "agent_ready"
-                    && !s["pending"].is_array()
-                {
-                    let mut wait = token;
-                    wait["condition"] = response["condition"].clone();
-                    wait["condition"]["until"] = json!(continuity::now() + 45);
-                    s["wait"] = wait;
-                    s["state"] = json!("WaitingEvent");
-                    event(&mut s, "status", "已请求刷新，等待服务就绪后验证会话读取");
-                    g.save(&s)?;
-                    drop_job(g, id);
-                    return Ok(false);
-                }
-            }
-        }
         let tx = g.db.transaction()?;
         for (call, out) in calls[start..end].iter().zip(results) {
             let op = label(host, call);
@@ -484,6 +438,57 @@ impl Runtime {
                 "未执行或失败"
             };
             let task = result["task"].clone();
+            if op == "refresh_agent"
+                && mode == Access::Read
+                && result["accepted"] == true
+                && result["condition"]["kind"] == "agent_ready"
+                && config["events"] == true
+                && !s["pending"].is_array()
+            {
+                let mut condition = result["condition"].clone();
+                if condition["until"].is_null() {
+                    condition["until"] = json!(continuity::now() + 45);
+                }
+                let wait = continuity::wait_record(
+                    text(&token["ticket"]),
+                    config["revision"].clone(),
+                    token["authority"].clone(),
+                    condition,
+                );
+                match continuity::add_wait(&mut s, wait.clone()) {
+                    Ok(()) => {
+                        result["registered"] = json!(true);
+                        result["wait"] = wait["ticket"].clone();
+                        result["until"] = wait["condition"]["until"].clone();
+                        result["detail"] = wait["detail"].clone();
+                        event(&mut s, "status", "已请求刷新，等待服务就绪后验证会话读取");
+                    }
+                    Err(e) => result["wait_error"] = json!(e.to_string()),
+                }
+            }
+            if matches!(
+                op.as_str(),
+                "storage.transfer.start"
+                    | "agent.codex.submit"
+                    | "terminal.background.start"
+                    | "event.github.watch"
+                    | "device.component.agent_cli"
+            ) && task.is_object()
+                && !progress::failed(&result)
+                && config["events"] == true
+                && host.can_follow_task()
+                && !s["pending"].is_array()
+                && s["stopping"] != true
+            {
+                if let Some(existing) = continuity::find_task_wait(&s, &task) {
+                    result["following"] = existing["ticket"].clone();
+                } else {
+                    match continuity::push_task_wait(&mut s, host, &config, &token, &task) {
+                        Ok(wait) => result["following"] = wait["ticket"].clone(),
+                        Err(e) => result["wait_error"] = json!(e.to_string()),
+                    }
+                }
+            }
             let seq = s["events"].as_array().unwrap().len() + 1;
             let note = trace::note(&op, &result);
             let reference = format!("r{seq}");
@@ -521,28 +526,9 @@ impl Runtime {
                 s["events"][seq - 1]["receipt"] =
                     json!({"ticket":token["ticket"],"task":task,"call_id":call["id"]});
             }
-            if mode != Access::Deny
-                && name(call) == "call_capability"
-                && task.is_object()
-                && !progress::failed(&result)
-                && !s["pending"].is_array()
-                && s["stopping"] != true
-                && parse(call).is_ok_and(|args| args["follow_task"] == true)
-            {
-                match continuity::wait(&json!({"kind":"task","task":task}), host, token.clone()) {
-                    Ok(mut wait) => {
-                        wait["follow_task"] = json!(true);
-                        s["wait"] = wait;
-                        s["state"] = json!("WaitingEvent");
-                        event(&mut s, "status", "任务已受理，正在按原任务等待结果");
-                    }
-                    Err(e) => result["wait_error"] = json!(e.to_string()),
-                }
-            }
             record(&mut s, call, result);
         }
-        let waiting = s["state"] == "WaitingEvent";
-        if end == calls.len() && !waiting {
+        if end == calls.len() {
             finish(&mut s);
             s["state"] = json!("Running")
         }
@@ -551,10 +537,7 @@ impl Runtime {
             params![s.to_string(), id],
         )?;
         tx.commit()?;
-        if waiting {
-            drop_job(g, id)
-        }
-        Ok(!waiting)
+        Ok(true)
     }
 }
 pub(super) fn result_cap(budget: usize, calls: usize) -> usize {
@@ -569,7 +552,7 @@ fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<Value>
     let body = result.to_string();
     let chars: Vec<char> = body.chars().collect();
     let total = chars.len();
-    let preserved: Vec<(&str, Value)> = ["task", "error_code", "next_action"]
+    let preserved: Vec<(&str, Value)> = ["task", "error_code", "next_action", "following", "wait_error"]
         .iter()
         .filter_map(|key| {
             result

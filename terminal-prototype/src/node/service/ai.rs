@@ -163,10 +163,7 @@ impl Policy {
                 tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":capabilities::ai_discovery_schema(name)}}));
             }
             if self.grants.keys().any(|id| !exposed.contains(id)) {
-                let mut props = json!({"id":{"type":"string"},"arguments":{"type":"object"}});
-                if self.events && self.allowed_read("task.record.get") {
-                    props["follow_task"] = json!({"type":"boolean","description":"需要等待结果时设为 true，单独提交复制、Codex、后台命令、GitHub 监听或 Agent 安装任务。直接按原回执跟进，结束或需要输入时继续。"});
-                }
+                let props = json!({"id":{"type":"string"},"arguments":{"type":"object"}});
                 tools.push(json!({"type":"function","function":{"name":"call_capability","description":"按规范 id 执行已授权操作。arguments 使用其 inputSchema，保留节点、连接和任务引用。","parameters":{"type":"object","properties":props,"required":["id","arguments"],"additionalProperties":false}}}));
             }
             self.add_inspections(&mut tools);
@@ -800,7 +797,10 @@ impl Host for PanelHost {
             call["function"]["arguments"] = json!(args.to_string());
         }
     }
-    fn preflight(&self, id: &str, params: &Value, follow: bool) -> Result<()> {
+    fn can_follow_task(&self) -> bool {
+        self.events && self.allowed_read("task.record.get")
+    }
+    fn preflight(&self, id: &str, params: &Value) -> Result<()> {
         if matches!(
             id,
             "read_result"
@@ -818,23 +818,6 @@ impl Host for PanelHost {
         }
         let row = lookup(id).context("未知操作")?;
         let params = &*mcp::resolve(&self.node, params)?;
-        if follow {
-            ensure!(
-                self.events && self.allowed_read("task.record.get"),
-                "自动跟进需要事件等待与持续的任务查询权限"
-            );
-            ensure!(
-                matches!(
-                    id,
-                    "storage.transfer.start"
-                        | "agent.codex.submit"
-                        | "terminal.background.start"
-                        | "event.github.watch"
-                        | "device.component.agent_cli"
-                ),
-                "该操作不支持自动跟进"
-            );
-        }
         let definition = schema(id).context("未知操作")?;
         capabilities::ai_validate(params, &definition["inputSchema"])
             .map_err(anyhow::Error::msg)?;
@@ -1014,7 +997,7 @@ impl Host for PanelHost {
                 | "question"
                 | "waiting_input"
         )
-        .then(|| json!({"task":c["task"],"phase":phase})))
+        .then(|| json!({"task":c["task"],"phase":phase,"result":result})))
     }
     fn candidates(&self) -> Vec<String> {
         delegate::candidates(&self.node, &self.workers)
@@ -1155,10 +1138,21 @@ impl Node {
         let host = Arc::new(PanelHost::create(self, &settings)?);
         let mut cfg = settings.selected().unwrap().config(true)?;
         cfg["revision"] = json!(settings.runtime_revision());
-        for (id, wait) in waiting {
-            if rt.wake(&id, &wait, host.clone(), cfg.clone()).is_err() {
-                rt.note_wait_error(&id, &wait)?;
-            }
+        let handles: Vec<_> = waiting
+            .into_iter()
+            .map(|(id, wait)| {
+                let rt = rt.clone();
+                let host = host.clone();
+                let cfg = cfg.clone();
+                thread::spawn(move || {
+                    if rt.wake(&id, &wait, host, cfg).is_err() {
+                        let _ = rt.note_wait_error(&id, &wait);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
         }
         Ok(())
     }
