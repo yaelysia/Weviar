@@ -1,6 +1,6 @@
 //! Account-bound assistant. Both provider calls and side effects are checked here.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use weviar_agent::{Access, Host, Runtime as Assistant};
 mod delegate;
 mod diagnostics;
@@ -51,10 +51,40 @@ fn schema(id: &str) -> Option<Value> {
     }
 }
 
-#[derive(Default)]
 struct Policy {
     grants: BTreeMap<String, String>,
     events: bool,
+    window: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            grants: BTreeMap::new(),
+            events: false,
+            window: 32768,
+        }
+    }
+}
+
+fn tool_category(id: &str) -> u8 {
+    if id.starts_with("device.") || id.starts_with("system.") {
+        0
+    } else if id.starts_with("terminal.") {
+        1
+    } else if id.starts_with("storage.") {
+        2
+    } else if id.starts_with("task.") {
+        3
+    } else if id.starts_with("project.") {
+        4
+    } else if id.starts_with("agent.claude.") {
+        5
+    } else if id.starts_with("agent.codex.") {
+        6
+    } else {
+        7
+    }
 }
 
 impl Policy {
@@ -71,6 +101,7 @@ impl Policy {
         Self {
             grants,
             events: p.events,
+            window: p.window as usize,
         }
     }
     fn mode(&self, row: &Value) -> Access {
@@ -88,17 +119,35 @@ impl Policy {
     }
     fn tools(&self) -> Vec<Value> {
         let mut tools = Vec::new();
-        // Keep high-frequency entry points small. Everything else is discoverable.
-        for id in [
-            "device.directory.list",
-            "device.directory.get",
-            "project.workspace.list",
-        ] {
-            if !self.grants.contains_key(id) {
-                continue;
+        let limit = self.window / 8;
+        let mut used = 0usize;
+        let mut exposed = std::collections::BTreeSet::new();
+        let mut granted: Vec<&Value> = directory()
+            .iter()
+            .filter(|row| {
+                row["direct_tool"].is_string()
+                    && row["id"]
+                        .as_str()
+                        .is_some_and(|id| self.grants.contains_key(id))
+            })
+            .collect();
+        granted.sort_by_key(|row| {
+            let id = row["id"].as_str().unwrap_or_default();
+            (tool_category(id), id.to_owned())
+        });
+        for row in granted {
+            let id = row["id"].as_str().unwrap_or_default();
+            let Some(t) = schema(id) else { continue };
+            let tool = json!({"type":"function","function":{
+                "name":t["direct_tool"],"description":row["description"],"parameters":t["inputSchema"]
+            }});
+            let cost = weviar_agent::estimate(&tool);
+            if used + cost > limit {
+                break;
             }
-            let t = schema(id).unwrap();
-            tools.push(json!({"type":"function","function":{"name":t["direct_tool"],"description":lookup(id).unwrap()["description"],"parameters":t["inputSchema"]}}));
+            used += cost;
+            exposed.insert(id.to_owned());
+            tools.push(tool);
         }
         if !self.grants.is_empty() {
             let groups = self
@@ -108,17 +157,12 @@ impl Policy {
                 .collect::<std::collections::BTreeSet<_>>();
             let names = groups.into_iter().collect::<Vec<_>>().join(", ");
             for (name,description) in [
-                ("list_capabilities",format!("按目标和用途搜索已授权操作，支持 device、group、available_only。detail=schema 可直接获取参数，无需逐个查。分组：{names}")),
+                ("list_capabilities",format!("按目标和用途搜索已授权操作，支持 device、group、available_only。detail=schema 可直接获取参数，无需逐个查；命中不超过 5 个时直接带参数定义。分组：{names}")),
                 ("describe_capability","一次描述一个 id、一组 group 或多个 ids（最多 20 个），已知参数无需重复查询。".into()),
             ]{
                 tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":capabilities::ai_discovery_schema(name)}}));
             }
-            if self.grants.keys().any(|k| {
-                !matches!(
-                    k.as_str(),
-                    "device.directory.list" | "device.directory.get" | "project.workspace.list"
-                )
-            }) {
+            if self.grants.keys().any(|id| !exposed.contains(id)) {
                 let mut props = json!({"id":{"type":"string"},"arguments":{"type":"object"}});
                 if self.events && self.allowed_read("task.record.get") {
                     props["follow_task"] = json!({"type":"boolean","description":"需要等待结果时设为 true，单独提交复制、Codex、后台命令、GitHub 监听或 Agent 安装任务。直接按原回执跟进，结束或需要输入时继续。"});
@@ -164,14 +208,6 @@ impl PanelHost {
                 .unwrap_or_else(|| p.workers.clone()),
         })
     }
-    fn operation(&self, name: &str, args: &Value) -> Option<&'static Value> {
-        if name == "call_capability" {
-            lookup(args["id"].as_str()?)
-        } else {
-            directory().iter().find(|row| row["direct_tool"] == name)
-        }
-    }
-
     fn device(&self, id: &str) -> Result<Value> {
         mcp::snapshot(&self.node)?
             .into_iter()
@@ -208,41 +244,196 @@ impl PanelHost {
             request["action"] = json!(action);
             return self.node.operate(&request);
         }
-        let mut node = self.node.as_ref();
-        let reply=capabilities::rpc(&mut node,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-            "name":"call_capability","arguments":{"id":id,"arguments":args},"_meta":{"wevia/resultMode":"structured"}
-        }}),&self.node.version).context("未收到能力响应")?;
-        let result = &reply["result"];
-        ensure!(
-            reply["error"].is_null() && result["isError"] != true,
-            "{}",
-            result["content"][0]["text"]
-                .as_str()
-                .or_else(|| reply["error"]["message"].as_str())
-                .unwrap_or("能力调用失败")
-        );
-        let mut value = result
-            .get("structuredContent")
-            .unwrap_or(&result["content"])
-            .clone();
-        // Only accept media validated and emitted by the MCP image adapter.
-        if let Some(object) = value.as_object_mut() {
-            object.remove("_weviar_images");
-            let images: Vec<_> = result["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|v| v["type"] == "image")
-                .collect();
-            if !images.is_empty() {
-                if object.get("encoding").is_some_and(|v| v == "base64") {
-                    object.remove("data");
-                }
-                object.insert("_weviar_images".into(), json!(images));
+        capability_call(&self.node, id, args)
+    }
+    fn fill_connection(&self, id: &str, params: &mut Value) {
+        let Some(row) = lookup(id) else { return };
+        if row["annotations"]["readOnlyHint"] == true || self.mode(row) == Access::Deny {
+            return;
+        }
+        let Some(definition) = schema(id) else { return };
+        if definition["inputSchema"]["properties"]
+            .get("connection")
+            .is_none()
+        {
+            return;
+        }
+        if !params.is_object()
+            || params
+                .get("connection")
+                .is_some_and(|value| !value.is_null())
+        {
+            return;
+        }
+        let connection = {
+            let resolved = mcp::resolve(&self.node, params).ok();
+            let view = resolved.as_deref().unwrap_or(params);
+            let Some(device) = call_device(view) else { return };
+            if device == "local" {
+                return;
+            }
+            let Ok(rows) = mcp::snapshot(&self.node) else {
+                return;
+            };
+            default_connection(&rows, view)
+        };
+        if let Some(connection) = connection {
+            if let Some(object) = params.as_object_mut() {
+                object.insert("connection".into(), json!(connection));
             }
         }
-        Ok(value)
     }
+}
+
+fn call_device(v: &Value) -> Option<&str> {
+    v["device"]
+        .as_str()
+        .or_else(|| v["owner_device"].as_str())
+        .or_else(|| v["task"]["owner_device"].as_str())
+}
+
+fn default_connection(rows: &[Value], params: &Value) -> Option<String> {
+    let device = call_device(params)?;
+    if device == "local" {
+        return None;
+    }
+    let target = diagnostics::target(rows, device, true).ok()?;
+    if target["local"] == true || target["reachable"] != true {
+        return None;
+    }
+    target["connection"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn check_connection(
+    definition: &Value,
+    read_only: bool,
+    rows: &[Value],
+    params: &Value,
+) -> Result<()> {
+    if read_only
+        || definition["inputSchema"]["properties"]
+            .get("connection")
+            .is_none()
+    {
+        return Ok(());
+    }
+    let Some(device) = call_device(params).filter(|value| *value != "local") else {
+        return Ok(());
+    };
+    let target = diagnostics::target(rows, device, true)?;
+    if target["local"] != true {
+        ensure!(
+            params["connection"].is_string() && params["connection"] == target["connection"],
+            "请先查询当前设备连接代次，再使用最新 connection"
+        );
+    }
+    Ok(())
+}
+
+fn read_external_tools(node: &Arc<Node>, device: &str, connection: Option<&str>) -> Result<Value> {
+    let mut args = json!({"device":device,"limit":64});
+    if let Some(connection) = connection {
+        args["connection"] = json!(connection);
+    }
+    capability_call(node.as_ref(), "device.external_tools.list", &args)
+}
+
+fn fetch_external_tools(
+    jobs: Vec<(usize, String, Option<String>, String)>,
+    timeout: Duration,
+    fetch: impl Fn(&str, Option<&str>) -> Result<Value> + Send + Sync + 'static,
+) -> Vec<(usize, String, Value)> {
+    if jobs.is_empty() {
+        return vec![];
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let total = jobs.len();
+    let fetch = std::sync::Arc::new(fetch);
+    for (i, device, connection, key) in jobs {
+        let tx = tx.clone();
+        let fetch = fetch.clone();
+        std::thread::spawn(move || {
+            let result = fetch(&device, connection.as_deref());
+            let _ = tx.send((i, key, result));
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut received = 0usize;
+    while received < total {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok((i, key, Ok(page))) => {
+                received += 1;
+                out.push((i, key, external_tools_view(&page)));
+            }
+            Ok((_, _, Err(_))) => {
+                received += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn external_tools_view(page: &Value) -> Value {
+    let rows: Vec<Value> = page["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let tool = &entry["tool"];
+            Some(json!({
+                "id": tool["id"], "name": tool["name"], "description": tool["description"],
+                "invocation": tool["invocation"], "skill": tool["skill"], "availability": tool["availability"]
+            }))
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+fn capability_call(node: &Node, id: &str, args: &Value) -> Result<Value> {
+    let mut host = node;
+    let reply=capabilities::rpc(&mut host,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"call_capability","arguments":{"id":id,"arguments":args},"_meta":{"wevia/resultMode":"structured"}
+    }}),&node.version).context("未收到能力响应")?;
+    let result = &reply["result"];
+    ensure!(
+        reply["error"].is_null() && result["isError"] != true,
+        "{}",
+        result["content"][0]["text"]
+            .as_str()
+            .or_else(|| reply["error"]["message"].as_str())
+            .unwrap_or("能力调用失败")
+    );
+    let mut value = result
+        .get("structuredContent")
+        .unwrap_or(&result["content"])
+        .clone();
+    // Only accept media validated and emitted by the MCP image adapter.
+    if let Some(object) = value.as_object_mut() {
+        object.remove("_weviar_images");
+        let images: Vec<_> = result["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["type"] == "image")
+            .collect();
+        if !images.is_empty() {
+            if object.get("encoding").is_some_and(|v| v == "base64") {
+                object.remove("data");
+            }
+            object.insert("_weviar_images".into(), json!(images));
+        }
+    }
+    Ok(value)
 }
 impl Host for PanelHost {
     fn validate_image(&self, url: &str) -> Result<()> {
@@ -252,26 +443,164 @@ impl Host for PanelHost {
         if !self.allowed_read("device.directory.list") {
             return Value::Null;
         }
-        let Ok(rows) = mcp::snapshot(&self.node) else {
+        let Ok(mut rows) = mcp::snapshot(&self.node) else {
             return Value::Null;
         };
-        let devices: Vec<_> = rows
+        // Keep the hub host visible even when the directory has many members.
+        rows.sort_by_key(|row| row["local"] != true);
+        let rows: Vec<Value> = rows.into_iter().take(16).collect();
+        let mut lists: HashMap<usize, Value> = HashMap::new();
+        if self.allowed_read("device.external_tools.list") {
+            let now = Instant::now();
+            let ttl = Duration::from_secs(600);
+            let mut pending = Vec::new();
+            {
+                let mut cache = self
+                    .node
+                    .external_tools_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < ttl);
+                for (i, row) in rows.iter().enumerate() {
+                    let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    if row["reachable"] != true {
+                        continue;
+                    }
+                    if !row["capabilities"].as_array().is_some_and(|caps| {
+                        caps.iter()
+                            .any(|c| c == manage::EXTERNAL_TOOLS_CAPABILITY)
+                    }) {
+                        continue;
+                    }
+                    let connection = row["connection"].as_str().map(str::to_owned);
+                    let key = format!("{}:{}", id, connection.as_deref().unwrap_or("local"));
+                    if let Some((_, tools)) = cache.get(&key) {
+                        lists.insert(i, tools.clone());
+                        continue;
+                    }
+                    pending.push((i, id.to_owned(), connection, key));
+                }
+            }
+            if !pending.is_empty() {
+                let node = self.node.clone();
+                let fetched = fetch_external_tools(pending, Duration::from_secs(2), move |device, connection| {
+                    read_external_tools(&node, device, connection)
+                });
+                let mut cache = self
+                    .node
+                    .external_tools_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (i, key, tools) in fetched {
+                    cache.insert(key, (Instant::now(), tools.clone()));
+                    lists.insert(i, tools);
+                }
+            }
+        }
+        let devices: Vec<Value> = rows
             .iter()
-            .filter(|r| r["local"] == true || r["reachable"] == true)
-            .take(16)
-            .map(|r| json!({"name":r["name"],"origin":r["local"]}))
+            .enumerate()
+            .map(|(i, row)| {
+                let mut device = json!({
+                    "name": row["name"], "platform": row["platform"],
+                    "online": row["reachable"] == true, "local": row["local"] == true
+                });
+                // "local" is only an addressing alias, never a device ID.
+                if let Some(id) = row["id"].as_str().filter(|id| *id != "local") {
+                    device["id"] = json!(id);
+                }
+                if let Some(tools) = lists.get(&i) {
+                    device["external_tools"] = tools.clone();
+                }
+                device
+            })
             .collect();
-        json!({"online_sample":devices,"events":self.events})
+        json!({"devices": devices, "events": self.events})
     }
     fn authority(&self) -> Result<Value> {
         let member = mesh::current_profile(&self.node.state)?;
         Ok(json!({"account":self.node.owner,"member":member.as_ref().map(mesh::MemberRef::from)}))
     }
-    fn preflight(&self, name: &str, args: &Value) -> Result<()> {
-        let row = self.operation(name, args).context("未知操作")?;
-        let id = row["id"].as_str().context("能力 ID 无效")?;
-        let params = &*mcp::resolve(&self.node, &args["arguments"])?;
-        if args["follow_task"] == true {
+    fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
+        if name == "call_capability" {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .context("缺少能力 ID")?;
+            let params = args.get("arguments").cloned().context("缺少操作参数")?;
+            ensure!(params.is_object(), "工具参数必须为对象");
+            return Ok((id.to_owned(), params));
+        }
+        if let Some(row) = directory().iter().find(|row| row["direct_tool"] == name) {
+            let id = row["id"].as_str().context("能力 ID 无效")?.to_owned();
+            ensure!(args.is_object(), "工具参数必须为对象");
+            return Ok((id, args.clone()));
+        }
+        Ok((name.to_owned(), args.clone()))
+    }
+    fn prepare_message(&self, message: &mut Value) {
+        if message["role"] != "assistant" {
+            return;
+        }
+        let Some(calls) = message
+            .get_mut("tool_calls")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        for call in calls {
+            let Some(raw) = call["function"]["name"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(mut args) = serde_json::from_str::<Value>(
+                call["function"]["arguments"].as_str().unwrap_or(""),
+            ) else {
+                continue;
+            };
+            if !args.is_object() {
+                continue;
+            }
+            let Ok((id, mut params)) = self.canonical(&raw, &args) else {
+                continue;
+            };
+            if !params.is_object() {
+                continue;
+            }
+            let before = params.clone();
+            self.fill_connection(&id, &mut params);
+            if params == before {
+                continue;
+            }
+            if raw == "call_capability" {
+                args["arguments"] = params;
+            } else {
+                args = params;
+            }
+            call["function"]["arguments"] = json!(args.to_string());
+        }
+    }
+    fn preflight(&self, id: &str, params: &Value, follow: bool) -> Result<()> {
+        if matches!(
+            id,
+            "read_result"
+                | "list_capabilities"
+                | "describe_capability"
+                | "wait_for_event"
+                | "watch_session"
+                | "remember"
+                | "find_sessions"
+                | "inspect_device"
+                | "inspect_agent"
+                | "refresh_agent"
+        ) {
+            return Ok(());
+        }
+        let row = lookup(id).context("未知操作")?;
+        let params = &*mcp::resolve(&self.node, params)?;
+        if follow {
             ensure!(
                 self.events && self.allowed_read("task.record.get"),
                 "自动跟进需要事件等待与持续的任务查询权限"
@@ -291,47 +620,43 @@ impl Host for PanelHost {
         let definition = schema(id).context("未知操作")?;
         capabilities::ai_validate(params, &definition["inputSchema"])
             .map_err(anyhow::Error::msg)?;
-        if let Some(device) = params["device"].as_str().filter(|v| *v != "local") {
-            if definition["inputSchema"]["properties"]
+        let read_only = row["annotations"]["readOnlyHint"] == true;
+        if !read_only
+            && definition["inputSchema"]["properties"]
                 .get("connection")
                 .is_some()
-                && row["annotations"]["readOnlyHint"] != true
-            {
-                let target = self.device(device)?;
-                if target["local"] != true {
-                    ensure!(
-                        params["connection"].is_string()
-                            && params["connection"] == target["connection"],
-                        "请先查询当前设备连接代次，再使用最新 connection"
-                    );
-                }
-            }
+            && call_device(params).is_some_and(|device| device != "local")
+        {
+            let rows = mcp::snapshot(&self.node)?;
+            check_connection(&definition, false, &rows, params)?;
         }
         Ok(())
     }
-    fn recover(&self, name: &str, args: &Value) -> Option<Value> {
+    fn recover(&self, id: &str, params: &Value) -> Option<Value> {
         if self.validate().is_err() || self.mode(lookup("task.record.get")?) != Access::Read {
             return None;
         }
-        let p = &*mcp::resolve(&self.node, &args["arguments"]).ok()?;
+        let resolved = mcp::resolve(&self.node, params).ok()?;
+        let p = &*resolved;
         let request = p["request_id"].as_str()?;
-        let (kind, id) = match self.operation(name, args)?["id"].as_str()? {
+        let (kind, task_id) = match id {
             "agent.codex.submit" => ("codex", format!("codex_{request}")),
             "event.github.watch" => ("github", format!("github_{request}")),
             "terminal.background.start" => ("command", request.to_owned()),
             _ => return None,
         };
-        let device = self.device(p["device"].as_str()?).ok()?;
+        let rows = mcp::snapshot(&self.node).ok()?;
+        let device = diagnostics::target(&rows, p["device"].as_str()?, true).ok()?;
         if device["local"] != true
             && (p["connection"].is_null() || p["connection"] != device["connection"])
         {
             return None;
         }
-        let task = json!({"kind":kind,"id":id,"owner_device":device["id"],"owner_account":device["ssh_account"]});
+        let task = json!({"kind":kind,"id":task_id,"owner_device":device["id"],"owner_account":device["ssh_account"]});
         let reply = self
             .execute("task.record.get", &json!({"task":task}))
             .ok()?;
-        (reply["task"]["id"] == id
+        (reply["task"]["id"] == task_id
             && reply["task"]["owner_account"] == task["owner_account"]
             && reply["task"]["owner_device"] == task["owner_device"])
             .then_some(reply)
@@ -354,17 +679,16 @@ impl Host for PanelHost {
     fn tools(&self) -> Vec<Value> {
         self.policy.tools()
     }
-    fn access(&self, name: &str, args: &Value) -> Access {
-        if self.can_inspect(name) || (name == "find_sessions" && self.can_find()) {
+    fn access(&self, id: &str, _params: &Value) -> Access {
+        if self.can_inspect(id) || (id == "find_sessions" && self.can_find()) {
             return Access::Read;
         }
-        self.operation(name, args)
-            .map_or(Access::Deny, |row| self.mode(row))
+        lookup(id).map_or(Access::Deny, |row| self.mode(row))
     }
-    fn call(&self, name: &str, args: Value) -> Result<Value> {
+    fn call(&self, id: &str, params: Value) -> Result<Value> {
         self.validate()?;
-        if matches!(name, "list_capabilities" | "describe_capability") {
-            if args.get("device").is_some() || args["available_only"] == true {
+        if matches!(id, "list_capabilities" | "describe_capability") {
+            if params.get("device").is_some() || params["available_only"] == true {
                 ensure!(
                     self.allowed_read("device.directory.get"),
                     "按设备筛选需要持续的设备查询权限"
@@ -372,30 +696,24 @@ impl Host for PanelHost {
             }
             return capabilities::ai_discover(
                 &mut self.node.as_ref(),
-                name,
-                &args,
+                id,
+                &params,
                 directory(),
                 |id| self.grants.contains_key(id),
             )
             .map_err(anyhow::Error::msg);
         }
-        if name == "find_sessions" {
-            return self.find_sessions(&args);
+        if id == "find_sessions" {
+            return self.find_sessions(&params);
         }
-        if self.can_inspect(name) {
-            return self.inspect(name, &args);
+        if self.can_inspect(id) {
+            return self.inspect(id, &params);
         }
-        let row = self
-            .operation(name, &args)
+        let row = lookup(id)
             .filter(|r| self.mode(r) != Access::Deny)
             .context("未授权的工具")?;
-        let parameters = if name == "call_capability" {
-            &args["arguments"]
-        } else {
-            &args
-        };
-        ensure!(parameters.is_object(), "工具参数无效");
-        let result = self.execute(row["id"].as_str().unwrap(), parameters);
+        ensure!(params.is_object(), "工具参数无效");
+        let result = self.execute(row["id"].as_str().unwrap(), &params);
         if row["annotations"]["readOnlyHint"] == true {
             return Ok(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
         }
@@ -633,5 +951,182 @@ impl Node {
     }
     pub(super) fn receive_inference(&self, p: &Value) -> Result<Value> {
         delegate::receive(self, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_rows() -> Vec<Value> {
+        vec![
+            json!({"id":"a".repeat(64),"name":"Desk","platform":"linux","local":true,"reachable":true,
+                "connection":null,"capabilities":["node.external-tools.v1"]}),
+            json!({"id":"b".repeat(64),"name":"Server","platform":"windows","local":false,"reachable":true,
+                "connection":"gen-1","capabilities":["node.external-tools.v1"]}),
+            json!({"id":"c".repeat(64),"name":"Server","platform":"linux","local":false,"reachable":true,
+                "connection":"gen-2","capabilities":[]}),
+            json!({"id":"d".repeat(64),"name":"Offline","platform":"linux","local":false,"reachable":false,
+                "connection":"gen-3","capabilities":[]}),
+            json!({"id":"e".repeat(64),"name":"Phone","platform":"android","local":false,"reachable":true,
+                "connection":"gen-4","capabilities":[]}),
+        ]
+    }
+
+    #[test]
+    fn direct_tools_follow_stable_category_order_and_window_budget() {
+        let direct_ids: Vec<String> = directory()
+            .iter()
+            .filter_map(|row| {
+                row["direct_tool"]
+                    .as_str()
+                    .map(|_| row["id"].as_str().unwrap().to_owned())
+            })
+            .collect();
+        assert!(direct_ids.len() >= 30, "{}", direct_ids.len());
+        let make = |window: usize| {
+            let mut policy = Policy::default();
+            policy.window = window;
+            for id in &direct_ids {
+                policy.grants.insert(id.clone(), "allow".into());
+            }
+            policy
+        };
+        let full = make(1_000_000);
+        let tools = full.tools();
+        assert_eq!(full.tools(), tools);
+        let direct: Vec<Value> = tools
+            .iter()
+            .filter(|tool| {
+                tool["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| directory().iter().any(|row| row["direct_tool"] == name))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(direct.len(), direct_ids.len());
+        let category = |tool: &Value| {
+            let name = tool["function"]["name"].as_str().unwrap();
+            let id = directory()
+                .iter()
+                .find(|row| row["direct_tool"] == name)
+                .unwrap()["id"]
+                .as_str()
+                .unwrap();
+            tool_category(id)
+        };
+        assert!(direct.windows(2).all(|pair| category(&pair[0]) <= category(&pair[1])));
+        let mut expected: Vec<&Value> = directory()
+            .iter()
+            .filter(|row| row["direct_tool"].is_string())
+            .collect();
+        expected.sort_by_key(|row| {
+            let id = row["id"].as_str().unwrap();
+            (tool_category(id), id.to_owned())
+        });
+        let names: Vec<&str> = direct
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        let expected_names: Vec<&str> = expected
+            .iter()
+            .map(|row| row["direct_tool"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, expected_names);
+        let costs: Vec<usize> = direct.iter().map(weviar_agent::estimate).collect();
+        let limit = costs[0] + costs[1];
+        let limited = make(limit * 8);
+        let limited_tools = limited.tools();
+        let limited_names: Vec<String> = limited_tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .filter(|name| directory().iter().any(|row| row["direct_tool"] == *name))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(limited_names, names[..2].iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert!(limited_tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "call_capability"));
+
+        let mut one = Policy::default();
+        one.grants.insert("terminal.command.run".into(), "allow".into());
+        let names: Vec<String> = one
+            .tools()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(names.contains(&"run_command".to_owned()));
+        assert!(!names.contains(&"list_devices".to_owned()));
+        assert!(!names.contains(&"write_terminal".to_owned()));
+    }
+
+    #[test]
+    fn default_connection_fills_only_reachable_remote_and_check_rejects_stale_generation() {
+        let rows = snapshot_rows();
+        let params = json!({"device":"b".repeat(64),"command":"echo"});
+        assert_eq!(default_connection(&rows, &params).as_deref(), Some("gen-1"));
+        assert_eq!(
+            default_connection(&rows, &json!({"device":"phone","command":"echo"})).as_deref(),
+            Some("gen-4")
+        );
+        assert_eq!(
+            default_connection(&rows, &json!({"task":{"owner_device":"b".repeat(64)}})).as_deref(),
+            Some("gen-1")
+        );
+        for skipped in [
+            json!({"device":"local","command":"echo"}),
+            json!({"device":"Desk","command":"echo"}),
+            json!({"device":"Server","command":"echo"}),
+            json!({"device":"Offline","command":"echo"}),
+            json!({"device":"missing","command":"echo"}),
+        ] {
+            assert_eq!(default_connection(&rows, &skipped), None, "{skipped}");
+        }
+        let definition = schema("terminal.command.run").unwrap();
+        let fresh = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-1"});
+        assert!(check_connection(&definition, false, &rows, &fresh).is_ok());
+        let stale = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-old"});
+        let error = check_connection(&definition, false, &rows, &stale)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("连接代次"), "{error}");
+        assert!(check_connection(&definition, true, &rows, &stale).is_ok());
+        let ambiguous = json!({"device":"Server","command":"echo","connection":"gen-1"});
+        let error = check_connection(&definition, false, &rows, &ambiguous)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("设备名称不唯一"), "{error}");
+        let task = json!({"task":{"owner_device":"b".repeat(64)},"connection":"gen-1"});
+        assert!(check_connection(&schema("task.record.cancel").unwrap(), false, &rows, &task).is_ok());
+    }
+
+    #[test]
+    fn external_tools_fetch_is_bounded_and_drops_failures() {
+        let started = Instant::now();
+        let out = fetch_external_tools(
+            vec![
+                (0, "fast".into(), None, "k0".into()),
+                (1, "slow".into(), None, "k1".into()),
+                (2, "fail".into(), None, "k2".into()),
+            ],
+            Duration::from_millis(120),
+            |device, _| match device {
+                "slow" => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok(json!({"tools":[]}))
+                }
+                "fail" => bail!("offline"),
+                _ => Ok(json!({"tools":[{"tool":{"id":"browser","name":"浏览器","description":"用途",
+                    "invocation":"调用说明","version":"1","skill":"skills/browser","availability":"available"}}]})),
+            },
+        );
+        assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 0);
+        assert_eq!(
+            out[0].2,
+            json!([{"id":"browser","name":"浏览器","description":"用途","invocation":"调用说明",
+                "skill":"skills/browser","availability":"available"}])
+        );
     }
 }

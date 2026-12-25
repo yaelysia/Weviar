@@ -198,6 +198,264 @@ fn fixture() -> Value {
 }
 
 #[test]
+fn direct_calls_use_canonical_id_and_stale_approval_is_rejected() {
+    struct Gate {
+        stale: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+        preflight: Mutex<Vec<Value>>,
+    }
+    impl Host for Gate {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"type":"function","function":{"name":"start_remote"}})]
+        }
+        fn candidates(&self) -> Vec<String> {
+            vec!["worker".into()]
+        }
+        fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
+            if name == "start_remote" {
+                Ok(("terminal.background.start".into(), args.clone()))
+            } else {
+                Ok((name.to_owned(), args.clone()))
+            }
+        }
+        fn prepare_message(&self, message: &mut Value) {
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    if call["function"]["name"] != "start_remote" {
+                        continue;
+                    }
+                    let mut args: Value =
+                        serde_json::from_str(text(&call["function"]["arguments"])).unwrap();
+                    if args.get("connection").is_none() {
+                        args["connection"] = json!("gen-1");
+                    }
+                    call["function"]["arguments"] = json!(args.to_string());
+                }
+            }
+        }
+        fn access(&self, id: &str, _: &Value) -> Access {
+            assert_eq!(id, "terminal.background.start");
+            Access::Ask
+        }
+        fn authority(&self) -> Result<Value> {
+            Ok(json!("auth"))
+        }
+        fn preflight(&self, id: &str, params: &Value, _: bool) -> Result<()> {
+            assert_eq!(id, "terminal.background.start");
+            self.preflight.lock().unwrap().push(params.clone());
+            ensure!(
+                params["connection"] == "gen-1",
+                "请先查询当前设备连接代次，再使用最新 connection"
+            );
+            ensure!(
+                !self.stale.load(Ordering::SeqCst),
+                "请先查询当前设备连接代次，再使用最新 connection"
+            );
+            Ok(())
+        }
+        fn call(&self, id: &str, params: Value) -> Result<Value> {
+            assert_eq!(id, "terminal.background.start");
+            assert_eq!(params["connection"], "gen-1");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            bail!("connection lost")
+        }
+        fn remote(
+            &self,
+            _: &str,
+            req: &Inference<'_>,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<Value> {
+            let rejected = req
+                .messages
+                .iter()
+                .any(|m| m["role"] == "tool" && text(&m["content"]).contains("连接代次"));
+            if rejected {
+                Ok(json!({"finish_reason":"stop","message":{"role":"assistant","content":"旧票据未执行"},"usage":{"total_tokens":5}}))
+            } else {
+                Ok(json!({"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[
+                    {"id":"c1","type":"function","function":{"name":"start_remote","arguments":json!({"device":"peer","command":"echo"}).to_string()}}
+                ]},"usage":{"total_tokens":5}}))
+            }
+        }
+    }
+    let wait_state = |rt: &Arc<Runtime>, id: &str, want: &str| -> Value {
+        for _ in 0..500 {
+            let state = rt.lock().unwrap().load(id).unwrap();
+            if state["state"] == want {
+                return state;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("state did not reach {want}");
+    };
+    let cfg = json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":128,"window":8192,"revision":"r"});
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let host = Arc::new(Gate {
+        stale: false.into(),
+        calls: 0.into(),
+        preflight: Mutex::new(Vec::new()),
+    });
+    let id = rt
+        .request(&json!({"op":"start","text":"run remote"}), host.clone(), cfg.clone())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let call = waiting["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["tool_calls"][0]
+        .clone();
+    let call_args: Value = serde_json::from_str(text(&call["function"]["arguments"])).unwrap();
+    assert_eq!(call_args["connection"], "gen-1");
+    assert_eq!(call_args["request_id"].as_str().unwrap().len(), 32);
+    let approval = waiting["approval"].clone();
+    assert_eq!(approval["operation"], "terminal.background.start");
+    let approved_args: Value =
+        serde_json::from_str(text(&approval["call"]["function"]["arguments"])).unwrap();
+    assert_eq!(approved_args, call_args);
+    assert_eq!(host.preflight.lock().unwrap().len(), 1);
+    assert_eq!(host.preflight.lock().unwrap()[0], call_args);
+
+    // A connection generation change makes the old approval fail before execution.
+    host.stale.store(true, Ordering::SeqCst);
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":approval["ticket"]}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    let done = wait_state(&rt, &id, "Completed");
+    assert_eq!(
+        done["events"].as_array().unwrap().last().unwrap()["text"],
+        "旧票据未执行"
+    );
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(host.preflight.lock().unwrap().len(), 2);
+    let tool = done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    assert!(text(&tool["content"]).contains("连接代次"), "{}", tool["content"]);
+
+    // The same prepared arguments are kept in the inflight receipt while a write is uncertain.
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let host = Arc::new(Gate {
+        stale: false.into(),
+        calls: 0.into(),
+        preflight: Mutex::new(Vec::new()),
+    });
+    let id = rt
+        .request(&json!({"op":"start","text":"run remote"}), host.clone(), cfg)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":waiting["approval"]["ticket"]}),
+        host.clone(),
+        json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":128,"window":8192,"revision":"r"}),
+    )
+    .unwrap();
+    let paused = wait_state(&rt, &id, "Paused");
+    let inflight_args: Value = serde_json::from_str(text(
+        &paused["inflight"]["call"]["function"]["arguments"],
+    ))
+    .unwrap();
+    assert_eq!(inflight_args["connection"], "gen-1");
+    assert_eq!(inflight_args["request_id"].as_str().unwrap().len(), 32);
+    assert_eq!(paused["inflight"]["operation"], "terminal.background.start");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[test]
+fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
+    struct Mapping;
+    impl Host for Mapping {
+        fn tools(&self) -> Vec<Value> {
+            vec![
+                json!({"function":{"name":"start_job"}}),
+                json!({"function":{"name":"call_capability"}}),
+            ]
+        }
+        fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
+            if name == "start_job" {
+                Ok(("terminal.background.start".into(), args.clone()))
+            } else {
+                let id = args["id"].as_str().context("缺少能力 ID")?;
+                let params = args["arguments"].clone();
+                ensure!(params.is_object(), "工具参数必须为对象");
+                Ok((id.to_owned(), params))
+            }
+        }
+        fn access(&self, id: &str, _: &Value) -> Access {
+            assert_eq!(id, "terminal.background.start");
+            Access::Write
+        }
+        fn preflight(&self, id: &str, params: &Value, _: bool) -> Result<()> {
+            assert_eq!(id, "terminal.background.start");
+            assert_eq!(params["request_id"].as_str().unwrap().len(), 32);
+            Ok(())
+        }
+        fn call(&self, id: &str, _: Value) -> Result<Value> {
+            assert_eq!(id, "terminal.background.start");
+            bail!("lost receipt")
+        }
+        fn recover(&self, id: &str, params: &Value) -> Option<Value> {
+            assert_eq!(id, "terminal.background.start");
+            Some(json!({"recovered":id,"request_id":params["request_id"]}))
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let host = Mapping;
+    let mut message = json!({"role":"assistant","tool_calls":[
+        {"id":"d","function":{"name":"start_job","arguments":json!({"device":"peer","command":"x"}).to_string()}},
+        {"id":"g","function":{"name":"call_capability","arguments":json!({"id":"terminal.background.start","arguments":{"device":"peer","command":"y"}}).to_string()}}
+    ]});
+    actions::assign_requests(&host, &rt.lock().unwrap().db, &mut message).unwrap();
+    let direct: Value =
+        serde_json::from_str(text(&message["tool_calls"][0]["function"]["arguments"])).unwrap();
+    let generic: Value =
+        serde_json::from_str(text(&message["tool_calls"][1]["function"]["arguments"])).unwrap();
+    assert_eq!(direct["request_id"].as_str().unwrap().len(), 32);
+    assert_eq!(generic["arguments"]["request_id"].as_str().unwrap().len(), 32);
+    assert_eq!(actions::label(&host, &message["tool_calls"][0]), "terminal.background.start");
+    assert_eq!(actions::label(&host, &message["tool_calls"][1]), "terminal.background.start");
+    for call in message["tool_calls"].as_array().unwrap() {
+        let mut s = fixture();
+        let calls = vec![call.clone()];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &json!({"revision":"r"}),
+            &host,
+            &host.tools(),
+            calls,
+            10000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load("a").unwrap();
+        let last = s["messages"].as_array().unwrap().last().unwrap();
+        let receipt: Value = serde_json::from_str(text(&last["content"])).unwrap();
+        assert_eq!(receipt["recovered"], "terminal.background.start");
+        assert!(s["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "tool"
+                && text(&e["text"]).starts_with("terminal.background.start · ")));
+    }
+}
+
+#[test]
 fn parallel_session_results_remain_watchable_and_stop_only_cancels_the_wait() {
     struct Bound;
     impl Host for Bound {
@@ -456,7 +714,7 @@ fn tool_details_match_repeated_calls_and_redact_media_and_secrets() {
     }
     let g = rt.lock().unwrap();
     for section in ["arguments", "result"] {
-        let view = trace::details(&g, &s, &json!({"seq":2,"section":section})).unwrap();
+        let view = trace::details(&Dummy, &g, &s, &json!({"seq":2,"section":section})).unwrap();
         let content = text(&view["text"]);
         assert!(!content.contains("sensitive") && !content.contains("base64"));
         assert!(content.contains('1'));
@@ -1003,7 +1261,7 @@ fn answer_prompt_never_includes_reasoning_content() {
         ]}),
         json!({"role":"tool","tool_call_id":"c","content":"{\"ok\":true}"}),
     ];
-    let prompt = budget::answer_prompt(&messages);
+    let prompt = budget::answer_prompt(&Dummy, &messages);
     assert!(!json!(prompt).to_string().contains("secret-think"));
     let model = context::model_messages(&prompt, "", "omit");
     assert!(!json!(model).to_string().contains("secret-think"));

@@ -73,31 +73,43 @@ fn parse(call: &Value) -> Result<Value> {
 fn name(call: &Value) -> &str {
     text(&call["function"]["name"])
 }
-pub(super) fn label(call: &Value) -> String {
+// Convert a model tool call into the canonical operation ID and business
+// parameters. Every caller goes through Host::canonical.
+pub(super) fn canonical(host: &dyn Host, call: &Value) -> Result<(String, Value)> {
+    let args = parse(call)?;
+    host.canonical(name(call), &args)
+}
+pub(super) fn label(host: &dyn Host, call: &Value) -> String {
     let f = name(call);
-    if f == "call_capability" {
-        return parse(call)
+    match parse(call).and_then(|args| host.canonical(f, &args)) {
+        Ok((id, _)) => id,
+        Err(_) if f == "call_capability" => parse(call)
             .ok()
             .and_then(|args| args["id"].as_str().map(String::from))
-            .unwrap_or_default();
+            .unwrap_or_default(),
+        Err(_) => f.into(),
     }
-    f.into()
 }
 
 // Allocate missing business identifiers once, before approval or execution.
 // A response-to-question ID and an existing caller-supplied ID must never be replaced.
-pub(super) fn assign_requests(db: &Connection, message: &mut Value) -> Result<()> {
+pub(super) fn assign_requests(
+    host: &dyn Host,
+    db: &Connection,
+    message: &mut Value,
+) -> Result<()> {
     for call in message
         .get_mut("tool_calls")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
     {
-        if name(call) != "call_capability" {
-            continue;
-        }
+        let raw = name(call).to_owned();
         let Ok(mut args) = parse(call) else { continue };
-        let length = match text(&args["id"]) {
+        let Ok((id, mut params)) = host.canonical(&raw, &args) else {
+            continue;
+        };
+        let length = match id.as_str() {
             "agent.codex.submit" | "agent.claude.project_open" => 24,
             "project.workspace.create"
             | "project.directory.add"
@@ -110,10 +122,15 @@ pub(super) fn assign_requests(db: &Connection, message: &mut Value) -> Result<()
             | "android.input.execute" => 32,
             _ => continue,
         };
-        if args["arguments"].is_object() && args["arguments"].get("request_id").is_none() {
+        if params.is_object() && params.get("request_id").is_none() {
             let rid: String =
                 db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-            args["arguments"]["request_id"] = json!(&rid[..length]);
+            params["request_id"] = json!(&rid[..length]);
+            if raw == "call_capability" {
+                args["arguments"] = params;
+            } else {
+                args = params;
+            }
             call["function"]["arguments"] = json!(args.to_string());
         }
     }
@@ -134,13 +151,16 @@ impl Runtime {
         ensure!(calls.len() <= 8, "单次工具数量过多");
         let cap = result_cap(budget, calls.len());
         let access = |call: &Value| {
-            if !tools.iter().any(|t| t["function"]["name"] == name(call)) {
+            let f = name(call);
+            if !tools.iter().any(|t| t["function"]["name"] == f) {
                 return Access::Deny;
             }
-            match name(call) {
+            match f {
                 "read_result" | "list_capabilities" | "describe_capability" => Access::Read,
                 "wait_for_event" | "watch_session" | "remember" => Access::Write,
-                f => parse(call).map_or(Access::Deny, |args| host.access(f, &args)),
+                _ => parse(call)
+                    .and_then(|args| host.canonical(f, &args))
+                    .map_or(Access::Deny, |(id, params)| host.access(&id, &params)),
             }
         };
         let (start, end, mode, token, retired) = {
@@ -162,17 +182,20 @@ impl Runtime {
                 .db
                 .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r
                     .get::<_, String>(0))?);
-            let mut token = json!({"ticket":ticket,"call":call,"operation":label(call),"revision":config["revision"]});
-            if mode != Access::Deny && name(call) == "call_capability" {
+            let mut token = json!({"ticket":ticket,"call":call,"operation":label(host, call),"revision":config["revision"]});
+            if mode != Access::Deny {
                 if let Err(e) = parse(call).and_then(|args| {
-                    if args["follow_task"] == true {
+                    let raw = name(call);
+                    let (id, params) = host.canonical(raw, &args)?;
+                    let follow = raw == "call_capability" && args["follow_task"] == true;
+                    if follow {
                         ensure!(
                             config["events"] == true && calls.len() == 1,
                             "需单独提交要等待的任务，并启用事件等待"
                         );
                         token["authority"] = host.authority()?;
                     }
-                    host.preflight(name(call), &args)
+                    host.preflight(&id, &params, follow)
                 }) {
                     record(
                         &mut s,
@@ -180,7 +203,7 @@ impl Runtime {
                         json!({"error":e.to_string(),"status":"not_started"}),
                     );
                     s["once"] = Value::Null;
-                    event(&mut s, "tool", &format!("{} · 参数未通过校验", label(call)));
+                    event(&mut s, "tool", &format!("{} · 参数未通过校验", label(host, call)));
                     let seq = s["events"].as_array().unwrap().len();
                     trace::mark(&mut s, seq, start, 0, "参数未通过校验，操作未提交".into());
                     g.save(&s)?;
@@ -207,7 +230,7 @@ impl Runtime {
             {
                 s["approval"] = token;
                 s["state"] = json!("WaitingUser");
-                event(&mut s, "status", &format!("等待单次授权 · {}", label(call)));
+                event(&mut s, "status", &format!("等待单次授权 · {}", label(host, call)));
                 g.save(&s)?;
                 drop_job(g, id);
                 return Ok(false);
@@ -321,9 +344,10 @@ impl Runtime {
                 return self.read_result(id, &args, cap);
             }
             host.validate()?;
-            host.call(f, args.clone()).or_else(|error| {
+            let (op, params) = host.canonical(f, &args)?;
+            host.call(&op, params.clone()).or_else(|error| {
                 if matches!(mode, Access::Write | Access::Ask) {
-                    if let Some(receipt) = host.recover(f, &args) {
+                    if let Some(receipt) = host.recover(&op, &params) {
                         return Ok(receipt);
                     }
                 }
@@ -404,7 +428,7 @@ impl Runtime {
         }
         let tx = g.db.transaction()?;
         for (call, out) in calls[start..end].iter().zip(results) {
-            let op = label(call);
+            let op = label(host, call);
             if matches!(mode, Access::Write | Access::Ask) {
                 ensure!(s["inflight"] == token, "操作编号已失效");
                 if let Err(e) = &out {

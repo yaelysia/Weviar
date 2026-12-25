@@ -2,7 +2,7 @@
 //! Never expose the provider request, private model fields, or the session store.
 use super::*;
 
-pub(super) fn ongoing(s: &Value) -> Value {
+pub(super) fn ongoing(host: &dyn Host, s: &Value) -> Value {
     if !matches!(text(&s["state"]), "Running" | "WaitingTool") {
         return Value::Null;
     }
@@ -21,7 +21,7 @@ pub(super) fn ongoing(s: &Value) -> Value {
             if p.chars().count() > 1600 {
                 p = format!("{}…", p.chars().take(1600).collect::<String>())
             }
-            json!({"name":actions::label(call),"arguments":p})
+            json!({"name":actions::label(host, call),"arguments":p})
         })
         .collect::<Vec<_>>())
 }
@@ -182,7 +182,7 @@ fn sanitize(v: &mut Value) {
 
 // Older releases kept only the operation name on the event. Only pair a legacy
 // event when the sequence of calls for that operation matches exactly.
-fn locate(s: &Value, e: &Value) -> Result<(usize, usize)> {
+fn locate(host: &dyn Host, s: &Value, e: &Value) -> Result<(usize, usize)> {
     if let (Some(at), Some(slot)) = (e["trace"][0].as_u64(), e["trace"][1].as_u64()) {
         return Ok((at as usize, slot as usize));
     }
@@ -197,7 +197,8 @@ fn locate(s: &Value, e: &Value) -> Result<(usize, usize)> {
     for (at, m) in s["messages"].as_array().unwrap().iter().enumerate() {
         if let Some(calls) = m["tool_calls"].as_array() {
             for (slot, c) in calls.iter().enumerate() {
-                if actions::label(c) == name {
+                // Older sessions labelled direct tools by their function name.
+                if actions::label(host, c) == name || text(&c["function"]["name"]) == name {
                     pairs.push((at, slot))
                 }
             }
@@ -211,7 +212,7 @@ fn locate(s: &Value, e: &Value) -> Result<(usize, usize)> {
     Ok(pairs[pos])
 }
 
-pub(super) fn details(g: &Inner, s: &Value, req: &Value) -> Result<Value> {
+pub(super) fn details(host: &dyn Host, g: &Inner, s: &Value, req: &Value) -> Result<Value> {
     let seq = count(req, "seq") as usize;
     ensure!(
         seq > count(s, "retired_refs") as usize,
@@ -219,7 +220,7 @@ pub(super) fn details(g: &Inner, s: &Value, req: &Value) -> Result<Value> {
     );
     let e = &s["events"][seq - 1];
     ensure!(e["kind"] == "tool" && e["seq"] == seq, "未找到工具记录");
-    let (at, slot) = locate(s, e)?;
+    let (at, slot) = locate(host, s, e)?;
     let history = s["messages"].as_array().context("记录已失效")?;
     let call = &history[at]["tool_calls"][slot];
     let answer = if at + 1 == history.len() {
@@ -262,5 +263,5 @@ pub(super) fn details(g: &Inner, s: &Value, req: &Value) -> Result<Value> {
     let mut chars = raw.chars().skip(offset);
     let page: String = chars.by_ref().take(8192).collect();
     let next = chars.next().map(|_| offset + 8192);
-    Ok(json!({"operation":actions::label(call),"text":page,"next":next}))
+    Ok(json!({"operation":actions::label(host, call),"text":page,"next":next}))
 }

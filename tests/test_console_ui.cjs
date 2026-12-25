@@ -2476,6 +2476,8 @@ async function exerciseAiRuntime() {
         if (p.action==='weviar-ai') {
             calls.push(p);
             const states={running:'WaitingModel',waiting:'WaitingUser',event:'WaitingEvent',tracking:'WaitingEvent',uncertain:'Paused',spent:'Paused',done:'Completed'};
+            const directToken={operation:'terminal.command.run',ticket:'only-once',revision:'one',call:{function:{name:'run_command',
+                arguments:JSON.stringify({device:member,command:'pwd'})}}};
             const token={operation:'terminal.command.run',ticket:'only-once',revision:'one',call:{function:{name:'call_capability',
                 arguments:JSON.stringify({id:'terminal.command.run',arguments:{device:member,command:'pwd'}})}}};
             result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state:states[mode]}]:[],state:states[mode],events};
@@ -2495,7 +2497,7 @@ async function exerciseAiRuntime() {
             if (p.inline_images && options.headers['X-Weviar-Attachments']!=='1') throw Error('附图请求缺少附件标识');
             if (p.op==='tool-detail') result={text:p.section==='arguments'?'{"command":"pwd"}':p.offset?'MORE':'<img src=bad>output',next:p.section==='result'&&!p.offset?20:null};
             if(p.op==='get' && mode==='running') {result.draft='**查询中**';result.ongoing=[{name:'list_devices',arguments:'{"detail":"brief"}'}];}
-            if(p.op==='get' && mode==='waiting')result.approval=token;
+            if(p.op==='get' && mode==='waiting')result.approval=directToken;
             if(p.op==='get' && mode==='uncertain')result.uncertain=token;
             if(p.op==='get' && mode==='spent')result.budget={hit:'tokens',can_answer:true,calls:22,attempts:22,tokens:253297,limits:{calls:24,attempts:32,tokens:250000}};
             if(p.op==='resume'||p.op==='answer')mode='running';

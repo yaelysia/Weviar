@@ -74,7 +74,7 @@ impl Runtime {
                 (stamp, reason.is_some(), s["repair_answer"] == true, reasoning)
             };
             let prompt = closing.then(|| {
-                let mut p = budget::answer_prompt(messages);
+                let mut p = budget::answer_prompt(host, messages);
                 if repair {
                     p[0]["content"] = json!(format!("{}\n上次没有得到有效答复。仅用自然语言写下已确认的发现及未解决的问题，不要生成任何操作语法。", text(&p[0]["content"])));
                 }

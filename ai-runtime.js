@@ -59,8 +59,9 @@ const weviarHome = (() => {
             || input.task || input.prompt || input.text || input.message || input.path || input.name || '';
         let pretty = raw.arguments || '';
         try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch { /* 保留原文。 */ }
-        return {name, label: verb(name), device: input.device || input.endpoint ? localId(input.device || input.endpoint) : '',
-            main: typeof main === 'string' ? main : JSON.stringify(main), directory: input.cwd || input.workspace || '', raw: pretty};
+        const at = input.device || input.device_id || input.endpoint || input.owner_device || input.task?.owner_device;
+        return {name, label: verb(name), device: at ? localId(at) : '',
+            main: typeof main === 'string' ? main : JSON.stringify(main), directory: input.cwd || input.workspace || input.working_directory || '', raw: pretty};
     }
 
     function involved(data) {

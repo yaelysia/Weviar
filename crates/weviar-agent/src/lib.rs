@@ -10,6 +10,7 @@ mod progress;
 mod trace;
 pub use provider::generate;
 mod context;
+pub use context::estimate;
 mod provider;
 pub use provider::{probe, probe_with};
 #[cfg(test)]
@@ -55,13 +56,32 @@ pub trait Host: Send + Sync + 'static {
     fn authority(&self) -> Result<Value> {
         Ok(Value::Null)
     }
-    fn preflight(&self, _name: &str, _args: &Value) -> Result<()> {
+    // Convert a model tool name and its raw arguments into the canonical
+    // operation ID and business parameters. This is the only conversion point.
+    fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
+        if name == "call_capability" {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .context("缺少能力 ID")?;
+            let params = args.get("arguments").cloned().context("缺少操作参数")?;
+            ensure!(params.is_object(), "工具参数必须为对象");
+            Ok((id.to_owned(), params))
+        } else {
+            Ok((name.to_owned(), args.clone()))
+        }
+    }
+    // Fill runtime-known defaults (for example the current remote connection)
+    // into the assistant tool call before the message is persisted.
+    fn prepare_message(&self, _message: &mut Value) {}
+    fn preflight(&self, _id: &str, _params: &Value, _follow: bool) -> Result<()> {
         Ok(())
     }
-    fn recover(&self, _name: &str, _args: &Value) -> Option<Value> {
+    fn recover(&self, _id: &str, _params: &Value) -> Option<Value> {
         None
     }
-    fn access(&self, _name: &str, _args: &Value) -> Access {
+    fn access(&self, _id: &str, _params: &Value) -> Access {
         Access::Read
     }
     fn validate(&self) -> Result<()> {
@@ -197,7 +217,7 @@ impl Runtime {
                 activity["tools"] = json!(count(&activity, "tools") + 1);
             }
             return Ok(
-                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
+                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"activity":activity,"ongoing":trace::ongoing(host.as_ref(), &s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
             );
         }
         let active = inner.jobs.contains_key(&id);
@@ -254,7 +274,7 @@ impl Runtime {
             continuity::restrict(&mut s, &config);
         }
         if op == "tool-detail" {
-            return trace::details(&inner, &s, req);
+            return trace::details(host.as_ref(), &inner, &s, req);
         }
         // Upgrade the assistant's own header in sessions opened by the read-only version.
         if s["messages"][0]["role"] == "system" {
@@ -750,6 +770,10 @@ impl Runtime {
             };
             retries = 0;
             host.validate()?;
+            // Resolve runtime defaults before taking the session lock; the stored
+            // assistant message is the single source for approval and receipts.
+            let mut prepared = out["message"].clone();
+            host.prepare_message(&mut prepared);
             let mut g = self.lock()?;
             check(cancel)?;
             let mut s = g.load(id)?;
@@ -770,7 +794,7 @@ impl Runtime {
                 s["calls"] = json!(count(&s, "calls") + 1);
                 let retry = s["repair_answer"] != true
                     && !s["pending"].is_array()
-                    && budget::retry_fits(&s, &messages, config);
+                    && budget::retry_fits(host, &s, &messages, config);
                 g.jobs.get_mut(id).unwrap().draft.clear();
                 if s["pending"].is_array() {
                     budget::reset_answer_mode(&mut s);
@@ -791,9 +815,9 @@ impl Runtime {
                 g.save(&s)?;
                 bail!("模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。")
             }
-            let mut message = out["message"].clone();
+            let mut message = prepared;
             ensure!(message["role"] == "assistant", "无效的模型回复角色");
-            actions::assign_requests(&g.db, &mut message)?;
+            actions::assign_requests(host, &g.db, &mut message)?;
             let msg = &message;
             ensure!(
                 out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",

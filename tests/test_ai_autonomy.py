@@ -234,6 +234,120 @@ class AssistantTest(unittest.TestCase):
         self.assertFalse(first["reported"])
         self.assertEqual(json.loads(self.inputs[2][1]["messages"][-1]["content"])["finding"],"agent_wait_timeout")
 
+    def test_direct_command_runs_in_one_tool_step(self):
+        self.local()
+        self.configure(devices=True, grants={"terminal.command.run": "allow"})
+        self.outputs = [tool("run_command", device="local", command="printf direct-ok"), {"content": "完成"}]
+        sid = self.ai("start", text="运行命令")["id"]
+        result = self.wait(sid)
+        self.assertEqual(result["budget"]["calls"], 2)
+        tools = {t["function"]["name"] for t in self.inputs[0][1]["tools"]}
+        self.assertIn("run_command", tools)
+        self.assertNotIn("write_terminal", tools)
+        reply = json.loads(self.inputs[1][1]["messages"][-1]["content"])
+        self.assertEqual((reply.get("exit_code"), reply.get("stdout")), (0, "direct-ok"), reply)
+        event = next(e for e in result["events"] if e["kind"] == "tool")
+        self.assertEqual(event["text"], "terminal.command.run · 已返回")
+
+    def test_environment_lists_real_devices_and_caches_external_tools(self):
+        self.local()
+        local_id = self.a.mcp("get_device_status", {"device": "local"})["id"]
+        tool_row = {"id": "browser", "name": "浏览器", "description": "操作浏览器",
+                    "invocation": "调用说明", "version": "1", "skill": "skills/browser",
+                    "availability": "available"}
+        status, put = self.a.action({"action": "node-manage", "endpoint": "local",
+            "operation": "external-tools-put", "params": {"revision": 0, "tool": tool_row}}, self.a.csrf)
+        self.assertEqual(status, 200, put)
+        self.configure(devices=True, grants={"device.external_tools.list": "allow"})
+        self.outputs = [{"content": "ok"}]
+        self.wait(self.ai("start", text="看环境")["id"])
+        user = self.inputs[0][1]["messages"][-1]["content"]
+        context = json.loads(user.split("\n\n【当前情况】", 1)[1])
+        devices = context["environment"]["devices"]
+        local = next(d for d in devices if d["local"])
+        self.assertTrue(all(d.get("id") != "local" for d in devices))
+        self.assertEqual(local.get("id"), None if local_id == "local" else local_id)
+        self.assertTrue(local["online"])
+        self.assertTrue(local["platform"])
+        self.assertEqual(local["external_tools"], [{
+            "id": "browser", "name": "浏览器", "description": "操作浏览器",
+            "invocation": "调用说明", "skill": "skills/browser", "availability": "available"}])
+        # Within the ten-minute connection-generation cache an updated registration is not re-read.
+        status, put = self.a.action({"action": "node-manage", "endpoint": "local",
+            "operation": "external-tools-put",
+            "params": {"revision": 1, "tool": {**tool_row, "name": "新浏览器"}}}, self.a.csrf)
+        self.assertEqual(status, 200, put)
+        self.outputs = [{"content": "ok"}]
+        self.wait(self.ai("start", text="再看环境")["id"])
+        user = self.inputs[-1][1]["messages"][-1]["content"]
+        context = json.loads(user.split("\n\n【当前情况】", 1)[1])
+        local = next(d for d in context["environment"]["devices"] if d["local"])
+        self.assertEqual(local["external_tools"][0]["name"], "浏览器")
+        # Without the persistent external-tools grant only the device summary is listed.
+        self.configure(devices=True, grants={})
+        self.outputs = [{"content": "ok"}]
+        self.wait(self.ai("start", text="仅设备")["id"])
+        user = self.inputs[-1][1]["messages"][-1]["content"]
+        context = json.loads(user.split("\n\n【当前情况】", 1)[1])
+        local = next(d for d in context["environment"]["devices"] if d["local"])
+        self.assertNotIn("external_tools", local)
+
+    def test_unauthorized_operation_is_hidden_and_rejected(self):
+        self.local()
+        self.configure(devices=True, grants={"device.external_tools.list": "allow"})
+        self.outputs = [
+            tool("run_command", device="local", command="printf should-not-run"),
+            tool("call_capability", id="terminal.command.run",
+                 arguments={"device": "local", "command": "printf should-not-run"}),
+            {"content": "不能执行"},
+        ]
+        sid = self.ai("start", text="尝试未授权命令")["id"]
+        result = self.wait(sid)
+        tools = {t["function"]["name"] for t in self.inputs[0][1]["tools"]}
+        self.assertNotIn("run_command", tools)
+        self.assertIn("call_capability", tools)
+        for index in (1, 2):
+            reply = json.loads(self.inputs[index][1]["messages"][-1]["content"])
+            self.assertIn("未获授权", reply["error"], reply)
+            self.assertEqual(reply["error_code"], "permission")
+        self.assertFalse(any(e.get("note", "").startswith("命令退出码") for e in result["events"]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_remote_write_fills_current_connection_into_approval_ticket(self):
+        b, _, _ = self.paired()
+        self.configure(devices=True, grants={"terminal.command.run": "ask"})
+        self.outputs = [tool("run_command", device=b.endpoint, command="printf remote"), {"content": "已停止"}]
+        sid = self.ai("start", text="远端执行")["id"]
+        view = self.wait(sid, "WaitingUser")
+        tools = {t["function"]["name"] for t in self.inputs[0][1]["tools"]}
+        self.assertIn("run_command", tools)
+        user = self.inputs[0][1]["messages"][-1]["content"]
+        context = json.loads(user.split("\n\n【当前情况】", 1)[1])
+        ids = [d.get("id") for d in context["environment"]["devices"]]
+        self.assertIn(self.a.endpoint, ids)
+        self.assertIn(b.endpoint, ids)
+        self.assertNotIn("local", ids)
+        status = self.a.mcp("get_device_status", {"device": b.endpoint})
+        self.assertTrue(status.get("connection"), status)
+        approval = view["approval"]
+        self.assertEqual(approval["operation"], "terminal.command.run")
+        args = json.loads(approval["call"]["function"]["arguments"])
+        self.assertEqual(args["device"], b.endpoint)
+        self.assertEqual(args["connection"], status["connection"])
+        self.ai("deny", session=sid, ticket=approval["ticket"])
+        self.wait(sid)
+        # A model-supplied stale generation is kept and rejected instead of being overwritten.
+        self.outputs = [tool("run_command", device=b.endpoint, command="printf remote",
+                             connection="stale-generation"), {"content": "已拒绝"}]
+        sid = self.ai("start", text="远端执行旧代次")["id"]
+        result = self.wait(sid)
+        self.assertIsNone(result.get("approval"))
+        event = next(e for e in result["events"] if e["kind"] == "tool")
+        self.assertIn("参数未通过校验", event["text"])
+        reply = json.loads(self.inputs[-1][1]["messages"][-1]["content"])
+        self.assertIn("连接代次", reply["error"], reply)
+        self.assertEqual(result["events"][-1]["text"], "已拒绝")
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic Claude component")
     def test_component_refresh_waits_then_verifies_actual_sessions(self):
         self.a=AiNode(self)
