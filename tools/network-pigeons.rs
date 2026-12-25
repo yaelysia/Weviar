@@ -38,6 +38,8 @@ const MAX_ROUTE_POOLS: usize = 8;
 /// Set in the deadline by a caller that also wants to know whether the stream
 /// runs on our own direct path. An older broker takes it for a long deadline.
 const ASKS_PATH: u32 = 1 << 31;
+const FORCE_CLASS_SHIFT: u32 = 29;
+const FORCE_CLASS_MASK: u32 = 3 << FORCE_CLASS_SHIFT;
 const MAX_PEERS: usize = 128;
 const MAX_STREAMS: usize = 96;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(23);
@@ -311,7 +313,7 @@ impl Pool {
             session: false, routes: RoutePools::default() }
     }
 
-    async fn open_route(self:&Arc<Self>, kind: RouteKind, proxy: Option<&str>, target: EndpointId)
+    async fn open_route(self:&Arc<Self>, kind: RouteKind, proxy: Option<&str>, target: EndpointId, class: u8)
         -> Result<(Arc<Pool>, Opened)>
     {
         // A fresh UDP socket cannot necessarily reproduce a punched NAT path.
@@ -322,7 +324,7 @@ impl Pool {
             if let Some(slot) = slot {
                 let current = slot.peer.lock().await.connection.clone();
                 if let Some(conn) = current.filter(|c| c.close_reason().is_none() && route(c)==b'D') {
-                    if let Ok(opened) = Opened::start(conn, target, true, 0).await {
+                    if let Ok(opened) = Opened::start(conn, target, true, class).await {
                         return Ok((self.clone(), opened));
                     }
                 }
@@ -347,7 +349,7 @@ impl Pool {
                 EndpointAddr::from_parts(target, ips.into_iter().map(TransportAddr::Ip))
             }
         };
-        let opened = route.open_class(address, 0).await?;
+        let opened = route.open_class(address, class).await?;
         Ok((route, opened))
     }
     async fn slot(&self, target: EndpointId) -> Result<Arc<Slot>> {
@@ -867,6 +869,26 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     bridge(socket, opened.stream).await
 }
 
+// Existing forced-route headers, with no class bits, remain normal priority.
+fn forced_deadline(deadline: u32) -> Result<(u8, Duration)> {
+    let class = ((deadline & FORCE_CLASS_MASK) >> FORCE_CLASS_SHIFT) as u8;
+    ensure!(class <= 2, "invalid forced route class");
+    let millis = deadline & !(ASKS_PATH | FORCE_CLASS_MASK);
+    ensure!(millis > 0, "empty broker deadline");
+    Ok((class, Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT)))
+}
+
+#[test]
+fn forced_route_deadline_preserves_priority_and_timeout() {
+    for class in 0..=2u32 {
+        assert_eq!(forced_deadline(2000 | (class << FORCE_CLASS_SHIFT)).unwrap(),
+                   (class as u8, Duration::from_millis(2000)));
+    }
+    assert!(forced_deadline(2000 | FORCE_CLASS_MASK).is_err());
+    assert!(forced_deadline(1 << FORCE_CLASS_SHIFT).is_err());
+    assert_eq!(forced_deadline(60_000).unwrap().1, DIAL_TIMEOUT);
+}
+
 async fn isolated_stream(mut socket: TcpStream, pool: Arc<Pool>, kind: RouteKind,
     header: &[u8; 104]) -> Result<()> {
     let target: EndpointId = std::str::from_utf8(&header[36..100])?.parse()?;
@@ -881,14 +903,12 @@ async fn isolated_stream(mut socket: TcpStream, pool: Arc<Pool>, kind: RouteKind
         Some(parse_proxy_url(&raw)?)
     } else { None };
     let deadline = u32::from_be_bytes(header[100..].try_into().unwrap());
-    let millis = deadline & !ASKS_PATH;
-    ensure!(millis > 0, "empty broker deadline");
-    let budget = Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT);
+    let (class, budget) = forced_deadline(deadline)?;
     // As with ordinary requests, a closed local caller or early application
     // bytes cancel the dial instead of letting it run unattended.
     let mut early = [0u8; 1];
     let result = tokio::select! {
-        result = tokio::time::timeout(budget, pool.open_route(kind, proxy.as_deref(), target)) => result,
+        result = tokio::time::timeout(budget, pool.open_route(kind, proxy.as_deref(), target, class)) => result,
         _ = socket.read(&mut early) => {
             bail!("local broker client closed or sent early bytes")
         }
@@ -908,7 +928,7 @@ async fn isolated_stream(mut socket: TcpStream, pool: Arc<Pool>, kind: RouteKind
     // Keep the isolated endpoint and connection alive for the whole bridge,
     // even if the route cache evicts this entry in the meantime.
     if let Some(ticket) = opened.ticket {
-        return session::outgoing(socket, route_pool, opened.connection, opened.stream, ticket, 0).await;
+        return session::outgoing(socket, route_pool, opened.connection, opened.stream, ticket, class).await;
     }
     let _route_pool = route_pool;
     let _connection = opened.connection;
@@ -1664,7 +1684,7 @@ mod tests {
             };
             assert_ne!(route_id, main_id);
             let warm = pool.open(server.addr()).await.unwrap();
-            let (selected, direct) = pool.open_route(RouteKind::Direct, None, server.id()).await.unwrap();
+            let (selected, direct) = pool.open_route(RouteKind::Direct, None, server.id(), 0).await.unwrap();
             assert!(Arc::ptr_eq(&pool, &selected));
             assert!(direct.reused);
             assert_eq!(direct.connection.stable_id(), warm.connection.stable_id());

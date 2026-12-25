@@ -90,6 +90,10 @@ fn proxy_bytes(url: &str) -> Result<Vec<u8>> {
 /// direct path. An older broker takes it for a long deadline and answers as
 /// before; closing the socket still cancels its dial in time.
 const ASKS_PATH: u32 = 1 << 31;
+// Forced routes reserve two high bits for priority. Legacy brokers cap
+// the deadline and cancel when the local caller closes, ignoring the class.
+const FORCE_CLASS_SHIFT: u32 = 29;
+const FORCE_CLASS_MASK: u32 = 3 << FORCE_CLASS_SHIFT;
 
 fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4], flags: u32) -> Result<Option<TcpStream>> {
     request_with(state,target,deadline,magic,flags,None)
@@ -111,7 +115,8 @@ fn request_with(state:&Path,target:&str,deadline:Instant,magic:&[u8;4],flags:u32
     header[..4].copy_from_slice(if force.is_some() || supports_class { magic } else { b"WVN1" });
     header[4..36].copy_from_slice(&token);
     header[36..100].copy_from_slice(target.as_bytes());
-    let millis = remaining(deadline)?.as_millis().clamp(1, u128::from(ASKS_PATH - 1)) as u32;
+    let max_millis = if force.is_some() { (1 << FORCE_CLASS_SHIFT) - 1 } else { ASKS_PATH - 1 };
+    let millis = remaining(deadline)?.as_millis().clamp(1, u128::from(max_millis)) as u32;
     header[100..].copy_from_slice(&(millis | flags).to_be_bytes());
     stream.write_all(&header).context("常驻网络端点未受理连接。")?;
     if let Some(url) = proxy {
@@ -145,9 +150,10 @@ pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant, class
 
 /// Opens one explicit path. Unlike `open`, there is no independent-dialer
 /// fallback: a missing or incompatible broker is reported immediately.
-pub(in crate::node) fn open_forced(state: &Path, target: &str, deadline: Instant, force: &Force,
+pub(in crate::node) fn open_forced(state: &Path, target: &str, deadline: Instant, class: Class, force: &Force,
     observe: impl FnOnce(&TcpStream) -> Result<()>) -> Result<(TcpStream, u8, bool)> {
-    let mut stream = request_with(state,target,deadline,force.magic(),0,Some(force))?
+    let flags = match class { Class::Interactive => 1, Class::Normal => 0, Class::Bulk => 2 } << FORCE_CLASS_SHIFT;
+    let mut stream = request_with(state,target,deadline,force.magic(),flags & FORCE_CLASS_MASK,Some(force))?
         .context("常驻网络端点不可用，无法按指定线路连接。")?;
     observe(&stream)?;
     stream.set_read_timeout(Some(remaining(deadline)?))?;
@@ -306,7 +312,7 @@ mod tests {
     fn forced_direct_and_relay_use_their_magic_and_ack() -> Result<()> {
         let (temp, listener) = broker_fixture("WVN2")?;
         let server = std::thread::spawn(move || -> Result<()> {
-            for (magic, ack) in [(&b"WVD1"[..], &b"OD1"[..]), (&b"WVR1"[..], &b"OR0"[..])] {
+            for (magic, ack, class) in [(&b"WVD1"[..], &b"OD1"[..], 1), (&b"WVR1"[..], &b"OR0"[..], 2)] {
                 let (mut socket, _) = listener.accept()?;
                 socket.set_read_timeout(Some(Duration::from_secs(3)))?;
                 let mut request = [0u8; 104];
@@ -314,17 +320,20 @@ mod tests {
                 assert_eq!(&request[..4], magic);
                 assert_eq!(&request[4..36], &[0xab; 32]);
                 assert_eq!(&request[36..100], "a".repeat(64).as_bytes());
-                assert_eq!(u32::from_be_bytes(request[100..].try_into().unwrap()) & ASKS_PATH, 0);
+                let deadline = u32::from_be_bytes(request[100..].try_into().unwrap());
+                assert_eq!(deadline & ASKS_PATH, 0);
+                assert_eq!((deadline & FORCE_CLASS_MASK) >> FORCE_CLASS_SHIFT, class);
+                assert!((1..=3000).contains(&(deadline & !FORCE_CLASS_MASK)));
                 socket.write_all(ack)?;
             }
             Ok(())
         });
         let target = "a".repeat(64);
         let (_, path, reused) = open_forced(temp.path(), &target,
-            Instant::now() + Duration::from_secs(3), &Force::Direct, |_| Ok(()))?;
+            Instant::now() + Duration::from_secs(3), Class::Interactive, &Force::Direct, |_| Ok(()))?;
         assert_eq!((path, reused), (b'D', true));
         let (_, path, reused) = open_forced(temp.path(), &target,
-            Instant::now() + Duration::from_secs(3), &Force::Relay, |_| Ok(()))?;
+            Instant::now() + Duration::from_secs(3), Class::Bulk, &Force::Relay, |_| Ok(()))?;
         assert_eq!((path, reused), (b'R', false));
         server.join().expect("broker fixture panicked")?;
         Ok(())
@@ -354,7 +363,7 @@ mod tests {
             Ok(())
         });
         let (_, path, reused) = open_forced(temp.path(), &"a".repeat(64),
-            Instant::now() + Duration::from_secs(3), &Force::Proxy(url.into()), |_| Ok(()))?;
+            Instant::now() + Duration::from_secs(3), Class::Normal, &Force::Proxy(url.into()), |_| Ok(()))?;
         assert_eq!((path, reused), (b'P', true));
         server.join().expect("broker fixture panicked")?;
         Ok(())
@@ -384,11 +393,11 @@ mod tests {
         });
         let target = "a".repeat(64);
         let error = open_forced(temp.path(), &target, Instant::now() + Duration::from_secs(3),
-            &Force::Relay, |_| Ok(())).unwrap_err();
+            Class::Normal, &Force::Relay, |_| Ok(())).unwrap_err();
         assert!(error.to_string().contains("指定线路"), "{error:#}");
         let started = Instant::now();
         let error = open_forced(temp.path(), &target, Instant::now() + Duration::from_secs(3),
-            &Force::Proxy("http://127.0.0.1:8080".into()), |_| Ok(())).unwrap_err();
+            Class::Normal, &Force::Proxy("http://127.0.0.1:8080".into()), |_| Ok(())).unwrap_err();
         assert!(!error.to_string().is_empty());
         assert!(started.elapsed() < Duration::from_secs(2));
         server.join().expect("broker fixture panicked")?;
@@ -412,7 +421,7 @@ mod tests {
     fn forced_route_requires_broker_instead_of_silent_fallback() {
         let temp = tempfile::tempdir().unwrap();
         let error = open_forced(temp.path(), &"a".repeat(64),
-            Instant::now() + Duration::from_secs(1), &Force::Direct, |_| Ok(())).unwrap_err();
+            Instant::now() + Duration::from_secs(1), Class::Normal, &Force::Direct, |_| Ok(())).unwrap_err();
         assert!(error.to_string().contains("常驻网络端点"), "{error:#}");
     }
 }

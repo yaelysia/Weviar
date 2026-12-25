@@ -363,7 +363,7 @@ fn tool_details_match_repeated_calls_and_redact_media_and_secrets() {
         push(
             &mut s,
             json!({"role":"tool","tool_call_id":i.to_string(),"content":json!({"answer":i,
-            "image_url":"data:image/png;base64,hidden","nested":{"token":"sensitive"}}).to_string()}),
+            "image_url":"data:image/png;base64,hidden","nested":{"token":"sensitive","accessToken":"sensitive","refreshToken":"sensitive","authToken":"sensitive","sessionToken":"sensitive","idToken":"sensitive","clientSecret":"sensitive","tokenCount":7}}).to_string()}),
         );
     }
     let g = rt.lock().unwrap();
@@ -372,6 +372,9 @@ fn tool_details_match_repeated_calls_and_redact_media_and_secrets() {
         let content = text(&view["text"]);
         assert!(!content.contains("sensitive") && !content.contains("base64"));
         assert!(content.contains('1'));
+        if section == "result" {
+            assert!(content.contains("\"tokenCount\": 7"));
+        }
     }
 }
 
@@ -385,6 +388,7 @@ fn older_mislabeled_dsml_completion_is_recoverable_without_replay() {
     s["calls"] = json!(36);
     push(&mut s, json!({"role":"assistant","content":frame}));
     event(&mut s, "assistant", frame);
+    event(&mut s, "status", "follow-up status");
     rt.lock().unwrap().save(&s).unwrap();
     let list = rt
         .request(&json!({"op":"list"}), Arc::new(Dummy), Value::Null)
@@ -420,6 +424,28 @@ fn old_stopped_turn_can_answer_without_restarting_work() {
     assert_eq!(s["tokens"], 253297);
     s["inflight"] = json!({"ticket":"unknown"});
     assert_eq!(budget::report(&s)["can_answer"], false);
+}
+
+#[test]
+fn new_input_clears_repair_closing_without_resetting_budget() {
+    let mut s = fixture();
+    budget::grant(&mut s, &json!({}), false).unwrap();
+    s["calls"] = json!(2);
+    s["tokens"] = json!(123);
+    s["repair_answer"] = json!(true);
+    assert_eq!(budget::closing(&s, &json!({}), &[], &[]), Some("answer"));
+    s["closing"] = json!("answer");
+    s["answer_only"] = json!(true);
+    s["pending"] = json!(["重新检查设备"]);
+    consume(&mut s);
+    assert_eq!(budget::closing(&s, &json!({}), &[], &[]), None);
+    assert!(s["closing"].is_null());
+    assert_eq!(s["calls"], 2);
+    assert_eq!(s["tokens"], 123);
+    assert_eq!(s["messages"][1]["content"], "重新检查设备");
+    s["repair_answer"] = json!(true);
+    budget::reset_answer_mode(&mut s);
+    assert_eq!(budget::closing(&s, &json!({}), &[], &[]), None);
 }
 
 #[test]
@@ -504,4 +530,77 @@ fn append_survives_stop_and_late_results_are_fenced() {
     consume(&mut s);
     assert_eq!(s["messages"][1]["content"], "不要启动");
     assert!(s["pending"].is_null());
+}
+
+#[test]
+fn appended_input_during_automatic_repair_reopens_tools() {
+    exercise_repair_with_new_input("append", true);
+}
+
+#[test]
+fn correction_during_automatic_repair_reopens_tools() {
+    exercise_repair_with_new_input("correct", false);
+}
+
+fn exercise_repair_with_new_input(op: &str, malformed_retry: bool) {
+    struct RepairHost {
+        requests: Mutex<Vec<bool>>,
+        waiting: AtomicBool,
+        released: AtomicBool,
+        malformed_retry: bool,
+    }
+    impl Host for RepairHost {
+        fn candidates(&self) -> Vec<String> { vec!["fixture-worker".into()] }
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"type":"function","function":{"name":"inspect_fixture","description":"read fixture","parameters":{"type":"object"}}})]
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("no actual tool call") }
+        fn remote(&self, _: &str, req: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            let n = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(!req.tools.is_empty());
+                requests.len()
+            };
+            if n == 2 {
+                self.waiting.store(true, Ordering::Release);
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                while !self.released.load(Ordering::Acquire) {
+                    ensure!(std::time::Instant::now() < until, "fixture wait timed out");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let content = if n == 1 || (n == 2 && self.malformed_retry) {
+                "<tool_call>invalid"
+            } else if n == 2 { "old reply" } else { "new reply" };
+            Ok(json!({"finish_reason":"stop","message":{"role":"assistant","content":content},"usage":{"total_tokens":5}}))
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let host = Arc::new(RepairHost {
+        requests: Mutex::new(Vec::new()),
+        waiting: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+        malformed_retry,
+    });
+    let cfg = json!({"model":"fixture","url":"http://localhost","remote_only":true,"max_tokens":4096});
+    let id = rt.request(&json!({"op":"start","text":"old task"}),host.clone(),cfg.clone()).unwrap()["id"].as_str().unwrap().to_owned();
+    let until = std::time::Instant::now()+Duration::from_secs(5);
+    while !host.waiting.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now()<until, "repair never started");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rt.request(&json!({"op":op,"session":id,"text":"new task"}),host.clone(),cfg).unwrap();
+    host.released.store(true, Ordering::Release);
+    let until = std::time::Instant::now()+Duration::from_secs(5);
+    loop {
+        let state = rt.lock().unwrap().load(&id).unwrap();
+        if state["state"] == "Completed" {
+            assert!(state["repair_answer"].is_null());
+            assert_eq!(state["messages"].as_array().unwrap().last().unwrap()["content"], "new reply");
+            break;
+        }
+        assert!(std::time::Instant::now()<until, "state={state}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*host.requests.lock().unwrap(), vec![true,false,true]);
 }

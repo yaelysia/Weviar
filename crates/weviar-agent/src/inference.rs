@@ -41,7 +41,7 @@ impl Runtime {
                 } else {
                     budget::closing(&s, config, messages, tools)
                 };
-                if reason.is_some() && s["closing"].is_null() && s["answer_only"] != true {
+                if reason.is_some() && s["closing"].is_null() && s["answer_only"] != true && s["repair_answer"] != true {
                     let note = if reason == Some("no_progress") {
                         "连续调查没有取得进展，正在根据已有证据回答"
                     } else {

@@ -117,6 +117,14 @@ fn sanitize(v: &mut Value) {
                     "access_token",
                     "refresh_token",
                     "auth_token",
+                    "accesstoken",
+                    "refreshtoken",
+                    "authtoken",
+                    "session_token",
+                    "sessiontoken",
+                    "id_token",
+                    "idtoken",
+                    "privatekey",
                 ]
                 .iter()
                 .any(|s| key.contains(s))

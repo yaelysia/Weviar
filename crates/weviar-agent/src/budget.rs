@@ -51,6 +51,11 @@ fn hit(s: &Value, limits: &Value) -> Option<&'static str> {
         .into_iter()
         .find(|k| count(limits, k) > 0 && count(s, k) >= count(limits, k))
 }
+pub(super) fn reset_answer_mode(s: &mut Value) {
+    for key in ["answer_only", "repair_answer", "closing"] {
+        s[key] = Value::Null;
+    }
+}
 pub(super) fn exhausted(s: &Value) -> bool {
     hit(s, &limits(s)).is_some()
 }
@@ -135,7 +140,7 @@ pub(super) fn closing(
     messages: &[Value],
     tools: &[Value],
 ) -> Option<&'static str> {
-    if s["answer_only"] == true {
+    if s["answer_only"] == true || s["repair_answer"] == true {
         return Some("answer");
     }
     let l = limits(s);
@@ -259,8 +264,8 @@ pub(super) fn recover_final(s: &mut Value) {
     s["messages"].as_array_mut().unwrap().pop();
     if let Some(e) = s["events"]
         .as_array_mut()
-        .and_then(|events| events.last_mut())
-        .filter(|e| e["kind"] == "assistant" && malformed(text(&e["text"])))
+        .and_then(|events| events.iter_mut().rev().find(|e| e["kind"] == "assistant"))
+        .filter(|e| malformed(text(&e["text"])))
     {
         e["kind"] = json!("status");
         e["text"] = json!("上次收尾时模型只返回了工具指令，未执行该操作。");

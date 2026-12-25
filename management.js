@@ -478,22 +478,23 @@ const nodeManagement = (() => {
             const section = el('section', '',
                 row('本机代理', '供指定的设备通过 HTTP(S) 代理访问公共中继。留空移除代理，仅代理的设备将无法建立新连接。', input, save),
                 status);
-            let proxy = '', dirty = false, saving = false, savedOnce = false, requestSeq = 0;
+            let proxy = '', dirty = false, saving = false, savedOnce = false, loaded = false, requestSeq = 0;
             input.addEventListener('input', () => { dirty = true; });
             const busy = value => { input.disabled = value; save.disabled = value; };
+            busy(true);
             routeSettings(device).then(data => {
                 if (!alive() || savedOnce) return;
                 proxy = typeof data?.proxy === 'string' ? data.proxy : '';
                 input.defaultValue = proxy;
                 const draft = positions.get(page)?.fields?.get('HTTP(S) 出口');
                 if (!saving && !dirty) input.value = draft !== undefined ? draft : proxy;
-                if (!saving) status.textContent = '';
+                if (!saving) { loaded = true; busy(false); status.textContent = ''; }
             }, error => {
                 if (!alive() || savedOnce) return;
                 if (!saving) status.textContent = '读不到线路设置：' + error.message;
             });
             async function saveProxy() {
-                if (saving) return;
+                if (!loaded || saving) return;
                 saving = true;
                 const request = ++requestSeq;
                 busy(true);
@@ -531,6 +532,7 @@ const nodeManagement = (() => {
             const item = create('button', name);
             item.type = 'button';
             item.setAttribute('aria-pressed', 'false');
+            item.disabled = true;
             item.addEventListener('click', () => chooseMode(mode));
             modeButtons.set(mode, item);
             seg.append(item);
@@ -579,16 +581,18 @@ const nodeManagement = (() => {
             loaded = true;
             applyMode(data?.mode);
             applyLast(data && Object.hasOwn(data,'last') ? data.last : null);
-            if (!saving) status.textContent = '';
+            if (!saving) {
+                for (const item of modeButtons.values()) item.disabled = false;
+                status.textContent = '';
+            }
         }, error => {
             if (!alive() || savedOnce) return;
-            loaded = true;
             lastDetail.textContent = '读不到最近实际线路。';
             lastDetail.title = '';
             if (!saving) status.textContent = '读不到线路设置：' + error.message;
         });
         async function chooseMode(mode) {
-            if (saving || !Object.hasOwn(routeModeNames,mode) || mode === modeState) return;
+            if (!loaded || saving || !Object.hasOwn(routeModeNames,mode) || mode === modeState) return;
             saving = true;
             const request = ++requestSeq;
             for (const item of modeButtons.values()) item.disabled = true;
@@ -743,7 +747,7 @@ const nodeManagement = (() => {
                     {soft:true,impact:'仅移除登记，不卸载工具或删除文件。'}):null;
                 return el('details','fold sect',create('summary',entry?tool.name+' · '+tool.id+' · '+states[tool.availability]:'登记外部工具'),
                     ...Object.values(fields),el('label','management-field','手动可用性',status),
-                    entry?create('p','最近登记：'+time(entry.updated_at)+'；状态确认：'+(entry.availability_reported_at==null?'未确认':time(entry.availability_reported_at)),'sub'):null,
+                    entry?create('p','最近登记：'+time(entry.updated_at * 1000)+'；状态确认：'+(entry.availability_reported_at==null?'未确认':time(entry.availability_reported_at * 1000)),'sub'):null,
                     el('div','line manage-foot',save,remove));
             }
             body.replaceChildren(create('p','只登记已经存在的工具及其 Skill；不会安装、探测或执行工具。请勿填写凭据。','sub'),

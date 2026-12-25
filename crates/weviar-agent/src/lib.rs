@@ -401,7 +401,8 @@ impl Runtime {
             "resume" => {
                 ensure!(!active && s["state"] == "Paused", "当前不可恢复");
                 if budget::exhausted(&s) {
-                    let only = s["answer_only"] == true;
+                    let only = !s["pending"].is_array()
+                        && (s["answer_only"] == true || s["repair_answer"] == true);
                     budget::grant(&mut s, &config, only)?;
                     event(&mut s, "status", "已按当前设置追加预算，沿用已确认的结果");
                 }
@@ -438,6 +439,7 @@ impl Runtime {
             }
         }
         if matches!(op, "start" | "correct") {
+            budget::reset_answer_mode(&mut s);
             s["stopping"] = json!(false);
             actions::abandon(&mut s);
             s["focus"] = Value::Null;
@@ -688,6 +690,9 @@ impl Runtime {
                 current["skills"] = s["skills"].clone();
                 current["progress"] = s["progress"].clone();
                 current["pending"] = Value::Null;
+                for key in ["answer_only", "repair_answer", "closing"] {
+                    current[key] = s[key].clone();
+                }
                 current["state"] = json!("WaitingModel");
                 budget::check_turn(&current)?;
                 if prepared["compacted"] == true && current["compact_at"] != json!(messages.len()) {
@@ -761,9 +766,14 @@ impl Runtime {
                 let retry = s["repair_answer"] != true
                     && !s["pending"].is_array()
                     && budget::retry_fits(&s, &messages, config);
-                s["repair_answer"] = json!(true);
-                s["answer_only"] = json!(true);
                 g.jobs.get_mut(id).unwrap().draft.clear();
+                if s["pending"].is_array() {
+                    budget::reset_answer_mode(&mut s);
+                    event(&mut s, "status", "已拦截无效模型输出，继续处理追加要求。");
+                    g.save(&s)?;
+                    continue;
+                }
+                s["repair_answer"] = json!(true);
                 if retry {
                     event(
                         &mut s,
@@ -800,6 +810,9 @@ impl Runtime {
                 );
             }
             s["calls"] = json!(count(&s, "calls") + 1);
+            if s["repair_answer"] == true {
+                s["answer_only"] = Value::Null;
+            }
             s["repair_answer"] = Value::Null;
             s["images"] = Value::Null;
             pictures::retire(&mut s, false);
@@ -840,6 +853,9 @@ fn check(c: &AtomicBool) -> Result<()> {
 }
 fn consume(s: &mut Value) {
     if let Value::Array(inputs) = s["pending"].take() {
+        if !inputs.is_empty() {
+            budget::reset_answer_mode(s);
+        }
         for v in inputs {
             if v.is_object() {
                 push(s, v)

@@ -36,7 +36,7 @@ async function exerciseNode() {
     let sessions = [{id: sessionId, pid: 24831, attached: false}];
     let listMode = 'deferred', finishFirstList, copied, opened, launchCommand = '', launched = false;
     let failReads = false, holdRead = false, rejectRead, eventStream;
-    let rejectLoginChange = false;
+    let rejectLoginChange = false, localRouteRead;
     window.EventSource = class {
         constructor() { this.handlers = {}; eventStream = this; }
         addEventListener(name, handler) { this.handlers[name] = handler; }
@@ -85,7 +85,8 @@ async function exerciseNode() {
             else if (p.action === 'check') value = {accepted: true};
             else if (p.action === 'route-settings') {
                 check(p.endpoint === 'local' && !p.connection,'代理地址被送往远端');
-                value = {proxy:p.proxy || '',mode:'auto'};
+                if (!p.save && !localRouteRead) await new Promise(resolve=>{localRouteRead=resolve;});
+                value = {proxy:p.save?p.proxy:'http://127.0.0.1:7890',mode:'auto'};
             }
             else if (p.action === 'node-manage') {
                 check(p.endpoint === 'local', '没有管理能力的设备收到了管理请求');
@@ -232,6 +233,12 @@ async function exerciseNode() {
     manageTab('连接').click();
     check(shown($id('local-link')) && $id('local-port').disabled && shown($id('disable')), 'SSH settings lost backend state');
     const outlet=$id('management-body').querySelector('[aria-label="HTTP(S) 出口"]');
+    await until(()=>localRouteRead,'本机线路读取未发起');
+    check(outlet.disabled && find($id('management-body'),'保存出口').disabled,'初始设置未读取时允许写入');
+    find($id('management-body'),'保存出口').click();
+    check(!calls.some(p=>p.action==='route-settings'&&p.save),'读取前保存了空出口');
+    localRouteRead();
+    await until(()=>!outlet.disabled && outlet.value==='http://127.0.0.1:7890','本机线路设置未载入');
     outlet.value='http://127.0.0.1:8080';
     outlet.dispatchEvent(new Event('input'));
     clickText($id('management-body'),'保存出口');
@@ -772,7 +779,7 @@ async function exerciseClaude() {
 }
 
 async function exerciseManagement() {
-    let releaseSlowConfig,holdStatus=false,releaseStatus;
+    let releaseSlowConfig,holdStatus=false,releaseStatus,holdRoute=false,releaseRoute;
     const $id = id => document.getElementById(id);
     const check = (condition, message) => { if (!condition) throw Error(message); };
     const until = async (condition, message) => {
@@ -820,6 +827,7 @@ async function exerciseManagement() {
             else if(p.action==='route-settings'||p.action==='route-probe'){
                 check(p.endpoint===endpoint&&p.connection===serverConnection,'线路请求没有绑定当前设备');
                 calls.push(p);
+                if(p.action==='route-settings'&&!p.save&&holdRoute)await new Promise(resolve=>{releaseRoute=resolve;});
                 if(p.action==='route-probe'&&p.path==='member')
                     return new Response(JSON.stringify({error:'没有可用中转'}),{status:503});
                 value=p.action==='route-probe'?{path:p.path,ms:42,reused:false,at:1700000000}:
@@ -847,7 +855,7 @@ async function exerciseManagement() {
                         if(p.operation==='external-tools-put'){
                             const tool=p.params.tool;
                             toolRegistry.tools=toolRegistry.tools.filter(e=>e.tool.id!==tool.id);
-                            toolRegistry.tools.push({tool,updated_at:123,availability_reported_at:123});
+                            toolRegistry.tools.push({tool,updated_at:1700000000,availability_reported_at:1700000000});
                         } else if(p.operation==='external-tools-remove')toolRegistry.tools=toolRegistry.tools.filter(e=>e.tool.id!==p.params.id);
                         else throw Error('Unexpected registry action');
                         toolRegistry.revision++;
@@ -926,6 +934,7 @@ async function exerciseManagement() {
     click(form,'登记');
     await until(()=>!body.inert&&body.textContent.includes('<b>Fixture</b>'),'Registry insert did not render');
     check(!body.querySelector('summary b'),'Tool metadata was interpreted as HTML');
+    check(body.textContent.includes(WeviarUI.when(1700000000000)),'外部工具登记时间的秒/毫秒单位错误');
     check(toolRegistry.tools[0].tool.skill==='skills/fixture/SKILL.md','Skill location was lost');
     const existing=body.querySelector('details');existing.open=true;
     existing.querySelector('[aria-label="版本（可选） (fixture-cli)"]').value='2';
@@ -939,8 +948,13 @@ async function exerciseManagement() {
     const statusReads=()=>calls.filter(c=>c.operation==='status').length;
     const beforeReturn=statusReads();
     nameField().value='未提交名称';
+    holdRoute=true;
     click(tabs,'连接');
-    await until(()=>releaseSlowConfig,'没有发起配置读取');
+    await until(()=>releaseSlowConfig&&releaseRoute,'没有发起配置读取');
+    check(buttonNamed('优先代理')?.disabled,'读取前允许更改线路策略');
+    buttonNamed('优先代理').click();
+    check(!calls.some(x=>x.action==='route-settings'&&x.save),'读取前改变线路策略');
+    holdRoute=false;releaseRoute();
     await until(()=>!body.inert&&body.textContent.includes('19 ms'),'远端端口阻塞了本机线路设置');
     click(body,'优先代理');
     await until(()=>calls.some(x=>x.action==='route-settings'&&x.save&&x.mode==='proxy'),'没有保存目标线路');

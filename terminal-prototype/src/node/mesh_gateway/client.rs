@@ -219,10 +219,10 @@ impl Flight {
     }
 
     fn dial_forced(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>,
-        _class:broker::Class, force:&broker::Force) -> Result<Self> {
+        class:broker::Class, force:&broker::Force) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
         let started = Instant::now();
-        let (socket, route, reused) = broker::open_forced(state, target, end, force, |socket| {
+        let (socket, route, reused) = broker::open_forced(state, target, end, class, force, |socket| {
             if let Some(a) = attempt { a.track(Arc::new(Link::Socket(socket.try_clone()?)))?; }
             Ok(())
         })?;
