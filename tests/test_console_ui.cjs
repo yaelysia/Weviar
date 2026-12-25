@@ -2514,7 +2514,7 @@ async function exerciseAiRuntime() {
             if(p.op==='approve'||p.op==='resolve')mode='running';
             if(p.op==='stop')mode='done';
             if(p.op==='memory-list')result={enabled:true,memories:[
-                {name:'部署步骤',value:'运行 rustup update',source:'user',pinned:true,updated:1,kind:'howto',device:sharedId},
+                {name:'部署步骤',value:'运行 rustup update',source:'user',pinned:true,updated:1,kind:'howto',device:member},
                 {name:'退出设备偏好',value:'文本',source:'user',pinned:false,updated:1,kind:'preference',device:'gone-device-id'}]};
             if(p.op==='save') {
                 if ((!p.profile.id && p.profile.key!=='fixture-key') || p.profile.model!=='fixture-v1')throw Error('错误的模型配置');
@@ -2646,7 +2646,8 @@ async function exerciseAiRuntime() {
     $id('main-nav').querySelector('[data-key=home]').click();
     await until(()=>$id('home-weave').querySelector('[data-row="ai/one"]')?.textContent.includes('跟踪中'),'首页没有显示跟踪中');
     location.hash='#/run/one';
-    await until(()=>waitCard('watch')?.textContent.includes('取消'),'返回会话后等待列表缺失');
+    // 离开会话后等待列表仍留在页面里，要等它重新显示出来再点。
+    await until(()=>shown(waitCard('watch')),'返回会话后等待列表缺失');
     press(waitCard('watch'),'取消');
     await until(()=>calls.some(p=>p.op==='unwait'&&p.ticket==='watch'),'取消等待没有绑定票据');
     // 权限改过以后，等待要按现在的权限重新登记。
@@ -2659,7 +2660,7 @@ async function exerciseAiRuntime() {
     $id('main-nav').querySelector('[data-key=home]').click();
     await until(()=>$id('home-weave').querySelector('[data-row="ai/one"]')?.textContent.includes('需要核对'),'首页在等待出问题时没有显示需要核对');
     location.hash='#/run/one';
-    await until(()=>waitCard('wait-1'),'返回会话后等待列表缺失');
+    await until(()=>shown(waitCard('wait-1')),'返回会话后等待列表缺失');
     press(waitCard('wait-1'),'按当前权限恢复');
     await until(()=>calls.some(p=>p.op==='rearm'&&p.ticket==='wait-1'),'恢复等待没有绑定原条件');
     await until(()=>[...run.querySelectorAll('button')].some(b=>b.textContent==='停止'&&shown(b)&&!b.disabled),'运行中没有停止按钮');
@@ -2704,10 +2705,10 @@ async function exerciseAiRuntime() {
     $id('ai-memory').click();
     await until(()=>$id('side').textContent.includes('你保存的'),'记忆未显示');
     const memorySide=$id('side'), memoryForm=memorySide.querySelector('.memory-form');
-    check(memorySide.textContent.includes('做法')&&memorySide.textContent.includes('适用设备 Shared only')&&memorySide.textContent.includes('gone-device-id'),'记忆列表没有显示类型、适用设备或已退出设备 ID');
+    check(memorySide.textContent.includes('做法')&&memorySide.textContent.includes('适用设备 Server')&&memorySide.textContent.includes('gone-device-id'),'记忆列表没有显示类型、适用设备或已退出设备 ID');
     check(memoryForm.querySelector('[name=kind]').value==='fact'&&memoryForm.querySelector('[name=device]').value==='','记忆表单缺少类型或适用设备');
-    clickText(memorySide,'修改');
-    check(memoryForm.querySelector('[name=kind]').value==='howto'&&memoryForm.querySelector('[name=device]').value===sharedId&&memoryForm.querySelector('[name=name]').value==='部署步骤','修改记忆没有回填类型或设备');
+    press(memorySide,'修改');
+    check(memoryForm.querySelector('[name=kind]').value==='howto'&&memoryForm.querySelector('[name=device]').value===member&&memoryForm.querySelector('[name=name]').value==='部署步骤','修改记忆没有回填类型或设备');
     $id('side-close').click();
     location.hash='#/settings/ai';
     await until(()=>shown(config)&&input('model').value==='fixture-v1','设置没有保留配置');
