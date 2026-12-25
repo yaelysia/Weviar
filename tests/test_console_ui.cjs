@@ -1110,7 +1110,7 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
         fs.writeFileSync(page, '<!doctype html><body><iframe id="viewport" width="360" height="860" style="border:0" src="'+child+'"></iframe><script>addEventListener("message",e=>{if(e.source===document.getElementById("viewport").contentWindow)document.body.textContent=e.data;});</script></body>');
     }
     const {stdout,stderr,status,error} = spawnSync(chrome,['--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--force-prefers-reduced-motion',
-        '--window-size=1440,960','--user-data-dir='+path.join(dir,'profile'),'--virtual-time-budget='+(exercise===exerciseAiRuntime?26000:14000),'--dump-dom',pathToFileURL(page).href],
+        '--window-size=1440,960','--user-data-dir='+path.join(dir,'profile'),'--virtual-time-budget='+(exercise===exerciseAiRuntime?60000:14000),'--dump-dom',pathToFileURL(page).href],
         {encoding:'utf8',timeout:35000});
     assert.ifError(error);assert.equal(status,0,stderr);
     assert.match(stdout.slice(stdout.lastIndexOf('<body')), /CONSOLE_PASS<\/body>/);
@@ -2445,8 +2445,9 @@ async function exerciseAiRuntime() {
     const shown = node => Boolean(node && node.offsetParent !== null);
     const check = (ok, why) => { if (!ok) throw Error(why); };
     const tick = () => new Promise(resolve=>setTimeout(resolve,80));
+    // 页面用虚拟时间运行，图片解码却按真实时间进行，等待次数要留足。
     const until=async (ok,why)=>{
-        for(let i=0;i<60;i++){if(ok())return;await tick()}
+        for(let i=0;i<200;i++){if(ok())return;await tick()}
         throw Error(why)
     };
     const press = (root, label) => {
