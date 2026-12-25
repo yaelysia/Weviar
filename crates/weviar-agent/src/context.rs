@@ -26,6 +26,13 @@ pub(super) fn model_messages(messages: &[Value], worker: &str, reasoning: &str) 
         if original["role"] == "user" {
             if let Some(context) = original.get("context").and_then(Value::as_object) {
                 let mut delta = Map::new();
+                if let Some(previous) = &last_context {
+                    for (key, value) in previous {
+                        if !context.contains_key(key) && !value.is_null() {
+                            delta.insert(key.clone(), Value::Null);
+                        }
+                    }
+                }
                 for (key, value) in context {
                     if last_context.as_ref().and_then(|previous| previous.get(key)) != Some(value) {
                         delta.insert(key.clone(), value.clone());
@@ -163,54 +170,6 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
                 }
                 continue;
             }
-            if page["result_ref"].is_string()
-                && page["task"].is_null()
-                && !page["operations"].is_array()
-            {
-                if let Some(rows) = page["devices"].as_array_mut() {
-                    for row in rows {
-                        if let Some(fields) = row.as_object_mut() {
-                            fields.retain(|k, _| {
-                                matches!(
-                                    k.as_str(),
-                                    "id" | "name"
-                                        | "local"
-                                        | "reachable"
-                                        | "connection_state"
-                                        | "connection"
-                                )
-                            });
-                        }
-                    }
-                }
-                if let Some(fields) = page.as_object_mut() {
-                    fields.retain(|k, _| {
-                        matches!(
-                            k.as_str(),
-                            "result_ref"
-                                | "id"
-                                | "device"
-                                | "name"
-                                | "devices"
-                                | "reachable"
-                                | "connection_state"
-                                | "connection"
-                                | "version"
-                                | "platform"
-                                | "next_cursor"
-                                | "total"
-                                | "reported"
-                                | "finding"
-                                | "tasks"
-                                | "error"
-                                | "diagnostic"
-                        )
-                    });
-                }
-                page["excerpt"] = json!(true);
-                reply["content"] = json!(page.to_string());
-                continue;
-            }
             if name != "list_capabilities" {
                 continue;
             }
@@ -234,7 +193,8 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
             for m in g.iter_mut().skip(1) {
                 let body = text(&m["content"]);
                 if body.len() > 1200 && i + 1 < n {
-                    if serde_json::from_str::<Value>(body).is_ok_and(|v| {
+                    let parsed = serde_json::from_str::<Value>(body).ok();
+                    if parsed.as_ref().is_some_and(|v| {
                         v["task"].is_object()
                             || v["operations"].is_array()
                             || v["summary"].is_object()
@@ -242,10 +202,22 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
                         continue;
                     }
                     let before = estimate(m);
-                    m["content"] = json!(format!(
-                        "历史结果节选，完整内容保存在会话记录。{}",
-                        body.chars().take(240).collect::<String>()
-                    ));
+                    let replacement = if let Some(reference) =
+                        parsed.as_ref().and_then(|v| v["ref"].as_str())
+                    {
+                        json!({
+                            "ref": reference,
+                            "excerpt": true,
+                            "preview": body.chars().take(240).collect::<String>(),
+                        })
+                        .to_string()
+                    } else {
+                        format!(
+                            "历史结果节选，完整内容保存在会话记录。{}",
+                            body.chars().take(240).collect::<String>()
+                        )
+                    };
+                    m["content"] = json!(replacement);
                     cost = cost.saturating_sub(before).saturating_add(estimate(m));
                 }
             }

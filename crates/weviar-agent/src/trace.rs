@@ -54,7 +54,12 @@ pub(super) fn note(op: &str, r: &Value) -> String {
     }
     if op == "read_result" {
         if let Some(matches) = r["matches"].as_array() {
-            return format!("按关键字查找，命中 {} 处", matches.len());
+            let total = r["total"].as_u64().unwrap_or(matches.len() as u64);
+            return if total as usize > matches.len() {
+                format!("按关键字查找，命中 {total} 处，返回 {} 处", matches.len())
+            } else {
+                format!("按关键字查找，命中 {total} 处")
+            };
         }
         let offset = count(r, "offset");
         let end = offset + text(&r["text"]).chars().count() as u64;
@@ -230,7 +235,7 @@ pub(super) fn details(g: &Inner, s: &Value, req: &Value) -> Result<Value> {
         .unwrap_or(json!("[参数格式无效]"));
     let mut result: Value = serde_json::from_str(text(&answer["content"]))?;
     let reference = format!("r{seq}");
-    if result["ref"] == reference || result["result_ref"] == reference {
+    if result["ref"] == reference {
         let body: String =
             g.db.query_row(
                 "SELECT body FROM results WHERE session=? AND ref=?",

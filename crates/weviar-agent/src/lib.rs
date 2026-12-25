@@ -159,8 +159,14 @@ impl Runtime {
         } else {
             input
         };
-        let mut inner = self.lock()?;
         let op = text(&req["op"]);
+        // Situation lookups may read the network or other devices; never hold the session lock.
+        let environment = if matches!(op, "start" | "append" | "correct") {
+            host.environment()
+        } else {
+            Value::Null
+        };
+        let mut inner = self.lock()?;
         let mut id = text(&req["session"]).to_owned();
         if op == "list" {
             let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END FROM sessions ORDER BY rowid DESC LIMIT 200")?;
@@ -425,9 +431,7 @@ impl Runtime {
                     s["pending"] = json!([])
                 }
                 let mut entry = pictures::message(&mut s, input, uploads)?;
-                if let Some(context) = situation(&inner.db, &s, &config, host.as_ref())? {
-                    entry["context"] = context;
-                }
+                entry["context"] = situation(&inner.db, &s, &config, host.as_ref(), &environment)?;
                 s["pending"].as_array_mut().unwrap().push(entry);
                 inner.save(&s)?;
                 return Ok(json!({"id":id}));
@@ -448,9 +452,7 @@ impl Runtime {
                 s["turn_start"] = json!(s["messages"].as_array().unwrap().len());
             }
             let mut message = pictures::message(&mut s, input, uploads)?;
-            if let Some(context) = situation(&inner.db, &s, &config, host.as_ref())? {
-                message["context"] = context;
-            }
+            message["context"] = situation(&inner.db, &s, &config, host.as_ref(), &environment)?;
             push(&mut s, message);
         }
         s["state"] = json!("Running");
@@ -509,10 +511,10 @@ impl Runtime {
             for (i, message) in raw.iter().enumerate() {
                 if i == 0 {
                     kept.push(message.clone());
-                } else if message.get("notice").is_some_and(|v| !v.is_null()) {
-                    continue;
                 } else if i >= boundary {
                     kept.push(message.clone());
+                } else if message.get("notice").is_some_and(|v| !v.is_null()) {
+                    continue;
                 } else if message["role"] == "user" {
                     let mut message = message.clone();
                     if let Some(object) = message.as_object_mut() {
@@ -553,10 +555,17 @@ impl Runtime {
         let mut boundary = source.len();
         let mut end = from;
         for (idx, m) in raw.iter().enumerate().take(until).skip(from) {
+            // Summary material must not carry private fields or another endpoint's reasoning.
+            let rendered = context::model_messages(std::slice::from_ref(m), "", "omit");
+            let body = rendered
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
             let row = format!(
                 "\n{}: {}",
                 text(&m["role"]),
-                m.to_string().chars().take(600).collect::<String>()
+                body.chars().take(600).collect::<String>()
             );
             let row_cost = context::estimate(&json!(row));
             if source_cost + row_cost > budget / 2 {
@@ -865,14 +874,14 @@ fn situation(
     s: &Value,
     config: &Value,
     host: &dyn Host,
-) -> Result<Option<Value>> {
+    environment: &Value,
+) -> Result<Value> {
     let mut object = serde_json::Map::new();
     if !s["page"].is_null() {
         object.insert("page".into(), s["page"].clone());
     }
-    let environment = host.environment();
     if !environment.is_null() {
-        object.insert("environment".into(), environment);
+        object.insert("environment".into(), environment.clone());
     }
     if config["memory"] == true {
         let tools = tools_for(host, config);
@@ -886,7 +895,7 @@ fn situation(
             object.insert("memory".into(), memory);
         }
     }
-    Ok((!object.is_empty()).then_some(Value::Object(object)))
+    Ok(Value::Object(object))
 }
 
 fn check(c: &AtomicBool) -> Result<()> {

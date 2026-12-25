@@ -65,14 +65,7 @@ fn observation(call: &Value, out: &Value) -> (u64, u64) {
     if let Some(fields) = stable.as_object_mut() {
         // Sampling timestamps, round-trip time and page references change even
         // when the relevant service is still in exactly the same state.
-        for k in [
-            "checked_at",
-            "last_seen",
-            "confirmed_at",
-            "elapsed_ms",
-            "result_ref",
-            "ref",
-        ] {
+        for k in ["checked_at", "last_seen", "confirmed_at", "elapsed_ms", "ref"] {
             fields.remove(k);
         }
         if f["name"] == "find_sessions" {
@@ -107,17 +100,14 @@ pub(super) fn complete(s: &mut Value, answers: &mut [Value]) {
         s["activity"] = json!({})
     }
     s["activity"]["tools"] = json!(count(&s["activity"], "tools") + calls.len() as u64);
-    let mut p = s["progress"].take();
-    if !p.is_object() {
-        p = json!({})
-    }
-    let mut last_key = text(&p["key"]).to_owned();
-    let mut last_value = text(&p["value"]).to_owned();
-    let mut streak = if p["count"].is_number() {
-        count(&p, "count")
-    } else {
-        0
-    };
+    let p = s["progress"].take();
+    let mut recent: Vec<Value> = p["recent"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry["key"].is_string() && entry["value"].is_string())
+        .collect();
     let mut close = false;
     for (call, response) in calls.iter().zip(answers.iter_mut()) {
         let name = text(&call["function"]["name"]);
@@ -129,13 +119,30 @@ pub(super) fn complete(s: &mut Value, answers: &mut [Value]) {
         };
         let (key, value) = observation(call, &out);
         let (key, value) = (key.to_string(), value.to_string());
-        streak = if key == last_key && value == last_value {
-            streak + 1
-        } else {
-            1
+        let existing = recent.iter().position(|entry| text(&entry["key"]) == key);
+        let streak = match existing {
+            Some(index) => {
+                let same = text(&recent[index]["value"]) == value;
+                let mut entry = recent.remove(index);
+                let n = if same {
+                    super::count(&entry, "count").saturating_add(1)
+                } else {
+                    1
+                };
+                entry["value"] = json!(value);
+                entry["count"] = json!(n);
+                recent.push(entry);
+                n
+            }
+            None => {
+                recent.push(json!({"key":key,"value":value,"count":1}));
+                1
+            }
         };
-        last_key = key;
-        last_value = value;
+        if recent.len() > 16 {
+            let drop_count = recent.len() - 16;
+            recent.drain(0..drop_count);
+        }
         if streak >= 3 {
             if let Some(fields) = out.as_object_mut() {
                 fields.insert(
@@ -148,9 +155,7 @@ pub(super) fn complete(s: &mut Value, answers: &mut [Value]) {
         close |= streak >= 6;
     }
     s["progress"] = json!({
-        "key": last_key,
-        "value": last_value,
-        "count": streak,
+        "recent": recent,
         "close": close,
     });
 }

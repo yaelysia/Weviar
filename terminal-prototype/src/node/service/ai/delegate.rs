@@ -110,6 +110,13 @@ fn signed_bytes(value: &Value) -> Vec<u8> {
     bytes.extend(value.to_string().as_bytes());
     bytes
 }
+fn ensure_wire(value: &Value) -> Result<()> {
+    ensure!(
+        signed_bytes(value).len() <= LIMIT,
+        "overflow: 推理请求超出节点通道上限"
+    );
+    Ok(())
+}
 pub(super) fn packet(state: &Path, value: Value) -> Result<Value> {
     let bytes = signed_bytes(&value);
     ensure!(bytes.len() <= LIMIT, "推理请求超出节点通道上限");
@@ -157,19 +164,23 @@ pub(super) fn submit(
         "推理端身份或账户变化"
     );
     let pairing = json!(generation);
+    let payload = |op: &str, token: &str, data: Value| {
+        json!({"op":op,"token":token,"from":endpoint(&local),"to":endpoint(peer),
+            "stamp":r.stamp,"shared":r.config["shared"],"url":r.config["url"],"model":r.config["model"],"data":data})
+    };
     let exchange = |op: &str, token: &str, data: Value| -> Result<Value> {
         host.validate()?;
         ensure!(
             mesh::enrollments_active(&node.state, &local, peer)?,
             "成员身份已失效"
         );
-        let payload = json!({"op":op,"token":token,"from":endpoint(&local),"to":endpoint(peer),
-            "stamp":r.stamp,"shared":r.config["shared"],"url":r.config["url"],"model":r.config["model"],"data":data});
+        let wire = payload(op, token, data);
+        ensure_wire(&wire)?;
         let reply = manage::invoke(
             node.as_ref(),
             &peer.endpoint,
             "ai-inference",
-            &packet(&node.state, payload)?,
+            &packet(&node.state, wire)?,
             &pairing,
         )?;
         let response = verify(peer, &reply)?;
@@ -188,11 +199,9 @@ pub(super) fn submit(
     let offered = exchange("offer", "", json!({}))?;
     let token = offered["token"].as_str().context("推理接单失败")?;
     ensure!(!r.cancel.load(Ordering::Acquire), "请求已停止");
-    exchange(
-        "begin",
-        token,
-        json!({"messages":r.messages,"tools":r.tools,"max_tokens":r.config["max_tokens"],"effort":r.config["effort"]}),
-    )?;
+    let begin = json!({"messages":r.messages,"tools":r.tools,"max_tokens":r.config["max_tokens"],"effort":r.config["effort"]});
+    ensure_wire(&payload("begin", token, begin.clone()))?;
+    exchange("begin", token, begin)?;
     let started = Instant::now();
     let mut offset = 0;
     let mut miss = false;
@@ -402,4 +411,17 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
     }
     drop(jobs);
     packet(&node.state, response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_inference_packet_reports_overflow() {
+        let big = json!({"op":"begin","token":"t","data":{"messages":[{"role":"user","content":"x".repeat(LIMIT)}]}});
+        let error = ensure_wire(&big).unwrap_err().to_string();
+        assert!(error.starts_with("overflow:"), "{error}");
+        assert!(ensure_wire(&json!({"op":"offer","data":{}})).is_ok());
+    }
 }

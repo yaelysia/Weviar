@@ -541,7 +541,7 @@ fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<Value>
     let body = result.to_string();
     let chars: Vec<char> = body.chars().collect();
     let total = chars.len();
-    let preserved: Vec<(&str, Value)> = ["task", "error", "error_code", "next_action"]
+    let preserved: Vec<(&str, Value)> = ["task", "error_code", "next_action"]
         .iter()
         .filter_map(|key| {
             result
@@ -550,6 +550,20 @@ fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<Value>
                 .map(|value| (*key, value.clone()))
         })
         .collect();
+    let error = result.get("error").filter(|value| !value.is_null()).map(|value| match value {
+        Value::String(text) if text.chars().count() > 1000 => {
+            json!(text.chars().take(1000).collect::<String>())
+        }
+        Value::String(_) => value.clone(),
+        other => {
+            let rendered = other.to_string();
+            if rendered.chars().count() > 1000 {
+                json!(rendered.chars().take(1000).collect::<String>())
+            } else {
+                other.clone()
+            }
+        }
+    });
     let build = |keep: usize| -> Value {
         let head = keep * 7 / 10;
         let tail = keep - head;
@@ -561,6 +575,9 @@ fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<Value>
         let mut out = json!({"ref":reference,"preview":preview,"chars":total});
         for (key, value) in &preserved {
             out[*key] = value.clone();
+        }
+        if let Some(error) = &error {
+            out["error"] = error.clone();
         }
         out
     };
@@ -574,16 +591,13 @@ fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<Value>
             hi = mid - 1;
         }
     }
-    while lo > 0 && context::estimate(&build(lo)) > cap {
-        lo -= 1;
-    }
     Some(build(lo))
 }
 
-fn find_matches(body: &str, query: &str) -> Vec<(usize, usize)> {
+fn find_matches(body: &str, query: &str) -> (Vec<(usize, usize)>, usize) {
     let needle: Vec<char> = query.to_lowercase().chars().collect();
     if needle.is_empty() {
-        return vec![];
+        return (vec![], 0);
     }
     let mut folded = Vec::new();
     for (index, ch) in body.chars().enumerate() {
@@ -592,16 +606,20 @@ fn find_matches(body: &str, query: &str) -> Vec<(usize, usize)> {
         }
     }
     let mut matches = Vec::new();
+    let mut total = 0usize;
     let mut i = 0;
-    while i + needle.len() <= folded.len() && matches.len() < 20 {
+    while i + needle.len() <= folded.len() {
         if (0..needle.len()).all(|j| folded[i + j].0 == needle[j]) {
-            matches.push((folded[i].1, folded[i + needle.len() - 1].1 + 1));
+            if matches.len() < 20 {
+                matches.push((folded[i].1, folded[i + needle.len() - 1].1 + 1));
+            }
+            total += 1;
             i += needle.len();
         } else {
             i += 1;
         }
     }
-    matches
+    (matches, total)
 }
 
 impl Runtime {
@@ -618,7 +636,8 @@ impl Runtime {
         let all: Vec<char> = body.chars().collect();
         let total = all.len();
         if let Some(query) = args.get("query").and_then(Value::as_str).filter(|q| !q.is_empty()) {
-            let matches = find_matches(&body, query)
+            let (found, total_matches) = find_matches(&body, query);
+            let matches = found
                 .into_iter()
                 .map(|(start, end)| {
                     let from = start.saturating_sub(200);
@@ -627,7 +646,14 @@ impl Runtime {
                     json!({"at":start,"text":snippet})
                 })
                 .collect::<Vec<_>>();
-            return Ok(json!({"query":query,"chars":total,"matches":matches}));
+            let response = |keep: usize| {
+                json!({"query":query,"chars":total,"total":total_matches,"matches":matches[..keep].to_vec()})
+            };
+            let mut keep = matches.len();
+            while keep > 0 && context::estimate(&response(keep)) > cap {
+                keep -= 1;
+            }
+            return Ok(response(keep));
         }
         let offset = args
             .get("offset")
