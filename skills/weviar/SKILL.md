@@ -15,6 +15,7 @@ description: 使用 Weviar（Wevia、织域）的 MCP 和 CLI 操作成员设备
 - 旧协作台的 `workbench` 连接提供旧派单和监听工具。需要项目或存储工具时，确认当前连接实际提供相应工具，再执行操作。
 - 已知工具直接调用。以当前 Schema 为准，支持时用 `detail="brief"` 精简 `list_devices`、`browse_files` 和 `list_capabilities`。按名称检索用 `query`，已知工具名要参数时用 `list_capabilities(query=工具名,detail="schema",limit=1)`。长尾操作用 `call_capability(id=...,arguments=...)`。
 - `local` 是 MCP 接入节点。选设备用 `list_devices`，可用 `requires` 筛选。只在比较负载时加 `include=["resources"]`。需要单台设备详情时用 `get_device_status`。远端写操作携带当前 `connection`，不能用旧代次。已取得所需信息时无需再查一遍。
+- 外部工具：`list_devices(requires=["node.external-tools.v1"],detail="brief")` 可找支持登记的节点；`call_capability(id="device.external_tools.list",arguments={"device":"local","query":"browser"})` 读取其用户手动登记的工具与 Skill。登记仅供发现，不代表可用性或执行授权。按外部工具自己的 Skill 和既有终端入口操作，不直接执行登记文本。
 - 设备参数可直接填名称，connection 用列表里的短值。脚本按原文传给 `run_command`，不用 base64。长命令用 `start_background_command` 并填 `notify_session`，结束时会通知本会话，不要轮询，见 [terminal.md](references/terminal.md)。
 - 长任务保存实际返回的 task 引用；通过 `list_tasks`、`get_task`、`get_task_output`、`cancel_task` 访问原所有者。accepted、queued、waiting_event 等不代表完成；状态未知不盲目重放。
 - 在 Windows 设备上启动 Chrome 做测试时，重复使用同一个专用 `--user-data-dir`。反复新建配置会让 Windows 锁定账户，使整台设备约 10 分钟无法远程访问，见 [devices.md](references/devices.md)。

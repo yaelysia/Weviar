@@ -10,6 +10,8 @@ use std::process::Command;
 
 mod jobs;
 mod samples;
+mod external_tools;
+pub(crate) use external_tools::CAPABILITY as EXTERNAL_TOOLS_CAPABILITY;
 pub(crate) use jobs::output as command_output;
 pub use jobs::{job_status, run_job, start_job};
 pub use samples::Snapshots;
@@ -77,6 +79,9 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "config"
         | "terminal-list"
         | "terminal-new" => &[],
+        "external-tools-list" => &["query", "cursor", "limit"],
+        "external-tools-put" => &["revision", "tool"],
+        "external-tools-remove" => &["revision", "id"],
         "storage-mkdir" => &["parent", "name"],
         "cloud-catalog" => &["refresh"],
         "cloud-route" => &["owner","remote","revision","request"],
@@ -219,6 +224,10 @@ pub fn invoke(
         .filter(|v| v.is_object())
         .unwrap_or(&peer["last_node"]);
     let terminal = action.starts_with("terminal-");
+    if action.starts_with("external-tools-") {
+        ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v == EXTERNAL_TOOLS_CAPABILITY)),
+            "目标节点尚不支持外部工具登记，请更新并重新探测。");
+    }
     if action=="transfer-get" || (matches!(action,"transfer-log"|"transfer-cancel"|"transfer-results") && params.get("owner").is_some()) {
         ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v=="storage.task-ref.v1")),
             "目标节点尚不支持新版复制任务引用，请更新并重新探测。");
@@ -342,6 +351,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
     arguments(action, p)?;
     match action {
         "ai-inference" => h.ai_inference(p),
+        "external-tools-list" | "external-tools-put" | "external-tools-remove" => external_tools::execute(h.state(), action, p),
         "terminal-list" | "terminal-new" | "terminal-close" => {
             ensure!(
                 h.local()?["capabilities"]
@@ -591,8 +601,11 @@ mod tests {
             Ok(json!({"sampler":"rust"}))
         }
         fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>> {
-            Ok((id=="paired").then(||(
-            json!({"last_node":{"capabilities":["node.management.v1"],"control_version":1},"ssh_user":"fixture"}),json!("live"))))
+            Ok(matches!(id,"paired"|"paired-tools").then(||{
+                let mut caps=vec!["node.management.v1"];
+                if id=="paired-tools" { caps.push(EXTERNAL_TOOLS_CAPABILITY); }
+                (json!({"last_node":{"capabilities":caps,"control_version":1},"ssh_user":"fixture"}),json!("live"))
+            }))
         }
         fn manage_control(
             &self,
@@ -636,6 +649,29 @@ mod tests {
             assert_eq!(paused["running"], true);
             assert_eq!(paused["ssh_enabled"], false);
         }
+    }
+
+    #[test]
+    fn external_tools_registry_uses_existing_management_identity() {
+        let host = TestHost::new();
+        let args = json!({"query":"","cursor":0,"limit":20});
+        assert!(invoke(&host,"paired","external-tools-list",&args,&json!("live")).is_err());
+        assert!(invoke(&host,"paired-tools","external-tools-list",&args,&json!("stale")).is_err());
+        assert_eq!(host.control.get(),0);
+        assert_eq!(invoke(&host,"paired-tools","external-tools-list",&args,&json!("live")).unwrap()["accepted"],true);
+        assert_eq!(host.control.get(),1);
+        let mut req = json!({"recipient":"synthetic","account":account_name().unwrap(),"operation":"external-tools-put",
+            "params":{"revision":0,"tool":{"id":"fixture","name":"Fixture","description":"CLI","invocation":"fixture --help"}}});
+        let account = req["account"].clone();
+        req["recipient"] = json!("other");
+        assert!(target_request(&host,&req).is_err());
+        req["recipient"] = json!("synthetic");
+        req["account"] = json!("not-the-owner-1");
+        assert!(target_request(&host,&req).is_err());
+        assert_eq!(execute(&host,"external-tools-list",&args).unwrap()["total"],0);
+        req["account"] = account;
+        assert_eq!(target_request(&host,&req).unwrap()["result"]["revision"],1);
+        assert_eq!(execute(&host,"external-tools-list",&args).unwrap()["tools"][0]["tool"]["id"],"fixture");
     }
 
     #[test]

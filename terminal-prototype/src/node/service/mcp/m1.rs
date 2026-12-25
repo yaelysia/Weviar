@@ -95,6 +95,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "device.logs.read" => read("logs",json!({"kind":a["kind"]})),
         "agent.provider.list" => read("agent-info",json!({})),
         "agent.provider.refresh" => read("agent-refresh",json!({})),
+        "device.external_tools.list" => read("external-tools-list", json!({"query":a["query"].as_str().unwrap_or(""),"cursor":a["cursor"].as_u64().unwrap_or(0),"limit":a["limit"].as_u64().unwrap_or(20)})),
         "system.environment.get" => read(if a["refresh"]==true {"environment-refresh"}else{"environment"},json!({})),
         "system.process.list" => read(if a["refresh"]==true {"process-refresh"}else{"process-list"},
             json!({"query":a["query"].as_str().unwrap_or("")})),

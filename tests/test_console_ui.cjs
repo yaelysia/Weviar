@@ -785,8 +785,9 @@ async function exerciseManagement() {
     };
     const endpoint='a'.repeat(64), shared='b'.repeat(64);
     const caps=['node.management.v1','terminal.ssh'];
+    const toolRegistry={revision:0,tools:[]};
     const local={name:'Local',version:'0.8.10',platform:'linux',capabilities:caps};
-    const remote={name:'Remote',version:'0.8.10',platform:'linux',capabilities:caps,control_version:1};
+    const remote={name:'Remote',version:'0.8.10',platform:'linux',capabilities:[...caps,'node.external-tools.v1'],control_version:1};
     const panel={local,csrf:'fixture',mesh:{domain:'mesh',members:[{endpoint,incarnation:'v1',name:'Remote',applied:true}],migration_pending:[]},directory:[{id:endpoint,...remote},{id:shared,name:'Shared',platform:'linux',capabilities:caps}],
         storage_devices:[{id:'peer/'+endpoint,kind:'peer',connection:'pair-1'}],
         peers:[{endpoint,ssh_user:'alice',result:{node:remote,route:'direct'},last_checked:new Date().toISOString()}]};
@@ -838,6 +839,20 @@ async function exerciseManagement() {
                     value={...target,arch:'linux-x86_64',custom_name:target.name,owner:'alice',running:true,update:{phase:'available',latest:'0.8.11'}};
                 }
                 if(p.operation==='rename')target.name=p.params.name;
+                if(p.operation.startsWith('external-tools-')){
+                    check(p.endpoint===endpoint,'External-tool request went to wrong device');
+                    if(p.operation==='external-tools-list')value={...toolRegistry,total:toolRegistry.tools.length,next_cursor:null};
+                    else {
+                        check(p.params.revision===toolRegistry.revision,'Lost registry revision');
+                        if(p.operation==='external-tools-put'){
+                            const tool=p.params.tool;
+                            toolRegistry.tools=toolRegistry.tools.filter(e=>e.tool.id!==tool.id);
+                            toolRegistry.tools.push({tool,updated_at:123,availability_reported_at:123});
+                        } else if(p.operation==='external-tools-remove')toolRegistry.tools=toolRegistry.tools.filter(e=>e.tool.id!==p.params.id);
+                        else throw Error('Unexpected registry action');
+                        toolRegistry.revision++;
+                    }
+                }
                 if(p.operation==='agent-cli'&&p.params.mode==='update')value.job='fixture-cli';
                 if(p.operation==='agent-info'){
                     const installed=calls.some(x=>x.operation==='agent-cli'&&x.params.mode==='install-sdk');
@@ -879,7 +894,7 @@ async function exerciseManagement() {
     const dialog=$id('device-manage'),body=$id('management-body'),tabs=$id('management-tabs');
     const nameField=()=>body.querySelector('[aria-label="设备名称"]');
     await until(()=>!body.inert&&nameField(),'No remote status');
-    check([...tabs.children].map(b=>b.textContent).join()==='基本,Agent,连接'&&location.hash.endsWith('/settings'),'设置没有分成三类');
+    check([...tabs.children].map(b=>b.textContent).join()==='基本,Agent,外部工具,连接'&&location.hash.endsWith('/settings'),'设置分类不完整');
     remote.copying=true;
     click(dialog,'刷新');
     await until(()=>!body.inert&&body.textContent.includes('正在复制文件'),'Copy interlock not shown');
@@ -900,6 +915,27 @@ async function exerciseManagement() {
         click(tabs,name);
         await until(()=>!body.inert&&body.textContent.includes(text),'Missing '+name);
     };
+    await tab('设置','外部工具','登记外部工具');
+    const form=body.querySelector('details');form.open=true;
+    const input=(name)=>form.querySelector('[aria-label="'+name+' (新登记)"]');
+    input('工具 ID').value='fixture-cli';
+    input('名称').value='<b>Fixture</b>';
+    input('用途').value='browser discovery';
+    input('调用说明').value='fixture --help';
+    input('Skill 位置（可选）').value='skills/fixture/SKILL.md';
+    click(form,'登记');
+    await until(()=>!body.inert&&body.textContent.includes('<b>Fixture</b>'),'Registry insert did not render');
+    check(!body.querySelector('summary b'),'Tool metadata was interpreted as HTML');
+    check(toolRegistry.tools[0].tool.skill==='skills/fixture/SKILL.md','Skill location was lost');
+    const existing=body.querySelector('details');existing.open=true;
+    existing.querySelector('[aria-label="版本（可选） (fixture-cli)"]').value='2';
+    click(existing,'保存');
+    await until(()=>!body.inert&&toolRegistry.revision===2,'Registry edit did not persist');
+    const updated=body.querySelector('details');updated.open=true;
+    click(updated,'移除登记');
+    await decide(true,'移除登记');
+    await until(()=>!body.inert&&toolRegistry.revision===3&&toolRegistry.tools.length===0,'Registry removal did not persist');
+    await tab('设置','基本','设备名称');
     const statusReads=()=>calls.filter(c=>c.operation==='status').length;
     const beforeReturn=statusReads();
     nameField().value='未提交名称';
