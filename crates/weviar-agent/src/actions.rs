@@ -158,9 +158,13 @@ impl Runtime {
             match f {
                 "read_result" | "list_capabilities" | "describe_capability" => Access::Read,
                 "wait_for_event" | "watch_session" | "remember" => Access::Write,
-                _ => parse(call)
-                    .and_then(|args| host.canonical(f, &args))
-                    .map_or(Access::Deny, |(id, params)| host.access(&id, &params)),
+                _ => match parse(call).and_then(|args| host.canonical(f, &args)) {
+                    Ok((id, params)) => host.access(&id, &params),
+                    // Let the preflight branch record the canonical error instead of
+                    // treating a malformed generic call as an unauthorized tool.
+                    Err(_) if f == "call_capability" => Access::Read,
+                    Err(_) => Access::Deny,
+                },
             }
         };
         let (start, end, mode, token, retired) = {

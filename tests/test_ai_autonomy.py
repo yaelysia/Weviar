@@ -348,6 +348,72 @@ class AssistantTest(unittest.TestCase):
         self.assertIn("连接代次", reply["error"], reply)
         self.assertEqual(result["events"][-1]["text"], "已拒绝")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_storage_locations_fill_connection_into_approval_ticket(self):
+        b, _, _ = self.paired()
+        b.op("rename-node", name="RemoteB")
+        for _ in range(100):
+            self.a.op("refresh-resources")
+            status = self.a.mcp("get_device_status", {"device": b.endpoint})
+            if status.get("name") == "RemoteB" and status.get("connection"):
+                break
+            time.sleep(.2)
+        self.assertEqual(status.get("name"), "RemoteB", status)
+        self.assertTrue(status.get("connection"), status)
+        self.configure(devices=True, grants={"storage.transfer.start": "ask"})
+        for source, extra in [
+            (f"peer/{b.endpoint}", {}),
+            (f"peer/{status['name']}", {}),
+            ("cloud/remote", {"connection": "cloud-generation"}),
+        ]:
+            self.outputs = [tool("copy_files",
+                                 source={"source": source, "path": "/a", **extra},
+                                 destination={"source": "local", "path": "/tmp/destination"},
+                                 directory=False), {"content": "已停止"}]
+            sid = self.ai("start", text="复制文件")["id"]
+            view = self.wait(sid, "WaitingUser")
+            args = json.loads(view["approval"]["call"]["function"]["arguments"])
+            self.assertEqual(args["source"]["source"], source)
+            if source.startswith("peer/"):
+                self.assertEqual(args["source"]["connection"], status["connection"])
+            else:
+                self.assertEqual(args["source"]["connection"], "cloud-generation")
+            self.assertNotIn("connection", args["destination"])
+            self.ai("deny", session=sid, ticket=view["approval"]["ticket"])
+            self.wait(sid)
+        # A supplied stale generation is rejected before any approval ticket is made.
+        self.outputs = [tool("copy_files",
+                             source={"source": f"peer/{b.endpoint}", "path": "/a",
+                                     "connection": "stale-generation"},
+                             destination={"source": "local", "path": "/tmp/destination"},
+                             directory=False), {"content": "已拒绝"}]
+        sid = self.ai("start", text="复制文件旧代次")["id"]
+        result = self.wait(sid)
+        self.assertIsNone(result.get("approval"))
+        event = next(e for e in result["events"] if e["kind"] == "tool")
+        self.assertIn("参数未通过校验", event["text"])
+        reply = json.loads(self.inputs[-1][1]["messages"][-1]["content"])
+        self.assertIn("连接代次", reply["error"], reply)
+        self.assertEqual(result["events"][-1]["text"], "已拒绝")
+
+    def test_wrapped_call_capability_rejects_non_catalog_operations(self):
+        self.local()
+        self.configure(devices=True, events=True, grants={"device.lifecycle.rename": "allow"})
+        self.outputs = [
+            tool("call_capability", id="refresh_agent", arguments={"device": "local", "provider": "claude"}),
+            tool("call_capability", id="find_sessions", arguments={"project": "demo"}),
+            tool("call_capability", id="wait_for_event", arguments={"kind": "delay", "seconds": 1}),
+            {"content": "已拒绝"},
+        ]
+        sid = self.ai("start", text="尝试包装专用工具")["id"]
+        result = self.wait(sid)
+        replies = [json.loads(body["messages"][-1]["content"]) for _, body in self.inputs[1:]]
+        self.assertEqual(len(replies), 3)
+        for reply in replies:
+            self.assertIn("未知操作", reply["error"], reply)
+        self.assertEqual(result["events"][-1]["text"], "已拒绝")
+        self.assertIsNone(result.get("wait"))
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic Claude component")
     def test_component_refresh_waits_then_verifies_actual_sessions(self):
         self.a=AiNode(self)

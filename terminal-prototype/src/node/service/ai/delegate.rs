@@ -200,7 +200,6 @@ pub(super) fn submit(
     let token = offered["token"].as_str().context("推理接单失败")?;
     ensure!(!r.cancel.load(Ordering::Acquire), "请求已停止");
     let begin = json!({"messages":r.messages,"tools":r.tools,"max_tokens":r.config["max_tokens"],"effort":r.config["effort"]});
-    ensure_wire(&payload("begin", token, begin.clone()))?;
     exchange("begin", token, begin)?;
     let started = Instant::now();
     let mut offset = 0;
