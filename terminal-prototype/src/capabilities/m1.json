@@ -472,6 +472,56 @@
     }
   },
   {
+    "id": "device.external_tools.list",
+    "description": "查询所选节点手动登记的外部工具、调用说明及 Skill 位置；不探测或执行工具。List registered external tools.",
+    "keywords": [
+      "外部工具",
+      "工具目录",
+      "浏览器",
+      "桌面",
+      "playwright",
+      "agent-desktop",
+      "external tools",
+      "browser",
+      "desktop"
+    ],
+    "scope": "device",
+    "tags": [
+      "development",
+      "device"
+    ],
+    "required_capabilities": [
+      "node.management.v1",
+      "node.external-tools.v1"
+    ],
+    "read_only": true,
+    "schema": {
+      "properties": {
+        "query": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "按 ID、名称及用途搜索。默认全部。"
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "optional": [
+        "connection"
+      ]
+    }
+  },
+  {
     "id": "system.environment.get",
     "description": "查询所选节点开发环境和常用工具版本；可请求异步刷新。Get development environment.",
     "keywords": [

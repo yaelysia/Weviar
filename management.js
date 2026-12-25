@@ -15,7 +15,7 @@ const nodeManagement = (() => {
     const dialog = {open: false, place: ''};
     const groups = {
         care: [['processes','进程'],['logs','日志'],['network','网络'],['environment','环境'],['power','电源']],
-        settings: [['node','基本'],['agents','Agent'],['config','连接']]
+        settings: [['node','基本'],['agents','Agent'],['tools','外部工具'],['config','连接']]
     };
     let group = 'care';
     const scroller = () => $m('body').closest?.('.main, dialog') || $m('body').parentElement || {};
@@ -27,6 +27,9 @@ const nodeManagement = (() => {
     function rememberView(){
         const body=$m('body');
         if(!body.childElementCount || pending || body.firstElementChild?.inert)return;
+        // Registry forms belong to the revision read for this page. A new read
+        // should not restore stale edited metadata onto another revision.
+        if(page==='tools'){positions.delete(page);return;}
         const fields=new Map();
         for(const input of body.querySelectorAll('input[aria-label]:not([type=password])')){
             if(input.value!==input.defaultValue)
@@ -490,6 +493,40 @@ const nodeManagement = (() => {
             const agentPanel=el('div');
             const recheck=monitorAgents(ticket,agentPanel,data.agents,()=>read('agent-info',{},true));
             body.replaceChildren(agentPanel,el('div','line manage-foot',control('重新检测',recheck)));
+        } else if(page==='tools') {
+            if(!supportsUpdate(device.id,'node.external-tools.v1')){
+                body.replaceChildren(create('p','目标节点尚不支持外部工具登记，请更新并重新探测。','sub'));return;
+            }
+            const data=await read('external-tools-list',{query:'',cursor:0,limit:64});
+            if(ticket!==generation)return;
+            const entries=data.tools||[], states={unknown:'未确认',available:'可用（手动确认）',unavailable:'不可用（手动确认）'};
+            function editor(entry){
+                const tool=entry?.tool||{};
+                const labels={id:'工具 ID',name:'名称',description:'用途',invocation:'调用说明',version:'版本（可选）',skill:'Skill 位置（可选）'};
+                const fields=Object.fromEntries(Object.entries(labels).map(([key,name])=>[key,field(name,tool[key]||'')]));
+                for(const [key,wrapper] of Object.entries(fields))wrapper.querySelector('input').setAttribute('aria-label',labels[key]+' ('+(entry?tool.id:'新登记')+')');
+                if(entry)fields.id.querySelector('input').readOnly=true;
+                const status=create('select');status.setAttribute('aria-label','手动可用性');
+                for(const [value,name] of Object.entries(states)){const o=create('option',name);o.value=value;status.append(o);}
+                status.value=tool.availability||'unknown';
+                const save=control(entry?'保存':'登记',()=>{
+                    const value=Object.fromEntries(Object.entries(fields).map(([key,field])=>[key,field.querySelector('input').value.trim()]));
+                    value.availability=status.value;
+                    if(!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(value.id)||!value.name||!value.description||!value.invocation){
+                        message('请填写有效的工具 ID、名称、用途和调用说明。');return;
+                    }
+                    if(!entry&&entries.some(e=>e.tool.id===value.id)){message('工具 ID 已登记，请编辑原记录。');return;}
+                    return action('external-tools-put',{revision:data.revision,tool:value});
+                });
+                const remove=entry?control('移除登记',()=>action('external-tools-remove',{revision:data.revision,id:tool.id}),
+                    {soft:true,impact:'仅移除登记，不卸载工具或删除文件。'}):null;
+                return el('details','fold sect',create('summary',entry?tool.name+' · '+tool.id+' · '+states[tool.availability]:'登记外部工具'),
+                    ...Object.values(fields),el('label','management-field','手动可用性',status),
+                    entry?create('p','最近登记：'+time(entry.updated_at)+'；状态确认：'+(entry.availability_reported_at==null?'未确认':time(entry.availability_reported_at)),'sub'):null,
+                    el('div','line manage-foot',save,remove));
+            }
+            body.replaceChildren(create('p','只登记已经存在的工具及其 Skill；不会安装、探测或执行工具。请勿填写凭据。','sub'),
+                ...entries.map(editor),entries.length<64?editor(null):create('p','已达登记数量上限。','sub'));
         } else if(page==='environment'||page==='processes') {
             return drawSnapshot(ticket);
         } else if(page==='power') {

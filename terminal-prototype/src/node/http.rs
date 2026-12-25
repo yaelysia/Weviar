@@ -326,6 +326,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             Some(
                 "status"
                     | "environment"
+                    | "external-tools-list"
                     | "process-list"
                     | "cloud-capacity"
                     | "cloud-catalog"
@@ -373,6 +374,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     };
     let wake = wake && !(data["action"] == "android-control"
         && matches!(data["id"].as_str(), Some("android.control.status" | "android.screen.inspect" | "android.input.receipt")));
+    let wake = wake && !(data["action"] == "node-manage" && data["operation"] == "external-tools-list");
     let target = path == "/api/node-manage";
     let wake = wake && !(data["action"] == "agent-codex" && matches!(data["id"].as_str(),
         Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models" | "agent.codex.limits")));

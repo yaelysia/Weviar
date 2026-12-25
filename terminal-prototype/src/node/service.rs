@@ -318,7 +318,7 @@ impl Node {
             let l = self.lifecycle.lock().unwrap();
             (l.running, l.endpoint.clone(), l.port, l.enabled)
         };
-        let mut caps = vec!["node.management.v1", capabilities::PROJECT_AGENT_MCP];
+        let mut caps = vec!["node.management.v1", capabilities::PROJECT_AGENT_MCP, manage::EXTERNAL_TOOLS_CAPABILITY];
         #[cfg(unix)]
         caps.push(crate::peer_control::UNIX_MANAGEMENT_RELAY);
         #[cfg(windows)]

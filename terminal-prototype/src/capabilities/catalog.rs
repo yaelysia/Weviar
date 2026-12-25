@@ -667,6 +667,25 @@ mod tests {
         assert_eq!(action["defaults"]["select"], false);
     }
     #[test]
+    fn external_tools_registry_is_read_only_discoverable_and_version_gated() {
+        let id="device.external_tools.list";
+        let op=find(id).unwrap();
+        assert!(op.read_only && !op.destructive && op.direct_tool.is_none());
+        let mut row=json!({"id":"local","local":true,"connection_state":"local","capabilities":["node.management.v1"]});
+        assert_eq!(availability(op,&row)["state"],"not_reported");
+        row["capabilities"].as_array_mut().unwrap().push(json!("node.external-tools.v1"));
+        assert_eq!(availability(op,&row)["state"],"candidate");
+        let list=call("list_capabilities",json!({"query":"playwright","detail":"schema"})).unwrap();
+        assert!(list["matches"].as_array().unwrap().iter().any(|v|v["id"]==id));
+        let args=json!({"id":id,"arguments":{"device":"local","limit":20,"query":"browser"}});
+        assert!(call("call_capability",args.clone()).is_ok());
+        assert!(!mutates(&json!({"method":"tools/call","params":{"name":"call_capability","arguments":args}})));
+        for bad in [json!({"device":"local","limit":0}),json!({"device":"local","cursor":65}),json!({"device":"local","execute":true})] {
+            assert!(call("call_capability",json!({"id":id,"arguments":bad})).is_err());
+        }
+        assert!(call("call_capability",json!({"id":"device.external_tools.put","arguments":{"device":"local"}})).is_err());
+    }
+    #[test]
     fn direct_tools_and_catalog_share_one_schema_and_dispatch() {
         let mut names = std::collections::HashSet::new();
         for tool in tools().as_array().unwrap() {
