@@ -84,15 +84,12 @@ pub(super) fn report(s: &Value) -> Value {
             && actions::pending(s).is_none() && count(s,"calls")>0})
 }
 
-// UTF-8 byte counts in context::estimate deliberately over-reserve context space.
-// They are not token counts. Use provider usage first, then a labelled heuristic.
-fn estimate(v: &Value) -> u64 {
-    let raw = v.to_string();
-    let ascii = raw.bytes().filter(u8::is_ascii).count();
-    (raw.chars().count() - ascii + ascii.div_ceil(4)) as u64
-}
+// Use provider usage first, then the shared labelled token heuristic.
 fn input_tokens(messages: &[Value], tools: &[Value]) -> u64 {
-    let mut total = tools.iter().map(estimate).sum::<u64>();
+    let mut total = tools
+        .iter()
+        .map(|v| context::estimate(v) as u64)
+        .sum::<u64>();
     for m in messages {
         if let Some(parts) = m["content"].as_array() {
             total += parts
@@ -101,12 +98,12 @@ fn input_tokens(messages: &[Value], tools: &[Value]) -> u64 {
                     if v["type"] == "image_url" {
                         1024
                     } else {
-                        estimate(v)
+                        context::estimate(v) as u64
                     }
                 })
                 .sum::<u64>();
         } else {
-            total += estimate(m)
+            total += context::estimate(m) as u64
         }
     }
     total
@@ -126,7 +123,7 @@ pub(super) fn charge(s: &mut Value, out: &Value, messages: &[Value], tools: &[Va
         .filter(|v| *v > 0);
     let cost = actual.unwrap_or_else(|| {
         s["estimated"] = json!(true);
-        input_tokens(messages, tools).saturating_add(estimate(&out["message"]))
+        input_tokens(messages, tools).saturating_add(context::estimate(&out["message"]) as u64)
     });
     s["tokens"] = json!(count(s, "tokens").saturating_add(cost));
     s["last_cost"] = json!(cost);

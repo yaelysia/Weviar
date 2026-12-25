@@ -271,6 +271,7 @@ fn read_stream(
     let StreamState {
         public_summary,
         content,
+        reasoning_content,
         tool_calls,
         usage,
         finish_reason,
@@ -287,6 +288,12 @@ fn read_stream(
         message.insert("content".to_owned(), Value::Null);
     } else {
         message.insert("content".to_owned(), Value::String(content));
+    }
+    if !reasoning_content.is_empty() {
+        message.insert(
+            "reasoning_content".to_owned(),
+            Value::String(reasoning_content),
+        );
     }
     if has_tools {
         let calls = tool_calls
@@ -330,6 +337,7 @@ fn read_stream(
 struct StreamState {
     public_summary: String,
     content: String,
+    reasoning_content: String,
     tool_calls: BTreeMap<u64, ToolCallAccum>,
     usage: Value,
     finish_reason: Option<String>,
@@ -392,10 +400,17 @@ fn handle_event(
         _ => return Ok(false),
     };
 
-    // Only explicit user-facing summaries; private reasoning deltas never enter the UI or history.
+    // Only explicit user-facing summaries; private reasoning deltas never enter the UI.
     if let Some(summary) = delta.get("reasoning_summary").and_then(Value::as_str) {
         let room = 2000usize.saturating_sub(state.public_summary.chars().count());
         state.public_summary.extend(summary.chars().take(room));
+    }
+    if delta.get("reasoning_content").is_some() {
+        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+            push_output(&mut state.reasoning_content, reasoning)?;
+        }
+    } else if let Some(reasoning) = delta.get("reasoning").and_then(Value::as_str) {
+        push_output(&mut state.reasoning_content, reasoning)?;
     }
     if let Some(text) = delta.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
@@ -977,6 +992,35 @@ mod tests {
         );
         assert_eq!(output["finish_reason"], "tool_calls");
         assert_eq!(output["usage"]["total_tokens"], 7);
+    }
+
+    #[test]
+    fn streams_reasoning_content_without_emitting() {
+        let chunks = [
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"先想","content":"答"}}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning":"再想"},"finish_reason":"stop"}]}),
+        ];
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        let (url, server) = mock_server(body);
+        let cancel = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        let output = generate(
+            &config(&url),
+            &[json!({"role":"user","content":"hi"})],
+            &[],
+            &cancel,
+            &mut |text| emitted.push(text.to_owned()),
+        )
+        .unwrap();
+        let _ = server.join();
+        assert_eq!(emitted, vec!["答".to_owned()]);
+        assert_eq!(output["message"]["reasoning_content"], "先想再想");
+        assert_eq!(output["message"]["content"], "答");
+        assert_eq!(output["public_summary"], "");
     }
 
     #[test]

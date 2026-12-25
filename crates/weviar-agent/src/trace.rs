@@ -53,6 +53,9 @@ pub(super) fn note(op: &str, r: &Value) -> String {
         return format!("找到 {count} 个活跃对象{extra}");
     }
     if op == "read_result" {
+        if let Some(matches) = r["matches"].as_array() {
+            return format!("按关键字查找，命中 {} 处", matches.len());
+        }
         let offset = count(r, "offset");
         let end = offset + text(&r["text"]).chars().count() as u64;
         return format!(

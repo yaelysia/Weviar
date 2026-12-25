@@ -263,12 +263,6 @@ impl Host for PanelHost {
             .collect();
         json!({"online_sample":devices,"events":self.events})
     }
-    fn focus(&self, input: &str) -> Option<String> {
-        if !self.allowed_read("device.directory.list") {
-            return None;
-        }
-        diagnostics::focus(&mcp::snapshot(&self.node).ok()?, input)
-    }
     fn authority(&self) -> Result<Value> {
         let member = mesh::current_profile(&self.node.state)?;
         Ok(json!({"account":self.node.owner,"member":member.as_ref().map(mesh::MemberRef::from)}))

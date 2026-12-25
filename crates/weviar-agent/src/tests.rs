@@ -116,7 +116,7 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&s).unwrap();
     let flag = AtomicBool::new(false);
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2400)
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2000)
         .unwrap();
     assert_eq!(host.0.load(Ordering::SeqCst), 1);
     let mut s = rt.lock().unwrap().load("a").unwrap();
@@ -124,22 +124,25 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     assert_eq!(s["messages"][3]["tool_call_id"], "y");
     assert_eq!(s["events"][0]["text"], "get_device_status · 已返回");
     let preview: Value = serde_json::from_str(text(&s["messages"][2]["content"])).unwrap();
-    assert_eq!(preview["next"], 100);
-    assert!(preview["chars"].as_u64() < preview["bytes"].as_u64());
-    let next = json!({"ref":preview["ref"],"offset":preview["next"]});
+    let original = json!({"error":"","name":"测试".repeat(420)}).to_string();
+    assert_eq!(preview["chars"], original.chars().count() as u64);
+    assert!(preview["ref"].as_str().is_some());
+    assert!(text(&preview["preview"]).contains("已省略"));
+    assert!(text(&preview["preview"]).starts_with('{'));
+    assert!(text(&preview["preview"]).ends_with('}'));
+    let first_args = json!({"ref":preview["ref"],"offset":0,"limit":200});
     let calls =
-        vec![json!({"id":"z","function":{"name":"read_result","arguments":next.to_string()}})];
+        vec![json!({"id":"z","function":{"name":"read_result","arguments":first_args.to_string()}})];
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2400)
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2000)
         .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
     let more: Value = serde_json::from_str(text(&s["messages"][5]["content"])).unwrap();
-    assert_eq!(more["next"], 300);
-    let original = json!({"error":"","name":"测试".repeat(420)}).to_string();
+    assert_eq!(more["next"], 200);
     assert_eq!(
-        format!("{}{}", text(&preview["preview"]), text(&more["text"])),
-        original.chars().take(300).collect::<String>()
+        text(&more["text"]),
+        original.chars().take(200).collect::<String>()
     );
 }
 
@@ -187,7 +190,6 @@ fn task_followup_keeps_submission_and_observation_in_one_result() {
     let out: Value = serde_json::from_str(text(&s["messages"][2]["content"])).unwrap();
     assert_eq!(out["task"]["id"], "job42");
     assert_eq!(out["observation"]["phase"], "complete");
-    assert_eq!(s["progress"]["phase"], "verified");
     assert_eq!(host.0.load(Ordering::SeqCst), 1);
 }
 
@@ -213,7 +215,6 @@ fn parallel_session_results_remain_watchable_and_stop_only_cancels_the_wait() {
     }
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let mut s = fixture();
-    s["skills"] = json!(["持续跟踪"]);
     for (i, id) in ["a", "b"].iter().enumerate() {
         let mut view = json!({"device":id,"project_id":"p","active":[{"device":id,"project_id":"p","identity":[id,"m","generation","owner"],"provider":"claude","watchable":true}]});
         evidence::observe(&mut s, "find_sessions", &mut view, i + 1);
@@ -255,16 +256,20 @@ fn parallel_session_results_remain_watchable_and_stop_only_cancels_the_wait() {
 fn reduced_permissions_exclude_old_tool_content_and_block_saved_pages() {
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let mut s = json!({"id":"a","events":[{"kind":"tool"}],"policy":{"agent.claude.state":"allow"},
-        "messages":[{"role":"system","content":SYSTEM},{"role":"user","content":"只看当前项目"},
+        "messages":[{"role":"system","content":SYSTEM},
+            {"role":"user","content":"只看当前项目","context":{"page":{"kind":"projects","project_id":"old"}}},
+            {"role":"user","content":"旧通知含有工具数据","notice":true},
             {"role":"assistant","content":"private reply"},{"role":"tool","content":"private data"}],
-        "summary":{"text":"private summary"},"facts":{"state":"private facts"}});
+        "summary":{"text":"private summary"}});
     let cfg = json!({"grants":{"agent.claude.state":"ask"}});
     continuity::restrict(&mut s, &cfg);
     let flag = AtomicBool::new(false);
     let history = rt.history(&s, &cfg, 10000, &flag, &Dummy).unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1]["content"], "只看当前项目");
-    assert!(s["facts"].is_null() && s["summary"].is_null());
+    assert!(history[1].get("context").is_none());
+    assert!(!history.iter().any(|m| m["notice"] == true));
+    assert!(s["summary"].is_null());
     let args = json!({"ref":"r1"});
     let calls =
         vec![json!({"id":"x","function":{"name":"read_result","arguments":args.to_string()}})];
@@ -285,7 +290,8 @@ fn reduced_permissions_exclude_old_tool_content_and_block_saved_pages() {
     )
     .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
-    let result = text(&s["messages"][5]["content"]);
+    let last = s["messages"].as_array().unwrap().last().unwrap();
+    let result = text(&last["content"]);
     assert!(result.contains("授权已收紧") && !result.contains("private data"));
 }
 
@@ -305,21 +311,30 @@ fn old_project_page_and_batch_schema_survive_when_window_has_room() {
 }
 
 #[test]
-fn repeated_pages_cannot_reset_stagnation_by_changing_offset() {
+fn repeated_identical_results_add_note_and_close_at_six() {
     let mut s = fixture();
-    for i in 0..3 {
-        let args = json!({"ref":"r1","offset":i*300});
-        push(
-            &mut s,
-            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read_result","arguments":args.to_string()}}]}),
-        );
-        progress::complete(
-            &mut s,
-            &[json!({"content":json!({"already_read":true,"offset":i*300}).to_string()})],
-        );
+    let call = json!({"id":"a","function":{"name":"list_devices","arguments":"{}"}});
+    push(&mut s, json!({"role":"assistant","tool_calls":[call]}));
+    for n in 1..=6u64 {
+        let mut answers =
+            vec![json!({"content":json!({"devices":[{"id":"d"}],"checked_at":n}).to_string()})];
+        progress::complete(&mut s, &mut answers);
+        let out: Value = serde_json::from_str(text(&answers[0]["content"])).unwrap();
+        if n < 3 {
+            assert!(out.get("note").is_none());
+        } else {
+            assert_eq!(out["note"], format!("同样的查询已连续 {n} 次返回相同结果"));
+        }
+        assert_eq!(s["progress"]["close"], n >= 6);
     }
-    assert_eq!(s["progress"]["close"], true);
-    assert_eq!(s["activity"]["pages"], 3);
+    let mut s = fixture();
+    let call = json!({"id":"w","function":{"name":"wait_for_event","arguments":"{}"}});
+    push(&mut s, json!({"role":"assistant","tool_calls":[call]}));
+    for _ in 0..6 {
+        let mut answers = vec![json!({"content":json!({"reached":true}).to_string()})];
+        progress::complete(&mut s, &mut answers);
+    }
+    assert!(s["progress"]["close"] != true);
     let error = progress::normalize(json!({"error":"操作不存在或未授权，请按关键词查找可用操作"}));
     assert_eq!(error["error_code"], "unavailable");
 }
@@ -363,7 +378,7 @@ fn tool_details_match_repeated_calls_and_redact_media_and_secrets() {
         push(
             &mut s,
             json!({"role":"tool","tool_call_id":i.to_string(),"content":json!({"answer":i,
-            "image_url":"data:image/png;base64,hidden","nested":{"token":"sensitive","accessToken":"sensitive","refreshToken":"sensitive","authToken":"sensitive","sessionToken":"sensitive","idToken":"sensitive","clientSecret":"sensitive","tokenCount":7}}).to_string()}),
+            "reasoning_content":"sensitive","image_url":"data:image/png;base64,hidden","nested":{"token":"sensitive","accessToken":"sensitive","refreshToken":"sensitive","authToken":"sensitive","sessionToken":"sensitive","idToken":"sensitive","clientSecret":"sensitive","tokenCount":7}}).to_string()}),
         );
     }
     let g = rt.lock().unwrap();
@@ -603,4 +618,311 @@ fn exercise_repair_with_new_input(op: &str, malformed_retry: bool) {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*host.requests.lock().unwrap(), vec![true,false,true]);
+}
+
+fn wait_done(rt: &Arc<Runtime>, id: &str) -> Value {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = rt.lock().unwrap().load(id).unwrap();
+        if state["state"] == "Completed" {
+            return state;
+        }
+        assert!(std::time::Instant::now() < until, "state={state}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn fixed_prefix_and_tools_across_tool_steps_and_new_user_input() {
+    struct ScriptHost {
+        requests: Mutex<Vec<(Vec<Value>, Vec<Value>)>>,
+        environments: std::sync::atomic::AtomicUsize,
+    }
+    impl Host for ScriptHost {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"type":"function","function":{"name":"step","description":"step","parameters":{"type":"object"}}})]
+        }
+        fn environment(&self) -> Value {
+            let n = self.environments.fetch_add(1, Ordering::SeqCst) + 1;
+            json!({"sample":n})
+        }
+        fn candidates(&self) -> Vec<String> {
+            vec!["worker".into()]
+        }
+        fn call(&self, name: &str, args: Value) -> Result<Value> {
+            assert_eq!(name, "step");
+            Ok(json!({"ran":args}))
+        }
+        fn remote(
+            &self,
+            _: &str,
+            req: &Inference<'_>,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<Value> {
+            let index = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push((req.messages.to_vec(), req.tools.to_vec()));
+                requests.len() - 1
+            };
+            let step = |n: u32| {
+                json!({"finish_reason":"tool_calls","usage":{"total_tokens":5},
+                    "message":{"role":"assistant","content":null,"tool_calls":[
+                        {"id":format!("c{n}"),"type":"function","function":{"name":"step","arguments":json!({"n":n}).to_string()}}
+                    ]}})
+            };
+            let answer = |text: &str| {
+                json!({"finish_reason":"stop","usage":{"total_tokens":5},
+                    "message":{"role":"assistant","content":text}})
+            };
+            Ok(match index {
+                0 => step(1),
+                1 => step(2),
+                2 => answer("first done"),
+                3 => step(3),
+                4 => answer("second done"),
+                _ => bail!("unexpected request"),
+            })
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let host = Arc::new(ScriptHost {
+        requests: Mutex::new(Vec::new()),
+        environments: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cfg = json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":128,"window":8192});
+    let id = rt
+        .request(&json!({"op":"start","text":"first task"}), host.clone(), cfg.clone())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = wait_done(&rt, &id);
+    assert!(first["messages"][1]["context"].is_object());
+    assert_eq!(first["messages"][1]["context"]["environment"]["sample"], 1);
+    rt.request(
+        &json!({"op":"start","session":id,"text":"second task"}),
+        host.clone(),
+        cfg,
+    )
+    .unwrap();
+    wait_done(&rt, &id);
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for pair in requests.windows(2) {
+        let (before, after) = (&pair[0].0, &pair[1].0);
+        assert!(after.len() >= before.len());
+        assert_eq!(&after[..before.len()], before.as_slice());
+        assert_eq!(pair[0].1, pair[1].1);
+    }
+    for (messages, _) in requests.iter() {
+        assert_eq!(messages[0]["content"], SYSTEM);
+        for message in messages {
+            let object = message.as_object().unwrap();
+            assert!(!object.contains_key("context"));
+            assert!(!object.keys().any(|k| k.starts_with('_') || k == "notice"));
+        }
+    }
+    assert_eq!(host.environments.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn model_messages_appends_changed_context_and_strips_private_fields() {
+    let messages = vec![
+        json!({"role":"user","content":"hi","context":{"page":{"kind":"devices"},"environment":{"a":1},"memory":[["k","v"]]},"_hidden":1}),
+        json!({"role":"assistant","content":"ok","reasoning_content":"think","_worker":"w"}),
+        json!({"role":"user","content":"again","context":{"page":{"kind":"devices"},"environment":{"a":2}},"notice":true}),
+    ];
+    let out = context::model_messages(&messages, "w", "");
+    let delta = |message: &Value| -> Value {
+        let text = message["content"].as_str().unwrap();
+        let (_, json) = text.split_once("\n\n【当前情况】").expect("situation suffix");
+        serde_json::from_str(json).unwrap()
+    };
+    assert_eq!(
+        delta(&out[0]),
+        json!({"page":{"kind":"devices"},"environment":{"a":1},"memory":[["k","v"]]})
+    );
+    assert!(out[0].get("_hidden").is_none() && out[0].get("context").is_none());
+    assert_eq!(out[1]["reasoning_content"], "think");
+    assert!(out[1].get("_worker").is_none());
+    assert_eq!(delta(&out[2]), json!({"environment":{"a":2}}));
+    assert!(out[2].get("notice").is_none());
+    let other = context::model_messages(&messages, "other", "");
+    assert!(other[1].get("reasoning_content").is_none());
+    let omitted = context::model_messages(&messages, "w", "omit");
+    assert!(omitted[1].get("reasoning_content").is_none());
+    let tool_call = vec![json!({"role":"assistant","content":null,"_worker":"w",
+        "tool_calls":[{"id":"c","type":"function","function":{"name":"step","arguments":"{}"}}]})];
+    let empty = context::model_messages(&tool_call, "other", "empty");
+    assert_eq!(empty[0]["reasoning_content"], "");
+}
+
+#[test]
+fn reasoning_conflict_retries_without_or_with_empty_reasoning_once() {
+    struct ConflictHost {
+        requests: Mutex<Vec<Vec<Value>>>,
+        include_reasoning: bool,
+    }
+    impl Host for ConflictHost {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"type":"function","function":{"name":"step","description":"step","parameters":{"type":"object"}}})]
+        }
+        fn candidates(&self) -> Vec<String> {
+            vec!["worker".into()]
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            Ok(json!({"ok":true}))
+        }
+        fn remote(
+            &self,
+            _: &str,
+            req: &Inference<'_>,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<Value> {
+            let n = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(req.messages.to_vec());
+                requests.len()
+            };
+            if n == 1 {
+                let mut message = json!({"role":"assistant","content":null,"tool_calls":[
+                    {"id":"c1","type":"function","function":{"name":"step","arguments":"{}"}}
+                ]});
+                if self.include_reasoning {
+                    message["reasoning_content"] = json!("think");
+                }
+                return Ok(json!({"finish_reason":"tool_calls","message":message,"usage":{"total_tokens":5}}));
+            }
+            if n == 2 {
+                bail!("HTTP 400: reasoning_content is not allowed or required");
+            }
+            Ok(json!({"finish_reason":"stop","message":{"role":"assistant","content":"done"},"usage":{"total_tokens":5}}))
+        }
+    }
+    for include_reasoning in [false, true] {
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let host = Arc::new(ConflictHost {
+            requests: Mutex::new(Vec::new()),
+            include_reasoning,
+        });
+        let cfg = json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":128,"window":8192});
+        let id = rt
+            .request(&json!({"op":"start","text":"task"}), host.clone(), cfg)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let state = wait_done(&rt, &id);
+        let requests = host.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let assistant = |messages: &[Value]| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+                .unwrap()
+                .clone()
+        };
+        if include_reasoning {
+            assert_eq!(assistant(&requests[1])["reasoning_content"], "think");
+            assert!(assistant(&requests[2]).get("reasoning_content").is_none());
+            assert_eq!(state["reasoning"], "omit");
+        } else {
+            assert!(assistant(&requests[1]).get("reasoning_content").is_none());
+            assert_eq!(assistant(&requests[2])["reasoning_content"], "");
+            assert_eq!(state["reasoning"], "empty");
+        }
+        assert_eq!(state["attempts"], 3);
+    }
+}
+
+#[test]
+fn answer_prompt_never_includes_reasoning_content() {
+    let messages = vec![
+        json!({"role":"user","content":"q"}),
+        json!({"role":"assistant","content":null,"reasoning_content":"secret-think","tool_calls":[
+            {"id":"c","type":"function","function":{"name":"step","arguments":"{}"}}
+        ]}),
+        json!({"role":"tool","tool_call_id":"c","content":"{\"ok\":true}"}),
+    ];
+    let prompt = budget::answer_prompt(&messages);
+    assert!(!json!(prompt).to_string().contains("secret-think"));
+    let model = context::model_messages(&prompt, "", "omit");
+    assert!(!json!(model).to_string().contains("secret-think"));
+}
+
+#[test]
+fn batch_result_caps_share_the_limit_with_a_floor() {
+    assert_eq!(actions::result_cap(100_000, 1), 10_000);
+    assert_eq!(actions::result_cap(100_000, 3), 8_000);
+    assert_eq!(actions::result_cap(8_000, 2), 1_000);
+    assert_eq!(actions::result_cap(1_000, 2), 500);
+}
+
+#[test]
+fn large_results_are_complete_or_keep_head_tail_query_and_error() {
+    struct Big;
+    impl Host for Big {
+        fn tools(&self) -> Vec<Value> {
+            vec![
+                json!({"function":{"name":"small"}}),
+                json!({"function":{"name":"huge"}}),
+                json!({"function":{"name":"failed"}}),
+                json!({"function":{"name":"read_result"}}),
+            ]
+        }
+        fn call(&self, name: &str, _: Value) -> Result<Value> {
+            Ok(match name {
+                "small" => json!({"data":"x".repeat(9000)}),
+                "huge" => json!({"data":format!("{}{}{}", "x".repeat(25000), "NEEDLE-MIDDLE-Token", "y".repeat(15000))}),
+                "failed" => json!({"error":"操作不存在或未授权，请按关键词查找可用操作","detail":"z".repeat(40000)}),
+                _ => bail!("unexpected call"),
+            })
+        }
+    }
+    let host = Big;
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    rt.lock().unwrap().save(&fixture()).unwrap();
+    let flag = AtomicBool::new(false);
+    let run = |name: &str, args: Value| -> Value {
+        let calls = vec![json!({"id":"c","function":{"name":name,"arguments":args.to_string()}})];
+        let mut current = rt.lock().unwrap().load("a").unwrap();
+        push(&mut current, json!({"role":"assistant","tool_calls":calls}));
+        rt.lock().unwrap().save(&current).unwrap();
+        rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 100_000)
+            .unwrap();
+        let current = rt.lock().unwrap().load("a").unwrap();
+        let last = current["messages"].as_array().unwrap().last().unwrap().clone();
+        serde_json::from_str(text(&last["content"])).unwrap()
+    };
+    let small = run("small", json!({}));
+    assert_eq!(small["data"].as_str().unwrap().len(), 9000);
+    assert!(small.get("ref").is_none() && small.get("preview").is_none());
+    let huge = run("huge", json!({}));
+    let huge_body = json!({"data":format!("{}{}{}", "x".repeat(25000), "NEEDLE-MIDDLE-Token", "y".repeat(15000))}).to_string();
+    let marker_at = huge_body[..huge_body.find("NEEDLE-MIDDLE-Token").unwrap()].chars().count();
+    assert_eq!(huge["chars"], huge_body.chars().count() as u64);
+    assert!(huge["ref"].as_str().is_some());
+    let preview = text(&huge["preview"]);
+    assert!(preview.starts_with("{\"data\":\"xxx"));
+    assert!(preview.ends_with("yyy\"}"));
+    assert!(preview.contains("已省略"));
+    assert!(!preview.contains("NEEDLE-MIDDLE-Token"));
+    let found = run(
+        "read_result",
+        json!({"ref":huge["ref"],"query":"needle-middle-token"}),
+    );
+    let matches = found["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["at"], marker_at as u64);
+    let snippet = text(&matches[0]["text"]);
+    assert!(snippet.to_lowercase().contains("needle-middle-token"));
+    assert!(snippet.chars().count() <= 200 + "NEEDLE-MIDDLE-Token".len() + 200);
+    let failed = run("failed", json!({}));
+    assert_eq!(failed["error_code"], "unavailable");
+    assert!(failed["next_action"].is_string());
+    assert!(text(&failed["error"]).contains("操作不存在或未授权"));
+    assert!(failed["ref"].as_str().is_some());
+    assert!(text(&failed["preview"]).contains("已省略"));
+    assert_eq!(rt.lock().unwrap().load("a").unwrap()["state"], "Running");
 }

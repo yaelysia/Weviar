@@ -54,9 +54,9 @@ pub(super) fn abandon(s: &mut Value) {
     }
 }
 fn finish(s: &mut Value) {
-    if let Value::Array(answers) = s["answers"].take() {
+    if let Value::Array(mut answers) = s["answers"].take() {
         if s["hide_pending"] != true {
-            progress::complete(s, &answers);
+            progress::complete(s, &mut answers);
         }
         s["messages"].as_array_mut().unwrap().extend(answers);
         if s["hide_pending"].take() == true {
@@ -132,7 +132,7 @@ impl Runtime {
         budget: usize,
     ) -> Result<bool> {
         ensure!(calls.len() <= 8, "单次工具数量过多");
-        let page = (budget / (calls.len() * 12)).clamp(80, 2000);
+        let cap = result_cap(budget, calls.len());
         let access = |call: &Value| {
             if !tools.iter().any(|t| t["function"]["name"] == name(call)) {
                 return Access::Deny;
@@ -318,21 +318,7 @@ impl Runtime {
                         "原结果授权已收紧，请按当前权限重新查询"
                     );
                 }
-                let g = self.lock()?;
-                let offset = args
-                    .get("offset")
-                    .map(|x| x.as_u64().context("offset 必须是非负字符位置"))
-                    .transpose()?
-                    .unwrap_or(0);
-                ensure!(offset <= i32::MAX as u64, "offset 超出范围");
-                let (row,total):(String,u64)=g.db.query_row(
-                    "SELECT substr(body,?,?),length(body) FROM results WHERE session=? AND ref=?",
-                    params![offset + 1, page, id, text(&args["ref"])],
-                    |r| Ok((r.get(0)?,r.get(1)?)),
-                ).context("结果引用不存在，请使用本会话返回的 ref")?;
-                ensure!(offset <= total, "offset 超过结果字符数");
-                let next = (offset + (page as u64) < total).then_some(offset + page as u64);
-                return Ok(json!({"text":row,"offset":offset,"chars":total,"next":next}));
+                return self.read_result(id, &args, cap);
             }
             host.validate()?;
             host.call(f, args.clone()).or_else(|error| {
@@ -473,65 +459,15 @@ impl Runtime {
             let seq = s["events"].as_array().unwrap().len() + 1;
             let note = trace::note(&op, &result);
             let reference = format!("r{seq}");
-            let brief = evidence::observe(&mut s, &op, &mut result, seq);
-            let body = result.to_string();
-            let archive = matches!(
-                op.as_str(),
-                "get_device_status"
-                    | "device.directory.get"
-                    | "list_devices"
-                    | "device.directory.list"
-                    | "inspect_device"
-                    | "describe_capability"
-                    | "device.logs.read"
-            );
-            if body.len() > page * 4 && name(call) != "read_result" {
-                tx.execute(
-                    "INSERT INTO results VALUES(?,?,?)",
-                    params![id, reference, body],
-                )?;
-                let chars = body.chars().count();
-                let error_code = result["error_code"].clone();
-                let next_action = result["next_action"].clone();
-                result = json!({"ref":reference,"preview":body.chars().take(page).collect::<String>(),"bytes":body.len(),"chars":chars,
-                    "next":(chars>page).then_some(page),"task":task});
-                if let Some(view) = brief.filter(|v| v.to_string().len() <= page * 4) {
-                    result.as_object_mut().unwrap().remove("preview");
-                    result["summary"] = view;
-                    result["next"] = json!(0);
-                } else {
-                    evidence::cover(&mut s, &reference, 0, chars.min(page) as u64);
-                }
-                if error_code.is_string() {
-                    result["error"] = json!("操作未成功，详细信息见预览");
-                    result["error_code"] = error_code;
-                    result["next_action"] = next_action;
-                }
-            } else if archive
-                && body.len() > 1200
-                && result.is_object()
-                && !progress::failed(&result)
-            {
-                tx.execute(
-                    "INSERT INTO results VALUES(?,?,?)",
-                    params![id, reference, body],
-                )?;
-                evidence::cover(&mut s, &reference, 0, body.chars().count() as u64);
-                result["result_ref"] = json!(reference);
-            }
-            if op == "read_result" && result["text"].is_string() {
-                let args = parse(call)?;
-                let offset = count(&result, "offset");
-                let fresh = evidence::cover(
-                    &mut s,
-                    text(&args["ref"]),
-                    offset,
-                    offset + text(&result["text"]).chars().count() as u64,
-                );
-                if !fresh {
-                    result["already_read"] = json!(true);
-                    result["next_action"] =
-                        json!("此范围已读过。请用已有事实，必要时查询最新状态。");
+            evidence::observe(&mut s, &op, &mut result, seq);
+            if name(call) != "read_result" {
+                if let Some(truncated) = truncate_result(&result, cap, &reference) {
+                    let body = result.to_string();
+                    tx.execute(
+                        "INSERT INTO results VALUES(?,?,?)",
+                        params![id, reference, body],
+                    )?;
+                    result = truncated;
                 }
             }
             event(&mut s, "tool", &format!("{op} · {status}"));
@@ -593,6 +529,148 @@ impl Runtime {
         Ok(!waiting)
     }
 }
+pub(super) fn result_cap(budget: usize, calls: usize) -> usize {
+    let batch = (budget / 4).min(24_000);
+    (batch / calls.max(1)).clamp(500, 10_000)
+}
+
+fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<Value> {
+    if context::estimate(result) <= cap {
+        return None;
+    }
+    let body = result.to_string();
+    let chars: Vec<char> = body.chars().collect();
+    let total = chars.len();
+    let preserved: Vec<(&str, Value)> = ["task", "error", "error_code", "next_action"]
+        .iter()
+        .filter_map(|key| {
+            result
+                .get(*key)
+                .filter(|value| !value.is_null())
+                .map(|value| (*key, value.clone()))
+        })
+        .collect();
+    let build = |keep: usize| -> Value {
+        let head = keep * 7 / 10;
+        let tail = keep - head;
+        let omitted = total - head - tail;
+        let mut preview = String::with_capacity(keep + 32);
+        preview.extend(chars[..head].iter());
+        preview.push_str(&format!("…已省略 {omitted} 字符…"));
+        preview.extend(chars[total - tail..].iter());
+        let mut out = json!({"ref":reference,"preview":preview,"chars":total});
+        for (key, value) in &preserved {
+            out[*key] = value.clone();
+        }
+        out
+    };
+    let mut lo = 0usize;
+    let mut hi = total;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if context::estimate(&build(mid)) <= cap {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    while lo > 0 && context::estimate(&build(lo)) > cap {
+        lo -= 1;
+    }
+    Some(build(lo))
+}
+
+fn find_matches(body: &str, query: &str) -> Vec<(usize, usize)> {
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return vec![];
+    }
+    let mut folded = Vec::new();
+    for (index, ch) in body.chars().enumerate() {
+        for lower in ch.to_lowercase() {
+            folded.push((lower, index));
+        }
+    }
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= folded.len() && matches.len() < 20 {
+        if (0..needle.len()).all(|j| folded[i + j].0 == needle[j]) {
+            matches.push((folded[i].1, folded[i + needle.len() - 1].1 + 1));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+impl Runtime {
+    fn read_result(&self, id: &str, args: &Value, cap: usize) -> Result<Value> {
+        let g = self.lock()?;
+        let body: String = g
+            .db
+            .query_row(
+                "SELECT body FROM results WHERE session=? AND ref=?",
+                params![id, text(&args["ref"])],
+                |row| row.get(0),
+            )
+            .context("结果引用不存在，请使用本会话返回的 ref")?;
+        let all: Vec<char> = body.chars().collect();
+        let total = all.len();
+        if let Some(query) = args.get("query").and_then(Value::as_str).filter(|q| !q.is_empty()) {
+            let matches = find_matches(&body, query)
+                .into_iter()
+                .map(|(start, end)| {
+                    let from = start.saturating_sub(200);
+                    let to = (end + 200).min(total);
+                    let snippet: String = all[from..to].iter().collect();
+                    json!({"at":start,"text":snippet})
+                })
+                .collect::<Vec<_>>();
+            return Ok(json!({"query":query,"chars":total,"matches":matches}));
+        }
+        let offset = args
+            .get("offset")
+            .map(|x| x.as_u64().context("offset 必须是非负字符位置"))
+            .transpose()?
+            .unwrap_or(0);
+        ensure!(offset <= i32::MAX as u64, "offset 超出范围");
+        let offset = offset as usize;
+        ensure!(offset <= total, "offset 超过结果字符数");
+        let remaining = &all[offset..];
+        let fits = |count: usize| -> bool {
+            if count > remaining.len() {
+                return false;
+            }
+            let text: String = remaining[..count].iter().collect();
+            context::estimate(&json!({"text":text,"offset":offset,"chars":total})) <= cap
+        };
+        let mut lo = 0usize;
+        let mut hi = remaining.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let default_limit = lo;
+        let limit = match args.get("limit") {
+            Some(value) => {
+                let requested = value.as_u64().context("limit 必须是非负字符数")? as usize;
+                ensure!(requested > 0, "limit 必须为正整数");
+                requested.min(default_limit.max(1))
+            }
+            None => default_limit,
+        }
+        .min(remaining.len());
+        let text: String = remaining[..limit].iter().collect();
+        let next = (offset + limit < total).then_some((offset + limit) as u64);
+        Ok(json!({"text":text,"offset":offset,"chars":total,"next":next}))
+    }
+}
+
 fn drop_job(mut g: std::sync::MutexGuard<'_, Inner>, id: &str) {
     g.jobs.remove(id);
 }

@@ -248,7 +248,7 @@
   },
   {
     "id": "device.update.install",
-    "description": "安装明确选择的正式版本。可指定 provider_device 代下载并经成员连接传包，目标端复核后沿用原试运行和回滚；返回提供节点及分发任务编号。Install selected release.",
+    "description": "安装明确选择的正式版本。可指定 provider_device 代下载并经成员连接传包，目标端复核后沿用原试运行和回滚；返回提供节点及分发任务编号。Install selected release. 复制与安装互斥，维护后核验实际版本及服务状态，断线不代表成功或失败。",
     "keywords": [
       "安装更新",
       "升级节点",
@@ -726,7 +726,7 @@
   },
   {
     "id": "storage.transfer.start",
-    "description": "从 source 复制到 destination 目录，普通设备复制优先目标拉取、其次来源推送；云盘任务由凭据所属节点执行，不同节点云盘之间暂不支持直接复制。返回实际执行节点及任务 ID。45 秒内没检查完时返回 lifecycle=preparing 的任务，节点继续完成，结果用 get_task 查询。填 notify_session 时，复制结束后通知该 Claude 会话。仅新版远端派单接受 request_id 与 issued_at；重试必须使用同一编号、时间和选择，未知回执不得重新派发。Copy files.",
+    "description": "从 source 复制到 destination 目录，普通设备复制优先目标拉取、其次来源推送；云盘任务由凭据所属节点执行，不同节点云盘之间暂不支持直接复制。返回实际执行节点及任务 ID。45 秒内没检查完时返回 lifecycle=preparing 的任务，节点继续完成，结果用 get_task 查询。填 notify_session 时，复制结束后通知该 Claude 会话。仅新版远端派单接受 request_id 与 issued_at；重试必须使用同一编号、时间和选择，未知回执不得重新派发。Copy files. 路径按资源所属端解释，复制前核验目标冲突，按原传输 task 查询和取消，完成后核对文件级结果。",
     "keywords": [
       "复制文件",
       "传输文件",

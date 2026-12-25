@@ -1,7 +1,7 @@
 [
   {
     "id": "device.directory.list",
-    "description": "列出本机、织域成员及待迁入的旧连接，可按能力筛选或附带资源采样。List devices and cached resources.",
+    "description": "列出本机、织域成员及待迁入的旧连接，可按能力筛选或附带资源采样。List devices and cached resources. 直连失败仍可能经成员或中继可达，请检查实际连接；远端写入使用当前 connection。",
     "keywords": [
       "设备",
       "节点",
@@ -480,7 +480,7 @@
   },
   {
     "id": "project.workspace.list",
-    "description": "读取当前织域的项目目录登记和成员身份，包括离线目录及可用于登记的 device_id、member、incarnation。List Weviar project registrations.",
+    "description": "读取当前织域的项目目录登记和成员身份，包括离线目录及可用于登记的 device_id、member、incarnation。List Weviar project registrations. 织域项目名、项目 ID、目录登记 ID 和 Claude 原生项目 ID 互相不同，启动前核对主目录、成员代次和执行账户，目录登记不会创建或移动文件。",
     "keywords": [
       "织域项目",
       "项目列表",

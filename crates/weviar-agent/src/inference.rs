@@ -1,5 +1,10 @@
 use super::*;
 
+fn reasoning_error(error: &anyhow::Error) -> bool {
+    let message = error.to_string().to_lowercase();
+    message.contains("http 400") && message.contains("reasoning_content")
+}
+
 impl Runtime {
     pub(super) fn infer(
         &self,
@@ -25,7 +30,7 @@ impl Runtime {
         let mut error = None;
         for worker in candidates {
             host.validate()?;
-            let (stamp, closing, repair) = {
+            let (mut stamp, closing, repair, mut reasoning) = {
                 let mut inner = self.lock()?;
                 check(cancel)?;
                 let mut s = inner.load(id)?;
@@ -65,8 +70,9 @@ impl Runtime {
                 s["epoch"] = json!(epoch);
                 let stamp = json!({"session":id,"turn":s["turn"],"generation":s["generation"],"epoch":epoch,"attempt":s["attempts"],"input":s["checkpoint"]["through"]});
                 s["route"] = json!({"worker":worker,"epoch":epoch});
+                let reasoning = text(&s["reasoning"]).to_owned();
                 inner.save(&s)?;
-                (stamp, reason.is_some(), s["repair_answer"] == true)
+                (stamp, reason.is_some(), s["repair_answer"] == true, reasoning)
             };
             let prompt = closing.then(|| {
                 let mut p=budget::answer_prompt(messages);
@@ -75,7 +81,10 @@ impl Runtime {
                 }
                 p
             });
-            let messages = prompt.as_deref().unwrap_or(messages);
+            let raw: &[Value] = match &prompt {
+                Some(p) => p,
+                None => messages,
+            };
             let tools = if closing { &[][..] } else { tools };
             let mut limited;
             let config = if repair {
@@ -85,32 +94,60 @@ impl Runtime {
             } else {
                 config
             };
-            let request = Inference {
-                config,
-                messages,
-                tools,
-                stamp: &stamp,
-                cancel,
-            };
-            let result = if worker.is_empty() {
-                provider::generate(config, messages, tools, cancel, emit)
-            } else {
-                host.remote(&worker, &request, emit)
-            };
-            check(cancel)?;
-            match result {
-                Ok(response) => {
-                    let s = self.lock()?.load(id)?;
-                    ensure!(
-                        s["epoch"] == stamp["epoch"] && s["generation"] == stamp["generation"],
-                        "旧代次结果已丢弃"
-                    );
-                    return Ok(response);
+            let mut retried = false;
+            loop {
+                let mode = if closing { "omit" } else { reasoning.as_str() };
+                let model = context::model_messages(raw, &worker, mode);
+                let request = Inference {
+                    config,
+                    messages: &model,
+                    tools,
+                    stamp: &stamp,
+                    cancel,
+                };
+                let result = if worker.is_empty() {
+                    provider::generate(config, &model, tools, cancel, emit)
+                } else {
+                    host.remote(&worker, &request, emit)
+                };
+                check(cancel)?;
+                match result {
+                    Ok(mut response) => {
+                        let s = self.lock()?.load(id)?;
+                        ensure!(
+                            s["epoch"] == stamp["epoch"] && s["generation"] == stamp["generation"],
+                            "旧代次结果已丢弃"
+                        );
+                        if let Some(message) = response["message"].as_object_mut() {
+                            message.insert("_worker".into(), json!(worker));
+                        }
+                        return Ok(response);
+                    }
+                    Err(e) if !closing && !retried && reasoning_error(&e) => {
+                        let carried = model.iter().any(|m| {
+                            m["role"] == "assistant" && m.get("reasoning_content").is_some()
+                        });
+                        let next = if carried { "omit" } else { "empty" };
+                        retried = true;
+                        let attempts = {
+                            let g = self.lock()?;
+                            check(cancel)?;
+                            let mut s = g.load(id)?;
+                            s["attempts"] = json!(count(&s, "attempts") + 1);
+                            s["reasoning"] = json!(next);
+                            g.save(&s)?;
+                            count(&s, "attempts")
+                        };
+                        reasoning = next.to_owned();
+                        stamp["attempt"] = json!(attempts);
+                        continue;
+                    }
+                    Err(e) if !worker.is_empty() || e.to_string().starts_with("retry:") => {
+                        error = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if !worker.is_empty() || e.to_string().starts_with("retry:") => {
-                    error = Some(e)
-                }
-                Err(e) => return Err(e),
             }
         }
         Err(error.context("没有可用的推理设备")?)

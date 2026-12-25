@@ -1,5 +1,5 @@
-//! Turn-local evidence for the next decision. These fingerprints are only for
-//! comparing observations. They never authorize, cancel or replay a write.
+//! Error classification and repeated-query detection. These never authorize,
+//! cancel or replay a write.
 use super::*;
 use std::hash::{Hash, Hasher};
 
@@ -94,155 +94,63 @@ fn observation(call: &Value, out: &Value) -> (u64, u64) {
     (fingerprint(&json!([f["name"], args])), fingerprint(&stable))
 }
 
-// Observe a complete result group, including approvals and durable wakeups.
-// A new user instruction starts a fresh comparison window.
-pub(super) fn complete(s: &mut Value, answers: &[Value]) {
+// A new user instruction starts a fresh comparison window. Registered waits
+// do not participate: they are not repeated queries.
+pub(super) fn complete(s: &mut Value, answers: &mut [Value]) {
     let Some(calls) = actions::pending(s) else {
         return;
     };
     if calls.len() != answers.len() || answers.is_empty() {
         return;
     }
-    let mut p = s["progress"].take();
-    if !p.is_object() {
-        p = json!({})
-    }
-    let mut recent = p["recent"].as_array().cloned().unwrap_or_default();
-    let mut changed = false;
-    let mut discovered = true;
-    let mut failures = true;
-    let mut verify = false;
-    let mut waiting = false;
-    let mut verified = false;
-    let mut diagnostic = false;
-    let mut off_target = false;
-    let mut auxiliary = true;
-    let mut pages = false;
-    let mut new_page = false;
-    let mut located = false;
-    let mut no_active = false;
-    let mut outcome = false;
-    let mut has_receipt = false;
     if !s["activity"].is_object() {
         s["activity"] = json!({})
     }
     s["activity"]["tools"] = json!(count(&s["activity"], "tools") + calls.len() as u64);
-    for (call, response) in calls.iter().zip(answers) {
-        let Ok(out) = serde_json::from_str::<Value>(text(&response["content"])) else {
+    let mut p = s["progress"].take();
+    if !p.is_object() {
+        p = json!({})
+    }
+    let mut last_key = text(&p["key"]).to_owned();
+    let mut last_value = text(&p["value"]).to_owned();
+    let mut streak = if p["count"].is_number() {
+        count(&p, "count")
+    } else {
+        0
+    };
+    let mut close = false;
+    for (call, response) in calls.iter().zip(answers.iter_mut()) {
+        let name = text(&call["function"]["name"]);
+        if matches!(name, "wait_for_event" | "watch_session" | "refresh_agent") {
+            continue;
+        }
+        let Ok(mut out) = serde_json::from_str::<Value>(text(&response["content"])) else {
             continue;
         };
-        let name = text(&call["function"]["name"]);
-        discovered &= matches!(name, "list_capabilities" | "describe_capability");
-        failures &= failed(&out);
-        let page = name == "read_result";
-        let lookup = matches!(name, "list_capabilities" | "describe_capability");
-        auxiliary &= page || lookup;
-        pages |= page;
-        new_page |= page && !failed(&out) && out["already_read"] != true;
-        if page || lookup {
-            let kind = if page { "pages" } else { "lookups" };
-            s["activity"][kind] = json!(count(&s["activity"], kind) + 1);
-        }
-        located |=
-            name == "find_sessions" && out["active"].as_array().is_some_and(|a| !a.is_empty());
-        no_active |= name == "find_sessions"
-            && out["active"].as_array().is_some_and(Vec::is_empty)
-            && out["coverage"]["claude"]["complete"] == true
-            && out["coverage"]["codex"]["complete"] == true;
-        outcome |= name == "watch_session"
-            && !failed(&out)
-            && out["finding"].is_string()
-            && out["finding"] != "timeout";
-        has_receipt |= out["accepted"] == true;
-        verify |= (out["accepted"] == true
-            || (out["task"].is_object() && !out["phase"].is_string()))
-            && !out["observation"].is_object();
-        verified |= out["observation"]["phase"].is_string() || outcome;
-        diagnostic |= out["finding"].is_string() || out["error_code"] == "capability_not_reported";
-        waiting |=
-            matches!(name, "wait_for_event" | "refresh_agent" | "watch_session") && !failed(&out);
-        if let (Some(focus), Some(device)) = (
-            s["focus"].as_str(),
-            out["device"]
-                .as_str()
-                .or_else(|| out["id"].as_str().filter(|_| name == "get_device_status")),
-        ) {
-            off_target |= focus != device
-        }
         let (key, value) = observation(call, &out);
-        let previous = recent.iter().rev().find(|item| item[0] == key);
-        changed |= out["already_read"] != true && previous.is_none_or(|v| v[1] != value);
-        recent.push(json!([key, value]));
+        let (key, value) = (key.to_string(), value.to_string());
+        streak = if key == last_key && value == last_value {
+            streak + 1
+        } else {
+            1
+        };
+        last_key = key;
+        last_value = value;
+        if streak >= 3 {
+            if let Some(fields) = out.as_object_mut() {
+                fields.insert(
+                    "note".into(),
+                    json!(format!("同样的查询已连续 {streak} 次返回相同结果")),
+                );
+                response["content"] = json!(out.to_string());
+            }
+        }
+        close |= streak >= 6;
     }
-    if recent.len() > 16 {
-        recent.drain(..recent.len() - 16);
-    }
-    let streak = |k: &str, yes: bool| if yes { count(&p, k) + 1 } else { 0 };
-    let stagnant = streak("stagnant", !changed && !waiting && !has_receipt);
-    let errors = streak("errors", failures);
-    let catalog = streak("catalog", discovered);
-    let exploring = streak("exploring", auxiliary);
-    let phase = if located {
-        "located"
-    } else if no_active {
-        "no_active"
-    } else if verified {
-        "verified"
-    } else if verify {
-        "verify"
-    } else if diagnostic {
-        "diagnosis"
-    } else if failures {
-        "blocked"
-    } else if discovered {
-        "discovery"
-    } else {
-        "observed"
-    };
-    // Sequential reading may be the goal (file/log review). Bound directory
-    // wandering and re-reading while allowing a genuine advance through a snapshot.
-    let close = stagnant >= 3
-        || (errors >= 3 && !changed)
-        || catalog >= 5
-        || (exploring >= 6 && (!pages || !new_page || s["tracking"] == "located"));
-    s["progress"] = json!({"phase":phase,"recent":recent,"stagnant":stagnant,"errors":errors,
-        "catalog":catalog,"exploring":exploring,"off_target":off_target,"close":close});
-}
-
-pub(super) fn guide(s: &Value, messages: &mut [Value]) {
-    let Some(header) = messages.first_mut().filter(|m| m["role"] == "system") else {
-        return;
-    };
-    let p = &s["progress"];
-    let mut guide = String::new();
-    if let Some(id) = s["focus"].as_str() {
-        guide.push_str(&format!("用户提到的设备 ID 为 {id}。"));
-    }
-    if p["off_target"] == true {
-        guide.push_str("上次读取涉及其他设备，请检查是否偏离指定目标。")
-    }
-    if s["tracking"] == "located" && s["targets"].as_array().is_some_and(|a| !a.is_empty()) {
-        guide.push_str("已找到候选会话。需要跟踪且目标明确时，立即按 target 登记 watch_session。没有该工具时先说明限制，不要继续翻历史。");
-    }
-    if s["tracking"] == "ended" {
-        guide.push_str("本次跟踪已触发或到期，按最新观察报告结果和未确认部分，不自动重新登记。")
-    }
-    if count(p, "catalog") >= 2 || count(p, "exploring") >= 3 {
-        guide.push_str("已连续查询目录。优先直接使用已知操作或一次获取所需参数，不要遍历无关工具。")
-    }
-    if count(p, "stagnant") > 0 || count(p, "errors") > 0 {
-        guide.push_str(
-            "上轮没有取得新结果或遇到错误。按已有证据先回答，只有新方法能改变结论时才继续。",
-        )
-    }
-    guide.push_str(match text(&p["phase"]) {
-        "no_active"=>"目标项目在指定设备上的两类活跃会话已核实为空。若用户只要求跟踪正在运行的会话，直接报告查询范围、空闲状态和未登记原因，不要改查服务、历史或其他设备。若另有明确要求，继续处理。",
-        "verify" => "上一步仅受理。核实原回执或等待结果，不能重复提交，也不能宣称已完成。",
-        "verified" => "已取得验证结果，先回答用户，说明验证的范围和仍未确认的部分。",
-        "diagnosis" => "已有诊断证据，先说明直接原因和不确定之处，再决定是否需要进一步检查。",
-        _ => "",
+    s["progress"] = json!({
+        "key": last_key,
+        "value": last_value,
+        "count": streak,
+        "close": close,
     });
-    if !guide.is_empty() {
-        header["content"] = json!(format!("{}\n{guide}", text(&header["content"])))
-    }
 }

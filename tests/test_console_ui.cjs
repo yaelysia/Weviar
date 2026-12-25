@@ -2500,7 +2500,7 @@ async function exerciseAiRuntime() {
             if(p.op==='get' && mode==='spent')result.budget={hit:'tokens',can_answer:true,calls:22,attempts:22,tokens:253297,limits:{calls:24,attempts:32,tokens:250000}};
             if(p.op==='resume'||p.op==='answer')mode='running';
             if(p.op==='get' && mode==='tracking') Object.assign(result,{
-                skills:['会话管理','持续跟踪'],activity:{tools:2},budget:{calls:2,attempts:2,tokens:3000,limits:{calls:64,attempts:80,tokens:1000000}},
+                activity:{tools:2},budget:{calls:2,attempts:2,tokens:3000,limits:{calls:64,attempts:80,tokens:1000000}},
                 wait:{ticket:'watch',revision:'one',condition:{kind:'session',device:member,trigger:'progress',until:Math.floor(Date.now()/1000)+90,target:{provider:'claude',project:'Demo',session_ref:{session:'fixture-session'}}}}});
             if(p.op==='get' && mode==='event')result.wait={ticket:'wait-1',revision:'old',condition:{kind:'agent_ready',provider:'claude',until:Math.floor(Date.now()/1000)+45,device:member}};
             if(p.op==='approve'||p.op==='resolve'||p.op==='rearm')mode='running';
@@ -2624,7 +2624,7 @@ async function exerciseAiRuntime() {
 
     mode='tracking';
     await until(()=>act('停止跟踪'),'会话跟踪没有专用停止按钮');
-    check(run.querySelector('.ask').textContent.includes('Demo')&&run.textContent.includes('有新进展')&&run.textContent.includes('会话管理、持续跟踪')&&run.textContent.includes('调用工具 2 次'),'目标、触发条件或使用详情缺失');
+    check(run.querySelector('.ask').textContent.includes('Demo')&&run.textContent.includes('有新进展')&&run.textContent.includes('调用工具 2 次'),'目标、触发条件或使用详情缺失');
     check(run.querySelector('.ask a').getAttribute('href')==='#/sessions/'+member+'/claude/fixture-session','原会话链接指向错误对象');
     check(run.scrollWidth<=run.clientWidth+1,'跟踪卡片超出视口');
     // 权限改过以后，等待要按现在的权限重新登记。

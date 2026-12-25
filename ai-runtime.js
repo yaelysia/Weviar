@@ -79,7 +79,6 @@ const weviarHome = (() => {
     function stateOf(data) {
         if (data?.state === 'WaitingEvent' && data.wait?.problem) return ['需要核对', 'warn'];
         if (data?.state === 'WaitingEvent' && data.wait?.condition?.kind === 'session') return ['跟踪中', 'busy'];
-        if (data?.tracking === 'not_registered' && data.state === 'Completed') return ['仅查到状态', 'warn'];
         if (data?.state === 'Paused' && data.uncertain) return ['待核对', 'warn'];
         return runStates[data?.state] || ['', 'none'];
     }
@@ -470,7 +469,7 @@ const weviarHome = (() => {
             if (!b) return;
             const {limits} = b;
             const a = data.activity;
-            toolsDetail.textContent = [data.skills?.join('、'), a && '调用工具 ' + (a.tools || 0) + ' 次，其中查目录 ' + (a.lookups || 0) + ' 次、翻页 ' + (a.pages || 0) + ' 次。'].filter(Boolean).join(' · ');
+            toolsDetail.textContent = a && '调用工具 ' + (a.tools || 0) + ' 次。';
             toolsDetail.hidden = !toolsDetail.textContent;
             usageLine.textContent = '本轮 ' + b.calls + ' / ' + limits.calls + ' 步 · ' + used(b) + ' Token';
             usageDetail.textContent = '请求 ' + b.attempts + ' / ' + limits.attempts + ' 次，含重试和摘要。累计 Token ' +
@@ -525,10 +524,8 @@ const weviarHome = (() => {
             status.replaceChildren(label ? badge(label, tone) : '');
             const worker = data?.route?.worker;
             const ongoing = running && data?.ongoing?.length ? '正在处理 · ' + data.ongoing.map(row=>verb(row.name)).join('、') : '';
-            const phase = running && ({no_active:'已核对项目，未找到活跃会话',located:'已找到运行中的会话',verify:'已受理，正在核对结果',verified:'已取得验证结果',diagnosis:'已取得诊断信息',
-                blocked:'上一步遇到问题，正在核对原因',discovery:'正在查找可用操作'})[data?.phase];
             hint.textContent = failure || (state === 'Paused' && !uncertain && !data.budget?.hit && data.error) || (state === 'Failed' && data.error)
-                || ongoing || phase || (state === 'WaitingModel' && !data.draft ? (data.activity?.tools ? '正在根据工具结果整理下一步' : '正在分析你的要求') : '') || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
+                || ongoing || (state === 'WaitingModel' && !data.draft ? (data.activity?.tools ? '正在根据工具结果整理下一步' : '正在分析你的要求') : '') || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
             hint.hidden = !hint.textContent;
             hint.classList.toggle('near', Boolean(failure || state === 'Failed'));
         }

@@ -86,12 +86,15 @@ class AssistantTest(unittest.TestCase):
     def test_progress_stops_repeated_failure_but_rechecks_new_user_goal(self):
         self.local()
         self.configure()
-        self.outputs=[tool("read_result",ref="missing") for _ in range(3)] + [{"content":"cannot confirm"}]
+        self.outputs=[tool("read_result",ref="missing") for _ in range(6)] + [{"content":"cannot confirm"}]
         sid=self.ai("start",text="investigate")["id"]
         result=self.wait(sid)
         self.assertEqual(result["budget"]["closing"],"no_progress")
         self.assertNotIn("tools",self.inputs[-1][1])
-        self.assertEqual(len(self.inputs),4)
+        self.assertEqual(len(self.inputs),7)
+        third=json.loads(self.inputs[3][1]["messages"][-1]["content"])
+        self.assertIn("连续 3 次",third["note"])
+        self.assertNotIn("note",json.loads(self.inputs[2][1]["messages"][-1]["content"]))
         self.ai("start",session=sid,text="different goal")
         self.wait(sid)
         self.assertIn("tools",self.inputs[-1][1])
@@ -108,8 +111,9 @@ class AssistantTest(unittest.TestCase):
                       tool("describe_capability",ids=[allowed[0],"agent.claude.send"])]
         sid=self.ai("start",text="find")["id"]
         view=self.wait(sid)
-        self.assertEqual(view["budget"]["closing"],"no_progress")
-        # After the fifth discovery the final request contains plain observations only.
+        self.assertEqual(view["state"],"Completed")
+        self.assertIsNone(view["budget"]["closing"])
+        self.assertIn("tools",self.inputs[-1][1])
         replies=[json.loads(body["messages"][-1]["content"]) for _,body in self.inputs[1:-1]]
         latest=next(e for e in reversed(view["events"]) if e["kind"]=="tool")
         final=json.loads(self.ai("tool-detail",session=sid,seq=latest["seq"],section="result")["text"])
@@ -163,19 +167,24 @@ class AssistantTest(unittest.TestCase):
         view=self.wait(sid)
         first=self.inputs[0][1]["messages"][-1]
         self.assertEqual(first["role"],"user")
-        self.assertEqual(first["content"][0],{"type":"text","text":"看看这张图片"})
+        self.assertEqual(first["content"][0]["type"],"text")
+        self.assertTrue(first["content"][0]["text"].startswith("看看这张图片"))
+        self.assertIn("【当前情况】",first["content"][0]["text"])
         self.assertTrue(first["content"][1]["image_url"]["url"]==url)
         self.assertEqual(view["events"][0]["image_count"],1)
         self.assertIn("需要确认目标设备。",[e["text"] for e in view["events"] if e["kind"]=="summary"])
-        later=json.dumps([view,self.inputs[1][1]])
+        later=json.dumps(self.inputs[1][1]["messages"])
         self.assertNotIn("data:image/", later)
-        self.assertNotIn("private-thinking",later)
+        self.assertIn("reasoning_content", later)
+        self.assertIn("private-thinking", later)
+        self.assertNotIn("private-thinking", json.dumps(view))
         event=next(e for e in view["events"] if e["kind"]=="tool")
         self.assertIn("台设备",event["note"])
         def detail(section):
             return json.loads(self.ai("tool-detail",session=sid,seq=event["seq"],section=section)["text"])
         self.assertEqual(detail("arguments"),{"detail":"brief"})
         self.assertTrue(detail("result")["devices"])
+        self.assertNotIn("private-thinking",json.dumps(detail("result")))
         self.ai("tool-detail",session=sid,seq=1,section="result",status=400)
         self.assertEqual(len(self.inputs),2)
         self.ai("start",text="bad",inline_images=["https://example.com/x.png"],status=400)
@@ -191,14 +200,15 @@ class AssistantTest(unittest.TestCase):
                         tool("remember",name="example",value="synthetic-only"), {"content":"prior-answer"}]
         sid = self.ai("start", text="跟踪这个会话", page={"kind":"projects","project_id":"demo","ignored":"hidden"})["id"]
         result = self.wait(sid)
-        self.assertIn("持续跟踪",result["skills"])
-        self.assertIn("项目管理",result["skills"])
+        self.assertNotIn("skills",result)
         first = self.inputs[0][1]
         self.assertTrue({"find_sessions","watch_session"} <= {t["function"]["name"] for t in first["tools"]})
+        self.assertIn("【当前情况】",first["messages"][1]["content"])
         self.assertIn("demo",first["messages"][1]["content"])
         self.assertNotIn("hidden",first["messages"][1]["content"])
         self.assertIn("跟踪对象不在本轮",self.inputs[1][1]["messages"][-1]["content"])
-        self.assertIn("synthetic-only", json.dumps(self.inputs[2][1]["messages"]))
+        self.assertIn("synthetic-only", json.dumps(self.ai("memory-list")))
+        self.assertNotIn("历史偏好与经验", json.dumps(self.inputs[2][1]["messages"]))
         grants["agent.claude.state"]="ask"
         self.ai("save",revision=saved["revision"],profile={**self.profile,"id":saved["active"],
                 "devices":True,"projects":True,"events":True,"memory":True,"grants":grants})
@@ -421,9 +431,10 @@ class AssistantTest(unittest.TestCase):
         self.a.boot()
         self.wait(sid)
         self.assertEqual(len(self.inputs), 3)
-        self.assertIn("preferred", json.dumps(self.inputs[-1][1]))
+        self.assertNotIn("preferred", json.dumps(self.inputs[-1][1]))
         self.outputs = [tool("remember", name="style", value="overwrite")]
         self.wait(self.ai("start", text="check")["id"])
+        self.assertIn("preferred", json.dumps(self.inputs[-1][1]))
         self.assertEqual(self.ai("memory-list")["memories"][0]["value"], "preferred")
         self.assertFalse(self.ai("memory-remove", name="style")["memories"])
 
@@ -474,7 +485,8 @@ class AssistantTest(unittest.TestCase):
         sid=self.ai("start",text=f"检查 {b.endpoint} 的 Claude 会话")["id"]
         result=self.wait(sid)
         self.assertEqual(result["budget"]["calls"],3)
-        self.assertIn(b.endpoint,self.inputs[0][1]["messages"][0]["content"])
+        self.assertIn(b.endpoint,self.inputs[0][1]["messages"][1]["content"])
+        self.assertNotIn("用户提到的设备 ID",self.inputs[0][1]["messages"][0]["content"])
         state=json.loads(self.inputs[1][1]["messages"][-1]["content"])
         report=json.loads(self.inputs[2][1]["messages"][-1]["content"])
         self.assertEqual(state["device"],b.endpoint)

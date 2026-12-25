@@ -52,9 +52,6 @@ pub trait Host: Send + Sync + 'static {
     fn environment(&self) -> Value {
         Value::Null
     }
-    fn focus(&self, _input: &str) -> Option<String> {
-        None
-    }
     fn authority(&self) -> Result<Value> {
         Ok(Value::Null)
     }
@@ -194,7 +191,7 @@ impl Runtime {
                 activity["tools"] = json!(count(&activity, "tools") + 1);
             }
             return Ok(
-                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"phase":s["progress"]["phase"],"skills":s["skills"],"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
+                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
             );
         }
         let active = inner.jobs.contains_key(&id);
@@ -353,7 +350,6 @@ impl Runtime {
             if wait["condition"]["kind"] == "session" {
                 s["tracking"] = json!("ended");
                 s["targets"] = Value::Null;
-                s["facts"] = Value::Null;
                 event(&mut s, "status", "本次会话跟踪已结束，正在整理结果");
             }
             event(&mut s, "status", "等待条件已触发，继续执行");
@@ -386,7 +382,7 @@ impl Runtime {
                 s["turn"] = json!(count(&s, "turn") + 1);
                 s["activity"] = json!({});
                 s["page"] = skills::page(&req["page"]);
-                for key in ["facts", "targets", "coverage", "tracking", "skills"] {
+                for key in ["targets", "tracking"] {
                     s[key] = Value::Null
                 }
                 s["calls"] = json!(0);
@@ -428,11 +424,10 @@ impl Runtime {
                 if !s["pending"].is_array() {
                     s["pending"] = json!([])
                 }
-                let entry = if uploads.is_empty() {
-                    json!(input)
-                } else {
-                    pictures::message(&mut s, input, uploads)?
-                };
+                let mut entry = pictures::message(&mut s, input, uploads)?;
+                if let Some(context) = situation(&inner.db, &s, &config, host.as_ref())? {
+                    entry["context"] = context;
+                }
                 s["pending"].as_array_mut().unwrap().push(entry);
                 inner.save(&s)?;
                 return Ok(json!({"id":id}));
@@ -442,20 +437,20 @@ impl Runtime {
             budget::reset_answer_mode(&mut s);
             s["stopping"] = json!(false);
             actions::abandon(&mut s);
-            s["focus"] = Value::Null;
             s["progress"] = Value::Null;
             consume(&mut s);
             if op == "correct" {
-                s["skill_start"] = json!(s["messages"].as_array().unwrap().len());
-                for key in ["facts", "targets", "tracking", "coverage", "page"] {
+                for key in ["targets", "tracking", "page"] {
                     s[key] = Value::Null
                 }
             }
             if op == "start" {
-                s["initial_candidates"] = json!(host.candidates());
                 s["turn_start"] = json!(s["messages"].as_array().unwrap().len());
             }
-            let message = pictures::message(&mut s, input, uploads)?;
+            let mut message = pictures::message(&mut s, input, uploads)?;
+            if let Some(context) = situation(&inner.db, &s, &config, host.as_ref())? {
+                message["context"] = context;
+            }
             push(&mut s, message);
         }
         s["state"] = json!("Running");
@@ -509,12 +504,24 @@ impl Runtime {
         let boundary = (count(s, "private_before") as usize).min(raw.len());
         if boundary > 0 {
             // Keep the user's instructions. Never summarize across a revoked boundary.
-            return Ok(raw
-                .iter()
-                .enumerate()
-                .filter(|(i, m)| *i == 0 || *i >= boundary || m["role"] == "user")
-                .map(|(_, m)| m.clone())
-                .collect());
+            // Old situation snapshots and notices contain data from the wider grants.
+            let mut kept = Vec::new();
+            for (i, message) in raw.iter().enumerate() {
+                if i == 0 {
+                    kept.push(message.clone());
+                } else if message.get("notice").is_some_and(|v| !v.is_null()) {
+                    continue;
+                } else if i >= boundary {
+                    kept.push(message.clone());
+                } else if message["role"] == "user" {
+                    let mut message = message.clone();
+                    if let Some(object) = message.as_object_mut() {
+                        object.remove("context");
+                    }
+                    kept.push(message);
+                }
+            }
+            return Ok(kept);
         }
         let first = 2.min(raw.len());
         let from = (count(&s["summary"], "until") as usize).clamp(first, raw.len());
@@ -538,6 +545,11 @@ impl Runtime {
         }
         // Keep each source bounded. A failed summary never replaces the source.
         let mut source = previous.to_owned();
+        let mut source_cost = if source.is_empty() {
+            0
+        } else {
+            context::estimate(&json!(source))
+        };
         let mut boundary = source.len();
         let mut end = from;
         for (idx, m) in raw.iter().enumerate().take(until).skip(from) {
@@ -546,10 +558,12 @@ impl Runtime {
                 text(&m["role"]),
                 m.to_string().chars().take(600).collect::<String>()
             );
-            if source.len() + row.len() > budget / 2 {
+            let row_cost = context::estimate(&json!(row));
+            if source_cost + row_cost > budget / 2 {
                 break;
             }
             source.push_str(&row);
+            source_cost += row_cost;
             if raw[idx + 1]["role"] == "user" {
                 end = idx + 1;
                 boundary = source.len()
@@ -600,16 +614,9 @@ impl Runtime {
         Ok(if useful { candidate } else { current })
     }
     fn run(&self, id: &str, cancel: &AtomicBool, config: &Value, host: &dyn Host) -> Result<()> {
-        let mut tools = host.tools();
-        if config["events"] != true {
-            tools.retain(|t| t["function"]["name"] != "refresh_agent");
-        }
-        tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取长结果。继续时将上次的 next 直接作为 offset（从 0 开始），不要重读预览，不用字节数作偏移。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}}}));
-        continuity::add_tools(config, &mut tools);
+        let tools = tools_for(host, config);
         let window = config["window"].as_u64().unwrap_or(32768) as usize;
-        let mut budget = window.saturating_sub(
-            context::estimate(&json!(tools)) + count(config, "max_tokens") as usize + 512,
-        );
+        let mut budget = history_budget(config, &tools, window);
         let mut retries = 0;
         loop {
             host.validate()?;
@@ -635,13 +642,11 @@ impl Runtime {
                 continue;
             }
             consume(&mut s);
-            if let Some(input) = s["messages"]
+            if s["messages"]
                 .as_array()
                 .and_then(|m| m.last())
-                .filter(|m| m["role"] == "user")
+                .is_some_and(|m| m["role"] == "user")
             {
-                s["focus"] = json!(host.focus(text(&input["content"])));
-                skills::select(&mut s);
                 s["progress"] = Value::Null;
             }
             budget::check_turn(&s)?;
@@ -650,14 +655,7 @@ impl Runtime {
                 image_count == 0 || config["vision"] == true,
                 "图片发送已关闭，请开启后恢复，或停止并重新发送文字"
             );
-            let mut working = self.history(&s, config, budget, cancel, host)?;
-            s["environment"] = host.environment();
-            skills::inject(&s, &mut working, &tools);
-            progress::guide(&s, &mut working);
-            if config["memory"] == true {
-                let g = self.lock()?;
-                continuity::inject(&g.db, config, &mut working, budget)?;
-            }
+            let working = self.history(&s, config, budget, cancel, host)?;
             let images = s["images"]
                 .as_array()
                 .filter(|a| !a.is_empty() && config["vision"] == true);
@@ -686,8 +684,6 @@ impl Runtime {
                     continue;
                 }
                 current["messages"] = s["messages"].clone();
-                current["focus"] = s["focus"].clone();
-                current["skills"] = s["skills"].clone();
                 current["progress"] = s["progress"].clone();
                 current["pending"] = Value::Null;
                 for key in ["answer_only", "repair_answer", "closing"] {
@@ -827,10 +823,6 @@ impl Runtime {
                 event(&mut s, "assistant", text(&msg["content"]))
             }
             let done = calls.is_none() && !s["pending"].is_array();
-            if done && s["tracking"] == "located" {
-                s["tracking"] = json!("not_registered");
-                event(&mut s, "status", "本轮只查到了会话，未登记持续跟踪");
-            }
             s["state"] = json!(if done {
                 "Completed"
             } else if calls.is_some() {
@@ -847,6 +839,56 @@ impl Runtime {
         }
     }
 }
+fn tools_for(host: &dyn Host, config: &Value) -> Vec<Value> {
+    let mut tools = host.tools();
+    if config["events"] != true {
+        tools.retain(|t| t["function"]["name"] != "refresh_agent");
+    }
+    tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取被省略的长结果或查找关键字。offset 从 0 开始；limit 为字符数，默认按单条上限换算；query 不区分大小写，最多返回 20 处命中的字符位置和前后各 200 字。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"query":{"type":"string"}},"required":["ref"]}}}));
+    continuity::add_tools(config, &mut tools);
+    tools
+}
+
+fn history_budget(config: &Value, tools: &[Value], window: usize) -> usize {
+    // Keep 5% of the window as headroom in addition to output and framing.
+    let margin = window / 20;
+    window.saturating_sub(
+        context::estimate(&json!(tools))
+            + count(config, "max_tokens") as usize
+            + 512
+            + margin,
+    )
+}
+
+fn situation(
+    db: &Connection,
+    s: &Value,
+    config: &Value,
+    host: &dyn Host,
+) -> Result<Option<Value>> {
+    let mut object = serde_json::Map::new();
+    if !s["page"].is_null() {
+        object.insert("page".into(), s["page"].clone());
+    }
+    let environment = host.environment();
+    if !environment.is_null() {
+        object.insert("environment".into(), environment);
+    }
+    if config["memory"] == true {
+        let tools = tools_for(host, config);
+        let window = config["window"].as_u64().unwrap_or(32768) as usize;
+        let budget = history_budget(config, &tools, window);
+        let used = s["messages"]
+            .as_array()
+            .map_or(0, |messages| messages.iter().map(context::estimate).sum());
+        let memory = continuity::snapshot(db, config, budget, used)?;
+        if !memory.is_null() {
+            object.insert("memory".into(), memory);
+        }
+    }
+    Ok((!object.is_empty()).then_some(Value::Object(object)))
+}
+
 fn check(c: &AtomicBool) -> Result<()> {
     ensure!(!c.load(Ordering::Acquire), "已取消");
     Ok(())
