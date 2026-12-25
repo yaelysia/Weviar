@@ -1,6 +1,9 @@
 {
-  "version": "1.2.2-alpha.2",
-  "alpha_checks": ["ui", "sftp"],
+  "version": "1.2.2-alpha.3",
+  "alpha_checks": [
+    "ui",
+    "sftp"
+  ],
   "node_runtime": "rust",
   "repository": "yaelysia/Weviar",
   "archives": {
