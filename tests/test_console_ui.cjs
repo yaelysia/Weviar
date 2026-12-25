@@ -2458,7 +2458,7 @@ async function exerciseAiRuntime() {
     const catalog=[{id:'device.directory.list',direct_tool:'list_devices',description:'列出设备',annotations:{readOnlyHint:true}},
         {id:'terminal.command.run',direct_tool:'run_command',description:'执行终端命令',annotations:{readOnlyHint:false}},
         {id:'terminal.session.list',description:'列终端',annotations:{readOnlyHint:true}}];
-    const events=[{kind:'user',text:'**原文**'},{kind:'tool',seq:2,text:'run_command · 已返回',elapsed_ms:350,note:'命令退出码 0',receipt:{task:{id:'t1',owner_device:member}}},
+    const events=[{kind:'user',text:'**原文**'},{kind:'user',text:'【织域通知，不是用户的话】这是用户原话'},{kind:'tool',seq:2,text:'run_command · 已返回',elapsed_ms:350,note:'命令退出码 0',receipt:{task:{id:'t1',owner_device:member}}},
         {kind:'tool',text:'inspect_agent · 已返回',device:member,finding:'capability_not_reported'},
         {kind:'assistant',text:'## 标题\n\n[织域](https://example.org) ![无图片](https://example.org/x) <img src=x>\n\n|列|\n|---|\n|值|\n\n    demo()'}];
     let mode='running', deviceTasks=[], eventRearmed=false;
@@ -2481,7 +2481,7 @@ async function exerciseAiRuntime() {
             const token={operation:'terminal.command.run',ticket:'only-once',revision:'one',call:{function:{name:'call_capability',
                 arguments:JSON.stringify({id:'terminal.command.run',arguments:{device:member,command:'pwd'}})}}};
             const state=states[mode]||'Completed';
-            result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state,...(mode==='tracking'||mode==='event'?{waiting:1}:{})}]:[],state,events};
+            result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state,...(mode==='tracking'||mode==='event'?{waiting:1}:{}),...(mode==='event'?{waiting_problem:true}:{})}]:[],state,events};
             if(p.op==='settings')result=settings;
             if(p.op==='use-profile'){
                 if (!settings.profiles.some(row=>row.id===p.id)||p.revision!==settings.revision||p.profile) throw Error('切换时不应重发模型配置');
@@ -2599,7 +2599,7 @@ async function exerciseAiRuntime() {
     run.querySelector('.ai-picture button').click();
     check(log.querySelector('h2')&&log.querySelector('table')&&log.querySelector('pre .agent-copy')&&
        log.querySelector('[data-draft] strong')&&!log.querySelector('img')&&log.querySelector('a').rel==='noopener noreferrer'&&
-       log.textContent.includes('**原文**'),'Markdown、原文或资源隔离异常');
+       log.textContent.includes('**原文**')&&log.textContent.includes('【织域通知，不是用户的话】这是用户原话'),'Markdown、原文或资源隔离异常');
     check(log.querySelector('.step').textContent.includes('在 Server 上运行命令'),'步骤没有写明设备和动作：'+log.querySelector('.step').textContent);
     check(run.scrollWidth<=run.clientWidth+1,'中控会话横向溢出');
     check(log.textContent.includes('设备没有提供会话入口') && !log.textContent.includes('inspect_agent'),'诊断只显示了底层工具名');
@@ -2635,6 +2635,7 @@ async function exerciseAiRuntime() {
     await until(()=>waitCard('watch'),'等待中的事没有列在对话末尾');
     const tracking = waitCard('watch').textContent;
     check(tracking.includes('Demo')&&tracking.includes('有新进展')&&tracking.includes('最晚等到'),'等待说明、目标、触发条件或最晚时间缺失');
+    check(run.textContent.includes('跟踪中'),'等待且空闲时没有显示跟踪中');
     check(waitCard('watch').querySelector('a').getAttribute('href')==='#/sessions/'+member+'/claude/fixture-session','原会话链接指向错误对象');
     check(run.textContent.includes('调用工具 2 次'),'使用详情缺失');
     check(!run.querySelector('textarea').disabled,'等待时输入框不可用');
@@ -2652,6 +2653,11 @@ async function exerciseAiRuntime() {
     const stale = waitCard('wait-1').textContent;
     check(stale.includes('Claude Code 就绪后验证会话')&&stale.includes('权限已经改过'),'没有说明等待对象或暂停自动继续的原因');
     check(!stale.includes('立即继续')&&!stale.includes('停止等待'),'仍在显示已删除的等待操作');
+    check(run.textContent.includes('需要核对'),'等待检查或授权出问题时没有显示需要核对');
+    $id('main-nav').querySelector('[data-key=home]').click();
+    await until(()=>$id('home-weave').querySelector('[data-row="ai/one"]')?.textContent.includes('需要核对'),'首页在等待出问题时没有显示需要核对');
+    location.hash='#/run/one';
+    await until(()=>waitCard('wait-1'),'返回会话后等待列表缺失');
     press(waitCard('wait-1'),'按当前权限恢复');
     await until(()=>calls.some(p=>p.op==='rearm'&&p.ticket==='wait-1'),'恢复等待没有绑定原条件');
     await until(()=>[...run.querySelectorAll('button')].some(b=>b.textContent==='停止'&&shown(b)&&!b.disabled),'运行中没有停止按钮');

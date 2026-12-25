@@ -230,8 +230,12 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
         let mut tail = vec![];
         let mut used = 0;
         let mut middle = vec![];
+        let user_demand = |g: &[Value]| {
+            let role = text(&g[0]["role"]);
+            role == "system" || (role == "user" && g[0]["notice"] != true)
+        };
         for (i, g) in gs.iter().enumerate() {
-            if matches!(text(&g[0]["role"]), "system" | "user") || i + 1 == gs.len() {
+            if user_demand(g) || i + 1 == gs.len() {
                 used += fit(g)
             }
         }
@@ -242,7 +246,7 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
         let room = budget - used;
         let mut cut = false;
         for (i, g) in gs.iter().enumerate().rev() {
-            let keep = matches!(text(&g[0]["role"]), "system" | "user") || i + 1 == gs.len();
+            let keep = user_demand(g) || i + 1 == gs.len();
             if !keep && (cut || used + fit(g) > budget - room / 4) {
                 cut = true;
                 let line = if g.len() > 1 {

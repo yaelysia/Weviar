@@ -93,7 +93,7 @@ pub(super) fn note(op: &str, r: &Value) -> String {
     String::new()
 }
 
-fn sanitize(v: &mut Value) {
+pub(super) fn sanitize(v: &mut Value) {
     match v {
         Value::Object(o) => {
             for (k, field) in o {

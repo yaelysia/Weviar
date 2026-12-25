@@ -258,7 +258,7 @@ fn configured_provider_session_replay() -> Result<()> {
                 s["state"].as_str(),
                 Some("Running" | "WaitingModel" | "WaitingTool")
             ) {
-                println!("model={model} state={} calls={} attempts={} tokens={} estimated={} tools={} tracking={}",s["state"],s["budget"]["calls"],s["budget"]["attempts"],s["budget"]["tokens"],s["budget"]["estimated"],s["activity"],s["tracking"]);
+                println!("model={model} state={} calls={} attempts={} tokens={} estimated={} tools={} waits={}",s["state"],s["budget"]["calls"],s["budget"]["attempts"],s["budget"]["tokens"],s["budget"]["estimated"],s["activity"],s["waits"].as_array().map_or(0,Vec::len));
                 for e in s["events"].as_array().unwrap() {
                     if e["kind"] == "tool" || e["kind"] == "assistant" {
                         println!(
@@ -313,7 +313,7 @@ fn configured_provider_session_replay() -> Result<()> {
     rt.wake(id.as_str().unwrap(), &wait, host.clone(), cfg.clone())?;
     let end = poll()?;
     ensure!(
-        end["state"] == "Completed" && end["tracking"] == "ended",
+        end["state"] == "Completed" && end["waits"].as_array().is_some_and(Vec::is_empty),
         "未正确报告终态"
     );
     Ok(())

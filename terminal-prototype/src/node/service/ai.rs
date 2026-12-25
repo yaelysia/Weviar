@@ -367,6 +367,15 @@ fn call_device(v: &Value) -> Option<&str> {
         .or_else(|| v["owner_device"].as_str())
         .or_else(|| v["task"]["owner_device"].as_str())
 }
+fn device_label(rows: &[Value], device: &str) -> String {
+    rows.iter()
+        .find(|row| row["id"] == device || (device == "local" && row["local"] == true))
+        .and_then(|row| row["name"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(device)
+        .to_owned()
+}
 
 fn default_connection(rows: &[Value], params: &Value) -> Option<String> {
     let device = call_device(params)?;
@@ -800,6 +809,11 @@ impl Host for PanelHost {
     fn can_follow_task(&self) -> bool {
         self.events && self.allowed_read("task.record.get")
     }
+    fn device_name(&self, device: &str) -> String {
+        mcp::snapshot(&self.node)
+            .map(|rows| device_label(&rows, device))
+            .unwrap_or_else(|_| device.to_owned())
+    }
     fn preflight(&self, id: &str, params: &Value) -> Result<()> {
         if matches!(
             id,
@@ -977,27 +991,7 @@ impl Host for PanelHost {
             ));
         }
         let result = self.execute("task.record.get", &json!({"task":c["task"]}))?;
-        let phase = result["phase"]
-            .as_str()
-            .or_else(|| result["record"]["state"].as_str())
-            .unwrap_or("");
-        Ok(matches!(
-            phase,
-            "completed"
-                | "complete"
-                | "done"
-                | "success"
-                | "succeeded"
-                | "failed"
-                | "error"
-                | "cancelled"
-                | "canceled"
-                | "exited"
-                | "stopped"
-                | "question"
-                | "waiting_input"
-        )
-        .then(|| json!({"task":c["task"],"phase":phase,"result":result})))
+        Ok(self.task_observation(&c["task"], &result))
     }
     fn candidates(&self) -> Vec<String> {
         delegate::candidates(&self.node, &self.workers)
@@ -1041,8 +1035,14 @@ impl Node {
             0
         };
         let mut config = Value::Null;
+        let mut list_revision = None;
         let host;
         if matches!(op, "get" | "list" | "stop") {
+            if op == "list" && path.exists() {
+                let settings = settings::Settings::load(&path)?;
+                config = json!({"revision": settings.runtime_revision()});
+                list_revision = Some(settings.revision);
+            }
             host = PanelHost {
                 node: self.clone(),
                 revision: String::new(),
@@ -1092,8 +1092,8 @@ impl Node {
             }
         }
         let mut result = self.assistant()?.request(v, Arc::new(host), config)?;
-        if op == "list" && path.exists() {
-            result["revision"] = json!(settings::Settings::load(&path)?.revision);
+        if let Some(revision) = list_revision {
+            result["revision"] = json!(revision);
         }
         Ok(result)
     }
@@ -1130,7 +1130,7 @@ impl Node {
     fn wake_waiters(self: &Arc<Self>) -> Result<()> {
         let path = self.state.join("ai");
         let rt = self.assistant()?;
-        let waiting = rt.waiting()?;
+        let waiting = rt.waiting_idle()?;
         if waiting.is_empty() {
             return Ok(());
         }
@@ -1138,21 +1138,22 @@ impl Node {
         let host = Arc::new(PanelHost::create(self, &settings)?);
         let mut cfg = settings.selected().unwrap().config(true)?;
         cfg["revision"] = json!(settings.runtime_revision());
-        let handles: Vec<_> = waiting
-            .into_iter()
-            .map(|(id, wait)| {
-                let rt = rt.clone();
-                let host = host.clone();
-                let cfg = cfg.clone();
-                thread::spawn(move || {
-                    if rt.wake(&id, &wait, host, cfg).is_err() {
-                        let _ = rt.note_wait_error(&id, &wait);
-                    }
-                })
-            })
-            .collect();
-        for handle in handles {
-            let _ = handle.join();
+        for (id, wait) in waiting {
+            let Some(ticket) = wait["ticket"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(guard) = self.ai_worker.claim_check(&ticket) else {
+                continue;
+            };
+            let rt = rt.clone();
+            let host = host.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || {
+                let _guard = guard;
+                if rt.wake(&id, &wait, host, cfg).is_err() {
+                    let _ = rt.note_wait_error(&id, &wait);
+                }
+            });
         }
         Ok(())
     }
@@ -1549,5 +1550,42 @@ mod tests {
         assert_eq!(fresh[&0], json!([{"id":"new-b"}]));
         assert!(next.iter().all(|(i, ..)| *i != 0));
         assert!(next.iter().any(|(i, ..)| *i == 4));
+    }
+
+    #[test]
+    fn worker_claim_limits_deduplicates_and_releases_on_panic() {
+        let worker = Worker::default();
+        let mut guards: Vec<_> = (0..16)
+            .map(|i| worker.claim_check(&format!("t{i}")).unwrap())
+            .collect();
+        assert_eq!(worker.checking_len(), 16);
+        assert!(worker.claim_check("t0").is_none());
+        assert!(worker.claim_check("over").is_none());
+        guards.pop();
+        assert_eq!(worker.checking_len(), 15);
+        let panic_guard = worker.claim_check("boom").unwrap();
+        assert_eq!(worker.checking_len(), 16);
+        assert!(worker.claim_check("boom").is_none());
+        let joined = thread::spawn(move || {
+            let _guard = panic_guard;
+            panic!("fixture panic");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(worker.checking_len(), 15);
+        let again = worker.claim_check("boom").unwrap();
+        assert!(worker.claim_check("boom").is_none());
+        drop(again);
+        drop(guards);
+        assert_eq!(worker.checking_len(), 0);
+    }
+
+    #[test]
+    fn device_labels_resolve_local_alias_ids_and_missing() {
+        let rows = snapshot_rows();
+        assert_eq!(device_label(&rows, "local"), "Desk");
+        assert_eq!(device_label(&rows, &"a".repeat(64)), "Desk");
+        assert_eq!(device_label(&rows, &"b".repeat(64)), "Server");
+        assert_eq!(device_label(&rows, "missing"), "missing");
     }
 }

@@ -81,6 +81,38 @@ pub trait Host: Send + Sync + 'static {
     fn can_follow_task(&self) -> bool {
         false
     }
+    // Human-facing device label for wait descriptions. Fall back to the ID.
+    fn device_name(&self, device: &str) -> String {
+        device.to_owned()
+    }
+    // Shared terminal/waiting-input rule for task observations and receipts.
+    fn task_observation(&self, task: &Value, result: &Value) -> Option<Value> {
+        let phase = ["phase", "dispatch_phase", "state"]
+            .iter()
+            .find_map(|key| result.get(*key).and_then(Value::as_str))
+            .or_else(|| result["record"]["phase"].as_str())
+            .or_else(|| result["record"]["state"].as_str())
+            .or_else(|| result["record"]["status"].as_str())
+            .unwrap_or("");
+        matches!(
+            phase,
+            "completed"
+                | "complete"
+                | "done"
+                | "success"
+                | "succeeded"
+                | "failed"
+                | "error"
+                | "cancelled"
+                | "canceled"
+                | "exited"
+                | "stopped"
+                | "question"
+                | "waiting_input"
+                | "rejected"
+        )
+        .then(|| json!({"task": task, "phase": phase, "result": result}))
+    }
     fn recover(&self, _id: &str, _params: &Value) -> Option<Value> {
         None
     }
@@ -163,6 +195,50 @@ fn attach_job(g: &mut Inner, id: &str) -> Arc<AtomicBool> {
     }
     cancel
 }
+// Shared validation and normalization for user actions and automatic wake-ups.
+// Returns whether the session changed and must be saved.
+fn prepare_session(s: &mut Value, config: &Value, append: bool) -> Result<bool> {
+    ensure!(
+        !text(&config["url"]).is_empty() && !text(&config["model"]).is_empty(),
+        "请先在「设置 → 中控 AI」里填写地址和模型并保存。"
+    );
+    let endpoint = text(&config["url"]);
+    let loopback = endpoint
+        .strip_prefix("http://")
+        .and_then(|url| url.split('/').next())
+        .is_some_and(|authority| {
+            matches!(authority.split(':').next(), Some("localhost" | "127.0.0.1"))
+                && !authority.contains('@')
+        });
+    ensure!(
+        (endpoint.starts_with("https://") || loopback)
+            && !endpoint.contains(['@', '?', '#', '\\']),
+        "模型请求仅允许 HTTPS 或本机回环 HTTP，地址不得包含凭据、查询参数或片段"
+    );
+    let mut binding = json!([endpoint, config["model"], config["reads"]]);
+    if let Some(profile) = config["profile"].as_str().filter(|p| *p != "env") {
+        binding.as_array_mut().unwrap().push(json!(profile));
+    }
+    ensure!(
+        s["binding"].is_null() || s["binding"] == binding,
+        "模型、地址或数据授权已更改，请新建会话"
+    );
+    let mut changed = false;
+    if s["binding"] != binding {
+        s["binding"] = binding;
+        changed = true;
+    }
+    // Do not let a resumed conversation replay data obtained with wider grants.
+    if !append && continuity::restrict(s, config) {
+        changed = true;
+    }
+    // Upgrade the assistant's own header in sessions opened by the read-only version.
+    if s["messages"][0]["role"] == "system" && s["messages"][0]["content"] != json!(SYSTEM) {
+        s["messages"][0]["content"] = json!(SYSTEM);
+        changed = true;
+    }
+    Ok(changed)
+}
 impl Runtime {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let mut db = Connection::open(path)?;
@@ -171,6 +247,8 @@ impl Runtime {
         continuity::init(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));
+        DROP INDEX IF EXISTS waiting_sessions;
+        CREATE INDEX waiting_sessions ON sessions(json_array_length(body,'$.waits')) WHERE json_array_length(body,'$.waits')>0;
         UPDATE sessions SET body=json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复') WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
         continuity::migrate(&tx)?;
         tx.commit()?;
@@ -205,12 +283,21 @@ impl Runtime {
         let mut inner = self.lock()?;
         let mut id = text(&req["session"]).to_owned();
         if op == "list" {
-            let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END, CASE WHEN json_type(body,'$.waits')='array' THEN json_array_length(body,'$.waits') ELSE 0 END FROM sessions ORDER BY rowid DESC LIMIT 200")?;
+            let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END, CASE WHEN json_type(body,'$.waits')='array' THEN json_array_length(body,'$.waits') ELSE 0 END, json_extract(body,'$.waits') FROM sessions ORDER BY rowid DESC LIMIT 200")?;
             let rows = q
                 .query_map([], |r| {
                     let mut row=json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"state":if r.get::<_,Option<String>>(3)?.is_some_and(|s|budget::malformed(&s)){"Paused".to_owned()}else{r.get::<_,String>(2)?}});
                     let waiting=r.get::<_,i64>(4)?;
-                    if waiting>0{row["waiting"]=json!(waiting);}
+                    if waiting>0{
+                        row["waiting"]=json!(waiting);
+                        let raw=r.get::<_,Option<String>>(5)?;
+                        let waits=raw.as_deref().and_then(|body|serde_json::from_str::<Value>(body).ok());
+                        let attention=waits.as_ref().and_then(Value::as_array).is_some_and(|waits|waits.iter().any(|wait|{
+                            wait["problem"].as_str().is_some_and(|problem|!problem.trim().is_empty())
+                                || (config["revision"].is_string() && wait["revision"] != config["revision"])
+                        }));
+                        if attention{row["waiting_problem"]=json!(true);}
+                    }
                     Ok(row)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -230,7 +317,7 @@ impl Runtime {
         if op == "get" {
             let waits = s["waits"].as_array().cloned().unwrap_or_default();
             return Ok(
-                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"waits":waits,"uncertain":s["inflight"],"budget":budget::report(&s),"activity":s["activity"],"ongoing":trace::ongoing(host.as_ref(), &s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
+                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"waits":waits,"uncertain":s["inflight"],"budget":budget::report(&s),"activity":s["activity"],"ongoing":trace::ongoing(host.as_ref(), &s),"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
             );
         }
         let active = inner.jobs.contains_key(&id);
@@ -259,57 +346,18 @@ impl Runtime {
         if op == "unwait" {
             let ticket = text(&req["ticket"]);
             ensure!(!ticket.is_empty(), "缺少等待票据");
-            let removed = {
+            {
                 let waits = s["waits"].as_array_mut().context("等待已变化")?;
                 let index = waits.iter().position(|w| w["ticket"] == ticket).context("等待已变化")?;
-                waits.remove(index)
-            };
-            let still_watching = s["waits"]
-                .as_array()
-                .is_some_and(|waits| waits.iter().any(|w| w["condition"]["kind"] == "session"));
-            if removed["condition"]["kind"] == "session" && !still_watching {
-                s["tracking"] = json!("interrupted");
+                waits.remove(index);
             }
             event(&mut s, "status", "已取消等待");
             inner.save(&s)?;
             return Ok(json!({"id":id}));
         }
-        ensure!(
-            !text(&config["url"]).is_empty() && !text(&config["model"]).is_empty(),
-            "请先在「设置 → 中控 AI」里填写地址和模型并保存。"
-        );
-        let endpoint = text(&config["url"]);
-        let loopback = endpoint
-            .strip_prefix("http://")
-            .and_then(|url| url.split('/').next())
-            .is_some_and(|authority| {
-                matches!(authority.split(':').next(), Some("localhost" | "127.0.0.1"))
-                    && !authority.contains('@')
-            });
-        ensure!(
-            (endpoint.starts_with("https://") || loopback)
-                && !endpoint.contains(['@', '?', '#', '\\']),
-            "模型请求仅允许 HTTPS 或本机回环 HTTP，地址不得包含凭据、查询参数或片段"
-        );
-        let mut binding = json!([endpoint, config["model"], config["reads"]]);
-        if let Some(profile) = config["profile"].as_str().filter(|p| *p != "env") {
-            binding.as_array_mut().unwrap().push(json!(profile));
-        }
-        ensure!(
-            s["binding"].is_null() || s["binding"] == binding,
-            "模型、地址或数据授权已更改，请新建会话"
-        );
-        s["binding"] = binding;
-        // Do not let a resumed conversation replay data obtained with wider grants.
-        if !matches!(op, "append") {
-            continuity::restrict(&mut s, &config);
-        }
+        prepare_session(&mut s, &config, op == "append")?;
         if op == "tool-detail" {
             return trace::details(host.as_ref(), &inner, &s, req);
-        }
-        // Upgrade the assistant's own header in sessions opened by the read-only version.
-        if s["messages"][0]["role"] == "system" {
-            s["messages"][0]["content"] = json!(SYSTEM);
         }
         ensure!(
             s["inflight"].is_null() || op == "resolve",
@@ -389,9 +437,7 @@ impl Runtime {
                 s["turn"] = json!(count(&s, "turn") + 1);
                 s["activity"] = json!({});
                 s["page"] = skills::page(&req["page"]);
-                for key in ["targets", "tracking"] {
-                    s[key] = Value::Null
-                }
+                s["targets"] = Value::Null;
                 s["calls"] = json!(0);
                 s["tokens"] = json!(0);
                 s["attempts"] = json!(0);
@@ -445,7 +491,7 @@ impl Runtime {
             s["progress"] = Value::Null;
             consume(&mut s);
             if op == "correct" {
-                for key in ["targets", "tracking", "page"] {
+                for key in ["targets", "page"] {
                     s[key] = Value::Null
                 }
             }
@@ -635,6 +681,7 @@ impl Runtime {
                 let mut current = g.load(id)?;
                 actions::abandon(&mut current);
                 current["state"] = json!("Cancelled");
+                current["stopping"] = json!(false);
                 g.save(&current)?;
                 g.jobs.remove(id);
                 return Ok(());

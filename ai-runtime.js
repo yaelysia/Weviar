@@ -27,7 +27,7 @@ const weviarHome = (() => {
         'content.item.send': '发送消息', 'android.control.open': '开始控制手机', 'android.control.close': '停止控制手机', 'android.screen.inspect': '查看手机屏幕', 'android.input.execute': '操作手机',
         'event.github.watch': '监听 GitHub 事件', 'panel.local.mesh-accept': '接纳设备', 'panel.local.mesh-retire': '把设备移出织域', 'panel.local.mesh-leave': '让本机退出织域', 'panel.local.mesh-create': '创建织域', 'panel.local.mesh-join-request': '生成申请码'};
     // 运行时写入的状态说明。空字符串表示卡片里已经写明，不再重复。
-    const statusNotes = {'已登记等待条件，期间不调用模型': '', '等待条件已触发，继续执行': '条件已经满足，接着做', '等待已到期，继续执行': '等待到期了，接着做', '用户已停止': '你停止了这件事',
+    const statusNotes = {'已登记等待条件，期间不调用模型': '', '等待条件已触发，继续执行': '条件已经满足，接着做', '时间已到，继续执行': '时间到了，接着做', '等待已到期，继续执行': '等待到期了，接着做', '用户已停止': '你停止了这件事',
         '停止后续操作，等待已提交操作的回执': '已停止后面的操作，正在等已经提交的那一步返回结果', '已按当前授权重新登记原等待条件': '已按现在的权限继续等待',
         '已取消等待': '取消了一条等待', '已开始跟踪指定会话，结束、异常或需要输入时会通知你': '开始跟踪会话，结束、异常或需要输入时会通知你',
         '已学习一条记忆，可在「记忆」中修改': '记住了一件事，可以在「记忆」里修改', '推理连接中断，从已确认进度切换推理设备': '推理中断，换一台设备从已确认的进度继续'};
@@ -80,9 +80,15 @@ const weviarHome = (() => {
         return ids.filter(id => id === LOCAL || devices.has(id));
     }
 
+    function waitingIssue(data) {
+        if (data?.waiting_problem) return true;
+        const current = revision();
+        return (data?.waits || []).some(wait => Boolean(wait?.problem) || (current && wait?.revision !== current));
+    }
     function stateOf(data) {
         if (data?.state === 'Paused' && data.uncertain) return ['待核对', 'warn'];
         const idle = data?.state === 'Completed' || data?.state === 'Cancelled';
+        if (idle && waitingIssue(data)) return ['需要核对', 'warn'];
         if (idle && (data?.waits?.length || data?.waiting > 0)) return ['跟踪中', 'busy'];
         return runStates[data?.state] || ['', 'none'];
     }
@@ -149,7 +155,8 @@ const weviarHome = (() => {
             if (i >= RECENT && ended(row.state)) return;
             const data = details.get(row.id), on = involved(data), token = data?.approval;
             const what = token && describe(token);
-            rows.push({key: 'ai/' + row.id, ai: true, title: row.title, href: '#/run/' + row.id, state: stateOf(data || row), on: on.length ? on : [LOCAL], open: !ended(row.state),
+            const stateData = data ? {...data, waiting: row.waiting, waiting_problem: row.waiting_problem, waits: undefined} : row;
+            rows.push({key: 'ai/' + row.id, ai: true, title: row.title, href: '#/run/' + row.id, state: stateOf(stateData), on: on.length ? on : [LOCAL], open: !ended(row.state),
                 note: what ? '中控想' + what.label : data?.waits?.length ? waitTitle(data.waits[0]) : '中控',
                 ask: token && {id: row.id, token, what}});
         });
@@ -705,7 +712,7 @@ const weviarHome = (() => {
         }
         function append(event) {
             if (event.kind === 'user') {
-                if (event.notice || String(event.text).startsWith('【织域通知，不是用户的话】')) return;
+                if (event.notice) return;
                 const node = make('div', 'said', create('div', event.text, 'said-text'));
                 if (event.image_count) node.append(make('div','line sub',icon('image'),event.image_count+' 张图片'));
                 node.dataset.me = '';

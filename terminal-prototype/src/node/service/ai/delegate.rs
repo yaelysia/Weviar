@@ -1,6 +1,7 @@
 //! One model request per signed, bounded, account-bound grant. Never execute a tool here.
 use super::super::super::mesh;
 use super::*;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use weviar_agent::Inference;
 
@@ -17,6 +18,17 @@ struct Job {
     cancel: Arc<AtomicBool>,
     started: bool,
 }
+pub(super) const MAX_WAKE_CHECKS: usize = 16;
+pub(super) struct CheckGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        let mut set = self.set.lock().unwrap_or_else(|error| error.into_inner());
+        set.remove(&self.key);
+    }
+}
 #[derive(Default)]
 pub(in crate::node::service) struct Worker {
     jobs: Mutex<BTreeMap<String, Job>>,
@@ -25,8 +37,27 @@ pub(in crate::node::service) struct Worker {
     pub(super) sync: Mutex<()>,
     pub(super) syncing: AtomicBool,
     pub(super) last_sync: Mutex<Option<Instant>>,
+    checking: Arc<Mutex<HashSet<String>>>,
 }
 impl Worker {
+    pub(super) fn claim_check(&self, ticket: &str) -> Option<CheckGuard> {
+        let mut set = self.checking.lock().unwrap_or_else(|error| error.into_inner());
+        if set.contains(ticket) || set.len() >= MAX_WAKE_CHECKS {
+            return None;
+        }
+        set.insert(ticket.to_owned());
+        Some(CheckGuard {
+            set: self.checking.clone(),
+            key: ticket.to_owned(),
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn checking_len(&self) -> usize {
+        self.checking
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
     pub(super) fn due(&self) -> bool {
         let mut last = self.last.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {

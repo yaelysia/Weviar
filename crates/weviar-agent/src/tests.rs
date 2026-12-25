@@ -1299,6 +1299,7 @@ struct ScriptHost {
     authority: Value,
     ready: Mutex<Option<Value>>,
     bind_identity: Value,
+    device_names: HashMap<String, String>,
     tools: Vec<Value>,
     read_tools: Vec<&'static str>,
     write_tools: Vec<&'static str>,
@@ -1318,6 +1319,7 @@ impl ScriptHost {
             authority: json!("auth"),
             ready: Mutex::new(None),
             bind_identity: Value::Null,
+            device_names: HashMap::new(),
             tools: vec![],
             read_tools: vec![],
             write_tools: vec![],
@@ -1384,6 +1386,12 @@ impl Host for ScriptHost {
     }
     fn can_follow_task(&self) -> bool {
         self.can_follow
+    }
+    fn device_name(&self, device: &str) -> String {
+        self.device_names
+            .get(device)
+            .cloned()
+            .unwrap_or_else(|| device.to_owned())
     }
     fn recover(&self, _: &str, _: &Value) -> Option<Value> {
         self.recover_result.lock().unwrap().clone()
@@ -1545,7 +1553,7 @@ fn wait_registration_returns_immediately_and_session_stays_usable() {
 }
 
 #[test]
-fn watch_session_registers_without_pausing_and_marks_tracking() {
+fn watch_session_registers_wait_without_pausing_or_tracking_field() {
     let host = ScriptHost::new();
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let mut s = fixture();
@@ -1576,11 +1584,17 @@ fn watch_session_registers_without_pausing_and_marks_tracking() {
     )
     .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
-    assert_eq!(s["tracking"], "watching");
+    assert!(s.get("tracking").is_none());
     assert_eq!(s["waits"].as_array().unwrap().len(), 1);
     assert_eq!(s["waits"][0]["condition"]["kind"], "session");
     assert_eq!(s["waits"][0]["condition"]["device"], "a");
+    let detail = text(&s["waits"][0]["detail"]);
+    assert!(detail.contains("Demo") && detail.contains('a'), "{detail}");
     assert_ne!(s["state"], "WaitingEvent");
+    let view = rt
+        .request(&json!({"op":"get","session":"a"}), Arc::new(Dummy), Value::Null)
+        .unwrap();
+    assert!(view.get("tracking").is_none());
     rt.tool_round(
         "a",
         &AtomicBool::new(false),
@@ -1627,7 +1641,7 @@ fn wake_waits_for_condition_restart_then_fires_once_and_preserves_budget() {
     }
     let old_wait;
     {
-        let mut host = ScriptHost::new();
+        let host = ScriptHost::new();
         *host.ready.lock().unwrap() = Some(json!({"ready":true}));
         host.reply(stop_reply("收到通知"));
         let host = Arc::new(host);
@@ -1688,7 +1702,7 @@ fn wake_waits_for_condition_restart_then_fires_once_and_preserves_budget() {
 
 #[test]
 fn two_ready_waits_are_processed_in_order() {
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     *host.ready.lock().unwrap() = Some(json!({"ready":true}));
     host.reply(stop_reply("第一条完成"));
     host.reply(stop_reply("第二条完成"));
@@ -1733,7 +1747,7 @@ fn two_ready_waits_are_processed_in_order() {
 
 #[test]
 fn revision_change_blocks_wake_until_rearm() {
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     *host.ready.lock().unwrap() = Some(json!({"ready":true}));
     host.reply(stop_reply("恢复后完成"));
     let host = Arc::new(host);
@@ -1767,7 +1781,7 @@ fn revision_change_blocks_wake_until_rearm() {
 
 #[test]
 fn stop_keeps_wait_and_cancelled_session_can_wake() {
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     *host.ready.lock().unwrap() = Some(json!({"ready":true}));
     host.reply(stop_reply("继续完成"));
     let host = Arc::new(host);
@@ -1846,6 +1860,34 @@ fn expired_wait_wakes_once_with_expiry_notice() {
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let mut s = fixture();
     s["state"] = json!("Completed");
+    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d","until":0}))]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert!(done["waits"].as_array().unwrap().is_empty());
+    let notice = done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["notice"] == true)
+        .unwrap();
+    assert!(text(&notice["content"]).contains("等待已到期"), "{}", notice["content"]);
+    assert!(done["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"] == "等待已到期，继续执行"));
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn delay_wait_wakes_with_time_reached_notice() {
+    let host = Arc::new(ScriptHost::new());
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
     s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"delay","until":0}))]);
     rt.lock().unwrap().save(&s).unwrap();
     let waits = rt.waiting().unwrap();
@@ -1858,14 +1900,19 @@ fn expired_wait_wakes_once_with_expiry_notice() {
         .iter()
         .find(|m| m["notice"] == true)
         .unwrap();
-    assert!(text(&notice["content"]).contains("到期"));
-    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
-    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    let content = text(&notice["content"]);
+    assert!(content.contains("时间已到"), "{content}");
+    assert!(!content.contains("到期"), "{content}");
+    assert!(done["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["text"] == "时间已到，继续执行"));
 }
 
 #[test]
 fn task_wait_notice_includes_capped_result() {
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     *host.ready.lock().unwrap() = Some(json!({
         "task": {"kind":"command","id":"job","owner_device":"d","owner_account":"a"},
         "phase": "complete",
@@ -1928,6 +1975,7 @@ fn tool_answer(s: &Value, id: &str) -> Value {
         .as_array()
         .unwrap()
         .iter()
+        .chain(s["answers"].as_array().into_iter().flatten())
         .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
         .unwrap_or_else(|| panic!("missing tool answer {id}: {s}"));
     serde_json::from_str(text(&message["content"])).unwrap()
@@ -2134,6 +2182,7 @@ fn unknown_submission_waits_for_recovered_receipt_before_following() {
 fn refresh_agent_registers_agent_ready_wait() {
     let mut host = ScriptHost::new();
     host.bind_identity = json!("id");
+    host.device_names.insert("d".into(), "开发机".into());
     host.tools = vec![tool_def("refresh_agent")];
     host.read_tools = vec!["refresh_agent"];
     *host.call_result.lock().unwrap() = json!({
@@ -2160,6 +2209,7 @@ fn refresh_agent_registers_agent_ready_wait() {
     assert_eq!(answer["wait"], waits[0]["ticket"]);
     assert_eq!(answer["until"], waits[0]["condition"]["until"]);
     assert_eq!(answer["detail"], waits[0]["detail"]);
+    assert!(text(&waits[0]["detail"]).contains("开发机"), "{}", waits[0]["detail"]);
     assert!(done["events"]
         .as_array()
         .unwrap()
@@ -2361,7 +2411,7 @@ fn open_migrates_legacy_waits_idempotently_and_keeps_them_wakeable() {
 
         let watch = rt.lock().unwrap().load("watch").unwrap();
         assert_eq!(watch["state"], "Completed");
-        assert_eq!(watch["tracking"], "watching");
+        assert!(watch.get("tracking").is_none());
         assert_eq!(watch["waits"][0]["ticket"], "t2");
         assert_eq!(tool_answer(&watch, "s1")["registered"], true);
 
@@ -2373,7 +2423,7 @@ fn open_migrates_legacy_waits_idempotently_and_keeps_them_wakeable() {
         let follow = rt.lock().unwrap().load("follow").unwrap();
         assert_eq!(follow["state"], "Completed");
         assert_eq!(follow["waits"][0]["ticket"], "t4");
-        assert_eq!(follow["waits"][0]["detail"], "等 Codex 任务结束");
+        assert_eq!(follow["waits"][0]["detail"], "等 d 上的 Codex 任务结束");
         let receipt = tool_answer(&follow, "c1");
         assert_eq!(receipt["task"]["id"], "codex_1");
         assert_eq!(receipt["accepted"], true);
@@ -2423,7 +2473,7 @@ fn open_migrates_legacy_waits_idempotently_and_keeps_them_wakeable() {
         .iter()
         .find(|m| m["notice"] == true)
         .unwrap();
-    assert!(text(&notice["content"]).contains("到期"));
+    assert!(text(&notice["content"]).contains("时间已到"));
     drop(rt);
     std::fs::remove_file(path).unwrap();
 }
@@ -2458,4 +2508,763 @@ fn migration_failure_rolls_back_every_session() {
     assert_eq!(bodies["ok"], ok);
     assert_eq!(bodies["bad"], bad);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn stop_during_submission_clears_stopping_and_keeps_wait_wakeable() {
+    let host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({"online":true,"device":"d"}));
+    host.reply(stop_reply("继续完成"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Running");
+    s["inflight"] = json!({"ticket":"op","operation":"agent.codex.submit","revision":"r"});
+    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    rt.lock().unwrap().save(&s).unwrap();
+    {
+        let mut g = rt.lock().unwrap();
+        g.jobs.insert(
+            "a".to_owned(),
+            Active {
+                cancel: Arc::new(AtomicBool::new(false)),
+                draft: String::new(),
+            },
+        );
+    }
+    rt.request(
+        &json!({"op":"stop","session":"a"}),
+        host.clone(),
+        Value::Null,
+    )
+    .unwrap();
+    let stopping = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(stopping["state"], "Running");
+    assert_eq!(stopping["stopping"], true);
+    {
+        let mut g = rt.lock().unwrap();
+        let mut current = g.load("a").unwrap();
+        current["inflight"] = Value::Null;
+        g.save(&current).unwrap();
+    }
+    rt.run("a", &AtomicBool::new(false), &wake_cfg("r"), host.as_ref())
+        .unwrap();
+    let stopped = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(stopped["state"], "Cancelled");
+    assert_eq!(stopped["stopping"], false);
+    assert_eq!(stopped["waits"].as_array().unwrap().len(), 1);
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
+        .unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert!(done["waits"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn pending_during_registration_keeps_follow_and_stopping_reports_wait_error() {
+    struct InjectHost {
+        runtime: Mutex<Option<Arc<Runtime>>>,
+        inject: bool,
+        result: Value,
+    }
+    impl Host for InjectHost {
+        fn tools(&self) -> Vec<Value> {
+            vec![tool_def("start_codex"), tool_def("refresh_agent")]
+        }
+        fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
+            if name == "start_codex" {
+                Ok(("agent.codex.submit".into(), args.clone()))
+            } else {
+                Ok((name.to_owned(), args.clone()))
+            }
+        }
+        fn access(&self, id: &str, _: &Value) -> Access {
+            match id {
+                "agent.codex.submit" => Access::Write,
+                "refresh_agent" => Access::Read,
+                _ => Access::Deny,
+            }
+        }
+        fn can_follow_task(&self) -> bool {
+            true
+        }
+        fn bind_condition(&self, c: &Value) -> Result<Value> {
+            let mut out = c.clone();
+            out["identity"] = json!("id");
+            Ok(out)
+        }
+        fn authority(&self) -> Result<Value> {
+            Ok(json!("auth"))
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            if self.inject {
+                if let Some(rt) = self.runtime.lock().unwrap().as_ref() {
+                    let mut g = rt.lock()?;
+                    let mut s = g.load("a")?;
+                    s["pending"] = json!([{"role":"user","content":"追加要求"}]);
+                    g.save(&s)?;
+                }
+            }
+            Ok(self.result.clone())
+        }
+    }
+    let run_case = |tool: &str,
+                    args: Value,
+                    result: Value,
+                    inject: bool,
+                    stopping: bool|
+     -> (Value, Value) {
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let host = Arc::new(InjectHost {
+            runtime: Mutex::new(Some(rt.clone())),
+            inject,
+            result,
+        });
+        let mut s = fixture();
+        s["state"] = json!("Running");
+        if stopping {
+            s["stopping"] = json!(true);
+        }
+        let calls = vec![json!({"id":"c","function":{"name":tool,"arguments":args.to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &wake_cfg("r"),
+            host.as_ref(),
+            &host.tools(),
+            calls,
+            100000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load("a").unwrap();
+        (tool_answer(&s, "c"), s)
+    };
+    let task = task_ref("codex", "codex_1");
+    let (answer, s) = run_case(
+        "start_codex",
+        json!({"device":"d"}),
+        json!({"task":task}),
+        true,
+        false,
+    );
+    assert!(answer["following"].is_string(), "{answer}");
+    assert_eq!(s["waits"].as_array().unwrap().len(), 1);
+    assert!(s["pending"].is_array());
+    let (answer, s) = run_case(
+        "refresh_agent",
+        json!({"device":"d","provider":"codex"}),
+        json!({"accepted":true,"condition":{"kind":"agent_ready","device":"d","provider":"codex","identity":"id"}}),
+        true,
+        false,
+    );
+    assert_eq!(answer["registered"], true, "{answer}");
+    assert!(answer["wait"].is_string());
+    assert_eq!(s["waits"].as_array().unwrap().len(), 1);
+    assert!(s["pending"].is_array());
+    let (answer, s) = run_case(
+        "start_codex",
+        json!({"device":"d"}),
+        json!({"task":task_ref("codex","codex_2")}),
+        false,
+        true,
+    );
+    assert!(answer.get("following").is_none(), "{answer}");
+    assert!(text(&answer["wait_error"]).contains("未登记等待"), "{answer}");
+    assert_eq!(s["waits"].as_array().map_or(0, Vec::len), 0);
+    let (answer, s) = run_case(
+        "refresh_agent",
+        json!({"device":"d","provider":"codex"}),
+        json!({"accepted":true,"condition":{"kind":"agent_ready","device":"d","provider":"codex","identity":"id"}}),
+        false,
+        true,
+    );
+    assert!(answer.get("registered").is_none(), "{answer}");
+    assert!(text(&answer["wait_error"]).contains("未登记等待"), "{answer}");
+    assert_eq!(s["waits"].as_array().map_or(0, Vec::len), 0);
+}
+
+#[test]
+fn notice_messages_are_trimmed_when_user_originals_fit_small_window() {
+    let notice = format!("【织域通知，不是用户的话】{}", "N".repeat(1000));
+    let mut ms = vec![
+        json!({"role":"system","content":"rule"}),
+        json!({"role":"user","content":"第一句原话"}),
+    ];
+    for _ in 0..4 {
+        ms.push(json!({"role":"user","content":notice,"notice":true}));
+    }
+    ms.push(json!({"role":"assistant","content":"ok"}));
+    ms.push(json!({"role":"user","content":"第二句原话"}));
+    let protected =
+        context::estimate(&ms[0]) + context::estimate(&ms[1]) + context::estimate(&ms[ms.len() - 1]);
+    let budget = protected + 150;
+    let initial: usize = ms.iter().map(context::estimate).sum();
+    assert!(initial > budget);
+    let view = context::prepare(&ms, budget).unwrap();
+    assert_eq!(view["compacted"], true);
+    assert!(view["estimate"].as_u64().unwrap() as usize <= budget);
+    let messages = view["messages"].as_array().unwrap();
+    for demand in ["第一句原话", "第二句原话"] {
+        assert!(
+            messages.iter().any(|m| m["role"] == "user" && text(&m["content"]) == demand),
+            "{demand}: {view}"
+        );
+    }
+    assert!(
+        !messages.iter().any(|m| text(&m["content"]).contains(&"N".repeat(1000))),
+        "large notice was not shortened: {view}"
+    );
+}
+
+#[test]
+fn wake_save_failure_leaves_no_running_job_and_can_retry() {
+    let host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({"online":true,"device":"d"}));
+    host.reply(stop_reply("重试成功"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    {
+        let g = rt.lock().unwrap();
+        g.save(&s).unwrap();
+        g.db.execute_batch(
+            "CREATE TRIGGER fail_save BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'disk full'); END;",
+        )
+        .unwrap();
+    }
+    let waits = rt.waiting().unwrap();
+    let error = rt
+        .wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
+        .unwrap_err();
+    assert!(error.to_string().contains("disk full"), "{error}");
+    {
+        let g = rt.lock().unwrap();
+        assert!(!g.jobs.contains_key("a"));
+        g.db.execute_batch("DROP TRIGGER fail_save;").unwrap();
+    }
+    assert!(host.requests.lock().unwrap().is_empty());
+    let still = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(still["state"], "Completed");
+    assert_eq!(still["waits"].as_array().unwrap().len(), 1);
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
+        .unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert!(done["waits"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn waiting_idle_skips_busy_sessions() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut completed = fixture();
+    completed["id"] = json!("done");
+    completed["state"] = json!("Completed");
+    completed["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    let mut running = fixture();
+    running["id"] = json!("busy");
+    running["state"] = json!("Running");
+    running["waits"] = json!([wait_entry("t2", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    {
+        let g = rt.lock().unwrap();
+        g.save(&completed).unwrap();
+        g.save(&running).unwrap();
+    }
+    assert_eq!(rt.waiting().unwrap().len(), 2);
+    let idle = rt.waiting_idle().unwrap();
+    assert_eq!(idle.len(), 1);
+    assert_eq!(idle[0].0, "done");
+}
+
+#[test]
+fn task_follow_skips_terminal_receipts_removes_seen_waits_and_reuses_wait() {
+    let task = task_ref("codex", "codex_1");
+    {
+        let mut host = ScriptHost::new();
+        host.can_follow = true;
+        host.bind_identity = json!("id");
+        host.tools = vec![tool_def("start_codex")];
+        host.write_tools = vec!["agent.codex.submit"];
+        *host.call_result.lock().unwrap() = json!({"task":task,"phase":"complete"});
+        let host = Arc::new(host);
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Running");
+        let calls = vec![json!({"id":"c","function":{"name":"start_codex","arguments":json!({"device":"d"}).to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &wake_cfg("r"),
+            host.as_ref(),
+            &host.tools(),
+            calls,
+            100000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load("a").unwrap();
+        let answer = tool_answer(&s, "c");
+        assert!(answer.get("following").is_none(), "{answer}");
+        assert!(answer.get("wait_error").is_none(), "{answer}");
+        assert_eq!(s["waits"].as_array().map_or(0, Vec::len), 0);
+    }
+    {
+        let mut host = ScriptHost::new();
+        host.tools = vec![tool_def("task.record.get")];
+        host.read_tools = vec!["task.record.get"];
+        host.result_for(
+            "task.record.get",
+            json!({"task":task,"phase":"complete","record":{}}),
+        );
+        let host = Arc::new(host);
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Running");
+        s["waits"] = json!([wait_entry(
+            "t1",
+            "r",
+            "auth",
+            json!({"kind":"task","task":task,"identity":"id"})
+        )]);
+        let calls = vec![json!({"id":"c","function":{"name":"task.record.get","arguments":json!({"task":task}).to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &wake_cfg("r"),
+            host.as_ref(),
+            &host.tools(),
+            calls,
+            100000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load("a").unwrap();
+        assert_eq!(s["waits"].as_array().map_or(0, Vec::len), 0, "{s}");
+        assert_eq!(tool_answer(&s, "c")["phase"], "complete");
+    }
+    {
+        let host = ScriptHost::new();
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Running");
+        s["waits"] = json!([wait_entry(
+            "t1",
+            "r",
+            "auth",
+            json!({"kind":"task","task":task,"identity":"id"})
+        )]);
+        let calls = vec![json!({"id":"c","function":{"name":"wait_for_event","arguments":json!({"kind":"task","task":task}).to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &wake_cfg("r"),
+            &host,
+            &[tool_def("wait_for_event")],
+            calls,
+            100000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load("a").unwrap();
+        assert_eq!(s["waits"].as_array().unwrap().len(), 1);
+        let answer = tool_answer(&s, "c");
+        assert_eq!(answer["registered"], true);
+        assert_eq!(answer["wait"], "t1");
+    }
+}
+
+#[test]
+fn task_record_respond_auto_follows() {
+    let task = task_ref("codex", "codex_1");
+    let mut host = ScriptHost::new();
+    host.can_follow = true;
+    host.bind_identity = json!("id");
+    host.tools = vec![tool_def("task.record.respond")];
+    host.write_tools = vec!["task.record.respond"];
+    *host.call_result.lock().unwrap() = json!({"task":task,"accepted":true});
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Running");
+    let calls = vec![json!({"id":"c","function":{"name":"task.record.respond","arguments":json!({"task":task}).to_string()}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round(
+        "a",
+        &AtomicBool::new(false),
+        &wake_cfg("r"),
+        host.as_ref(),
+        &host.tools(),
+        calls,
+        100000,
+    )
+    .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let waits = s["waits"].as_array().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["condition"]["task"], task);
+    assert_eq!(tool_answer(&s, "c")["following"], waits[0]["ticket"]);
+}
+
+#[test]
+fn wake_prepares_session_and_marks_problem_without_consuming_wait() {
+    {
+        let host = Arc::new(ScriptHost::new());
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Completed");
+        s["binding"] = json!(["https://old.example/v1","old",null]);
+        s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+        rt.lock().unwrap().save(&s).unwrap();
+        let waits = rt.waiting().unwrap();
+        rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
+            .unwrap();
+        assert!(host.requests.lock().unwrap().is_empty());
+        let blocked = rt.lock().unwrap().load("a").unwrap();
+        assert_eq!(blocked["waits"].as_array().unwrap().len(), 1);
+        assert!(text(&blocked["waits"][0]["problem"]).contains("新建会话"), "{}", blocked["waits"][0]);
+        assert_eq!(blocked["state"], "Completed");
+    }
+    {
+        let host = ScriptHost::new();
+        *host.ready.lock().unwrap() = Some(json!({"online":true,"device":"d"}));
+        host.reply(stop_reply("完成"));
+        let host = Arc::new(host);
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["id"] = json!("b");
+        s["state"] = json!("Completed");
+        s["messages"] = json!([
+            {"role":"system","content":"旧固定提示"},
+            {"role":"user","content":"要求"},
+            {"role":"tool","tool_call_id":"old","content":"old-result"}
+        ]);
+        s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+        rt.lock().unwrap().save(&s).unwrap();
+        let mut cfg = wake_cfg("r");
+        cfg["grants"] = json!({"terminal.command.run":"allow"});
+        cfg["reads"] = json!(["devices"]);
+        let waits = rt.waiting().unwrap();
+        rt.wake("b", &waits[0].1, host.clone(), cfg.clone())
+            .unwrap();
+        let done = wait_session_done(&rt, "b", &host, 1);
+        assert_eq!(done["messages"][0]["content"], SYSTEM);
+        assert_eq!(done["policy"], cfg["grants"]);
+        assert_eq!(done["private_before"], 3);
+        assert!(done["waits"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn wait_descriptions_include_device_object_note_and_redaction() {
+    fn submit_case(
+        tool: &str,
+        args: Value,
+        op: &'static str,
+        result: Value,
+    ) -> (Value, Value) {
+        let mut host = ScriptHost::new();
+        host.can_follow = true;
+        host.bind_identity = json!("id");
+        host.device_names.insert("d".into(), "开发机".into());
+        host.tools = vec![tool_def(tool)];
+        host.write_tools = vec![op];
+        host.result_for(op, result);
+        let host = Arc::new(host);
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Running");
+        let calls = vec![json!({"id":"c","function":{"name":tool,"arguments":args.to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &wake_cfg("r"),
+            host.as_ref(),
+            &host.tools(),
+            calls,
+            100000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load("a").unwrap();
+        (tool_answer(&s, "c"), s)
+    }
+    let (answer, s) = submit_case(
+        "run_background",
+        json!({"device":"d","command":format!("echo {}", "x".repeat(80))}),
+        "terminal.background.start",
+        json!({"task":task_ref("command","job1")}),
+    );
+    assert!(answer["following"].is_string(), "{answer}");
+    let detail = text(&s["waits"][0]["detail"]);
+    assert!(detail.contains("开发机"), "{detail}");
+    assert!(detail.contains(&format!("echo {}", "x".repeat(55))), "{detail}");
+    assert!(!detail.contains(&"x".repeat(56)), "{detail}");
+    let (_, s) = submit_case(
+        "begin_transfer",
+        json!({"source":{"source":"peer/d","path":"/tmp/report.pdf"},"destination":{"source":"local","path":"/backup"},"directory":false}),
+        "storage.transfer.start",
+        json!({"task":task_ref("transfer","copy1")}),
+    );
+    let detail = text(&s["waits"][0]["detail"]);
+    assert!(detail.contains("开发机"), "{detail}");
+    assert!(detail.contains("report.pdf → /backup"), "{detail}");
+    let task_text = format!("检查{}", "项".repeat(80));
+    let (_, s) = submit_case(
+        "start_codex",
+        json!({"device":"d","task":task_text}),
+        "agent.codex.submit",
+        json!({"task":task_ref("codex","codex_1")}),
+    );
+    let detail = text(&s["waits"][0]["detail"]);
+    let expected: String = task_text.chars().take(60).collect();
+    assert!(detail.contains("Codex 任务结束"), "{detail}");
+    assert!(detail.contains(&expected), "{detail}");
+    assert!(!detail.contains(&task_text), "{detail}");
+    let (_, s) = submit_case(
+        "watch_github",
+        json!({"device":"d","repo":"owner/repo","event":"pull_request"}),
+        "event.github.watch",
+        json!({"task":task_ref("github","gh1")}),
+    );
+    let detail = text(&s["waits"][0]["detail"]);
+    assert!(detail.contains("开发机") && detail.contains("GitHub 监听"), "{detail}");
+    assert!(detail.contains("owner/repo pull_request"), "{detail}");
+    let (_, s) = submit_case(
+        "install_agent",
+        json!({"device":"d","agent":"claude-code","mode":"install"}),
+        "device.component.agent_cli",
+        json!({"task":task_ref("management","m1")}),
+    );
+    let detail = text(&s["waits"][0]["detail"]);
+    assert!(detail.contains("开发机") && detail.contains("Claude Code 安装"), "{detail}");
+    {
+        let mut host = ScriptHost::new();
+        host.device_names.insert("d".into(), "开发机".into());
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Running");
+        s["targets"] = json!([{
+            "target":"s1-1","device":"d","identity":["d","m","i","owner"],
+            "provider":"claude","project":"演示项目","watchable":true
+        }]);
+        let calls = vec![json!({"id":"w","function":{"name":"watch_session","arguments":json!({"target":"s1-1"}).to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &wake_cfg("r"),
+            &host,
+            &[tool_def("watch_session")],
+            calls,
+            100000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load("a").unwrap();
+        let detail = text(&s["waits"][0]["detail"]);
+        assert!(detail.contains("开发机"), "{detail}");
+        assert!(detail.contains("演示项目"), "{detail}");
+        assert!(detail.contains("Claude Code 会话"), "{detail}");
+    }
+    {
+        let mut host = ScriptHost::new();
+        host.device_names.insert("d".into(), "开发机".into());
+        *host.ready.lock().unwrap() = Some(json!({"online":true,"device":"d"}));
+        host.reply(stop_reply("完成"));
+        host.tools = vec![tool_def("wait_for_event")];
+        let host = Arc::new(host);
+        let rt = Runtime::open(Path::new(":memory:")).unwrap();
+        let mut s = fixture();
+        s["state"] = json!("Running");
+        let calls = vec![json!({"id":"w1","function":{"name":"wait_for_event","arguments":json!({"kind":"online","device":"d","note":"上线后检查同步 password=abc"}).to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        for _ in 0..2 {
+            rt.tool_round(
+                "a",
+                &AtomicBool::new(false),
+                &wake_cfg("r"),
+                host.as_ref(),
+                &host.tools(),
+                calls.clone(),
+                100000,
+            )
+            .unwrap();
+        }
+        let mut s = rt.lock().unwrap().load("a").unwrap();
+        assert!(s["waits"][0]["condition"].get("note").is_none(), "{}", s["waits"][0]);
+        let detail = text(&s["waits"][0]["detail"]);
+        assert!(detail.contains("开发机"), "{detail}");
+        assert!(detail.contains("已隐藏"), "{detail}");
+        assert!(!detail.contains("abc") && !detail.contains("password="), "{detail}");
+        assert_eq!(tool_answer(&s, "w1")["detail"], s["waits"][0]["detail"]);
+        let calls = vec![json!({"id":"w2","function":{"name":"wait_for_event","arguments":json!({"kind":"online","device":"d","note":"注".repeat(201)}).to_string()}})];
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        for _ in 0..2 {
+            rt.tool_round(
+                "a",
+                &AtomicBool::new(false),
+                &wake_cfg("r"),
+                host.as_ref(),
+                &host.tools(),
+                calls.clone(),
+                100000,
+            )
+            .unwrap();
+        }
+        let mut s = rt.lock().unwrap().load("a").unwrap();
+        assert!(text(&tool_answer(&s, "w2")["error"]).contains("200"));
+        assert_eq!(s["waits"].as_array().unwrap().len(), 1);
+        s["state"] = json!("Completed");
+        rt.lock().unwrap().save(&s).unwrap();
+        let waits = rt.waiting().unwrap();
+        rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
+            .unwrap();
+        let done = wait_session_done(&rt, "a", &host, 1);
+        let notice = done["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["notice"] == true)
+            .unwrap();
+        let content = text(&notice["content"]);
+        assert!(content.contains("等待条件已满足"), "{content}");
+        assert!(content.contains("开发机") && content.contains("已隐藏"), "{content}");
+        assert!(!content.contains("abc") && !content.contains("password="), "{content}");
+    }
+}
+
+#[test]
+fn wake_sets_turn_start_to_notice_and_preserves_usage_and_events() {
+    let host = ScriptHost::new();
+    *host.ready.lock().unwrap() = Some(json!({"online":true,"device":"d"}));
+    host.reply(stop_reply("收到"));
+    let host = Arc::new(host);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["messages"] = json!([
+        {"role":"system","content":SYSTEM},
+        {"role":"user","content":"旧要求"},
+        {"role":"assistant","content":"旧回答"}
+    ]);
+    s["turn_start"] = json!(1);
+    s["calls"] = json!(5);
+    s["attempts"] = json!(4);
+    s["tokens"] = json!(100);
+    s["limits"] = json!({"calls":10,"attempts":20,"tokens":1000});
+    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
+        .unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    let notice_at = done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|m| m["notice"] == true)
+        .unwrap();
+    assert_eq!(done["turn_start"], json!(notice_at));
+    assert_eq!(done["calls"], 6);
+    assert_eq!(done["attempts"], 5);
+    assert_eq!(done["tokens"], 110);
+    assert_eq!(done["limits"], json!({"calls":10,"attempts":20,"tokens":1000}));
+    assert!(done["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["kind"] != "user"));
+}
+
+#[test]
+fn waiting_index_serves_the_wait_scan_query() {
+    let path = temp_db("wait-index");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);
+            CREATE INDEX waiting_sessions ON sessions(id);",
+        )
+        .unwrap();
+    }
+    let rt = Runtime::open(&path).unwrap();
+    {
+        let g = rt.lock().unwrap();
+        let sql: String = g
+            .db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='waiting_sessions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("json_array_length(body,'$.waits')"), "{sql}");
+        assert!(sql.contains("WHERE"), "{sql}");
+        for id in ["x", "y", "z"] {
+            let body = json!({"id":id,"state":"Completed","waits":[{"ticket":"t"}]}).to_string();
+            g.db
+                .execute("INSERT INTO sessions(id,body) VALUES(?,?)", params![id, body])
+                .unwrap();
+        }
+        let plan: Vec<String> = g
+            .db
+            .prepare("EXPLAIN QUERY PLAN SELECT id,body FROM sessions WHERE json_array_length(body,'$.waits')>0")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|line| line.contains("waiting_sessions")),
+            "{plan:?}"
+        );
+    }
+    drop(rt);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn list_marks_waiting_problem_for_problem_or_stale_revision() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Completed");
+    s["waits"] = json!([wait_entry("t1", "old", "auth", json!({"kind":"online","device":"d"}))]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let list = |revision: &str| -> Value {
+        rt.request(
+            &json!({"op":"list"}),
+            Arc::new(Dummy),
+            json!({"revision":revision}),
+        )
+        .unwrap()
+    };
+    let stale = list("new");
+    assert_eq!(stale["sessions"][0]["waiting"], 1);
+    assert_eq!(stale["sessions"][0]["waiting_problem"], true);
+    {
+        let mut g = rt.lock().unwrap();
+        let mut current = g.load("a").unwrap();
+        current["waits"][0]["revision"] = json!("new");
+        current["waits"][0]["problem"] = json!("检查等待条件失败，请核对");
+        g.save(&current).unwrap();
+    }
+    let problem = list("new");
+    assert_eq!(problem["sessions"][0]["waiting_problem"], true);
+    {
+        let mut g = rt.lock().unwrap();
+        let mut current = g.load("a").unwrap();
+        current["waits"][0]["problem"] = Value::Null;
+        g.save(&current).unwrap();
+    }
+    let clean = list("new");
+    assert!(clean["sessions"][0].get("waiting_problem").is_none(), "{clean}");
 }

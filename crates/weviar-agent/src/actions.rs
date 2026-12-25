@@ -25,9 +25,6 @@ pub(super) fn abandon(s: &mut Value) {
         }
         finish(s);
     }
-    if s["tracking"] == "watching" {
-        s["tracking"] = json!("interrupted")
-    }
     for key in ["approval", "once", "wait", "images"] {
         s[key] = Value::Null
     }
@@ -67,6 +64,94 @@ pub(super) fn label(host: &dyn Host, call: &Value) -> String {
             .and_then(|args| args["id"].as_str().map(String::from))
             .unwrap_or_default(),
         Err(_) => f.into(),
+    }
+}
+fn clip(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+fn source_label(location: &Value) -> String {
+    let path = text(&location["path"]).trim_end_matches(['/', '\\']);
+    if let Some(name) = path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+    {
+        return name.to_owned();
+    }
+    match location["source"].as_str().filter(|source| *source != "local") {
+        Some(source) => source.to_owned(),
+        None => "文件".into(),
+    }
+}
+fn destination_label(location: &Value) -> String {
+    let path = text(&location["path"]);
+    if path.is_empty() {
+        location["source"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "所选目录".into())
+    } else {
+        path.to_owned()
+    }
+}
+fn task_detail_object(host: &dyn Host, op: &str, call: &Value, result: &Value) -> Option<String> {
+    let raw = parse(call).ok()?;
+    let params = host
+        .canonical(name(call), &raw)
+        .map(|(_, params)| params)
+        .unwrap_or(raw);
+    match op {
+        "terminal.background.start" => {
+            let command = params["command"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    params["command"].as_array().map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })?;
+            let value = clip(&continuity::sanitize_text(command.trim()), 60);
+            (!value.is_empty()).then_some(value)
+        }
+        "storage.transfer.start" => {
+            let what = continuity::sanitize_text(&source_label(&params["source"]));
+            let place = continuity::sanitize_text(&destination_label(&params["destination"]));
+            Some(clip(&format!("{what} → {place}"), 160))
+        }
+        "agent.codex.submit" => {
+            let title = result["record"]["name"]
+                .as_str()
+                .or_else(|| result["record"]["title"].as_str())
+                .or_else(|| params["task"].as_str())?;
+            let value = clip(&continuity::sanitize_text(title.trim()), 60);
+            (!value.is_empty()).then_some(value)
+        }
+        "event.github.watch" => {
+            let repo = params["repo"].as_str().unwrap_or("");
+            let event = params["event"].as_str().unwrap_or("");
+            let value = continuity::sanitize_text(format!("{repo} {event}").trim());
+            (!value.is_empty()).then(|| clip(&value, 100))
+        }
+        "device.component.agent_cli" => {
+            let agent = match params["agent"].as_str() {
+                Some("claude-code" | "claude") => "Claude Code",
+                Some("codex") => "Codex",
+                Some(other) => other,
+                None => "Agent",
+            };
+            let mode = match params["mode"].as_str() {
+                Some("install") => "安装",
+                Some("update") => "更新",
+                Some("install-sdk") => "安装 SDK",
+                _ => "安装或更新",
+            };
+            Some(format!("{agent} {mode}"))
+        }
+        _ => None,
     }
 }
 
@@ -227,26 +312,40 @@ impl Runtime {
                 if matches!(name(call), "wait_for_event" | "watch_session") {
                     let result = parse(call).and_then(|args| {
                         ensure!(config["events"] == true, "等待条件未开启");
-                        let condition = if name(call) == "watch_session" {
-                            continuity::watch_condition(&s, &args, host)?
-                        } else {
-                            continuity::condition(&args, host)?
-                        };
-                        let wait = continuity::wait_record(
-                            text(&token["ticket"]),
-                            config["revision"].clone(),
-                            token["authority"].clone(),
-                            condition,
-                        );
-                        continuity::add_wait(&mut s, wait.clone())?;
                         if name(call) == "watch_session" {
-                            s["tracking"] = json!("watching");
+                            let condition = continuity::watch_condition(&s, &args, host)?;
+                            let detail = continuity::detail(&condition, Some(host), None, None);
+                            let wait = continuity::wait_record(
+                                text(&token["ticket"]),
+                                config["revision"].clone(),
+                                token["authority"].clone(),
+                                condition,
+                                detail,
+                            );
+                            continuity::add_wait(&mut s, wait.clone())?;
                             event(
                                 &mut s,
                                 "status",
                                 "已开始跟踪指定会话，结束、异常或需要输入时会通知你",
                             );
+                            return Ok(continuity::registration_ack(&wait));
                         }
+                        let note = continuity::note(&args)?;
+                        if args["kind"] == "task" {
+                            if let Some(existing) = continuity::find_task_wait(&s, &args["task"]) {
+                                return Ok(continuity::registration_ack(&existing));
+                            }
+                        }
+                        let condition = continuity::condition(&args, host)?;
+                        let detail = continuity::detail(&condition, Some(host), None, note.as_deref());
+                        let wait = continuity::wait_record(
+                            text(&token["ticket"]),
+                            config["revision"].clone(),
+                            token["authority"].clone(),
+                            condition,
+                            detail,
+                        );
+                        continuity::add_wait(&mut s, wait.clone())?;
                         Ok(continuity::registration_ack(&wait))
                     });
                     let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
@@ -438,32 +537,43 @@ impl Runtime {
                 "未执行或失败"
             };
             let task = result["task"].clone();
+            if op == "task.record.get"
+                && task.is_object()
+                && host.task_observation(&task, &result).is_some()
+            {
+                continuity::remove_task_wait(&mut s, &task);
+            }
             if op == "refresh_agent"
                 && mode == Access::Read
                 && result["accepted"] == true
                 && result["condition"]["kind"] == "agent_ready"
                 && config["events"] == true
-                && !s["pending"].is_array()
             {
-                let mut condition = result["condition"].clone();
-                if condition["until"].is_null() {
-                    condition["until"] = json!(continuity::now() + 45);
-                }
-                let wait = continuity::wait_record(
-                    text(&token["ticket"]),
-                    config["revision"].clone(),
-                    token["authority"].clone(),
-                    condition,
-                );
-                match continuity::add_wait(&mut s, wait.clone()) {
-                    Ok(()) => {
-                        result["registered"] = json!(true);
-                        result["wait"] = wait["ticket"].clone();
-                        result["until"] = wait["condition"]["until"].clone();
-                        result["detail"] = wait["detail"].clone();
-                        event(&mut s, "status", "已请求刷新，等待服务就绪后验证会话读取");
+                if s["stopping"] == true {
+                    result["wait_error"] = json!("用户正在停止，未登记等待");
+                } else {
+                    let mut condition = result["condition"].clone();
+                    if condition["until"].is_null() {
+                        condition["until"] = json!(continuity::now() + 45);
                     }
-                    Err(e) => result["wait_error"] = json!(e.to_string()),
+                    let detail = continuity::detail(&condition, Some(host), None, None);
+                    let wait = continuity::wait_record(
+                        text(&token["ticket"]),
+                        config["revision"].clone(),
+                        token["authority"].clone(),
+                        condition,
+                        detail,
+                    );
+                    match continuity::add_wait(&mut s, wait.clone()) {
+                        Ok(()) => {
+                            result["registered"] = json!(true);
+                            result["wait"] = wait["ticket"].clone();
+                            result["until"] = wait["condition"]["until"].clone();
+                            result["detail"] = wait["detail"].clone();
+                            event(&mut s, "status", "已请求刷新，等待服务就绪后验证会话读取");
+                        }
+                        Err(e) => result["wait_error"] = json!(e.to_string()),
+                    }
                 }
             }
             if matches!(
@@ -473,17 +583,27 @@ impl Runtime {
                     | "terminal.background.start"
                     | "event.github.watch"
                     | "device.component.agent_cli"
+                    | "task.record.respond"
             ) && task.is_object()
                 && !progress::failed(&result)
+                && host.task_observation(&task, &result).is_none()
                 && config["events"] == true
                 && host.can_follow_task()
-                && !s["pending"].is_array()
-                && s["stopping"] != true
             {
-                if let Some(existing) = continuity::find_task_wait(&s, &task) {
+                if s["stopping"] == true {
+                    result["wait_error"] = json!("用户正在停止，未登记等待");
+                } else if let Some(existing) = continuity::find_task_wait(&s, &task) {
                     result["following"] = existing["ticket"].clone();
                 } else {
-                    match continuity::push_task_wait(&mut s, host, &config, &token, &task) {
+                    let object = task_detail_object(host, &op, call, &result);
+                    match continuity::push_task_wait(
+                        &mut s,
+                        host,
+                        &config,
+                        &token,
+                        &task,
+                        object.as_deref(),
+                    ) {
                         Ok(wait) => result["following"] = wait["ticket"].clone(),
                         Err(e) => result["wait_error"] = json!(e.to_string()),
                     }

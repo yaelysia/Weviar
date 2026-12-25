@@ -1010,4 +1010,31 @@ mod project_tests {
         review["write"]=json!(true);
         assert!(normalize(base.path(),&project_arguments(&review,main).unwrap()).is_err());
     }
+
+    #[test]
+    fn answered_question_leaves_waiting_input_immediately() {
+        let base = tempfile::tempdir().unwrap();
+        let key = "codex_000000000000000000000001";
+        let dir = base.path().join(key);
+        node::private_directory(&dir).unwrap();
+        let question_id = "a".repeat(32);
+        store::save(
+            &dir.join("questions.json"),
+            &json!([{"id":question_id,"questions":[{"id":"q1","question":"选哪个",
+                "options":[{"label":"A"}],"isOther":false}],"blocking":true}]),
+        )
+        .unwrap();
+        store::save(
+            &dir.join("status.json"),
+            &json!({"id":key,"status":"working","owner_managed":true,"worker_key":"worker",
+                "stage":"运行中","name":"测试任务"}),
+        )
+        .unwrap();
+        let _lock = store::lock(&dir.join("runner.lock"), true).unwrap();
+        assert_eq!(snapshot(base.path(), key).unwrap()["phase"], "waiting_input");
+        tasks::owner_answer(base.path(), key, &json!(question_id), &json!({"q1":"A"})).unwrap();
+        let after = snapshot(base.path(), key).unwrap();
+        assert_eq!(after["phase"], "running", "{after}");
+        assert!(after["pending"].as_array().is_some_and(Vec::is_empty), "{after}");
+    }
 }

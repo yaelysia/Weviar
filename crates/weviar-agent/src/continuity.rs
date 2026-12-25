@@ -20,9 +20,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 }
 // Grants can be tightened independently of the endpoint and basic directory toggles.
 // Keep local history intact, but retire old references, derivatives and summaries together.
-pub(super) fn restrict(s: &mut Value, cfg: &Value) {
+pub(super) fn restrict(s: &mut Value, cfg: &Value) -> bool {
     if !cfg["grants"].is_object() {
-        return;
+        return false;
     }
     let old = &s["policy"];
     let reduced =
@@ -33,6 +33,7 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) {
                         || (mode == "allow" && cfg["grants"][key] != "allow")
                 })
             });
+    let changed = reduced || old != &cfg["grants"];
     if reduced {
         pictures::retire(s, true);
         s["private_before"] = json!(s["messages"].as_array().unwrap().len());
@@ -40,7 +41,7 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) {
         if actions::pending(s).is_some() {
             s["hide_pending"] = json!(true)
         }
-        for key in ["targets", "progress", "images", "summary", "page", "tracking"] {
+        for key in ["targets", "progress", "images", "summary", "page"] {
             s[key] = Value::Null
         }
         event(
@@ -50,6 +51,7 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) {
         );
     }
     s["policy"] = cfg["grants"].clone();
+    changed
 }
 fn memory_policy(cfg: &Value) -> String {
     json!([cfg["reads"], cfg["grants"], cfg["vision"]]).to_string()
@@ -155,8 +157,8 @@ pub(super) fn add_tools(cfg: &Value, tools: &mut Vec<Value>) {
             "parameters":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"}},"required":["name","value"]}}}));
     }
     if cfg["events"] == true {
-        tools.push(json!({"type":"function","function":{"name":"wait_for_event","description":"登记一次等待后立即返回，可与其他调用同批，无需轮询，条件满足时会通知并自动继续。delay 使用 seconds，online 使用 device，task 使用受理时的完整 task 引用，agent_ready 使用设备 ID 和 provider，默认最多 45 秒。最多同时登记 16 条。",
-            "parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["delay","online","task","agent_ready"]},"seconds":{"type":"integer","minimum":1,"maximum":2592000},"device":{"type":"string"},"task":{"type":"object"},"provider":{"type":"string","enum":["claude","codex"]},"project":{"type":"string"}},"required":["kind"]}}}));
+        tools.push(json!({"type":"function","function":{"name":"wait_for_event","description":"登记一次等待后立即返回，可与其他调用同批，无需轮询，条件满足时会通知并自动继续。delay 使用 seconds，online 使用 device，task 使用受理时的完整 task 引用，agent_ready 使用设备 ID 和 provider，默认最多 45 秒。note 写到时候要做什么（最多 200 字），会显示在界面和通知里。最多同时登记 16 条。",
+            "parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["delay","online","task","agent_ready"]},"seconds":{"type":"integer","minimum":1,"maximum":2592000},"device":{"type":"string"},"task":{"type":"object"},"provider":{"type":"string","enum":["claude","codex"]},"project":{"type":"string"},"note":{"type":"string","maxLength":200}},"required":["kind"]}}}));
     }
 }
 pub(super) const MAX_WAITS: usize = 16;
@@ -191,9 +193,13 @@ pub(super) fn watch_condition(s: &Value, args: &Value, host: &dyn Host) -> Resul
     Ok(c)
 }
 pub(super) fn condition(args: &Value, host: &dyn Host) -> Result<Value> {
-    match text(&args["kind"]) {
+    let mut condition_args = args.clone();
+    if let Some(object) = condition_args.as_object_mut() {
+        object.remove("note");
+    }
+    match text(&condition_args["kind"]) {
         "delay" => {
-            let sec = count(args, "seconds");
+            let sec = count(&condition_args, "seconds");
             ensure!(
                 (1..=2592000).contains(&sec),
                 "等待秒数应在 1 到 2592000 之间"
@@ -201,44 +207,126 @@ pub(super) fn condition(args: &Value, host: &dyn Host) -> Result<Value> {
             Ok(json!({"kind":"delay","until":now()+sec}))
         }
         "agent_ready" => {
-            let seconds = args
+            let seconds = condition_args
                 .get("seconds")
                 .map(|v| v.as_u64().unwrap_or(0))
                 .unwrap_or(45);
             ensure!((1..=300).contains(&seconds), "Agent 等待时限为 1 到 300 秒");
-            let mut c = host.bind_condition(args)?;
+            let mut c = host.bind_condition(&condition_args)?;
             c["until"] = json!(now() + seconds);
             Ok(c)
         }
-        "online" | "task" => host.bind_condition(args),
+        "online" | "task" => host.bind_condition(&condition_args),
         _ => bail!("未知等待类型"),
     }
 }
-pub(super) fn describe(condition: &Value) -> String {
-    match text(&condition["kind"]) {
-        "delay" => "等到最晚时间后继续".into(),
-        "online" => "等设备上线后继续".into(),
-        "task" => match text(&condition["task"]["kind"]) {
-            "command" => "等后台命令结束".into(),
-            "codex" => "等 Codex 任务结束".into(),
-            "github" => "等 GitHub 监听有结果".into(),
-            "management" => "等管理任务结束".into(),
-            "transfer" => "等复制完成".into(),
-            _ => "等任务完成".into(),
-        },
-        "agent_ready" => format!(
-            "等 {} 就绪后验证会话",
-            if condition["provider"] == "claude" { "Claude Code" } else { "Codex" }
-        ),
-        "session" => format!(
-            "跟踪 {} 会话",
-            if condition["target"]["provider"] == "claude" { "Claude Code" } else { "Codex" }
-        ),
-        _ => "等待条件满足后继续".into(),
+pub(super) fn sanitize_text(value: &str) -> String {
+    let mut v = json!(value);
+    trace::sanitize(&mut v);
+    v.as_str().unwrap_or_default().to_owned()
+}
+pub(super) fn note(args: &Value) -> Result<Option<String>> {
+    match args.get("note") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let value = s.trim();
+            ensure!(value.chars().count() <= 200, "等待备注最多 200 个字符");
+            Ok((!value.is_empty()).then(|| sanitize_text(value)))
+        }
+        _ => bail!("等待备注必须是文字"),
     }
 }
-pub(super) fn wait_record(ticket: &str, revision: Value, authority: Value, condition: Value) -> Value {
-    let detail = describe(&condition);
+fn provider_name(provider: &str) -> &'static str {
+    if provider == "claude" { "Claude Code" } else { "Codex" }
+}
+pub(super) fn detail(
+    condition: &Value,
+    host: Option<&dyn Host>,
+    object: Option<&str>,
+    note: Option<&str>,
+) -> String {
+    let device = condition["device"]
+        .as_str()
+        .or_else(|| condition["task"]["owner_device"].as_str())
+        .or_else(|| condition["target"]["device"].as_str())
+        .unwrap_or("");
+    let label = if device.is_empty() {
+        String::new()
+    } else {
+        host.map(|host| host.device_name(device))
+            .unwrap_or_else(|| device.to_owned())
+    };
+    let object = object
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(sanitize_text);
+    let base = match text(&condition["kind"]) {
+        "delay" => "等到最晚时间后继续".into(),
+        "online" => {
+            if label.is_empty() {
+                "等设备上线后继续".into()
+            } else {
+                format!("等 {label} 上线后继续")
+            }
+        }
+        "task" => {
+            let suffix = match text(&condition["task"]["kind"]) {
+                "command" => "后台命令结束",
+                "codex" => "Codex 任务结束",
+                "github" => "GitHub 监听有结果",
+                "management" => "管理任务结束",
+                "transfer" => "复制完成",
+                _ => "任务完成",
+            };
+            let base = if label.is_empty() {
+                format!("等 {suffix}")
+            } else {
+                format!("等 {label} 上的 {suffix}")
+            };
+            match object {
+                Some(object) => format!("{base}：{object}"),
+                None => base,
+            }
+        }
+        "agent_ready" => {
+            let provider = provider_name(text(&condition["provider"]));
+            if label.is_empty() {
+                format!("等 {provider} 就绪后验证会话")
+            } else {
+                format!("等 {label} 的 {provider} 就绪后验证会话")
+            }
+        }
+        "session" => {
+            let provider = provider_name(text(&condition["target"]["provider"]));
+            let project = text(&condition["target"]["project"]).trim();
+            match (label.is_empty(), project.is_empty()) {
+                (false, false) => format!("跟踪 {label} 上「{project}」的 {provider} 会话"),
+                (false, true) => format!("跟踪 {label} 上的 {provider} 会话"),
+                (true, false) => format!("跟踪「{project}」的 {provider} 会话"),
+                (true, true) => format!("跟踪 {provider} 会话"),
+            }
+        }
+        _ => "等待条件满足后继续".into(),
+    };
+    let mut text = base;
+    if let Some(note) = note.map(str::trim).filter(|value| !value.is_empty()) {
+        let note = sanitize_text(note);
+        if !note.is_empty() {
+            text = format!("{text}；{note}");
+        }
+    }
+    sanitize_text(&text)
+}
+pub(super) fn describe(condition: &Value) -> String {
+    detail(condition, None, None, None)
+}
+pub(super) fn wait_record(
+    ticket: &str,
+    revision: Value,
+    authority: Value,
+    condition: Value,
+    detail: String,
+) -> Value {
     json!({
         "ticket": ticket,
         "revision": revision,
@@ -277,19 +365,32 @@ pub(super) fn find_task_wait(s: &Value, task: &Value) -> Option<Value> {
             && same_task(&wait["condition"]["task"], task)
     }).cloned()
 }
+pub(super) fn remove_task_wait(s: &mut Value, task: &Value) -> bool {
+    let Some(waits) = s["waits"].as_array_mut() else {
+        return false;
+    };
+    let before = waits.len();
+    waits.retain(|wait| {
+        !(wait["condition"]["kind"] == "task" && same_task(&wait["condition"]["task"], task))
+    });
+    before != waits.len()
+}
 pub(super) fn push_task_wait(
     s: &mut Value,
     host: &dyn Host,
     cfg: &Value,
     token: &Value,
     task: &Value,
+    object: Option<&str>,
 ) -> Result<Value> {
     let condition = condition(&json!({"kind":"task","task":task}), host)?;
+    let detail = detail(&condition, Some(host), object, None);
     let wait = wait_record(
         text(&token["ticket"]),
         cfg["revision"].clone(),
         host.authority()?,
         condition,
+        detail,
     );
     add_wait(s, wait.clone())?;
     Ok(wait)
@@ -363,6 +464,9 @@ fn migrate_session(s: &mut Value) -> Result<()> {
         s["state"] = json!("Completed");
         s["error"] = Value::Null;
         s["stopping"] = json!(false);
+    }
+    if let Some(object) = s.as_object_mut() {
+        object.remove("tracking");
     }
     Ok(())
 }
@@ -455,11 +559,15 @@ fn notice_content(wait: &Value, observation: &Value, cfg: &Value) -> String {
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| describe(&wait["condition"]));
-    let expired = observation["expired"] == true
-        || observation["finding"] == "timeout"
-        || observation["finding"] == "agent_wait_timeout"
-        || (wait["condition"]["kind"] == "delay" && observation["reached"] == true);
-    let heading = if expired {
+    let delay_reached =
+        wait["condition"]["kind"] == "delay" && observation["reached"] == true;
+    let expired = !delay_reached
+        && (observation["expired"] == true
+            || observation["finding"] == "timeout"
+            || observation["finding"] == "agent_wait_timeout");
+    let heading = if delay_reached {
+        format!("【织域通知，不是用户的话】\n时间已到：{detail}")
+    } else if expired {
         format!("【织域通知，不是用户的话】\n等待已到期：{detail}")
     } else {
         format!("【织域通知，不是用户的话】\n等待条件已满足：{detail}")
@@ -498,19 +606,38 @@ fn notice_content(wait: &Value, observation: &Value, cfg: &Value) -> String {
     build(lo)
 }
 
+fn waiting_rows(g: &Inner) -> Result<Vec<(String, String)>> {
+    let mut q = g.db.prepare(
+        "SELECT id,body FROM sessions WHERE json_array_length(body,'$.waits')>0",
+    )?;
+    let rows = q
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 impl Runtime {
     pub fn waiting(&self) -> Result<Vec<(String, Value)>> {
         let g = self.lock()?;
-        let mut q = g.db.prepare(
-            "SELECT id,body FROM sessions WHERE json_type(body,'$.waits')='array' AND json_array_length(body,'$.waits')>0 ORDER BY rowid",
-        )?;
-        let rows: Vec<(String, String)> = q
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(q);
+        let rows = waiting_rows(&g)?;
         let mut list = vec![];
         for (id, body) in rows {
             let s: Value = serde_json::from_str(&body)?;
+            for wait in s["waits"].as_array().into_iter().flatten() {
+                list.push((id.clone(), wait.clone()));
+            }
+        }
+        Ok(list)
+    }
+    pub fn waiting_idle(&self) -> Result<Vec<(String, Value)>> {
+        let g = self.lock()?;
+        let rows = waiting_rows(&g)?;
+        let mut list = vec![];
+        for (id, body) in rows {
+            let s: Value = serde_json::from_str(&body)?;
+            if !is_idle_for_wake(&s, &g, &id) {
+                continue;
+            }
             for wait in s["waits"].as_array().into_iter().flatten() {
                 list.push((id.clone(), wait.clone()));
             }
@@ -559,17 +686,33 @@ impl Runtime {
             return Ok(());
         }
         let ticket = wait["ticket"].as_str().context("等待缺少票据")?;
-        let (generation, idle) = {
+        let generation = {
             let g = self.lock()?;
-            let s = g.load(id)?;
+            let mut s = g.load(id)?;
             if find_wait_index(&s, ticket).is_none() {
                 return Ok(());
             }
-            (count(&s, "generation"), is_idle_for_wake(&s, &g, id))
+            if !is_idle_for_wake(&s, &g, id) {
+                return Ok(());
+            }
+            match prepare_session(&mut s, &cfg, false) {
+                Ok(changed) => {
+                    if changed {
+                        g.save(&s)?;
+                    }
+                }
+                Err(error) => {
+                    let index = find_wait_index(&s, ticket).context("等待已变化")?;
+                    let problem = json!(error.to_string());
+                    if s["waits"][index]["problem"] != problem {
+                        s["waits"][index]["problem"] = problem;
+                        g.save(&s)?;
+                    }
+                    return Ok(());
+                }
+            }
+            count(&s, "generation")
         };
-        if !idle {
-            return Ok(());
-        }
         let authority = host.authority()?;
         if wait["authority"] != authority {
             return self.set_wait_field(
@@ -583,7 +726,7 @@ impl Runtime {
         let deadline = c.get("until").and_then(Value::as_u64);
         let expired = deadline.is_some_and(|t| now() >= t);
         let mut result: Option<Value> = if c["kind"] == "delay" {
-            expired.then(|| json!({"reached":true,"time":now(),"expired":true}))
+            expired.then(|| json!({"reached":true,"time":now()}))
         } else {
             match host.condition(c) {
                 Ok(result) => {
@@ -644,10 +787,10 @@ impl Runtime {
             );
         }
         let observation = result.take().unwrap();
-        let expired = observation["expired"] == true
-            || observation["finding"] == "timeout"
-            || observation["finding"] == "agent_wait_timeout"
-            || (c["kind"] == "delay" && observation["reached"] == true);
+        let timed_out = c["kind"] != "delay"
+            && (observation["expired"] == true
+                || observation["finding"] == "timeout"
+                || observation["finding"] == "agent_wait_timeout");
         let mut g = self.lock()?;
         let mut s = g.load(id)?;
         if count(&s, "generation") != generation {
@@ -664,7 +807,6 @@ impl Runtime {
         }
         let removed = s["waits"].as_array_mut().unwrap().remove(index);
         if removed["condition"]["kind"] == "session" {
-            s["tracking"] = json!("ended");
             s["targets"] = Value::Null;
             event(&mut s, "status", "本次会话跟踪已结束，正在整理结果");
         }
@@ -686,14 +828,18 @@ impl Runtime {
             e["error_code"] = observation["error_code"].clone();
         }
         let notice = notice_content(&removed, &observation, &cfg);
+        let notice_at = s["messages"].as_array().unwrap().len();
         push(
             &mut s,
             json!({"role":"user","content":notice,"notice":true}),
         );
+        s["turn_start"] = json!(notice_at);
         event(
             &mut s,
             "status",
-            if expired {
+            if removed["condition"]["kind"] == "delay" {
+                "时间已到，继续执行"
+            } else if timed_out {
                 "等待已到期，继续执行"
             } else {
                 "等待条件已触发，继续执行"
@@ -704,8 +850,8 @@ impl Runtime {
         s["error"] = Value::Null;
         s["stopping"] = json!(false);
         s["generation"] = json!(count(&s, "generation") + 1);
-        let cancel = attach_job(&mut g, id);
         g.save(&s)?;
+        let cancel = attach_job(&mut g, id);
         drop(g);
         self.spawn_job(id.to_owned(), cancel, cfg, host);
         Ok(())
