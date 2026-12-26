@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import dashboard
 import wevia_console
+from tests.ports import serving
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -64,20 +65,19 @@ class ConsoleProxyTest(unittest.TestCase):
         if wevia_console.library() is None:self.fail('the native build is required for console proxy acceptance')
         self.state=self.root/'state';self.state.mkdir()
         self.identity=wevia_console.Identity(self.state)
-        self.server=Server(('127.0.0.1',0),self.identity)
+        self.stack.callback(self.identity.close)
+        self.server = self.stack.enter_context(Server(('127.0.0.1', 0), self.identity))
         self.server.RequestHandlerClass=Handler
         self.server.requests=[];self.server.writes=[];self.server.handshakes=0;self.server.release=threading.Event()
         self.descriptor=self.identity.publish(self.server.server_port)
-        self.stack.callback(self.identity.close)
-        self.stack.callback(self.server.server_close)
-        thread=threading.Thread(target=self.server.serve_forever,daemon=True);thread.start()
-        self.stack.callback(thread.join,5);self.stack.callback(self.server.shutdown)
+        self.stack.enter_context(serving(self.server))
         self.stack.callback(self.server.release.set)
-        self.proxies=[]
-        self.stack.callback(lambda:[proxy.close() for proxy in self.proxies])
-    def proxy(self,descriptor=None,transport=None):
-        value=wevia_console.Proxy(descriptor or self.descriptor,transport)
-        self.proxies.append(value);return value
+
+    def proxy(self, descriptor=None, transport=None):
+        value = wevia_console.Proxy(descriptor or self.descriptor, transport)
+        self.stack.callback(value.close)
+        return value
+
     def request(self,proxy,path='/',method='GET',body=None,headers=None):
         connection=HTTPConnection('127.0.0.1',int(proxy.url.rsplit(':',1)[1]),timeout=6)
         try:

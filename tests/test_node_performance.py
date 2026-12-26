@@ -15,6 +15,7 @@ import wevia_manage
 import wevia_peer_control
 import wevia_storage
 import workbench_node as wb
+from tests.ports import serving
 
 
 RELAY = """
@@ -56,10 +57,7 @@ class NodePerformanceTest(unittest.TestCase):
         self.server.node = self.node
         self.server.trial_slot = None
         self.server.service_actions = lambda: None
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        thread.start()
-        self.stack.callback(thread.join)
-        self.stack.callback(self.server.shutdown)
+        self.stack.enter_context(serving(self.server))
         self.stack.callback(self.node.panel_events.close)
 
     def test_probe_directory_and_authorized_management_share_one_ssh_channel(self):

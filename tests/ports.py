@@ -9,24 +9,37 @@ import threading
 
 
 @contextmanager
+def serving(server, poll_interval=.05):
+    """Run an already configured listener until the end of the block."""
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': poll_interval}, daemon=True)
+    thread.start()  # Never call shutdown if the thread failed to start.
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+def start_server(cleanup, server):
+    """Keep the listener until cleanup, including failed assertions and setUp."""
+    stack = ExitStack()
+    cleanup(stack.close)
+    stack.enter_context(server)
+    return stack.enter_context(serving(server))
+
+
+@contextmanager
 def http_server(handler, *, credential=None):
     with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
         if credential is not None:
             server.console_credential = credential
-        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
-        thread.start()  # Never call shutdown if the thread failed to start.
-        try:
+        with serving(server):
             yield f'http://127.0.0.1:{server.server_port}'
-        finally:
-            server.shutdown()
-            thread.join()
 
 
 def serve_http(test, handler):
-    """Keep a fixture alive across setUp and the test, including failed assertions."""
-    servers = ExitStack()
-    test.addCleanup(servers.close)
-    return servers.enter_context(http_server(handler))
+    server = start_server(test.addCleanup, ThreadingHTTPServer(('127.0.0.1', 0), handler))
+    return f'http://127.0.0.1:{server.server_port}'
 
 
 # Systems hand out higher ports to outgoing connections and to port 0. Staying

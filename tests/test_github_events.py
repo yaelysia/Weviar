@@ -4,7 +4,6 @@ import json
 import os
 import sqlite3
 import tempfile
-import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -14,6 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import github_events as github
+from tests.ports import start_server
 
 
 def schema_before(version):
@@ -391,12 +391,8 @@ class GithubEventCheck(unittest.TestCase):
         # The receiver only listens on a numeric loopback address. Startup
         # must succeed even when hostname resolution is unavailable.
         with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
-            server = github.receiver(self.state, 0)
-        self.addCleanup(server.server_close)
+            server = start_server(self.addCleanup, github.receiver(self.state, 0))
         self.assertEqual(server.server_name, '127.0.0.1')
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
         task = self.watch()
 
         def deliver(event, repo_id=321, key=self.config['secret'], **fields):

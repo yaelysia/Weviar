@@ -156,7 +156,7 @@ class ManagementTest(unittest.TestCase):
 
     def test_receiver_http_boundary_and_real_local_routing(self):
         from http.client import HTTPConnection
-        from threading import Thread
+        from tests.ports import serving
         from contextlib import ExitStack
         with ExitStack() as stack:
             server = stack.enter_context(wb.NodeServer(('127.0.0.1', 0), wb.Handler))
@@ -164,10 +164,7 @@ class ManagementTest(unittest.TestCase):
             server.trial_slot = None
             server.service_actions = lambda: None
             stack.enter_context(patch.object(wb, 'PORT', server.server_port))
-            worker = Thread(target=server.serve_forever, daemon=True)
-            worker.start()
-            stack.callback(worker.join)
-            stack.callback(server.shutdown)
+            stack.enter_context(serving(server))
             payload = {'recipient': self.endpoint, 'account': wb.wevia_loopback.account_name(),
                        'operation': 'logs', 'params': {'kind': 'node'}}
             (self.node.state/'nodes.log').write_text('receiver log', encoding='utf-8')

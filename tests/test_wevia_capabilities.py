@@ -20,7 +20,7 @@ import wevia_capabilities as capabilities
 import wevia_claude
 import workbench_node
 import wevia_directory
-from tests.ports import free_port
+from tests.ports import free_port, serving
 
 
 CLAUDE_FIXTURE = r'''
@@ -189,10 +189,7 @@ class WeviaDirectoryTest(unittest.TestCase):
             server.service_actions = lambda: None
             port = server.server_port
             stack.enter_context(patch.object(workbench_node, 'PORT', port))
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            stack.callback(thread.join)
-            stack.callback(server.shutdown)
+            stack.enter_context(serving(server))
             calls = []
             legacy = False
 

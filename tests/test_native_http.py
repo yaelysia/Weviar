@@ -9,11 +9,10 @@ import sys
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 
-from tests.ports import free_port, serve_http
+from tests.ports import free_port, serve_http, serving
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -354,22 +353,18 @@ class NodeFixture:
         # A non-default port exercises descriptor routing on fresh and cached
         # connections without depending on the host's installed console.
         import dashboard
-        secure=dashboard.TLSConsoleServer(('127.0.0.1',0),identity)
-        secure.RequestHandlerClass=Component
-        component = ThreadingHTTPServer(('127.0.0.1', 0), Component)
-        self.cleanup(component.server_close)
-        identity.value['owner_port'] = component.server_port
-        identity.publish(secure.server_port)
-        self.cleanup(secure.server_close)
-        secure_thread=threading.Thread(target=secure.serve_forever,daemon=True);secure_thread.start()
-        self.cleanup(secure_thread.join);self.cleanup(secure.shutdown)
-
+        from contextlib import ExitStack
+        listeners = ExitStack()
+        self.cleanup(listeners.close)
+        secure = listeners.enter_context(dashboard.TLSConsoleServer(('127.0.0.1', 0), identity))
+        secure.RequestHandlerClass = Component
+        component = listeners.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Component))
         # server_close waits for the clients' handlers after both nodes exit.
         component.daemon_threads = False
-        worker = threading.Thread(target=component.serve_forever)
-        worker.start()
-        self.cleanup(worker.join)
-        self.cleanup(component.shutdown)
+        identity.value['owner_port'] = component.server_port
+        identity.publish(secure.server_port)
+        listeners.enter_context(serving(secure))
+        listeners.enter_context(serving(component))
         cli = self.home / 'fixture-claude'
         cli.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; else echo '{\"loggedIn\":true}'; fi\n",
                        encoding='utf-8')

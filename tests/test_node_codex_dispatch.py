@@ -1,10 +1,9 @@
 """Authenticated node MCP discovery, task dispatch and detached worker ownership."""
-from tests.ports import serve_http
+from tests.ports import serve_http, start_server
 import json
 import os
 import subprocess
 import sys
-import threading
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 import uuid
@@ -84,11 +83,7 @@ class NodeDispatchTest(fixtures.ProjectCase):
         session=wb.state(self.route)['session_id']
         # Register on the owner endpoint without a browser, running CLI or PTY.
         wb.update_state(self.route,native={},phase='stopped',cli_alive=False)
-        receiver=github.receiver(wb.STATE,0)
-        self.addCleanup(receiver.server_close)
-        thread=threading.Thread(target=receiver.serve_forever,daemon=True)
-        thread.start()
-        self.addCleanup(receiver.shutdown)
+        receiver = start_server(self.addCleanup, github.receiver(wb.STATE, 0))
         base=self.node.component_url.return_value
         from urllib.request import Request
         def owner(operation, arguments=None, credential=dashboard.GITHUB_OWNER_TOKEN):
@@ -209,10 +204,7 @@ for line in sys.stdin:
         uploaded = attachments.upload(self.route, 'fixture.bin', base64.b64encode(data).decode('ascii'))
         identity = wevia_console.Identity(wb.STATE)
         self.addCleanup(identity.close)
-        server = dashboard.TLSConsoleServer(('127.0.0.1', 0), identity)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
+        server = start_server(self.addCleanup, dashboard.TLSConsoleServer(('127.0.0.1', 0), identity))
         proxy = wevia_console.Proxy(identity.publish(server.server_port))
         self.addCleanup(proxy.close)
         base = proxy.url

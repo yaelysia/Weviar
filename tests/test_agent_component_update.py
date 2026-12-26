@@ -120,25 +120,21 @@ class ComponentUpdateTest(unittest.TestCase):
                     self.assertIs(cc.discover(state, program)['ready'], ready)
 
     def test_dashboard_health_ignores_proxy_and_loopback_reverse_dns(self):
-        import os
+        from contextlib import closing
         import socket
-        import threading
         import dashboard
+        from tests.ports import serving
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(socket, 'getfqdn', side_effect=AssertionError('unexpected DNS')), \
                 patch.dict(os.environ, {'http_proxy': 'http://127.0.0.1:1', 'https_proxy': 'http://127.0.0.1:1', 'no_proxy': ''}), \
                 patch.object(dashboard.wb, 'NODE_STATE', None), patch.object(dashboard, 'STATE', Path(temporary).resolve()):
-            identity = wevia_console.Identity(Path(temporary).resolve())
-            try:
+            with closing(wevia_console.Identity(dashboard.STATE, legacy_wsl=wevia_console.is_wsl())) as identity:
                 try:server = dashboard.TLSConsoleServer(('127.0.0.1', 0), identity)
                 except PermissionError:self.skipTest('OS sockets are unavailable in this runner')
                 with server:
                     identity.publish(server.server_port)
-                    threading.Thread(target=server.serve_forever, daemon=True).start()
-                    try:dashboard.dashboard_health(1)
-                    finally:server.shutdown()
-            finally:
-                identity.close()
+                    with serving(server):
+                        dashboard.dashboard_health(1)
 
     def test_local_version_check_does_not_restrict_paired_older_nodes(self):
         old = {'app': 'wevia-claude', 'root': '/different', 'owner': 'node'}

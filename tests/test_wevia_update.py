@@ -21,7 +21,7 @@ import zipfile
 import wevia_update as update
 from wevia_platform import ARCH
 import workbench_node
-from tests.ports import free_port
+from tests.ports import free_port, http_server, serving
 
 
 # The Python and PowerShell compatibility updaters belong to stable-only
@@ -246,15 +246,12 @@ class WeviaUpdateTest(unittest.TestCase):
                     patch.object(node, 'probe_agents', side_effect=AssertionError('Agent discovery must not run')), \
                     patch.object(workbench_node, 'PORT', service.server_port):
                 receiver.poll.return_value = None
-                thread = threading.Thread(target=service.serve_forever)
-                thread.start()
                 try:
-                    self.assertEqual(update.health(f'http://127.0.0.1:{service.server_port}'),
-                                     {'protocol': 1, 'version': update.VERSION, 'endpoint': ENDPOINT,
-                                      'state_id': workbench_node.state_id(node.state)})
+                    with serving(service):
+                        self.assertEqual(update.health(f'http://127.0.0.1:{service.server_port}'),
+                                         {'protocol': 1, 'version': update.VERSION, 'endpoint': ENDPOINT,
+                                          'state_id': workbench_node.state_id(node.state)})
                 finally:
-                    service.shutdown()
-                    thread.join()
                     node.executor.shutdown()
 
     def test_slow_legacy_node_info_is_accepted(self):
@@ -273,14 +270,8 @@ class WeviaUpdateTest(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-        with ThreadingHTTPServer(('127.0.0.1', 0), LegacyHandler) as service:
-            thread = threading.Thread(target=service.serve_forever)
-            thread.start()
-            try:
-                self.assertEqual(update.health(f'http://127.0.0.1:{service.server_port}'), info)
-            finally:
-                service.shutdown()
-                thread.join()
+        with http_server(LegacyHandler) as base:
+            self.assertEqual(update.health(base), info)
 
     def test_update_uses_same_platform_id_as_node(self):
         self.assertEqual(update.target(), ARCH)
@@ -334,9 +325,7 @@ class WeviaUpdateTest(unittest.TestCase):
             server.node = Mock(state=Path(directory), csrf='test-token', exit_requested=False)
             server.node.receiver_status.return_value = (True, ENDPOINT)
             with patch.object(workbench_node, 'PORT', server.server_port):
-                thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02})
-                thread.start()
-                try:
+                with serving(server, poll_interval=.02):
                     for method, path, status in [('GET', '/api/node-info', 200), ('GET', '/api/node-health', 200),
                                                  ('GET', '/api/nodes', 503), ('POST', '/api/nodes', 503)]:
                         with self.subTest(method=method, path=path):
@@ -352,9 +341,6 @@ class WeviaUpdateTest(unittest.TestCase):
                                 connection.close()
                     server.node.local.assert_not_called()
                     server.node.directory_tick.assert_not_called()
-                finally:
-                    server.shutdown()
-                    thread.join()
 
     def test_prune_keeps_current_previous_and_unrelated_folders(self):
         with tempfile.TemporaryDirectory() as directory:
