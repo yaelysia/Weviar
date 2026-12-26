@@ -100,20 +100,42 @@ internal class StorageStore private constructor(private val context: Context) {
         if (!DocumentsContract.isTreeUri(tree)) fail("invalid_request", "请选择一个目录。")
         val granted = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         if (granted and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) fail("permission_denied", "目录没有读取授权。")
-        resolver.takePersistableUriPermission(tree, granted)
+        // Inspect under the temporary picker grant before persisting anything.
         val document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
         val metadata = query(document)
         val existing = roots.keys().asSequence().map { roots.getJSONObject(it) }
             .firstOrNull { it.optString("kind") == "saf" && it.optString("locator") == tree.toString() }
-        val root = existing ?: JSONObject().put("id", id()).put("root_object", id()).put("grant_version", 0)
-        root.put("name", metadata.getString("name")).put("kind", "saf").put("locator", tree.toString()).put("provider_capabilities", metadata.getJSONObject("capabilities"))
-            .put("read", true).put("write", granted and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
-            .put("enabled", true).put("grant_version", root.getLong("grant_version") + 1)
-        roots.put(root.getString("id"), root)
-        objects.put(root.getString("root_object"), JSONObject().put("root", root.getString("id")).put("locator", document.toString()))
-        locatorTokens[root.getString("id") + ":" + document.toString()] = root.getString("root_object")
+        // First save a disabled, manageable entry. Even a process death after
+        // takePersistableUriPermission leaves a way to resume or revoke it.
+        val baseline = existing ?: JSONObject().put("id", id()).put("root_object", id()).put("grant_version", 0)
+            .put("kind", "saf").put("locator", tree.toString()).put("name", metadata.getString("name"))
+            .put("read", true).put("write", false).put("enabled", false)
+            .put("provider_capabilities", metadata.getJSONObject("capabilities"))
+        val key = baseline.getString("id")
+        val token = baseline.getString("root_object")
+        if (existing == null) {
+            roots.put(key, baseline)
+            objects.put(token, JSONObject().put("root", key).put("locator", document.toString()))
+            locatorTokens["$key:$document"] = token
+            try { save() }
+            catch (error: Exception) {
+                roots.remove(key); objects.remove(token); locatorTokens.remove("$key:$document")
+                throw error
+            }
+        }
+        val root = JSONObject(baseline.toString()).put("name", metadata.getString("name"))
+            .put("provider_capabilities", metadata.getJSONObject("capabilities"))
+            .put("write", granted and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
+            .put("enabled", true).put("grant_version", baseline.getLong("grant_version") + 1)
+        resolver.takePersistableUriPermission(tree, granted)
+        roots.put(key, root)
         pages.clear()
-        save()
+        try { save() }
+        catch (error: Exception) {
+            // Keep the prior entry and all pre-existing permissions intact.
+            roots.put(key, baseline)
+            throw error
+        }
         return rootEntry(root)
     }
 

@@ -647,12 +647,9 @@ class StorageActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 300 && resultCode == RESULT_OK && data?.data != null) {
-            try {
-                val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                contentResolver.takePersistableUriPermission(data.data!!, flags)
-                pendingGrant = JSONObject().put("op", "storage_grant").put("uri", data.data.toString()).put("flags", flags)
-                drainPendingInputs()
-            } catch (_: SecurityException) { status.text = "系统目录授权未能保留，请重新选择。" }
+            val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            pendingGrant = JSONObject().put("op", "storage_grant").put("uri", data.data.toString()).put("flags", flags)
+            drainPendingInputs()
         }
     }
 
