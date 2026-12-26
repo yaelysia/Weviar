@@ -77,10 +77,22 @@ def scan(projects, database, quota=None, now=None):
     root = Path(projects).resolve();database = Path(database)
     database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(database, timeout=60)
-    os.chmod(database, 0o600)
-    db.row_factory = sqlite3.Row
     try:
+        os.chmod(database, 0o600)
         db.execute('CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, identity TEXT, offset INTEGER, anchor TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY, root TEXT)')
+        db.execute('BEGIN IMMEDIATE')
+        if not db.execute('SELECT 1 FROM profile').fetchone():
+            # An old shared cache may already contain counts from multiple profiles.
+            mixed = any(root not in Path(path).parents for path, in db.execute('SELECT path FROM files'))
+            db.execute('INSERT INTO profile VALUES (1,?)', (None if mixed else str(root),))
+        owner = db.execute('SELECT root FROM profile WHERE id=1').fetchone()[0]
+        db.commit()
+        if owner != str(root):
+            db.close()
+            suffix = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+            return scan(root, database.with_name(f'{database.stem}-{suffix}{database.suffix}'), quota, now)
+        db.row_factory = sqlite3.Row
         db.execute('CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, stamp REAL, model TEXT, input_tokens INTEGER, cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER, output_tokens INTEGER)')
         db.execute('CREATE INDEX IF NOT EXISTS message_stamp ON messages(stamp)')
         db.commit();db.execute('BEGIN IMMEDIATE')
@@ -112,7 +124,10 @@ def scan(projects, database, quota=None, now=None):
                         if not any(values):continue
                         stamp=timestamp(row.get('timestamp'))
                         identifier=message.get('id') or row.get('requestId') or row.get('uuid')
-                        if stamp is None or not identifier:continue
+                        if not isinstance(identifier, str) or not identifier.strip():
+                            invalid += 1
+                            continue
+                        if stamp is None:continue
                         db.execute('''INSERT INTO messages VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                             stamp=MIN(stamp,excluded.stamp), model=excluded.model,
                             input_tokens=MAX(input_tokens,excluded.input_tokens),
@@ -151,7 +166,8 @@ def scan(projects, database, quota=None, now=None):
 def cached():
     import workbench as wb
     from cli_updates import process_stamp
-    value=wb.read(wb.STATE/'usage-ledger.json',{})
+    import subscription
+    value=wb.read(subscription.cache_path(wb.STATE,'usage-ledger.json'),{})
     if value.get('refreshing') and (not (stamp := process_stamp(value.get('pid'))) or stamp != value.get('process_stamp')):
         return publish({**value,'refreshing':False,'error':'上次统计进程已退出，可重新查询；保留上次结果。'})
     return value
@@ -160,7 +176,8 @@ def cached():
 def publish(value):
     import bridge
     import workbench as wb
-    bridge.save(wb.STATE/'usage-ledger.json',value)
+    import subscription
+    bridge.save(subscription.cache_path(wb.STATE,'usage-ledger.json'),value)
     for route in wb.sessions.routes():wb.live.notify(route)
     return value
 
@@ -180,7 +197,7 @@ def refresh():
         import subscription
         import workbench as wb
         try:
-            quota=wb.read(wb.STATE/'quota.json',{})
+            quota=wb.read(subscription.cache_path(wb.STATE),{})
             quota_error=None
             try:quota=subscription.query(wb.STATE)
             except Exception as error:quota_error=str(error)

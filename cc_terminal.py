@@ -1252,7 +1252,7 @@ def resume_limit(route, info):
     if waiting and time.time() < waiting['after']:
         # A reset card can restore quota before the scheduled reset. Reuse a
         # newer manual refresh without polling the subscription endpoint.
-        refreshed = wb.reset_seconds(wb.read(wb.STATE/'quota.json',{}).get('checked_at'))
+        refreshed = wb.reset_seconds(wb.read(subscription.cache_path(wb.STATE),{}).get('checked_at'))
         if not refreshed or refreshed <= waiting.get('checked',failure['at']):
             return
         fresh_after = refreshed

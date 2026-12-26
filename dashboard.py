@@ -656,7 +656,7 @@ class Handler(HTTPHandler):
             elif url.path == '/api/projects':
                 rows = wb.projects()
                 self.send_value(200, {'projects': rows, 'selected': wb.read(STATE / 'projects.json', {}).get('selected'),
-                                     'quota': wb.read(STATE / 'quota.json'),
+                                     'quota': wb.read(subscription.cache_path(STATE)),
                                      **({'csrf': CSRF} if wb.NODE_STATE else {})},conditional=True)
             elif wb.NODE_STATE and url.path == '/api/project-folders':
                 self.send_value(200, project_folders(query.get('path', [None])[0]))
