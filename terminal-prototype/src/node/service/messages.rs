@@ -4,11 +4,11 @@ use super::Node;
 use crate::node::{self, mesh};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, HashMap}, fs, path::{Path, PathBuf}, time::SystemTime};
+use std::{collections::{BTreeMap, HashMap}, fs, path::{Path, PathBuf}, sync::Arc, time::SystemTime};
 use weviar_core::{content::{ContentItem, ContentOperation}, identity::MemberRef};
 
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 fn key(v: &Value) -> Result<&str> {
     let id = v["request_id"].as_str().context("缺少消息编号。")?;
@@ -46,21 +46,24 @@ fn read_record(path:&Path, incoming:bool) -> Option<Value> {
 
 // Keep only small immutable summaries between polls. Never cache bodies or
 // attachment status. The selected page is reread, including its owner check.
-#[derive(Clone)]
 struct Summary {
     path:PathBuf, peer:MemberRef, owner:Option<MemberRef>, time:u64, id:String, unread:bool,
 }
 #[derive(Default)]
 pub(super) struct MessageIndex {
-    inbox:HashMap<PathBuf,(SystemTime,u64,Option<Summary>)>,
-    outbox:HashMap<PathBuf,(SystemTime,u64,Option<Summary>)>,
+    revision:Option<String>,
+    inbox:HashMap<PathBuf,(SystemTime,u64,Option<Arc<Summary>>)>,
+    outbox:HashMap<PathBuf,(SystemTime,u64,Option<Arc<Summary>>)>,
 }
 
 impl MessageIndex {
-    fn scan(&mut self, folder:&Path, owner:&MemberRef, skipped:&mut usize) -> Result<Vec<Summary>> {
+    fn scan(&mut self, folder:&Path, owner:&MemberRef, skipped:&mut usize) -> Result<Vec<Arc<Summary>>> {
         let incoming=folder.ends_with("native-content");
         let cache=if incoming {&mut self.inbox} else {&mut self.outbox};
-        if !folder.try_exists()? { cache.clear(); return Ok(vec![]); }
+        if !folder.try_exists()? {
+            if !cache.is_empty() { self.revision=None; cache.clear(); }
+            return Ok(vec![]);
+        }
         let mut rows=Vec::new();
         let mut next=HashMap::with_capacity(cache.len());
         for entry in fs::read_dir(folder)? {
@@ -70,19 +73,20 @@ impl MessageIndex {
             let meta=e.metadata()?;
             let modified=meta.modified()?;
             let size=meta.len();
-            let summary=if let Some((_,_,row))=cache.remove(&path).filter(|(m,n,_)|*m==modified && *n==size) {
+            let summary=if let Some((_,_,row))=cache.remove(&path).filter(|(m,n,s)|s.is_some() && *m==modified && *n==size) {
                 row
             } else {
+                self.revision=None;
                 read_record(&path,incoming).and_then(|r|{
                     let local=&r[if incoming {"recipient"} else {"owner"}];
-                    Some(Summary {
+                    Some(Arc::new(Summary {
                         path:path.clone(),
                         peer:serde_json::from_value(r[if incoming {"sender"} else {"peer"}].clone()).ok()?,
                         owner:if incoming && local.is_null() {None} else {Some(serde_json::from_value(local.clone()).ok()?)},
                         time:r[if incoming {"received_at_ms"} else {"time"}].as_u64().unwrap_or(0),
                         id:r[if incoming {"item_id"} else {"request_id"}].as_str()?.to_owned(),
                         unread:incoming && r["read"]!=true,
-                    })
+                    }))
                 })
             };
             match &summary {
@@ -92,12 +96,13 @@ impl MessageIndex {
             }
             next.insert(path,(modified,size,summary));
         }
+        if !cache.is_empty() { self.revision=None; }
         *cache=next;
         Ok(rows)
     }
 }
 
-fn newest(rows:&mut [Summary]) {
+fn newest(rows:&mut [Arc<Summary>]) {
     rows.sort_unstable_by(|a,b|(b.time,&b.id).cmp(&(a.time,&a.id)));
 }
 
@@ -147,6 +152,16 @@ impl Node {
             let mut index = self.message_index.lock().map_err(|_|anyhow::anyhow!("消息索引不可用。"))?;
             let mut entries = index.scan(&self.state.join("native-content"),&owner,&mut skipped)?;
             entries.extend(index.scan(&out,&owner,&mut skipped)?);
+            // Bind the validator to the member list too. Changes observed by
+            // other readers (including MCP inbox calls) invalidate this token.
+            let revision=if v.get("before").is_none() {
+                use sha2::{Digest, Sha256};
+                if index.revision.is_none() {index.revision=Some(crate::storage::rclone::token()?);}
+                let meta=serde_json::to_vec(&(&index.revision,&owner,&peers,local.native_access.is_some()))?;
+                let token=format!("{:x}",Sha256::digest(meta));
+                if v["if_revision"]==token { return Ok(json!({"unchanged":true})); }
+                Some(token)
+            } else {None};
             drop(index);
             newest(&mut entries);
             let before = v.get("before").map(|b| -> Result<_> {
@@ -155,10 +170,10 @@ impl Node {
                     b["time"].as_u64().context("消息分页时间无效。")?,
                     b["id"].as_str().context("消息分页编号无效。")?))
             }).transpose()?;
-            let mut threads:BTreeMap<MemberRef,(usize,usize)>=BTreeMap::new();
+            let mut threads:BTreeMap<&MemberRef,(usize,usize)>=BTreeMap::new();
             let mut page=Vec::new();
-            for entry in entries {
-                let counts=threads.entry(entry.peer.clone()).or_default();
+            for entry in &entries {
+                let counts=threads.entry(&entry.peer).or_default();
                 counts.0+=1;
                 counts.1+=usize::from(entry.unread);
                 let selected=match &before {
@@ -187,8 +202,13 @@ impl Node {
                     "attachment":row["attachment_state"],"delivery":row["delivery"]}));
             }
             rows.sort_by(|a,b|(a["time"].as_u64(),a["id"].as_str()).cmp(&(b["time"].as_u64(),b["id"].as_str())));
-            return Ok(json!({"owner":owner,"peers":peers,"messages":rows,"skipped":skipped,"threads":threads,
-                "enabled":local.native_access.is_some()}));
+            // Attachment progress lives in separate task files. Never reuse a
+            // validator for those pages, or after a transient read failure.
+            let cacheable=skipped==0 && !rows.iter().any(|r|r["incoming"]==true && r["item"]["kind"]=="files");
+            let mut result=json!({"owner":owner,"peers":peers,"messages":rows,"skipped":skipped,
+                "threads":threads,"enabled":local.native_access.is_some()});
+            if let Some(token)=revision.filter(|_|cacheable) {result["revision"]=token.into();}
+            return Ok(result);
         }
         ensure!(v["owner"] == json!(owner), "本机成员身份已变化，请刷新消息后重试。");
         let id = key(v)?;

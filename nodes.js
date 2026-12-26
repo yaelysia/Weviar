@@ -1464,7 +1464,6 @@ function render() {
     // 工作区只属于会话页，中控侧栏在中控页里没有意义。
     if ((WeviarUI.side.key === 'work' && active !== AGENTS) || (WeviarUI.side.key === 'ai' && active === HOME)) WeviarUI.side.close();
     if (active !== AGENTS) agentPage?.suspend();
-    if (typeof createMessages === 'function' && (active === MESSAGES || messagePage)) messagesPage().visible(active === MESSAGES);
     if (active !== DEVICE) leaveManagement();
     if (active !== SETTINGS) shownSetting = '';
     drawActivity();
@@ -1475,6 +1474,7 @@ function render() {
         const page = {[AGENTS]: agentsView, [STORAGE]: () => storageView, [PROJECTS]: () => projectView, [MESSAGES]: messagesPage}[active]();
         page.visit?.(trails[active]);
     }
+    if (typeof createMessages === 'function' && (active === MESSAGES || messagePage)) messagesPage().visible(active === MESSAGES);
     if (active === HOME) homePage()?.show(layout.run);
     else if (active === DEVICE) {
         renderDeviceList();

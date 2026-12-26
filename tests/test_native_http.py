@@ -607,8 +607,14 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                 page = res['messages']
                 self.assertEqual(sum(not m['read'] for m in page), 1)
                 self.assertEqual(sum(t['unread'] for t in res['threads']), 1)
+                status, unchanged = self.action(dict(action='messages-list', if_revision=res['revision']), csrf)
+                self.assertEqual((status, unchanged), (200, {'unchanged': True}))
         # Rewriting an old receipt must not move its message to the front.
         os.utime(folder / (f'{1:064x}.json'), None)
+        status, changed = self.action(dict(action='messages-list', if_revision=res['revision']), csrf)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(changed['revision'], res['revision'])
+        self.assertEqual(changed['messages'], page)
         peer = page[-1]['peer']
         ids = []
         while page:

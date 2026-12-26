@@ -418,14 +418,23 @@ async function checkMessages(){
     function el(){return {hidden:false,open:false,isConnected:true,scrollTop:0,scrollHeight:100,clientHeight:100,
     classList:{toggle(){}},addEventListener(){},removeAttribute(){},getBoundingClientRect(){return {width:300,top:5,bottom:30}},
     dataset:{},lastElementChild:{},querySelector:el,focus(){},setAttribute(){},toggleAttribute(){},append(){},replaceChildren(){}}}
-    const nodes=new Map(), routes=[], requests=[];
+    const nodes=new Map(), routes=[], requests=[], buttons=new Map();
+    let olderReads=0, confirmed=false;
     const ctx={
     document:{getElementById(k){if(!nodes.has(k))nodes.set(k,el());return nodes.get(k)},hidden:false,addEventListener(){}},
-    WeviarUI:{make:el,icon:el,dev:el,when:()=>'',stamp:()=>'',thread:el},link:el,btn:el,create:el,button:el,setCurrent(){},innerHeight:800,ResizeObserver:class{observe(){}},MESSAGES:'messages',trail(page,path){routes.push(path)},setTimeout(){},clearTimeout(){}};
+    WeviarUI:{make:el,icon:el,dev:el,when:()=>'',stamp:()=>'',thread:el},link:el,btn:el,create:el,button(label,click){buttons.set(label,click);return el()},setCurrent(){},innerHeight:800,ResizeObserver:class{observe(){}},MESSAGES:'messages',trail(page,path){routes.push(path)},setTimeout(){},clearTimeout(){}};
     const createMessages=Function(...Object.keys(ctx),fs.readFileSync('messages.js','utf8')+';return createMessages;')(...Object.values(ctx));
     const member={endpoint:'A',member:'current',incarnation:'new'};
     const page=createMessages(async body=>{
-        if (body.action==='messages-list') return {owner:{endpoint:'self'},enabled:true,
+        if (body.before) {
+            olderReads++;
+            assert.deepEqual(body.before,{time:10,id:'unread-A'});
+            return {owner:{endpoint:'self'},messages:[{peer:member,id:'old',time:1,item:{kind:'text',text:'old'},
+                incoming:false,delivery:confirmed?'received':'unknown',read:confirmed}]};
+        }
+        if (body.action==='messages-receipt') { assert.equal(body.request_id,'old'); confirmed=true; return {}; }
+        if (body.if_revision==='v1') return {unchanged:true};
+        if (body.action==='messages-list') return {owner:{endpoint:'self'},enabled:true,revision:'v1',threads:[{peer:member,total:2,unread:1}],
             peers:[{id:'A',connection:'fixture',name:'target',member}],
             messages:[{peer:member,id:'unread-A',time:10,item:{kind:'text',text:'hello'},incoming:true,read:false}]};
         requests.push(body);
@@ -448,5 +457,12 @@ async function checkMessages(){
     assert.equal(send.disabled,true);
     input.value='a'.repeat(40000);input.oninput();
     assert.equal(send.disabled,false);
+    await buttons.get('查看更早的消息')();
+    const check=buttons.get('核对结果');
+    buttons.clear();
+    await check();
+    assert.equal(olderReads,2);
+    assert.equal(buttons.has('核对结果'),false);
+    assert.equal(buttons.has('返回最新消息'),true);
 }
 checkMessages().catch(e=>{console.error(e);process.exitCode=1;});

@@ -167,7 +167,7 @@ function createMessages(request, reveal) {
     function choose(k) {
         // 窄屏点开已经选中的设备时内容没有变，但这时才真正看到消息。
         wanted = [];
-        if (active === k && !history) return void readVisible();
+        if (active === k && !history && !requested) return void readVisible();
         history = null;
         closePicker();
         requested = '';
@@ -179,10 +179,11 @@ function createMessages(request, reveal) {
     async function earlier(first, remaining) {
         const selected = active, owner = data.owner, previous = history;
         try {
-            const result = await request({action:'messages-list',owner,peer:first.peer,before:{time:first.time,id:first.id}});
+            const query = {action:'messages-list',owner,peer:first.peer,before:{time:first.time,id:first.id}};
+            const result = await request(query);
             if (active!==selected || previous!==history || key(owner)!==key(data.owner) || key(owner)!==key(result.owner)) return;
             if (!result.messages.length) return notice('没有更早的消息了。');
-            history = {selected,rows:result.messages,remaining:remaining-result.messages.length};
+            history = {selected,query,rows:result.messages,remaining:remaining-result.messages.length};
             paint(true);
         } catch (e) { notice(e.message,true); }
     }
@@ -197,7 +198,7 @@ function createMessages(request, reveal) {
         const previous = active;
         // 从设备页打开时，如果原来的成员刚好退出，不能改选（并自动标为已读）别的会话。
         if (requested) active = requested;
-        else if (!groups.has(active)) active = sorted[0]?.[0] || '';
+        else if (!active) active = sorted[0]?.[0] || '';
 
         ui('warning').hidden = !data.skipped;
         ui('warning').textContent = data.skipped ? '有 ' + data.skipped + ' 条消息读不出来，原来的文件都还在。' : '';
@@ -227,7 +228,7 @@ function createMessages(request, reveal) {
         const enabled = !!current?.peer && data.enabled;
         ui('title').replaceChildren(current ? WeviarUI.dev(JSON.parse(active)[0], current.name) : '消息');
         ui('subtitle').textContent = !data.enabled ? '本机没有启用手机接入，在「设置」的「织域成员」里启用后才能收发消息。' :
-            !current ? (requested || wanted.length ? '找不到指定身份的会话，请重新选择设备。' : '') : !enabled ? '这台设备已经不在织域里，只能查看以前的消息。' : '';
+            !current ? (active || requested || wanted.length ? '找不到指定身份的会话，请重新选择设备。' : '') : !enabled ? '这台设备已经不在织域里，只能查看以前的消息。' : '';
         ui('subtitle').hidden = !ui('subtitle').textContent;
         if (visible && current && !requested) trail(MESSAGES, addressOf(active, current), true);
         ui('input').placeholder = current ? '发给 ' + current.name : '';
@@ -242,7 +243,7 @@ function createMessages(request, reveal) {
         const bottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
         const top = scroller.scrollTop;
         feed.replaceChildren();
-        const past = history?.selected === active ? history : null;
+        const past = current && history?.selected === active ? history : null;
         const rows = past?.rows || current?.rows || [];
         const remaining = past?.remaining ?? ((threads.get(active)?.total||0)-rows.length);
         if (past) feed.append(button('返回最新消息',()=>{history=null;paint(true);},'link'));
@@ -291,7 +292,7 @@ function createMessages(request, reveal) {
         try {
             await request({action:'messages-receipt',...route(peerOf(m)),request_id:m.id});
             if (manual) notice('已更新');
-            await refresh();
+            await refresh(true);
         } catch (e) { if (manual) notice(e.message, true); }
         finally { checking = false; }
     }
@@ -321,17 +322,22 @@ function createMessages(request, reveal) {
             if (visible && !document.hidden) due();
         }, refreshedAt ? Math.max(0,refreshedAt+refreshInterval-Date.now()) : refreshInterval);
     }
-    async function refresh() {
+    let historyRequested=false;
+    async function refresh(reloadHistory=false) {
         refreshedAt=0;
         if (!visible || document.hidden) return;
+        historyRequested ||= reloadHistory;
         if (listing) { again = true; return; }
         listing = true;
         try {
-            const next = await request({action:'messages-list'});
+            const past=history;
+            const reload=past && (historyRequested || past.rows.some(m=>m.incoming && ['pending','receiving'].includes(m.attachment)));
+            historyRequested=false;
+            const next = await request({action:'messages-list',if_revision:revision && data.revision || undefined});
             if (!visible) return;
             refreshedAt=Date.now();
-            const signature = JSON.stringify(next);
-            if (signature !== revision) {
+            const signature = next.unchanged ? revision : next.revision || JSON.stringify(next);
+            if (!next.unchanged && signature !== revision) {
                 if (data.owner && (!next.owner || key(data.owner) !== key(next.owner))) {
                     closePicker();
                     drafts.clear();
@@ -359,6 +365,15 @@ function createMessages(request, reveal) {
                 data = next;
                 revision = signature;
                 paint();
+            }
+            // Older rows are a separate cursor page, not part of the latest snapshot.
+            if (reload && past===history && past.selected===active && key(past.query.owner)===key(data.owner)) {
+                const result=await request(past.query);
+                if (!visible || past!==history || past.selected!==active || key(result.owner)!==key(data.owner)) return;
+                if (JSON.stringify(result.messages)!==JSON.stringify(past.rows)) {
+                    history=result.messages.length ? {...past,rows:result.messages} : null;
+                    paint();
+                }
             }
         } catch (e) { notice(e.message, true); }
         finally {
@@ -396,7 +411,7 @@ function createMessages(request, reveal) {
             if (drafts.get(selected) !== message) return;
             update('');
             drafts.delete(selected);
-            if (selected === active) ui('input').value = '';
+            if (selected === active) { history=null; ui('input').value = ''; }
         } catch (e) {
             update(e.message + ' 内容不变时再点发送，不会重复。', true);
         } finally {
@@ -461,7 +476,7 @@ function createMessages(request, reveal) {
     ui('close').onclick = closePicker;
     ui('picker').oncancel = closePicker;
     ui('picker').addEventListener('close',readVisible);
-    ui('refresh').onclick = () => { checks.clear(); refresh().then(due); };
+    ui('refresh').onclick = () => { checks.clear(); refresh(true).then(due); };
     ui('device').onclick = () => { if (target()) selectDevice(target().id); };
     ui('view').querySelector('.list-back').addEventListener('click', event => { event.preventDefault(); ui('view').removeAttribute('data-detail'); });
     function resume(){
