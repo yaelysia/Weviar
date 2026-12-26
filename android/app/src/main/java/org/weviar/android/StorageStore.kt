@@ -169,8 +169,8 @@ internal class StorageStore private constructor(private val context: Context) {
         put("tasks", history.window("tasks", this))
     }
 
-    @Synchronized fun olderHistory(messages: Boolean): JSONObject {
-        for (box in if (messages) listOf("inbox", "outbox") else listOf("tasks")) history.older(box)
+    @Synchronized fun olderHistory(messages: Boolean, latest: Boolean): JSONObject {
+        for (box in if (messages) listOf("inbox", "outbox") else listOf("tasks")) history.older(box, latest)
         changed()
         return JSONObject()
     }

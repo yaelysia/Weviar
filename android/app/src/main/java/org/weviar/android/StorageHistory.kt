@@ -10,7 +10,7 @@ import java.io.File
 internal class StorageHistory(directory: File, state: JSONObject) {
     private val db = SQLiteDatabase.openOrCreateDatabase(File(directory, "history.db"), null)
     private val floor = mutableMapOf<String, Long>()
-    private val expanded = mutableSetOf<String>()
+    private val pageEnd = mutableMapOf<String, Long>()
 
     init {
         if (db.version == 0) {
@@ -111,22 +111,31 @@ internal class StorageHistory(directory: File, state: JSONObject) {
             (SELECT seq FROM history WHERE box=? AND seq<? ORDER BY seq DESC LIMIT 100)""",
             arrayOf(box, before.toString())).use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
 
-    fun older(box: String) {
-        val next = pageStart(box, floor[box] ?: return) ?: return
-        expanded.add(box)
+    fun older(box: String, latest: Boolean = false) {
+        if (latest) {
+            pageEnd.remove(box)
+            return
+        }
+        val end = floor[box] ?: return
+        val next = pageStart(box, end) ?: return
+        pageEnd[box] = end
         floor[box] = next
     }
 
     fun window(box: String, result: JSONObject): JSONArray {
-        val start = if (box in expanded) floor.getValue(box) else pageStart(box, Long.MAX_VALUE) ?: Long.MAX_VALUE
+        val recent = pageStart(box, Long.MAX_VALUE) ?: Long.MAX_VALUE
+        val end = pageEnd[box]
+        val start = if (end != null) floor.getValue(box) else recent
         floor[box] = start
-        val older = pageStart(box, start) != null
-        result.put("more_" + box, older)
-        // Keep older actionable entries reachable immediately. If there are
-        // more than a page of them the history cursor still covers every row.
+        result.put("more_$box", pageStart(box, start) != null)
+        result.put("historical_$box", end != null)
+        // Retain only one explicitly requested page. New arrivals and older
+        // unresolved records remain visible even while browsing past history.
         return rows("""SELECT body FROM history WHERE seq IN (
             SELECT seq FROM history WHERE box=? AND seq>=?
+            UNION ALL SELECT seq FROM history WHERE box=? AND seq>=? AND seq<?
             UNION ALL SELECT seq FROM (SELECT seq FROM history WHERE box=? AND pending=1 AND seq<?
-                ORDER BY seq DESC LIMIT 100)) ORDER BY seq""", box, start.toString(), box, start.toString())
+                ORDER BY seq DESC LIMIT 100)) ORDER BY seq""", box, recent.toString(), box, start.toString(),
+            (end ?: start).toString(), box, recent.toString())
     }
 }

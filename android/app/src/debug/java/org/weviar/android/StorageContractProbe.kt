@@ -185,6 +185,23 @@ internal object StorageContractProbe {
                 check(all.length() == 102 && !view.getBoolean("more_$box"))
                 check(all.getJSONObject(1).getString(field) == prefix + "1")
             }
+            history.older("tasks", latest = true)
+            repeat(300) { i ->
+                history.put("tasks", JSONObject().put("request_id", "t${102 + i}").put("state", "complete"))
+            }
+            val page = JSONObject()
+            check(history.window("tasks", page).length() == 101)
+            val seen = mutableSetOf<String>()
+            do {
+                val rows = history.window("tasks", page)
+                check(rows.length() <= 201)
+                for (i in 0 until rows.length()) seen.add(rows.getJSONObject(i).getString("request_id"))
+                if (!page.getBoolean("more_tasks")) break
+                history.older("tasks")
+            } while (true)
+            check(page.getBoolean("historical_tasks") && seen.size == 402)
+            history.older("tasks", latest = true)
+            check(history.window("tasks", page).length() == 101 && !page.getBoolean("historical_tasks"))
             assertions.put("legacy_history_page_keeps_pending_and_unread")
             val original = constructor.newInstance(isolated).also { it.setOwner(caller) }
             val root = original.localStatus().getJSONArray("roots").getJSONObject(0).getJSONObject("object")

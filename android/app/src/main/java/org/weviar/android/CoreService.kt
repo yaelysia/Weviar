@@ -624,7 +624,7 @@ class CoreService : Service() {
                             "computer_enabled" -> ComputerUse.setEnabled(this, request.getBoolean("enabled")).let { ComputerUse.status(this) }
                             "computer_stop" -> ComputerUse.stopLocally(this).let { ComputerUse.status(this) }
                             "storage_status" -> store.localStatus()
-                            "history_older" -> store.olderHistory(request.optBoolean("messages"))
+                            "history_older" -> store.olderHistory(request.optBoolean("messages"), request.optBoolean("latest"))
                             "storage_query" -> storageQuery(request)
                             "storage_grant" -> store.grant(android.net.Uri.parse(request.getString("uri")), request.getInt("flags"))
                                 .also { open().nativeStorageChanged() }

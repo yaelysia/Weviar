@@ -277,6 +277,10 @@ class ExchangeActivity : Activity() {
                 else -> true
             }
         }
+        if (box.historical) feed.addView(ui.button("当前含一页历史消息 · 返回最新") {
+            limit = 20
+            repository.older(latest = true)
+        })
         val panel = ui.card(0)
         feed.addView(panel)
         if (items.isEmpty()) panel.addView(ui.text(listOf("还没有消息记录", "还没有收到内容", "还没有发出内容", "没有待发送内容", "没有未读消息")[filter],
@@ -302,7 +306,7 @@ class ExchangeActivity : Activity() {
             panel.addView(row.view)
         }
         if (items.size > limit) feed.addView(ui.button("查看更多") { limit += 20; renderFeed() })
-        else if (box.more) feed.addView(ui.button("加载更早消息") { limit += 20; repository.older() })
+        else if (box.more) feed.addView(ui.button("查看更早一页") { limit += 20; repository.older() })
     }
 
     private fun details(m: Message) {

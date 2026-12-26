@@ -37,6 +37,7 @@ class TransfersActivity : Activity() {
     private lateinit var count: TextView
     private lateinit var listing: LinearLayout
     private lateinit var loadEarlier: Button
+    private lateinit var returnLatest: Button
     private val filterButtons = mutableMapOf<String, Button>()
     private val rows = linkedMapOf<String, TaskViews>()
     private val handler = Handler(Looper.getMainLooper())
@@ -53,6 +54,7 @@ class TransfersActivity : Activity() {
     private var moreTasks = false
     private var visibleLimit = 50
     private var lastPresentation = ""
+    private var lastTasks: JSONArray? = null
     private var pollIndex = 0
     private val retries = TransferPollSchedule()
     private var networkRevision = -1L
@@ -96,6 +98,13 @@ class TransfersActivity : Activity() {
         body.addView(status)
         count = ui.text("", 13f, ui.colors.muted).apply { setPadding(0, ui.dp(8), 0, ui.dp(12)) }
         body.addView(count)
+        returnLatest = ui.button("当前含一页历史记录 · 返回最新") {
+            submit(JSONObject().put("op", "history_older").put("latest", true), manual = true) {
+                visibleLimit = 50
+                status.text = "已返回最新记录。"
+            }
+        }.apply { visibility = View.GONE }
+        body.addView(returnLatest)
         listing = ui.column()
         body.addView(listing)
         loadEarlier = ui.button("加载更早记录") {
@@ -128,8 +137,11 @@ class TransfersActivity : Activity() {
             schedulePoll()
         }
         networkRevision = revision
-        val signature = tasks.toString() + roster.toString() + localEndpoint + running + moreTasks
-        if (signature == lastPresentation) return
+        returnLatest.visibility = if (snapshot.optJSONObject("storage")?.optBoolean("historical_tasks") == true)
+            View.VISIBLE else View.GONE
+        val signature = roster.toString() + localEndpoint + running + moreTasks
+        if (tasks === lastTasks && signature == lastPresentation) return
+        lastTasks = tasks
         lastPresentation = signature
         records = (tasks.length() - 1 downTo 0).mapNotNull { tasks.optJSONObject(it) }
         val active = records.count { transferPhase(it) in setOf("running", "accepted", "cancelling") }
@@ -177,6 +189,7 @@ class TransfersActivity : Activity() {
             else "已展示 ${shown.size} / ${filtered.size} 项"
         loadEarlier.tag = shown.size == filtered.size && moreTasks
         loadEarlier.isEnabled = !busy
+        returnLatest.isEnabled = !busy
         loadEarlier.visibility = if (shown.size < filtered.size || moreTasks) View.VISIBLE else View.GONE
         for (record in shown) rows[record.optString("request_id")]?.let { updateRow(it, record) }
     }
