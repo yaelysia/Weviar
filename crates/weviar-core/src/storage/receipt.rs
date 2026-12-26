@@ -183,6 +183,21 @@ impl StorageDispatcher {
                 }
                 return Ok(claim);
             }
+            if prior.is_none() && index.request_id != context.request_id && index.fingerprint == fingerprint {
+                // Older nodes saved the index before rejecting a reused request
+                // ID. Only repair when its actual claim proves a different
+                // operation owns that ID. Missing or pending matching claims
+                // must never cause a new write to an uncertain stream.
+                let path_old = self.record_path(&context.member, &index.request_id).map_err(internal)?;
+                if read_record(&path_old).map_err(internal)?.is_some_and(|old|
+                    old.caller == context.member && old.request_id == index.request_id
+                    && old.fingerprint != index.fingerprint)
+                {
+                    let claim = self.claim_locked(context, operation)?;
+                    persist(&path,&IntentIndex {request_id:context.request_id.clone(),fingerprint}).map_err(internal)?;
+                    return Ok(claim);
+                }
+            }
             if index.request_id != context.request_id || index.fingerprint != fingerprint {
                 return Err(RpcError::before(ErrorCode::RequestConflict,
                     "该文件意图已关联原数据请求；请查询收据，不能重新打开写入。"));
@@ -257,11 +272,19 @@ mod shared_journal_tests {
         storage.complete(&ctx,Ok(json!({"request_id":"r","intent_id":"a","state":"completed"}))).unwrap();
         assert!(storage.claim_write(&ctx,"b",&op("b"),None).is_err());
         assert!(storage.stream_receipt(&member,"b").unwrap().is_null());
+        let stale = storage.index_path(&member, "b").unwrap();
+        assert!(!stale.exists());
+        // Simulate upgrading with a stale index left by the previous order.
+        persist(&stale, &IntentIndex {request_id:"r".into(),fingerprint:digest(&op("b")).unwrap()}).unwrap();
+        assert!(storage.stream_receipt(&member,"b").unwrap().is_null());
         drop(storage);
         let storage=StorageDispatcher::new(member.clone(),temp.path(),Arc::new(UnusedProvider)).unwrap();
         ctx.request_id="second".into();
         assert!(matches!(storage.claim_write(&ctx,"b",&op("b"),None),Ok(Claim::New)));
         assert_eq!(storage.stream_receipt(&member,"a").unwrap()["intent_id"],"a");
+        assert_eq!(storage.stream_receipt(&member,"b").unwrap()["request_id"],"second");
+        ctx.request_id="third".into();
+        assert!(storage.claim_write(&ctx,"b",&op("b"),None).is_err());
     }
 
     #[test]
