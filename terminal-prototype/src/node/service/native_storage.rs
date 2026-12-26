@@ -69,6 +69,49 @@ fn advance_attachments(
     Ok(true)
 }
 
+// Index an entire listing in one durable transaction. Existing JSON mappings
+// are immutable and stay readable, including references held by older clients.
+fn object_db(folder:&Path) -> Result<rusqlite::Connection> {
+    let db=rusqlite::Connection::open(folder.join("locations.db"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS objects (
+        id TEXT PRIMARY KEY, location TEXT NOT NULL
+    ) WITHOUT ROWID")?;
+    Ok(db)
+}
+
+fn lookup_location(folder:&Path,reference:&ObjectRef)->Result<Value>{
+    let old=folder.join(format!("{}.json",reference.object_id));
+    let location=if old.try_exists()? {
+        let entry=node::json_file(&old)?;
+        ensure!(entry["owner"]==json!(reference.owner),"对象所属成员已变化。");
+        entry["location"].clone()
+    } else {
+        let data:String=object_db(folder)?.query_row("SELECT location FROM objects WHERE id=?1",
+            [&reference.object_id],|row|row.get(0)).context("桌面存储对象映射缺失。")?;
+        serde_json::from_str(&data)?
+    };
+    ensure!(digest(&json!([reference.owner,location]))?==reference.object_id,"桌面存储对象映射损坏。");
+    Ok(location)
+}
+
+fn map_entry(db:&rusqlite::Connection,owner:&MemberRef,location:&Value,mut entry:Value)->Result<Value>{
+    let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
+    let object_id=digest(&json!([owner,location]))?;
+    db.prepare_cached("INSERT OR IGNORE INTO objects (id,location) VALUES (?1,?2)")?
+        .execute(rusqlite::params![object_id,serde_json::to_string(location)?])?;
+    entry["object"]=json!(ObjectRef{owner:owner.clone(),root:"desktop".into(),grant_version:1,object_id,version:version.clone()});
+    entry["version"]=json!(version);
+    // Desktop paths already belong to the existing fixed-account storage
+    // API. They let another desktop resolve a selected object into its
+    // established SSH/Rclone copy route. Android URI values never enter it.
+    if location["source"]=="local" {entry["copy_location"]=location.clone();}
+    entry["capabilities"]=json!({"read":location["source"]=="local","write":false,"seek":location["source"]=="local",
+        "size_known":entry["size"].is_u64(),"atomic_publish":false,"copy_source":true,
+        "copy_destination":entry["directory"]==true&&location["source"]=="local"});
+    entry.as_object_mut().context("条目格式无效。")?.remove("path");
+    Ok(entry)
+}
+
 impl Node {
 
     pub(super) fn native_content_mcp(&self,args:&Value,operation:ContentOperation)->Result<Value>{
@@ -107,37 +150,17 @@ impl Node {
     fn native_object_folder(&self)->Result<PathBuf>{
         let path=self.state.join("native-storage/objects");node::private_directory(&path)?;Ok(path)
     }
-    fn reference_for(&self,location:&Value,version:Option<String>)->Result<ObjectRef>{
-        let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
-        let owner=MemberRef::from(&profile);
-        let object_id=digest(&json!([owner,location]))?;
-        let path=self.native_object_folder()?.join(format!("{object_id}.json"));
-        if !path.exists(){durable(&path,&json!({"owner":owner,"location":location}))?;}
-        Ok(ObjectRef{owner,root:"desktop".into(),grant_version:1,object_id,version})
-    }
     fn object_location(&self,reference:&ObjectRef)->Result<Value>{
         let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
         reference.validate_owner(&MemberRef::from(&profile))?;
         ensure!(reference.root=="desktop"&&reference.grant_version==1
             && reference.object_id.len()==64&&reference.object_id.bytes().all(|b|b.is_ascii_hexdigit()),
             "桌面存储对象引用无效。");
-        let entry=node::json_file(&self.native_object_folder()?.join(format!("{}.json",reference.object_id)))?;
-        ensure!(entry["owner"]==json!(reference.owner),"对象所属成员已变化。");
-        Ok(entry["location"].clone())
+        lookup_location(&self.native_object_folder()?,reference)
     }
-    pub(super) fn native_entry(&self,location:&Value,mut entry:Value)->Result<Value>{
-        let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
-        entry["object"]=json!(self.reference_for(location,version.clone())?);
-        entry["version"]=json!(version);
-        // Desktop paths already belong to the existing fixed-account storage
-        // API. They let another desktop resolve a selected object into its
-        // established SSH/Rclone copy route. Android URI values never enter it.
-        if location["source"]=="local" {entry["copy_location"]=location.clone();}
-        entry["capabilities"]=json!({"read":location["source"]=="local","write":false,"seek":location["source"]=="local",
-            "size_known":entry["size"].is_u64(),"atomic_publish":false,"copy_source":true,
-            "copy_destination":entry["directory"]==true&&location["source"]=="local"});
-        entry.as_object_mut().context("条目格式无效。")?.remove("path");
-        Ok(entry)
+    pub(super) fn native_entry(&self,location:&Value,entry:Value)->Result<Value>{
+        let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+        map_entry(&object_db(&self.native_object_folder()?)?,&MemberRef::from(&profile),location,entry)
     }
     fn normalize_native_location(&self,location:&Value)->Result<Value>{
         if location["object"].is_null(){return Ok(location.clone())}
@@ -185,6 +208,8 @@ impl Node {
             }
             StorageOperation::Roots=>{
                 let sources=self.storage.operate(self,&json!({"action":"storage-sources"}))?;
+                let mut db=object_db(&self.native_object_folder()?)?;
+                let tx=db.transaction()?;
                 let mut roots=Vec::new();
                 for source in sources["sources"].as_array().context("来源列表缺失。")? {
                     if !matches!(source["kind"].as_str(),Some("local"|"remote")){continue}
@@ -192,24 +217,28 @@ impl Node {
                         .unwrap_or_else(||vec![source["path"].clone()]);
                     for path in paths {
                         let location=json!({"source":source["id"],"path":path});
-                        roots.push(self.native_entry(&location,json!({"name":format!("{} {}",source["name"].as_str().unwrap_or(""),path.as_str().unwrap_or("")),
+                        roots.push(map_entry(&tx,&local,&location,json!({"name":format!("{} {}",source["name"].as_str().unwrap_or(""),path.as_str().unwrap_or("")),
                             "directory":true,"size":null,"modified_ms":null,"mime_type":"vnd.android.document/directory"}))?);
                     }
                 }
+                tx.commit()?;
                 Ok(json!({"roots":roots,"owner":local}))
             },
-            StorageOperation::List{reference,after,limit:_,query,sort,order}=>{
+            StorageOperation::List{reference,after,limit,query,sort,order}=>{
                 let location=self.object_location(&reference)?;
                 let after=after.map(|v|serde_json::from_str::<Value>(&v)).transpose()?;
                 let mut result=self.storage.operate(self,&json!({"action":"storage-browse","location":location,
-                    "after":after,"query":query.unwrap_or_default(),"sort":sort.unwrap_or_else(||"name".into()),"order":order.unwrap_or_else(||"asc".into())}))?;
+                    "after":after,"limit":limit,"query":query.unwrap_or_default(),"sort":sort.unwrap_or_else(||"name".into()),"order":order.unwrap_or_else(||"asc".into())}))?;
+                let mut db=object_db(&self.native_object_folder()?)?;
+                let tx=db.transaction()?;
                 let mut entries=Vec::new();
                 for entry in result["entries"].as_array().context("目录列表缺失。")? {
                     let child=json!({"source":location["source"],"path":entry["path"],"object_id":entry["object_id"]});
                     let mut child=child; if child["object_id"].is_null(){child.as_object_mut().unwrap().remove("object_id");}
-                    entries.push(self.native_entry(&child,entry.clone())?);
+                    entries.push(map_entry(&tx,&local,&child,entry.clone())?);
                 }
-                result["entries"]=json!(entries);
+                tx.commit()?;
+                result["entries"]=Value::Array(entries);
                 if !result["next"].is_null(){result["next"]=json!(serde_json::to_string(&result["next"])?);}
                 result.as_object_mut().unwrap().remove("path");
                 Ok(result)
@@ -824,6 +853,31 @@ mod acceptance {
 #[cfg(test)]
 mod exchange_tests {
     use super::attachment_state;
+
+    #[test]
+    fn object_listing_survives_restart_and_keeps_old_json_references() -> anyhow::Result<()> {
+        use super::*;
+        let folder=tempfile::tempdir()?;
+        let owner=MemberRef{endpoint:"e".repeat(64),member:"a".repeat(64),incarnation:"b".repeat(32)};
+        let mut db=object_db(folder.path())?;
+        let tx=db.transaction()?;
+        let mut refs=Vec::<ObjectRef>::new();
+        for n in 0..100 {
+            let loc=json!({"source":"local","path":format!("/{n}")});
+            let row=map_entry(&tx,&owner,&loc,json!({"directory":true}))?;
+            refs.push(serde_json::from_value(row["object"].clone())?);
+        }
+        tx.commit()?;
+        drop(db);
+        assert_eq!(fs::read_dir(folder.path())?.count(),1);
+        assert_eq!(lookup_location(folder.path(),&refs[99])?["path"],"/99");
+        let old=json!({"source":"local","path":"/legacy"});
+        let mut reference=refs[0].clone();
+        reference.object_id=digest(&json!([owner,old]))?;
+        durable(&folder.path().join(format!("{}.json",reference.object_id)),&json!({"owner":owner,"location":old}))?;
+        assert_eq!(lookup_location(folder.path(),&reference)?,old);
+        Ok(())
+    }
 
     #[test]
     fn all_original_transfers_must_finish_before_claiming_delivery() {

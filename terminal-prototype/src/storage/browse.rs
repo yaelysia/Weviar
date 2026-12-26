@@ -193,6 +193,7 @@ impl Runtime {
 
     pub(super) fn browse(&self, host: &impl Host, req: &Value) -> Result<Value> {
         let _slot = Slot::acquire(&self.browse_cache.slots, 4, "目录查询繁忙，请稍后重试。")?;
+        let page_size = req["limit"].as_u64().unwrap_or(PAGE as u64).clamp(1, PAGE as u64) as usize;
         let v = &req["location"];
         let exe = self.program()?;
         let refresh = req
@@ -391,7 +392,7 @@ impl Runtime {
                     desc,
                     after.as_ref(),
                     consumed,
-                    PAGE + 1,
+                    page_size + 1,
                 )?)
             } else {
                 None
@@ -404,7 +405,7 @@ impl Runtime {
             (
                 result.total,
                 result.matched,
-                render(&entries, col, &loc, &id, legacy, after.as_ref(), consumed),
+                render(&entries, col, &loc, &id, legacy, after.as_ref(), consumed, page_size),
             )
         } else {
             let snapshot = &mut *snap;
@@ -424,8 +425,8 @@ impl Runtime {
                 }
             };
             let n = view.len();
-            let rows = view.rows(index, after.as_ref(), consumed, PAGE + 1)?;
-            let page = render(&rows.references(), col, &loc, &id, legacy, after.as_ref(), consumed);
+            let rows = view.rows(index, after.as_ref(), consumed, page_size + 1)?;
+            let page = render(&rows.references(), col, &loc, &id, legacy, after.as_ref(), consumed, page_size);
             snapshot.views.push_back((view_key, view));
             (index.len(), n, page)
         };
@@ -468,6 +469,7 @@ fn render(
     legacy: bool,
     after: Option<&Boundary>,
     consumed: usize,
+    page_size: usize,
 ) -> (Vec<Value>, Value) {
     let value = |r: &Entry| {
         if col == Column::Size {
@@ -485,8 +487,8 @@ fn render(
                 col.text(a) == col.text(b)
             }
     };
-    let mut entries = Vec::with_capacity(rows.len().min(PAGE));
-    for e in rows.iter().take(PAGE) {
+    let mut entries = Vec::with_capacity(rows.len().min(page_size));
+    for e in rows.iter().take(page_size) {
         let mut item = json!({"name":e.name,"type":e.extension,"size":e.size,"directory":e.directory,
         "modified":e.modified,"path":locations::join(&loc.path,&e.name,loc.source=="local")});
         if e.ambiguous {
@@ -497,8 +499,8 @@ fn render(
         entries.push(item);
     }
     let mut cursor = Value::Null;
-    if rows.len() > PAGE {
-        let (last, following) = (rows[PAGE - 1], rows[PAGE]);
+    if rows.len() > page_size {
+        let (last, following) = (rows[page_size - 1], rows[page_size]);
         let dup = same(last, following);
         if legacy && !dup {
             cursor = json!([last.directory, last.name]);
@@ -515,7 +517,7 @@ fn render(
                         && a.value == v
                         && a.id.as_deref() == Some(&last.object_id)
                 });
-                let count = rows[..PAGE]
+                let count = rows[..page_size]
                     .iter()
                     .rev()
                     .take_while(|e| same(last, e) && last.object_id == e.object_id)
@@ -536,6 +538,23 @@ mod tests {
     use super::*;
     use crate::node::{mesh, transport, write_json};
     use std::fs;
+
+    #[test]
+    fn native_limit_keeps_the_first_unreturned_entry_for_the_next_page() {
+        let loc = Location { source:"local".into(),path:"/".into(),argument:String::new(),
+            name:String::new(),parent:String::new(),peer:None };
+        let entries: Vec<Entry> = (0..101).map(|n| Entry {
+            name:format!("{n:03}"), folded:format!("{n:03}"),directory:false,extension:String::new(),
+            size:0,modified:None,object_id:String::new(),ambiguous:false,modified_key:Default::default()
+        }).collect();
+        let rows:Vec<_> = entries.iter().collect();
+        let (first,cursor)=render(&rows,Column::Name,&loc,"view",true,None,0,100);
+        assert_eq!(first.len(),100);
+        assert_eq!(cursor,json!([false,"099"]));
+        let (last,end)=render(&rows[100..],Column::Name,&loc,"view",true,None,0,100);
+        assert_eq!(last[0]["name"],"100");
+        assert!(end.is_null());
+    }
 
     #[test]
     fn mesh_pool_uses_the_selected_login_key_and_host_pin_without_v1_state() {
