@@ -28,16 +28,22 @@ SKIP = {'.git', '.venv', '.state', '.codegraph', '.codex', '.agents', '.aws', '.
 SKIP_PATHS = {'.claude/worktrees','.claude/projects','.claude/cache'}
 
 
-def save(path, value):
+@contextmanager
+def atomic_output(path, mode, encoding=None):
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False,encoding='utf-8') as stream:
+        with tempfile.NamedTemporaryFile(mode, dir=path.parent, delete=False, encoding=encoding) as stream:
             temporary = Path(stream.name)
-            json.dump(value,stream,ensure_ascii=False)
+            yield stream
         replace_file(temporary, path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def save(path, value):
+    with atomic_output(path, 'w', 'utf-8') as stream:
+        json.dump(value, stream, ensure_ascii=False)
 
 
 def root_paths(value):
@@ -455,11 +461,8 @@ def workspace_background_event(event, tools, active):
 
 
 def file_fingerprint(path):
-    if not path.is_file():return None
-    with path.open('rb') as stream:
-        digest=hashlib.sha256()
-        for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
-        return digest.hexdigest()+(':x' if os.fstat(stream.fileno()).st_mode & 0o111 else ':-')
+    from sync_runtime import fingerprint
+    return fingerprint(path)
 
 
 def log_tail(path, characters=5000):
@@ -816,6 +819,72 @@ def finish_child(child, gentle):
         child.wait()
 
 
+def worker_source(name):
+    if '_sources' in globals():
+        return _sources[name]
+    return Path(__file__).with_name(name + '.py').read_text(encoding='utf-8')
+
+
+def start_tmux(project, control, tmux, *, forward_env=False):
+    command = ['python3', str(control / 'session_worker.py'), 'worker', str(control / 'launch.json')]
+    if forward_env:
+        keys = ('WEVIA_CLAUDE_STATE', 'WEVIA_CLAUDE_CLI', 'PATH', 'CLAUDE_CONFIG_DIR')
+        command = ['env', *(key + '=' + os.environ[key] for key in keys if os.environ.get(key)), *command]
+    cmd = shlex.join(command) + ' > ' + shlex.quote(str(control / 'worker.log')) + ' 2>&1'
+    subprocess.run(['tmux', 'new-session', '-d', '-s', tmux, '-c', str(project), cmd],
+                   check=True, capture_output=True)
+
+
+def start_session(project, control, request, *, managed):
+    if alive(control):
+        return {'already_running': True}
+    (control / 'inbox').mkdir(exist_ok=True)
+    (control / 'stop').unlink(missing_ok=True)
+    fields = {'source':'remote_session', 'features_source':'native_features', 'sync_source':'sync_runtime'}
+    launch = {key: value for key, value in request.items() if key not in fields}
+    starting = {'phase':'starting', 'input_delivery_version':2,
+                'session_id':request.get('session_id') or request.get('new_session_id')}
+    if managed:
+        import wevia_process
+        launch['manager'] = starting['manager'] = 'wevia'
+    else:
+        # Old callers supplied scripts explicitly. New ones use the attached modules.
+        for field, module in fields.items():
+            code = request.get(field) if 'source' in request else worker_source(module)
+            if field == 'source' or code:
+                name = 'session_worker' if field == 'source' else module
+                (control / (name + '.py')).write_text(code, encoding='utf-8')
+        tmux = 'claude-project-' + request['id']
+        if not re.fullmatch(r'[a-z0-9_-]{1,80}', tmux):
+            raise ValueError('Invalid project id')
+        launch['tmux_session'] = tmux
+        starting.update(tmux_session=tmux, launch_id=uuid.uuid4().hex)
+    save(control / 'launch.json', launch)
+    (control / 'launch.json').chmod(0o600)
+
+    # Subscribers may poll before the worker has published its first state.
+    # Roll back only our own start marker, preserving any newer worker update.
+    path = control / 'session.json'
+    previous = path.read_bytes() if path.exists() else None
+    save(path, starting)
+    try:
+        if managed:
+            result = wevia_process.start(project, control)
+        else:
+            start_tmux(project, control, tmux, forward_env=bool(os.environ.get('WEVIA_CLAUDE_STATE')))
+    except BaseException:
+        if path.exists() and json.loads(path.read_text(encoding='utf-8')) == starting:
+            if previous is None:
+                path.unlink()
+            else:
+                with atomic_output(path, 'wb') as stream:
+                    stream.write(previous)
+        raise
+    if managed:
+        return {'started':result['started'], 'already_running':not result['started'], 'manager':'wevia'}
+    return {'started':True, 'tmux_session':tmux}
+
+
 def reload_idle(root, project, lane, x):
     import sync_runtime
     control,_=sync_runtime.locations(root)
@@ -860,15 +929,13 @@ def _reload_idle(root, project, lane, x, handle):
             wevia_process.start(project, lane)
             marker.unlink(missing_ok=True)
             return {'reload': True}
-        (lane/'session_worker.py').write_text(globals()['_worker_source'])
-        (lane/'sync_runtime.py').write_text(sync_runtime.SOURCE)
+        (lane/'session_worker.py').write_text(worker_source('remote_session'), encoding='utf-8')
+        (lane/'sync_runtime.py').write_text(worker_source('sync_runtime'), encoding='utf-8')
         tmux=launch['tmux_session']
         while subprocess.run(['tmux','has-session','-t',tmux],capture_output=True).returncode==0:
             if time.monotonic()>deadline:raise RuntimeError('正在等待旧 tmux 会话退出')
             time.sleep(.1)
-        command=shlex.join(['python3',str(lane/'session_worker.py'),'worker',str(lane/'launch.json')])
-        command+=' > '+shlex.quote(str(lane/'worker.log'))+' 2>&1'
-        subprocess.run(['tmux','new-session','-d','-s',tmux,'-c',str(project),command],capture_output=True,check=True)
+        start_tmux(project, lane, tmux)
     deadline=time.monotonic()+25
     while time.monotonic()<deadline:
         state=json.loads((lane/'session.json').read_text())
@@ -971,6 +1038,8 @@ def receive_git_context(project, bundle, x, initialize=False):
 def dispatch(x):
     if x['op'].startswith('cli_update_'):
         import cli_updates
+        if x['op'] == 'cli_update_start' and 'worker_source' not in x:
+            x['worker_source'] = worker_source('cli_updates')
         return cli_updates.dispatch(x)
     root, project, control = session_paths(x)
     project.mkdir(parents=True, exist_ok=True)
@@ -1073,23 +1142,17 @@ def dispatch(x):
         if upload is not None and (not isinstance(upload, str) or not re.fullmatch(r'u_[0-9a-f]{24}', upload)):
             raise ValueError('无效的合并内容暂存编号')
         paths = set()
+        from sync_runtime import fingerprint, target as sync_target
+
         def destination(item):
-            relative = Path(item['path'])
-            target = project / relative
-            if (relative.is_absolute() or '..' in relative.parts or not relative.parts or
-                    any(p in SKIP or p.startswith('.env') for p in relative.parts) or
-                    any(relative.as_posix() == p or relative.as_posix().startswith(p + '/') for p in SKIP_PATHS) or
-                    target.is_symlink() or any(p.is_symlink() for p in target.parents if p != project.parent) or
-                    not target.resolve().is_relative_to(project.resolve()) or
-                    (target.exists() and not target.is_file())):
-                raise ValueError('无效的同步文件路径：' + item['path'])
-            return target
-        fingerprint = file_fingerprint
+            return sync_target(project, item['path'], reviewed=True)
+
         def check(item):
             actual = fingerprint(destination(item))
             acceptable = (item['expected'], item['result']) if 'content' in item or item.get('staged') else (item['expected'],)
             if actual not in acceptable:
                 raise ValueError('云端文件在预览后有新改动，未覆盖；请重新扫描：' + item['path'])
+            return actual
         for item in entries:
             if item['path'] in paths:
                 raise ValueError('重复的同步文件路径')
@@ -1125,10 +1188,10 @@ def dispatch(x):
             updated = 0
             check_git()
             for index, item in enumerate(entries):
-                check(item)
-                file = destination(item)
-                if ('content' not in item and not item.get('staged')) or fingerprint(file) == item['result']:
+                actual = check(item)
+                if ('content' not in item and not item.get('staged')) or actual == item['result']:
                     continue
+                file = destination(item)
                 if item['result'] is None:
                     file.unlink(missing_ok=True)
                 else:
@@ -1211,71 +1274,8 @@ def dispatch(x):
         if os.environ.get('WEVIA_CLAUDE_STATE') and os.environ.get('WEVIA_SESSION_PROGRAM'):
             with (control / 'launch.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                if alive(control):
-                    return {'already_running': True}
-                import wevia_process
-                (control / 'inbox').mkdir(exist_ok=True)
-                (control / 'stop').unlink(missing_ok=True)
-                launch = {key: value for key, value in x.items()
-                          if key not in ('source', 'features_source', 'sync_source')}
-                launch['manager'] = 'wevia'
-                save(control / 'launch.json', launch)
-                (control / 'launch.json').chmod(0o600)
-                state_path = control / 'session.json'
-                previous = state_path.read_bytes() if state_path.exists() else None
-                starting = {'phase': 'starting', 'manager': 'wevia', 'input_delivery_version': 2,
-                            'session_id': x.get('session_id') or x.get('new_session_id')}
-                save(state_path, starting)
-                try:
-                    result = wevia_process.start(project, control)
-                except BaseException:
-                    if state_path.exists() and json.loads(state_path.read_text()) == starting:
-                        if previous is None:
-                            state_path.unlink()
-                        else:
-                            save(state_path, json.loads(previous))
-                    raise
-                return {'started': result['started'], 'already_running': not result['started'], 'manager': 'wevia'}
-        if alive(control):
-            return {'already_running': True}
-        (control / 'inbox').mkdir(exist_ok=True)
-        (control / 'stop').unlink(missing_ok=True)
-        (control / 'session_worker.py').write_text(x.pop('source'), encoding='utf-8')
-        if x.get('features_source'):
-            (control / 'native_features.py').write_text(x.pop('features_source'), encoding='utf-8')
-        if x.get('sync_source'):
-            (control / 'sync_runtime.py').write_text(x.pop('sync_source'), encoding='utf-8')
-        tmux = 'claude-project-' + x['id']
-        if not re.fullmatch(r'[a-z0-9_-]{1,80}', tmux):
-            raise ValueError('Invalid project id')
-        x['tmux_session'] = tmux
-        save(control / 'launch.json', x)
-        (control / 'launch.json').chmod(0o600)
-        command = ['python3', str(control / 'session_worker.py'), 'worker', str(control / 'launch.json')]
-        if os.environ.get('WEVIA_CLAUDE_STATE'):
-            env = [key + '=' + os.environ[key] for key in ('WEVIA_CLAUDE_STATE', 'WEVIA_CLAUDE_CLI', 'PATH',
-                   'CLAUDE_CONFIG_DIR') if os.environ.get(key)]
-            command = ['env', *env, *command]
-        cmd = shlex.join(command)
-        cmd += ' > ' + shlex.quote(str(control / 'worker.log')) + ' 2>&1'
-        # Publish launch acceptance before tmux returns. The worker may not have
-        # written its first state yet when a new output subscriber polls.
-        state_path=control/'session.json'
-        previous=state_path.read_bytes() if state_path.exists() else None
-        starting={'phase':'starting','input_delivery_version':2,'session_id':x.get('session_id') or x.get('new_session_id'),
-                  'tmux_session':tmux,'launch_id':uuid.uuid4().hex}
-        save(state_path,starting)
-        try:
-            subprocess.run(['tmux', 'new-session', '-d', '-s', tmux, '-c', str(project), cmd], check=True, capture_output=True)
-        except BaseException:
-            if json.loads(state_path.read_text())==starting:
-                if previous is None:state_path.unlink()
-                else:
-                    with tempfile.NamedTemporaryFile('wb',dir=control,delete=False) as stream:
-                        stream.write(previous);temporary=Path(stream.name)
-                    temporary.replace(state_path)
-            raise
-        return {'started': True, 'tmux_session': tmux}
+                return start_session(project, control, x, managed=True)
+        return start_session(project, control, x, managed=False)
     if op == 'message':
         x = {**x,'message':dict(x['message'])}
         if not re.fullmatch(r'[a-f0-9-]{36}', x['message']['id']):

@@ -1104,13 +1104,11 @@ def _start_remote(project_id):
         mcp_url = f'http://127.0.0.1:{FORWARD_PORT}/mcp/{project_id}'
     binding = (sessions.route_info(project_id) or {}).get('weviar_project') if NODE_STATE else None
     update_state(project_id, phase='starting', error=None)
-    result = rpc(project_id, 'start', id=project_id, source=(ROOT / 'remote_session.py').read_text(),
+    result = rpc(project_id, 'start', id=project_id,
         model=selection.get('model'), effort=selection.get('effort'), session_id=None if s.get('fresh_session') else s.get('session_id'),
         permission_mode=s.get('launch_permission') or ((s.get('native') or {}).get('permission_mode') if not s.get('fresh_session') else None),
         new_session_id=s.get('session_id') if s.get('fresh_session') else None,
         session_name=sessions.launch_title(project_id), system_prompt=c['system_prompt'],
-        features_source=(ROOT / 'native_features.py').read_text(encoding='utf-8'),
-        sync_source=(ROOT / 'sync_runtime.py').read_text(encoding='utf-8'),
         mcp_url=mcp_url,
         mcp_token=token(project_id),
         weviar_project=binding, native_cwd=native_cwd,

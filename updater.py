@@ -1,7 +1,6 @@
 """Cached, host-scoped update checks and durable native installer monitoring."""
 import hashlib
 import math
-from pathlib import Path
 import subprocess
 import threading
 import time
@@ -113,7 +112,7 @@ def perform(project, action):
                 write(project, phase='error', error=str(error), last_attempt_at=time.time())
             return
         try:
-            value = wb().rpc(project, 'cli_update_start', worker_source=(Path(__file__).parent/'cli_updates.py').read_text())
+            value = wb().rpc(project, 'cli_update_start')
         except Exception as error:
             # A lost reply can occur after the installer started. Discover it on
             # the next start request (the VPS deduplicates jobs under its lock).

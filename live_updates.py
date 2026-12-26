@@ -65,24 +65,31 @@ def close_channels():
 
 
 # 控制台和远端可能没有共享安装。启动脚本只从本次随附的固定模块加载代码。
-_LOAD = ("source=x.pop('_source'); "
-         "m=types.ModuleType('native_features'); exec(x.pop('_features_source',''),m.__dict__); sys.modules['native_features']=m; "
-         "a=types.ModuleType('attachments'); exec(x.pop('_attachments_source',''),a.__dict__); sys.modules['attachments']=a; "
-         "g=types.ModuleType('git_history'); exec(x.pop('_git_source',''),g.__dict__); sys.modules['git_history']=g; "
-         "scope={'__name__':'remote_session','_worker_source':source}; exec(compile(source,'remote_session.py','exec'),scope); ")
-SINGLE = ("import json,sys,types; x=json.load(sys.stdin); "
-          "u=types.ModuleType('cli_updates'); exec(x.pop('_updates_source',''),u.__dict__); sys.modules['cli_updates']=u; "
-          + _LOAD + "print(json.dumps(scope['dispatch'](x),ensure_ascii=False))")
-FOLLOW = ("import json,sys,types,base64,zlib; x=json.loads(sys.stdin.readline()); "
-          "x.update(json.loads(zlib.decompress(base64.b64decode(x.pop('_bundle'))))); "
-          "s=types.ModuleType('sync_runtime'); s.SOURCE=x.pop('_sync_source'); exec(s.SOURCE,s.__dict__); sys.modules['sync_runtime']=s; "
-          + _LOAD + "scope['follow'](x,request_stream=sys.stdin)")
+_LOAD = """
+import base64, json, sys, types, zlib
+x = json.loads(sys.stdin.readline())
+data = zlib.decompress(base64.b64decode(x.pop('_bundle'))).decode()
+files = dict(part.split('\\n', 1) for part in data.split(chr(0)))
+for name in ('sync_runtime', 'cli_updates', 'native_features', 'attachments', 'git_history'):
+    module = sys.modules[name] = types.ModuleType(name)
+    if name in files and (x.get('op') != 'start' or x.get('native_cwd')):
+        exec(compile(files[name], name + '.py', 'exec'), module.__dict__)
+scope = {'__name__': 'remote_session', '_sources': files}
+exec(compile(files['remote_session'], 'remote_session.py', 'exec'), scope)
+"""
+SINGLE = _LOAD + "print(json.dumps(scope['dispatch'](x), ensure_ascii=False))"
+FOLLOW = _LOAD + "scope['follow'](x, request_stream=sys.stdin)"
 
 
-@lru_cache(maxsize=1)
-def _bundle(files):
-    data = json.dumps(dict(files), ensure_ascii=False).encode()
-    return base64.b64encode(zlib.compress(data)).decode()
+@lru_cache(maxsize=8)
+def _bundle(files, level):
+    # Only the fixed module sources are cached. Session data stays in the request.
+    # Python sources cannot contain NUL. Keep the module names with their
+    # source and skip escaping a second copy of every string as JSON.
+    if any('\0' in source for _, source in files):
+        raise SyntaxError('source code string cannot contain null bytes')
+    data = '\0'.join(name + '\n' + source for name, source in files).encode()
+    return base64.b64encode(zlib.compress(data, level)).decode()
 
 
 def frame_value(frame):
@@ -90,23 +97,19 @@ def frame_value(frame):
 
 
 def worker_sources(root, op=None, values=None):
-    def read(name):
-        return (root / name).read_text(encoding='utf-8')
-
-    sources = {'_source': read('remote_session.py')}
-    if op is None:
-        sources['_sync_source'] = read('sync_runtime.py')
+    names = ['remote_session']
+    if op in (None, 'start', 'capture', 'sync_apply', 'context_config'):
+        names.append('sync_runtime')
     if op is None or op == 'message' and values['message'].get('attachments'):
-        sources['_attachments_source'] = read('attachments.py')
-    if op in (None, 'session_operation', 'task_output', 'runtime_settings', 'control_roundtrip', 'recover_workbench_mcp'):
-        sources['_features_source'] = read('native_features.py')
+        names.append('attachments')
+    if op in (None, 'start', 'session_operation', 'task_output', 'runtime_settings', 'control_roundtrip', 'recover_workbench_mcp'):
+        names.append('native_features')
     if op in (None, 'capture', 'sync_apply') or op.startswith('git_sync_'):
-        sources['_git_source'] = read('git_history.py')
-    if op is None:
-        return {'_bundle': _bundle(tuple(sources.items()))}
-    if op.startswith('cli_update_'):
-        sources['_updates_source'] = read('cli_updates.py')
-    return sources
+        names.append('git_history')
+    if op and op.startswith('cli_update_'):
+        names.append('cli_updates')
+    files = tuple((name, (root / (name + '.py')).read_text(encoding='utf-8')) for name in names)
+    return {'_bundle': _bundle(files, 6 if op is None else 1)}
 
 
 class RemoteFollow:

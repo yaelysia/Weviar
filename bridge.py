@@ -2,7 +2,6 @@
 import base64
 import codecs
 from contextlib import nullcontext
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -15,6 +14,7 @@ import time
 from datetime import datetime, timezone
 from functools import lru_cache
 
+from sync_runtime import SKIP_PATHS, hash_file as fingerprint
 from wevia_platform import fcntl, write_json
 
 WINDOWS_SSH = Path('/mnt/c/Program Files/Git/usr/bin/ssh.exe')
@@ -48,7 +48,6 @@ def ssh_client():
 SSH = ssh_client()
 SKIP = {".git", ".venv", ".codegraph", ".codex", ".agents", ".aws", ".ssh",
         "__pycache__", ".pytest_cache", "node_modules", ".DS_Store"}
-SKIP_PATHS = {'.claude/worktrees', '.claude/projects', '.claude/cache'}
 
 
 def save(path, data):
@@ -69,13 +68,6 @@ def safe_relative(value):
     if p.is_absolute() or not p.parts or any(t in ("..", ".") for t in p.parts):
         raise ValueError("Invalid project-relative path: " + value)
     return p.as_posix()
-
-
-def fingerprint(path):
-    with path.open('rb') as stream:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda:stream.read(1024*1024), b''):digest.update(chunk)
-        return digest.hexdigest() + (':x' if os.fstat(stream.fileno()).st_mode & 0o111 else ':-')
 
 
 @lru_cache(maxsize=1)

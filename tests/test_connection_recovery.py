@@ -330,5 +330,25 @@ class ConnectionRecoveryCheck(fixtures.ProjectCase):
                 remote.dispatch({'root':'fixture','op':'start','id':'fixture','source':'# worker'})
         self.assertEqual(wb.read(control/'session.json'),previous)
 
+    def test_failed_managed_launch_only_rolls_back_its_own_marker(self):
+        control = self.fixture.base / 'control'
+        control.mkdir()
+        path = control / 'session.json'
+        request = {'op':'start', 'root':'fixture', 'new_session_id':'new'}
+
+        def fail(*_):
+            self.assertEqual(wb.read(path)['phase'], 'starting')
+            if advanced:
+                remote.save(path, {'phase':'idle', 'generation':'newer'})
+            raise OSError('lost reply')
+
+        for advanced in (False, True):
+            with patch.dict(os.environ, WEVIA_CLAUDE_STATE=str(self.fixture.base), WEVIA_SESSION_PROGRAM='fake'), \
+                 patch.object(remote, 'root_paths', return_value=(self.fixture.base,self.fixture.cloud,control)), \
+                 patch.object(remote, 'alive', return_value=False), patch('wevia_process.start', side_effect=fail), \
+                 self.assertRaisesRegex(OSError, 'lost reply'):
+                remote.dispatch(request)
+            self.assertEqual(wb.read(path), {'phase':'idle','generation':'newer'} if advanced else None)
+
 
 if __name__=='__main__':unittest.main()

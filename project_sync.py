@@ -20,6 +20,7 @@ import git_history
 import local_changes
 import mutagen_backend
 import sync_merge as merge
+from sync_merge import decide
 import sync_runtime
 
 CONTROLLERS = {}
@@ -73,34 +74,6 @@ def copy_version(source, destination, name, expected, before_write=None, *, cach
         sync_runtime.remove_empty_directories(out)
         temporary.replace(out)
     finally:temporary.unlink(missing_ok=True)
-
-
-def decide(root, row):
-    path=row['path'];base,local,cloud=(row[k] for k in ('base','local','cloud'))
-    row.update(resolved=True,conflicted=False,resolution='cloud')
-    if local==cloud:
-        row['resolution']='same'
-        merge.copy_file(root/'cloud',root/'result',path)
-    elif cloud==base:
-        merge.copy_file(root/'local',root/'result',path);row['resolution']='local'
-    elif local==base:
-        merge.copy_file(root/'cloud',root/'result',path)
-    else:
-        versions=[root/side/path for side in ('local','base','cloud')]
-        if local is not None and cloud is not None and all(not p.exists() or merge.text(p) is not None for p in versions):
-            empty=root/'empty';empty.write_bytes(b'')
-            result=subprocess.run(['git','merge-file','-p','--diff3','-L','WORKBENCH_LOCAL','-L','WORKBENCH_BASE',
-                '-L','WORKBENCH_CLOUD',str(versions[0]),str(versions[1] if versions[1].exists() else empty),str(versions[2])],capture_output=True)
-            if result.returncode<0 or result.returncode>=128:raise RuntimeError(result.stderr.decode(errors='replace'))
-            file=merge.target(root/'result',path);file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(result.stdout)
-            executable=local.endswith(':x') if cloud[-2:]==(base or '')[-2:] else cloud.endswith(':x')
-            file.chmod(0o700 if executable else 0o600)
-            row.update(resolution='auto',resolved=result.returncode==0,conflicted=result.returncode!=0)
-        else:
-            merge.copy_file(root/'cloud',root/'result',path)
-            row.update(resolved=False,conflicted=True,resolution='unresolved')
-    row['result']=merge.stamp(root/'result',path)
-    return row
 
 
 class Coordinator:
@@ -204,11 +177,7 @@ class Coordinator:
                 row.update(resolved=False,conflicted=True,resolution='structure',result=None)
                 rows.append(row)
                 continue
-            decide(root,row)
-            previous=previous_rows.get(name)
-            if previous and previous['resolved'] and previous['resolution'] in ('manual','local','cloud','delete') and all(previous[k]==row[k] for k in ('base','local','cloud')):
-                merge.copy_file(old_root/'result',root/'result',name)
-                row.update(resolved=True,resolution=previous['resolution'],result=merge.stamp(root/'result',name))
+            decide(root, row, previous=previous_rows.get(name), old_root=old_root)
             rows.append(row)
         plan={'id':root.name,'status':'review','created_at':w.now(),'automatic':True,'signature':signature,
               'bidirectional':True,'files':rows,'baseline':base,'workspace':c['workspace'],

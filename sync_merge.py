@@ -13,6 +13,7 @@ import subprocess
 import uuid
 
 import bridge
+import sync_runtime
 from wevia_platform import fcntl
 import git_history
 
@@ -32,10 +33,8 @@ def locked(project_id):
 def target(root, name, *, allow_directory=False):
     relative = bridge.safe_relative(name)
     path = root / relative
-    if path.is_symlink() or any(p.is_symlink() for p in path.parents if p != root.parent):
-        raise ValueError('同步路径包含符号链接：' + name)
-    if path.exists() and not path.is_file() and not (allow_directory and path.is_dir()):
-        raise ValueError('同步目标不是普通文件：' + name)
+    if problem := sync_runtime.path_problem(root, path, allow_directory):
+        raise ValueError(problem + '：' + name)
     return path
 
 
@@ -56,6 +55,7 @@ def copy_file(source, destination, name):
         shutil.copy2(src, dst)
     elif dst.is_file():
         dst.unlink()
+    return dst
 
 
 def text(path):
@@ -170,6 +170,55 @@ def prepare_git(project_id,reporter=None):
         return value
 
 
+def decide(root, row, *, automatic=True, previous=None, old_root=None):
+    """Resolve the three frozen inputs. Structural conflicts are handled before this point."""
+    path = row['path']
+    base, local, cloud = (row[key] for key in ('base', 'local', 'cloud'))
+    row.update(resolved=True, conflicted=False, resolution='cloud')
+    if local == cloud:
+        row['resolution'] = 'same'
+    elif not automatic and local and cloud and local[:64] == cloud[:64]:
+        row['resolution'] = 'permissions'
+    elif cloud == base:
+        row['resolution'] = 'local'
+    elif local != base:
+        versions = [root / side / path for side in ('local', 'base', 'cloud')]
+        if local and cloud and all(not p.exists() or text(p) is not None for p in versions):
+            ancestor = versions[1]
+            if not ancestor.exists():
+                ancestor = root / 'empty-base'
+                ancestor.write_bytes(b'')
+            merged = subprocess.run(['git', 'merge-file', '-p', '--diff3',
+                '-L', 'WORKBENCH_LOCAL', '-L', 'WORKBENCH_BASE', '-L', 'WORKBENCH_CLOUD',
+                str(versions[0]), str(ancestor), str(versions[2])], capture_output=True)
+            if not 0 <= merged.returncode < 128:
+                raise RuntimeError(merged.stderr.decode(errors='replace'))
+            destination = target(root / 'result', path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(merged.stdout)
+            row.update(resolution='auto', resolved=merged.returncode == 0, conflicted=merged.returncode != 0)
+        else:
+            row.update(resolution='unresolved', resolved=False, conflicted=True)
+
+    if row['resolution'] != 'auto':
+        source = 'local' if row['resolution'] == 'local' else 'cloud'
+        destination = copy_file(root / source, root / 'result', path)
+    if row['resolution'] in ('auto', 'permissions'):
+        executable = local.endswith(':x') if cloud[-2:] == (base or '')[-2:] else cloud.endswith(':x')
+        # Automatic staging is private. Reviewed text merges retain their published modes.
+        if automatic or row['resolution'] == 'permissions':
+            destination.chmod(0o700 if executable else 0o600)
+        else:
+            destination.chmod(0o755 if executable else 0o644)
+
+    if previous and previous['resolved'] and previous['resolution'] in ('manual', 'local', 'cloud', 'delete'):
+        if all(previous[k] == row[k] for k in ('base', 'local', 'cloud')):
+            copy_file(old_root / 'result', root / 'result', path)
+            row.update(resolved=True, resolution=previous['resolution'])
+    row['result'] = stamp(root / 'result', path)
+    return row
+
+
 def prepare(project_id,reporter=None):
     import cloud_changes
     wb = workbench()
@@ -227,46 +276,8 @@ def prepare(project_id,reporter=None):
             if stamp(root / 'local', path) != local or workspace_stamp(workspace,path,local) != local:
                 raise ValueError('本机文件在扫描时发生变化，请重新扫描：' + path)
             row = {'path': path, 'base': before.get(path), 'local': local, 'cloud': cloud.get(path),
-                   'resolved': True, 'resolution': 'cloud', 'conflicted': False,
                    'local_changed': path in local_changed, 'cloud_changed': path in cloud_changed}
-            copy_file(root / 'cloud', root / 'result', path)
-            if local == cloud.get(path):
-                row['resolution'] = 'same'
-            elif local is not None and cloud.get(path) is not None and local[:64]==cloud[path][:64]:
-                executable=local.endswith(':x') if cloud[path][-2:]==before.get(path,'')[-2:] else cloud[path].endswith(':x')
-                (root/'result'/path).chmod(0o700 if executable else 0o600)
-                row['resolution']='permissions'
-            elif cloud.get(path) == before.get(path):
-                copy_file(root / 'local', root / 'result', path)
-                row['resolution'] = 'local'
-            elif local != before.get(path):
-                versions = [root / side / path for side in ('local', 'base', 'cloud')]
-                readable = all(not p.exists() or text(p) is not None for p in versions)
-                if local is not None and cloud.get(path) is not None and readable:
-                    # Git handles overlapping edits, insertions and add/add conflicts.
-                    base = versions[1]
-                    if not base.exists():
-                        base = root / 'empty-base'
-                        base.write_bytes(b'')
-                    merged = subprocess.run(['git', 'merge-file', '-p', '--diff3',
-                        '-L', 'WORKBENCH_LOCAL', '-L', 'WORKBENCH_BASE', '-L', 'WORKBENCH_CLOUD',
-                        str(versions[0]), str(base), str(versions[2])], capture_output=True)
-                    if merged.returncode < 0 or merged.returncode >= 128:
-                        raise RuntimeError(merged.stderr.decode(errors='replace'))
-                    destination = root / 'result' / path
-                    destination.write_bytes(merged.stdout)
-                    executable = local.endswith(':x') if cloud[path][-2:] == before.get(path, '')[-2:] else cloud[path].endswith(':x')
-                    destination.chmod(0o755 if executable else 0o644)
-                    row.update(resolution='auto', resolved=merged.returncode == 0, conflicted=merged.returncode != 0)
-                else:
-                    row.update(resolved=False, conflicted=True, resolution='unresolved')
-            # Re-scanning preserves saved decisions when all three inputs are unchanged.
-            previous = previous_rows.get(path)
-            if previous and previous['resolved'] and previous['resolution'] in ('manual', 'local', 'cloud', 'delete') and all(
-                    previous[k] == row[k] for k in ('base', 'local', 'cloud')):
-                copy_file(old_root / 'result', root / 'result', path)
-                row.update(resolved=True, resolution=previous['resolution'])
-            row['result'] = stamp(root / 'result', path)
+            decide(root, row, automatic=False, previous=previous_rows.get(path), old_root=old_root)
             rows.append(row)
         if bridge.manifest(wb.baseline_path(project_id)) != before:
             raise ValueError('同步基线已变化，请重新扫描')

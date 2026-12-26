@@ -62,7 +62,10 @@ def check_peer(stream):
 
 def request(project, operation, values):
     """Fallback only before sending; never replay a request with an uncertain result."""
-    if not broker_version(operation, values) or getattr(INSIDE,'active',False) or SERVER_STATE==str(wb().STATE.absolute()):return None
+    if getattr(INSIDE, 'active', False) or SERVER_STATE == str(wb().STATE.absolute()):
+        return None
+    if not broker_version(operation, values):
+        return None
     path=address()
     try:check_private_path(path)
     except FileNotFoundError:return None

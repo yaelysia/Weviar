@@ -16,6 +16,7 @@ import os
 import subprocess
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -50,22 +51,40 @@ def read(path, default=None):
 
 
 def fingerprint(path):
-    if not path.is_file():return None
+    return hash_file(path) if path.is_file() else None
+
+
+def hash_file(path):
     with path.open('rb') as stream:
         digest=hashlib.sha256()
         for chunk in iter(lambda:stream.read(1024*1024), b''):digest.update(chunk)
         return digest.hexdigest()+(':x' if os.fstat(stream.fileno()).st_mode & 0o111 else ':-')
 
 
-def target(root, name, *, allow_directory=False):
+def path_problem(root, path, allow_directory):
+    """Inspect the leaf without following it, even after walking the parents."""
+    if any(p.is_symlink() for p in path.parents if p != root.parent):
+        return '同步路径包含符号链接'
+    try:
+        mode = path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISLNK(mode):
+        return '同步路径包含符号链接'
+    if not stat.S_ISREG(mode) and not (allow_directory and stat.S_ISDIR(mode)):
+        return '同步目标不是普通文件'
+
+
+def target(root, name, *, allow_directory=False, reviewed=False):
     rel = Path(name)
     path = root / rel
+    relative = rel.as_posix()
     if (rel.is_absolute() or not rel.parts or '..' in rel.parts or
             any(part in SKIP or part.startswith('.env') for part in rel.parts) or
-            any(name == p or name.startswith(p + '/') for p in SKIP_PATHS) or
-            path.is_symlink() or any(p.is_symlink() for p in path.parents if p != root.parent) or
-            (path.exists() and not path.is_file() and not (allow_directory and path.is_dir()))):
-        raise ValueError('无效的同步路径：' + name)
+            any(relative == p or relative.startswith(p + '/') for p in SKIP_PATHS) or
+            path_problem(root, path, allow_directory) or
+            (reviewed and ('.DS_Store' in rel.parts or not path.resolve().is_relative_to(root.resolve())))):
+        raise ValueError(('无效的同步文件路径：' if reviewed else '无效的同步路径：') + name)
     return path
 
 
@@ -102,10 +121,16 @@ def unmanaged_directory(root, name, managed):
     return False
 
 
-def in_scope(name, config):
-    excluded = set(config.get('data_paths', [])) | set(config.get('reference_files', {})) | SKIP_PATHS
-    return not any(name == p or name.startswith(p + '/') for p in excluded) and any(
-        p == '.' or name == p or name.startswith(p.rstrip('/') + '/') for p in config['include_paths'])
+def in_scope(name, config, *, directory=False):
+    excluded = set(config.get('data_paths', ())) | set(config.get('reference_files', ())) | SKIP_PATHS
+    if any(name == p or name.startswith(p + '/') for p in excluded):
+        return False
+    return any(p == '.' or name == p or name.startswith(p.rstrip('/') + '/')
+               or directory and p.startswith(name + '/') for p in config['include_paths'])
+
+
+def file_version(stat):
+    return [stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_mode]
 
 
 def locations(root):
@@ -199,7 +224,7 @@ def inspect(root, config, baseline=None):
         names = set()
         for directory, dirs, files in os.walk(project):
             base = Path(directory)
-            dirs[:] = [d for d in dirs if d not in SKIP and in_scope_directory((base/d).relative_to(project).as_posix(), config)]
+            dirs[:] = [d for d in dirs if d not in SKIP and in_scope((base/d).relative_to(project).as_posix(), config, directory=True)]
             names.update((base/name).relative_to(project).as_posix() for name in files)
     for rel in names:
         parts = Path(rel).parts
@@ -207,7 +232,7 @@ def inspect(root, config, baseline=None):
                 or not in_scope(rel, config)):continue
         file = target(project, rel, allow_directory=True)
         if not file.is_file():continue
-        stat = file.stat();version = [stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_mode]
+        version = file_version(file.stat())
         old = previous.get(rel)
         value = old['hash'] if old and old['stat'] == version else fingerprint(file)
         index[rel] = {'stat': version, 'hash': value};found[rel] = value
@@ -219,8 +244,7 @@ def inspect(root, config, baseline=None):
                     temporary = Path(stream.name)
                 try:
                     shutil.copy2(file, temporary)
-                    after=file.stat()
-                    if fingerprint(temporary) != value or [after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns,after.st_mode] != version:
+                    if fingerprint(temporary) != value or file_version(file.stat()) != version:
                         raise ValueError('云端文件正在变化：' + rel)
                     temporary.replace(outgoing)
                 finally:temporary.unlink(missing_ok=True)
@@ -231,27 +255,23 @@ def inspect(root, config, baseline=None):
             'version': hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()}
 
 
-def in_scope_directory(name, config):
-    excluded = set(config.get('data_paths', [])) | set(config.get('reference_files', {})) | SKIP_PATHS
-    if any(name == p or name.startswith(p + '/') for p in excluded):return False
-    return any(p == '.' or name == p or name.startswith(p.rstrip('/') + '/') or p.startswith(name + '/') for p in config['include_paths'])
-
-
 def apply(root, token, entries):
     require(root, token)
     project = root / 'project';_, cache = locations(root)
     def check(row):
-        if fingerprint(target(project, row['path'], allow_directory=True)) not in (row['cloud'], row['result']):
+        actual = fingerprint(target(project, row['path'], allow_directory=True))
+        if actual not in (row['cloud'], row['result']):
             raise CloudVersionChanged('云端出现新修改，保留后重新同步：' + row['path'])
+        return actual
     for row in entries:
         check(row)
         if row['result'] is not None and row['cloud'] != row['result']:
             if fingerprint(target(cache / 'incoming', row['path'])) != row['result']:
                 raise ValueError('增量文件尚未传输完整：' + row['path'])
     for row in entries:
-        check(row)
+        if check(row) == row['result']:
+            continue
         destination = target(project, row['path'], allow_directory=True)
-        if fingerprint(destination) == row['result']:continue
         if row['result'] is None:destination.unlink(missing_ok=True)
         else:
             destination.parent.mkdir(parents=True, exist_ok=True)

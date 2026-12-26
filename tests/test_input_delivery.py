@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zlib
 from unittest.mock import patch
 from types import SimpleNamespace
 import queue
@@ -296,7 +297,9 @@ class ControllerReceiptTest(fixtures.ProjectCase):
             self.assertEqual(wb.rpc(self.route,'message_status',ids=[]),response)
             channel.roundtrip.assert_not_called(); command.assert_called_once()
             sent=json.loads(command.call_args.kwargs['data'])
-            self.assertIn("rpc_api_version':7",sent['_source'])
+            files = zlib.decompress(base64.b64decode(sent['_bundle'])).decode()
+            self.assertEqual(files, 'remote_session\n' + (wb.ROOT / 'remote_session.py').read_text(encoding='utf-8'))
+            self.assertIn("rpc_api_version':7", files)
             channel.status['rpc_api_version']=7;channel.roundtrip.return_value=response
             self.assertEqual(wb.rpc(self.route,'message_status',ids=[]),response)
             channel.roundtrip.assert_called_once(); self.assertEqual(command.call_count,1)
