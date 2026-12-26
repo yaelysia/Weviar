@@ -54,6 +54,42 @@ fn lost_receipt_never_replays_a_write_on_resume() {
         rt.lock().unwrap().load("a").unwrap()["inflight"]["call"]["id"],
         "a1"
     );
+    let mut settle = json!({"session":"a","op":"resolve-stop","ticket":"wrong","text":"已核对"});
+    assert!(rt.request(&settle, host.clone(), Value::Null).is_err());
+    settle["ticket"] = rt.lock().unwrap().load("a").unwrap()["inflight"]["ticket"].clone();
+    rt.request(&settle, host.clone(), Value::Null).unwrap();
+    let closed = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(closed["state"], "Cancelled");
+    assert!(closed["inflight"].is_null());
+    assert!(rt.request(&settle, host.clone(), Value::Null).is_err());
+    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn appended_input_supersedes_an_unapproved_write() {
+    struct Ask;
+    impl Host for Ask {
+        fn access(&self, _: &str, _: &Value) -> Access {
+            Access::Ask
+        }
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"function":{"name":"effect"}})]
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            panic!("superseded write dispatched")
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    let calls = vec![json!({"id":"a1","function":{"name":"effect","arguments":"{}"}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    s["pending"] = json!(["先检查"]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let flag = AtomicBool::new(false);
+    assert!(rt.tool_round("a", &flag, &json!({}), &Ask, &Ask.tools(), calls, 10000).unwrap());
+    let s = rt.lock().unwrap().load("a").unwrap();
+    assert!(s["approval"].is_null());
+    assert!(text(&s["answers"][0]["content"]).contains("未提交"));
 }
 
 #[test]

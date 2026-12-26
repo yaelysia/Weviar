@@ -270,7 +270,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
                 close(true);
             };
             const levels = now ? now.levels : shared(p), effort = (value, label, hint) => {
-                const on = value === level || (!value && !level), item = option('e/' + (value || 'default'), [hint ? lines(label, hint) : create('span', label, 'grow'), value && value === now.usual ? create('span', '默认', 'meta') : null, on && tick()], pick(value), {role: 'radio', on});
+                const on = value === level || (!value && !level), item = option('e/' + (value || 'default'), [hint ? lines(label, hint) : create('span', label, 'grow'), value && value === now?.usual ? create('span', '默认', 'meta') : null, on && tick()], pick(value), {role: 'radio', on});
                 item.title = value;
                 return item;
             };

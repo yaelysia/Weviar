@@ -60,6 +60,9 @@ const weviarHome = (() => {
         let pretty = raw.arguments || '';
         try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch { /* 保留原文。 */ }
         return {name, label: verb(name), device: input.device || input.endpoint ? localId(input.device || input.endpoint) : '',
+            inline: name === 'terminal.command.run' && typeof input.device === 'string' && input.device
+                && typeof input.command === 'string' && Object.keys(input).every(k=>k==='command'||k==='device')
+                && (!generic || Object.keys(args).every(k=>k==='id'||k==='arguments')),
             main: typeof main === 'string' ? main : JSON.stringify(main), directory: input.cwd || input.workspace || '', raw: pretty};
     }
 
@@ -332,7 +335,7 @@ const weviarHome = (() => {
     }
     // 首页只处理一眼能看全的请求，内容较长时先打开会话看完整参数。
     function askInline({id, token, what}) {
-        if (!what.main || what.main.length > 160 || what.main.includes('\n')) return [make('div', 'line', link('#/run/' + id, 'btn', '去处理'))];
+        if (!what.inline || !what.main || what.main.length > 160 || what.main.includes('\n')) return [make('div', 'line', link('#/run/' + id, 'btn', '去处理'))];
         const run = async (op, control) => {
             for (const item of control.parentElement.children) item.disabled = true;
             try { await decide(op, id, token); }
@@ -340,7 +343,7 @@ const weviarHome = (() => {
         };
         const allow = btn('允许本次', () => run('approve', allow), 'ai'), deny = btn('拒绝', () => run('deny', deny));
         allow.dataset.key = 'allow/' + id;
-        return [make('code', 'code', what.main), make('div', 'line', allow, deny)];
+        return [deviceTag(what.device), make('code', 'code', what.main), make('div', 'line', allow, deny)];
     }
 
     function waitText(condition) {
@@ -383,7 +386,7 @@ const weviarHome = (() => {
         throw Error('图片太大，请裁剪后再发送。');
     }
 
-    function imageTray(input, changed, locked) {
+    function imageTray(input, changed, locked, removable = () => !locked()) {
         const picker = Object.assign(make('input'), {type:'file', multiple:true, accept:'image/png,image/jpeg,image/webp',hidden:true});
         const strip = make('div','ai-pictures');
         strip.hidden = true;
@@ -403,7 +406,7 @@ const weviarHome = (() => {
         function render() {
             strip.hidden = !items.length;
             strip.replaceChildren(...items.map((item,i) => {
-                const drop = button('', () => { if (!locked()) { items = items.filter(v=>v!==item); render(); input.focus(); } });
+                const drop = button('', () => { if (removable()) { items = items.filter(v=>v!==item); render(); input.focus(); } });
                 drop.setAttribute('aria-label','移除第 ' + (i+1) + ' 张图片');
                 drop.append(icon('x'));
                 const preview = item.url ? Object.assign(make('img'),{src:item.url,alt:'待发送图片 '+(i+1)}) :
@@ -487,10 +490,10 @@ const weviarHome = (() => {
         form.addEventListener('submit', event => { event.preventDefault(); submit(sendOp()); });
         input.addEventListener('keydown', event => { if (WeviarUI.sends(event)) { event.preventDefault(); submit(sendOp()); } });
         const markEmpty = () => send.toggleAttribute('data-empty', !input.value.trim() && !pictures.items.length);
-        const pictures = imageTray(input, markEmpty, () => busy || sendOp() === 'resolve');
+        const pictures = imageTray(input, markEmpty, () => busy || Boolean(data?.uncertain), () => !busy);
         input.addEventListener('input', markEmpty);
         const scroller = () => log.closest('.scroll, .body');
-        const sendOp = () => data?.state === 'Paused' && data.uncertain ? 'resolve' : active(data?.state) ? 'append' : 'start';
+        const sendOp = () => data?.state === 'Paused' && data.uncertain ? (ready() ? 'resolve' : 'resolve-stop') : active(data?.state) ? 'append' : 'start';
 
         // 选择时冻结页面引用，不把其他设备的名称当成用户指令。
         let context = '', attachedPage = null;
@@ -507,11 +510,11 @@ const weviarHome = (() => {
 
         function controls() {
             const state = data?.state || '', uncertain = state === 'Paused' && Boolean(data.uncertain), running = active(state);
-            const blocked = !ready() || state === 'WaitingUser' || state === 'WaitingEvent' || (state === 'Paused' && !uncertain);
+            const blocked = (!ready() && !uncertain) || state === 'WaitingUser' || state === 'WaitingEvent' || (state === 'Paused' && !uncertain);
             input.disabled = blocked || busy;
             pictures.disable(blocked || busy || uncertain);
             send.disabled = busy || blocked;
-            sendText.textContent = send.title = uncertain ? '提交核对结果' : running ? '追加' : '发送';
+            sendText.textContent = send.title = uncertain ? (ready() ? '提交核对结果' : '登记并停止') : running ? '追加' : '发送';
             markEmpty();
             correct.hidden = !running;
             stop.hidden = !current || uncertain || ended(state) || !state || data?.wait?.condition?.kind === 'session';
@@ -519,7 +522,7 @@ const weviarHome = (() => {
             drawUsage(data?.budget);
             correct.disabled = stop.disabled = resume.disabled = busy;
             for (const control of ask.querySelectorAll('button')) control.disabled = busy;
-            input.placeholder = !ready() ? '先在设置里选择模型' : uncertain ? '写下核对的结果，例如：命令已经执行，输出正常' : state === 'WaitingUser' ? '先处理上面的请求'
+            input.placeholder = !ready() && !uncertain ? '先在设置里选择模型' : uncertain ? '写下核对的结果，例如：命令已经执行，输出正常' : state === 'WaitingUser' ? '先处理上面的请求'
                 : state === 'WaitingEvent' ? '正在等条件，要补充要求请先立即继续' : state === 'Paused' ? '恢复后可以继续' : running ? '追加要求，会在下一步之前生效' : current ? '继续这件事' : '说出目标就行';
             const [label, tone] = data ? stateOf(data) : ['', 'none'];
             status.replaceChildren(label ? badge(label, tone) : '');
@@ -583,7 +586,7 @@ const weviarHome = (() => {
                 card.append(...[make('p', '', make('b', '', ...(uncertain ? ['不确定「' + what.label + '」有没有执行', at ? '，请到 ' : '', at, at ? ' 上核对' : ''] : ['要', at ? '在 ' : '', at, at ? ' 上' : '', what.label + '吗？']))),
                     what.main ? create('code', what.main, 'code') : null, what.directory ? create('p', '目录 ' + what.directory, 'sub mono') : null,
                     create('p', uncertain ? '把核对的结果写在下面。确认之前不会重新执行。' : '只允许这一次，之后同类操作仍会先问你。', 'sub'),
-                    uncertain ? null : make('div', 'line', act('允许本次', 'approve', 'ai'), act('拒绝', 'deny')), more].filter(Boolean));
+                    uncertain ? (ready() ? act('只登记核对结果并停止', 'resolve-stop', 'plain') : null) : make('div', 'line', act('允许本次', 'approve', 'ai'), act('拒绝', 'deny')), more].filter(Boolean));
             }
             ask.replaceChildren(card);
         }
@@ -761,10 +764,11 @@ const weviarHome = (() => {
 
         async function submit(op, ticket) {
             if (busy) return;
-            const writes = ['start', 'append', 'correct', 'resolve'].includes(op), text = writes ? input.value.trim() : '';
-            if (writes && !text && (op==='resolve' || !pictures.items.length)) return input.focus();
-            if (op==='resolve' && pictures.items.length) return WeviarUI.toast('核对回执只收文字，请先移除图片。','warn');
-            if (op === 'resolve') ticket = data.uncertain.ticket;
+            const resolving = op === 'resolve' || op === 'resolve-stop';
+            const writes = resolving || ['start', 'append', 'correct'].includes(op), text = writes ? input.value.trim() : '';
+            if (writes && !text && (resolving || !pictures.items.length)) return input.focus();
+            if (resolving && pictures.items.length) return WeviarUI.toast('核对回执只收文字，请先移除图片。','warn');
+            if (resolving) ticket = data.uncertain.ticket;
             const attached = context && op === 'start' && !current ? attachedPage : undefined;
             const seq = ++generation;
             clearTimeout(poll);
@@ -776,7 +780,7 @@ const weviarHome = (() => {
                 const value = await call(op, {session: current, revision: revision(), text, page: attached, ticket, inline_images});
                 if (seq !== generation) return;
                 if (writes) { drafts.delete(current); input.value = ''; pictures.set(); setContext(''); }
-                if (op === 'resolve' || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
+                if (resolving || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
                 const fresh = current !== value.id;
                 current = value.id;
                 if (fresh && host === 'run') move({active: HOME, run: current}, true);

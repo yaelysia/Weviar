@@ -99,6 +99,22 @@ struct Inner {
     jobs: HashMap<String, Active>,
 }
 pub struct Runtime(Mutex<Inner>);
+fn settle_receipt(s: &mut Value, req: &Value, active: bool) -> Result<()> {
+    ensure!(
+        !active
+            && s["inflight"]["ticket"].is_string()
+            && req["ticket"] == s["inflight"]["ticket"],
+        "操作已变化"
+    );
+    let note = text(&req["text"]).trim();
+    ensure!(!note.is_empty() && note.len() <= 4000, "请填写实际核对结果");
+    let result = json!({"user_verified":note});
+    let call = s["inflight"]["call"].clone();
+    actions::record(s, &call, result);
+    s["inflight"] = Value::Null;
+    Ok(())
+}
+
 fn event(s: &mut Value, kind: &str, text: &str) {
     let events = s["events"].as_array_mut().unwrap();
     events.push(json!({"seq":events.len()+1,"kind":kind,"text":text}));
@@ -198,6 +214,17 @@ impl Runtime {
             );
         }
         let active = inner.jobs.contains_key(&id);
+        // Closing a manually checked receipt must not open a new inference
+        // request, require credentials or expose history to a new profile.
+        if op == "resolve-stop" {
+            settle_receipt(&mut s, req, active)?;
+            actions::abandon(&mut s);
+            s["state"] = json!("Cancelled");
+            s["error"] = Value::Null;
+            event(&mut s, "status", &format!("已登记核对结果并停止：{}", input));
+            inner.save(&s)?;
+            return Ok(json!({"id":id}));
+        }
         if op == "stop" {
             ensure!(
                 active || matches!(text(&s["state"]), "Paused" | "WaitingUser" | "WaitingEvent"),
@@ -262,18 +289,7 @@ impl Runtime {
             "请先核对原操作，不能重放结果未知的写入"
         );
         if op == "resolve" {
-            ensure!(
-                !active
-                    && s["inflight"]["ticket"].is_string()
-                    && req["ticket"] == s["inflight"]["ticket"],
-                "操作已变化"
-            );
-            let note = text(&req["text"]).trim();
-            ensure!(!note.is_empty() && note.len() <= 4000, "请填写实际核对结果");
-            let result = json!({"user_verified":note});
-            let call = s["inflight"]["call"].clone();
-            actions::record(&mut s, &call, result);
-            s["inflight"] = Value::Null;
+            settle_receipt(&mut s, req, active)?;
         }
         if matches!(op, "approve" | "deny") {
             ensure!(
@@ -507,20 +523,15 @@ impl Runtime {
     ) -> Result<Vec<Value>> {
         let raw = s["messages"].as_array().context("会话历史缺失")?;
         let boundary = (count(s, "private_before") as usize).min(raw.len());
-        if boundary > 0 {
-            // Keep the user's instructions. Never summarize across a revoked boundary.
-            return Ok(raw
-                .iter()
-                .enumerate()
-                .filter(|(i, m)| *i == 0 || *i >= boundary || m["role"] == "user")
-                .map(|(_, m)| m.clone())
-                .collect());
-        }
-        let first = 2.min(raw.len());
+        // Preserve the user's pre-revocation instructions verbatim, but
+        // allow later completed turns to participate in a new summary.
+        let first = boundary.max(2).min(raw.len());
         let from = (count(&s["summary"], "until") as usize).clamp(first, raw.len());
         let until = (count(s, "turn_start") as usize).clamp(from, raw.len());
         let view = |end: usize, summary: &str| {
-            let mut v = raw[..first].to_vec();
+            let mut v = raw[..first].iter().enumerate()
+                .filter(|(i, m)| *i == 0 || *i >= boundary || m["role"] == "user")
+                .map(|(_, m)| m.clone()).collect::<Vec<_>>();
             if !summary.is_empty() {
                 v.push(json!({"role":"assistant","content":format!("历史摘要，仅供参考，需复核旧状态：{summary}")}))
             }
@@ -786,29 +797,42 @@ impl Runtime {
                 g.save(&s)?;
                 bail!("模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。")
             }
-            let mut message = out["message"].clone();
-            ensure!(message["role"] == "assistant", "无效的模型回复角色");
-            actions::assign_requests(&g.db, &mut message)?;
-            let msg = &message;
-            ensure!(
-                out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
-                "响应被截断或未正常完成，未执行工具"
-            );
-            let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
-            ensure!(
-                calls.is_some() || !text(&msg["content"]).trim().is_empty(),
-                "模型返回空内容"
-            );
-            if let Some(calls) = calls {
-                let mut ids = std::collections::HashSet::new();
+            // Validation failures must still settle provider usage. Avoid
+            // writing a second full snapshot on every successful response.
+            let validated = (|| -> Result<Value> {
+                let mut message = out["message"].clone();
+                ensure!(message["role"] == "assistant", "无效的模型回复角色");
+                actions::assign_requests(&g.db, &mut message)?;
+                let msg = &message;
                 ensure!(
-                    calls.len() <= 8
-                        && calls
-                            .iter()
-                            .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
-                    "工具调用编号异常或数量过多"
+                    out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
+                    "响应被截断或未正常完成，未执行工具"
                 );
-            }
+                let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
+                ensure!(
+                    calls.is_some() || !text(&msg["content"]).trim().is_empty(),
+                    "模型返回空内容"
+                );
+                if let Some(calls) = calls {
+                    let mut ids = std::collections::HashSet::new();
+                    ensure!(
+                        calls.len() <= 8
+                            && calls
+                                .iter()
+                                .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
+                        "工具调用编号异常或数量过多"
+                    );
+                }
+                Ok(message)
+            })();
+            let msg = match validated {
+                Ok(message) => message,
+                Err(error) => {
+                    g.save(&s)?;
+                    return Err(error);
+                }
+            };
+            let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
             s["calls"] = json!(count(&s, "calls") + 1);
             if s["repair_answer"] == true {
                 s["answer_only"] = Value::Null;

@@ -468,10 +468,13 @@ function createAgentPage(request){
     const drafts=(()=>{try{return new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]);}catch{return new Map();}})();
     const draftKey=p=>p.thread?[p.target.device,p.provider,p.thread.thread_id].join('/'):
         p.task?[p.target.device,'codex','task',p.task].join('/'):'new';
-    function clearDraft(key){drafts.delete(key);files.delete(key);}
+    const draftOwners=new Map();
+    function clearDraft(key){drafts.delete(key);files.delete(key);draftOwners.delete(key);}
     function remember(){
         if(!page)return;
         const key=page.sending?.key||draftKey(page), text=ui('prompt').value||page.sending?.draft||'';
+        if(page.sending && !ui('prompt').value)draftOwners.set(key,page.sending);
+        else if(!draftOwners.has(key) || drafts.get(key)!==text)draftOwners.delete(key);
         drafts.delete(key);
         if(text.trim())drafts.set(key,text.slice(0,32000));
         while(drafts.size>40)drafts.delete(drafts.keys().next().value);
@@ -1003,7 +1006,7 @@ function createAgentPage(request){
         };
         const timer=setInterval(()=>progress(phase),1000);
         const key=draftKey(p);
-        p.sending={draft,timer,key};
+        const pending=p.sending={draft,timer,key};
         p.controlsKey=undefined;
         p.recall=0;
         remember();
@@ -1018,7 +1021,25 @@ function createAgentPage(request){
         ui('files').hidden=true;
         input.focus({preventScroll:true});
         toEnd();
-        return {progress,accept(label){
+        return {progress,acceptAway(){
+            clearInterval(timer);
+            const saved=recoveries.get(recoveryKey(p));
+            if(saved?.otherDraft?.original && saved.otherDraft.files===p.files)delete saved.otherDraft;
+            if(draftOwners.get(key)!==pending)return;
+            const reopen=page && !page.sending && draftKey(page)===key && input.value===(drafts.get(key)||'') && (!page.files.length || page.files===p.files);
+            const sent=drafts.get(key);
+            clearDraft(key);
+            try {
+                const stored=new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]);
+                if(stored.get(key)===sent && stored.delete(key))localStorage.setItem(DRAFTS,JSON.stringify([...stored]));
+            }catch{ /* 本页仍按已确认的消息处理。 */ }
+            if(reopen){
+                input.value='';
+                page.files=[];
+                tools.files(page);
+                layoutPage();
+            }
+        },accept(label){
             clearInterval(timer);
             p.sending=null;
             clearDraft(key);
@@ -1422,7 +1443,10 @@ function createAgentPage(request){
             saveChoice(p);
             feed.started.set(p.task,text.slice(0,50));
             nodeManagement.clearTasks();
-            if(!current(p))return;
+            if(!current(p)){
+                if(!result.record.submission_warning)outgoing.acceptAway();
+                return;
+            }
             const fresh=!p.thread;
             p.submission=outgoing.accept(result.record.submission_warning?'待核对':result.record.phase==='queued'?'已排队':'已提交');
             remember();
@@ -1462,7 +1486,8 @@ function createAgentPage(request){
             const attached=await tools.encode(p);
             if(!current(p) || p.invalidated)return;
             const ref=await client.sendClaude(p,p.dir,text,()=>current(p) && !p.invalidated,settings,attached,delivery,outgoing.progress);
-            if(!ref || !current(p))return;
+            if(!ref)return;
+            if(!current(p))return outgoing.acceptAway();
             saveChoice(p);
             const fresh=!p.thread || p.fork;
             const echo=outgoing.accept(delivery==='steer'?'引导已提交':p.active?'已排队':'已提交');
@@ -1549,7 +1574,7 @@ function createAgentPage(request){
     ui('compose').addEventListener('submit',event=>{event.preventDefault();submit(page?.cc&&page.active?'queue':undefined);});
     ui('steer').addEventListener('click',()=>submit('steer'));
     ui('bare-ok').addEventListener('click',()=>{bareAccepted.add(bareKey(page));controls();ui('prompt').focus();});
-    ui('prompt').addEventListener('input',()=>{if(page){page.recall=0;drawSend(page);}});
+    ui('prompt').addEventListener('input',()=>{if(page){if(!page.sending)draftOwners.delete(draftKey(page));page.recall=0;drawSend(page);}});
     ui('prompt').addEventListener('blur',remember);
     ui('prompt').addEventListener('keydown',event=>{
         if(page?.sending || event.isComposing || event.keyCode===229)return;

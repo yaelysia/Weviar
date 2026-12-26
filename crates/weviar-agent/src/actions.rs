@@ -192,6 +192,16 @@ impl Runtime {
                 g.save(&s)?;
                 return Ok(true);
             }
+            if s["pending"].is_array() && matches!(mode, Access::Write | Access::Ask) {
+                s["once"] = Value::Null;
+                record(
+                    &mut s,
+                    call,
+                    json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
+                );
+                g.save(&s)?;
+                return Ok(true);
+            }
             if mode == Access::Ask
                 || matches!(
                     name(call),
@@ -217,15 +227,6 @@ impl Runtime {
                     token = s["once"].clone()
                 }
                 s["once"] = Value::Null;
-                if s["pending"].is_array() {
-                    record(
-                        &mut s,
-                        call,
-                        json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
-                    );
-                    g.save(&s)?;
-                    return Ok(true);
-                }
                 if matches!(name(call), "wait_for_event" | "watch_session") {
                     if calls.len() != 1 {
                         record(
