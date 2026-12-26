@@ -46,7 +46,6 @@ ROOT = Path(__file__).resolve().parent
 WEB = ROOT / 'web' if (ROOT / 'web').is_dir() else ROOT
 PORT = wevia_update.PORT
 ORIGIN = f'http://127.0.0.1:{PORT}'
-PEER_ORIGIN = 'http://127.0.0.1:18769'
 DEFAULT_STATE = HOME / 'pigeons'
 VERSION = wevia_update.VERSION
 PIGEONS_VERSION = 'v0.2.4'
@@ -149,6 +148,15 @@ def save_receiver(path, enabled, port):
     settings = load(path, {})
     settings.update(enabled=enabled, port=port)
     save(path, settings)
+
+
+def peer_control_port(peer, default):
+    port = peer.get('control_port')
+    if port is None:
+        return default
+    if type(port) is not int or not 0 < port <= 65535:
+        raise ValueError('设备控制端口无效。')
+    return port
 
 
 def peer_input(endpoint, user):
@@ -405,6 +413,7 @@ class Node:
         self.component_lock = threading.Lock()
         self.component_tunnels = {}
         self.peer_control = wevia_peer_control.Pool()
+        self.windows_control = wevia_peer_control.SourcePool(windows=True)
         self.panel_events = wevia_panel_events.PanelEvents(self)
         self.executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix='node')
         self.storage = wevia_storage.Storage(self)
@@ -495,6 +504,7 @@ class Node:
         with self.lock:
             self.receive()
             self.peer_control.reap()
+            self.windows_control.reap()
             now = time.monotonic()
             if self.receiver_enabled and self.control is None and now >= self.receiver_retry:
                 if self.roost is None or self.roost.poll() is not None:
@@ -764,26 +774,39 @@ class Node:
             identity = self.storage.peer_connection(endpoint, peer)
             if pairing is not None and pairing != identity:
                 raise ValueError('设备配对已变化。')
-            channel = self.peer_control.channel((endpoint, user, identity))
+            port = peer_control_port(peer, PORT)
+            report = (peer.get('result') or {}).get('node') or peer.get('last_node') or {}
+            pool = self.peer_control
+            if report.get('platform') == 'windows':
+                if path != '/api/node-manage' or wevia_peer_control.WINDOWS_PIPE not in report.get('capabilities', []):
+                    raise ValueError('对端未提供兼容的 Windows 账户验证管理中继，请升级后重新探测。')
+                pool = self.windows_control
+            generation = identity if port == PORT else f'{identity}:{port}'
+            channel = pool.channel((endpoint, user, generation))
         command = native if native is not None else lambda: self.ssh_command(endpoint, user)
-        return channel.request(command, PORT, path, data, timeout=timeout)
+        return channel.request(command, port, path, data, timeout=timeout)
 
     def probe(self, endpoint, user):
         native = self.ssh_command(endpoint, user)
         start = time.monotonic()
-        shared_control = True
-        try:
-            status, value, route = self.control_request(endpoint, user, '/api/node-info', native=native)
-        except (OSError, wevia_peer_control.ConnectionLost):
-            # Older or restricted SSH setups may only allow command execution.
-            shared_control = False
-            status, value, route = self.probe_legacy(native)
+        with self.lock:
+            peer = self.peers.get(endpoint, {})
+            report = (peer.get('result') or {}).get('node') or peer.get('last_node') or {}
+            fallback_port = peer_control_port(peer, 18769)
+        shared_control = report.get('platform') != 'windows'
+        if shared_control:
+            try:
+                status, value, route = self.control_request(endpoint, user, '/api/node-info', native=native)
+            except (OSError, wevia_peer_control.ConnectionLost):
+                shared_control = False
+        if not shared_control:
+            status, value, route = self.probe_legacy(native, fallback_port)
         return self.probe_result(native, endpoint, user, start, status, value, route, shared_control)
 
-    def probe_legacy(self, native):
+    def probe_legacy(self, native, port):
         command = [
             *native[:-2], '-n', '-T', 'peer',
-            'curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 ' + PEER_ORIGIN + '/api/node-info',
+            f'curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{port}/api/node-info',
         ]
         result = subprocess.run(command, capture_output=True, timeout=30, env={**os.environ, 'RUST_LOG': 'iroh=debug'}, **BACKGROUND)
         if result.returncode == 255:
@@ -805,9 +828,15 @@ class Node:
                     record = directory.record({**value, 'id': endpoint, 'revision': 0})
                     node = {key: record[key] for key in ('name', 'platform', 'capabilities')}
                     node['version'] = value.get('version') if isinstance(value.get('version'), str) else ''
-                    if shared_control and value.get('control_version') == 1:
-                        node['control_version'] = 1
                     message = ''
+                    if value.get('control_version') == 1:
+                        windows = node['platform'] == 'windows'
+                        supported = (wevia_peer_control.WINDOWS_PIPE in node['capabilities'] if windows else
+                                     shared_control or wevia_peer_control.UNIX_RELAY in node['capabilities'])
+                        if supported:
+                            node['control_version'] = 1
+                        else:
+                            message = 'SSH 已连接，仅能探测。对端未提供兼容的账户验证管理中继。'
                 else:
                     message = '节点协议或设备 ID 不匹配。'
             except (TypeError, KeyError, ValueError):
@@ -822,14 +851,11 @@ class Node:
                         shared = [self.directory[key] for key in (endpoint, self.device.get('endpoint'))
                                   if key in self.directory]
                 if shared is None:
-                    if shared_control:
-                        code, data, _ = self.control_request(endpoint, user, '/api/directory',
-                            {'recipient': endpoint, 'devices': rows}, native=native)
-                        if code != 200:
-                            raise ValueError('对端未返回有效目录。')
-                        shared = self.directory_response(data, endpoint)
-                    else:
-                        shared = self.exchange_directory(native, endpoint, rows)
+                    code, data, _ = self.control_request(endpoint, user, '/api/directory',
+                        {'recipient': endpoint, 'devices': rows}, native=native)
+                    if code != 200:
+                        raise ValueError('对端未返回有效目录。')
+                    shared = self.directory_response(data, endpoint)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, wevia_peer_control.ConnectionLost) as error:
                 message = f'SSH 已连接，共享目录未同步：{error}'
         return {
@@ -839,9 +865,6 @@ class Node:
             **({'resources': sample} if node is not None and
                (sample := wevia_resources.valid_snapshot(value.get('resources'))) is not None else {}),
         }
-
-    def exchange_directory(self, native, endpoint, rows):
-        raise ValueError('目标节点缺少账户验证中继，请升级后同步目录。')
 
     @staticmethod
     def directory_response(data, endpoint):
@@ -1014,7 +1037,7 @@ class Node:
             if is_local:transport={'kind':'local'}
             else:
                 command=self.ssh_command(endpoint,account)
-                port=int((peer or {}).get('control_port') or PORT)
+                port=peer_control_port(peer, PORT)
                 platform=report.get('platform')
                 if platform=='windows':
                     helper=f'cmd.exe /d /v:on /c start "Wevia console locator" /b /wait "!USERPROFILE!\\AppData\\Local\\ClaudeWorkbench\\Wevia management-{port}.exe" __console-descriptor {port}'
@@ -1200,6 +1223,7 @@ class Node:
                     if previous:
                         self.storage.forget('peer/' + endpoint)
                         self.peer_control.forget(endpoint)
+                        self.windows_control.forget(endpoint)
                         self.close_peer_components(endpoint)
                         (self.state / f"peer-{endpoint}-{previous['ssh_user']}.conf").unlink(missing_ok=True)
                 self.save_peers()
@@ -1219,6 +1243,7 @@ class Node:
                     self.storage.peer_connections.pop(endpoint, None)
                     self.storage.forget('peer/' + endpoint)
                     self.peer_control.forget(endpoint)
+                    self.windows_control.forget(endpoint)
                     self.close_peer_components(endpoint)
                     (self.state / f"peer-{endpoint}-{previous['ssh_user']}.conf").unlink(missing_ok=True)
                     self.save_peers()
@@ -1517,6 +1542,7 @@ def serve(state, workbench=False):
             node.storage.close()
             with node.lock:
                 node.peer_control.close()
+                node.windows_control.close()
             node.executor.shutdown(wait=True, cancel_futures=True)
             if not WINDOWS or node.exit_requested:
                 node.close_receiver()
