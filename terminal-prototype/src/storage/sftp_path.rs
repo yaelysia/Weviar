@@ -29,13 +29,34 @@ fn reply(output: &mut impl Read) -> Option<Vec<u8>> {
     Some(packet)
 }
 
-fn request(input: &mut impl Write, path: &str, id: u32) -> Option<()> {
-    let mut request = vec![16];
-    request.extend(id.to_be_bytes());
-    request.extend(u32::try_from(path.len()).ok()?.to_be_bytes());
-    request.extend(path.as_bytes());
-    frame(input, &request).ok()
+// REALPATH, OPEN and REMOVE take a path. READ, WRITE and CLOSE take an
+// opaque handle. Both are length-prefixed SFTP strings.
+fn request(input: &mut impl Write, kind: u8, id: u32, key: &[u8], args: &[&[u8]]) -> Option<()> {
+    let mut packet = Vec::with_capacity(9 + key.len() + args.iter().map(|v| v.len()).sum::<usize>());
+    packet.push(kind);
+    packet.extend(id.to_be_bytes());
+    packet.extend(u32::try_from(key.len()).ok()?.to_be_bytes());
+    packet.extend_from_slice(key);
+    for bytes in args { packet.extend_from_slice(bytes); }
+    frame(input, &packet).ok()
 }
+
+// At most two paths, or two reads followed by CLOSE. Replies may be out of
+// order. Never let a stale or repeated ID serve as another operation's reply.
+fn replies(output: &mut impl Read, first: u32, count: usize,
+    mut accept: impl FnMut(usize, &[u8]) -> Option<()>) -> Option<()> {
+    let mut seen = [false; 3];
+    let slots = seen.get_mut(..count)?;
+    for _ in 0..count {
+        let packet = reply(output)?;
+        let id = u32::from_be_bytes(packet[1..5].try_into().ok()?);
+        let i = id.checked_sub(first)? as usize;
+        if std::mem::replace(slots.get_mut(i)?, true) { return None; }
+        accept(i, &packet)?;
+    }
+    Some(())
+}
+
 fn name(packet: &[u8]) -> Option<Result<String, ()>> {
     match packet[0] {
         104 if packet.get(5..9)? == 1u32.to_be_bytes() => {
@@ -60,17 +81,11 @@ fn canonical_many(input: &mut impl Write, output: &mut impl Read, paths: &[Strin
     *serial = serial.checked_add(2 * u32::try_from(paths.len()).ok()?)?;
     let mut result = vec![None; paths.len()];
     for (i, path) in paths.iter().enumerate() {
-        request(input, path, first + i as u32)?;
+        request(input, 16, first + i as u32, path.as_bytes(), &[])?;
     }
-    let mut seen = vec![false; paths.len()];
     let mut parents = Vec::new();
-    for _ in paths {
-        let packet = reply(output)?;
-        let id = u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?);
-        let i = id.checked_sub(first)? as usize;
-        if i >= paths.len() || seen[i] { return None; }
-        seen[i] = true;
-        match name(&packet) {
+    replies(output, first, paths.len(), |i, packet| {
+        match name(packet) {
             Some(Ok(path)) => result[i] = Some(path),
             Some(Err(())) => {
                 let (parent, child) = match paths[i].rsplit_once('/') {
@@ -79,134 +94,94 @@ fn canonical_many(input: &mut impl Write, output: &mut impl Read, paths: &[Strin
                     None => (".", paths[i].as_str()),
                 };
                 if !matches!(child, "" | "." | "..") {
-                    parents.push((i, parent.to_owned(), child.to_owned()));
+                    parents.push((i, parent, child));
                 }
             }
             None => {}
         }
-    }
+        Some(())
+    })?;
     let parent_id = first + paths.len() as u32;
     for (i, (_, parent, _)) in parents.iter().enumerate() {
-        request(input, parent, parent_id + i as u32)?;
+        request(input, 16, parent_id + i as u32, parent.as_bytes(), &[])?;
     }
-    let mut seen = vec![false; parents.len()];
-    for _ in &parents {
-        let packet = reply(output)?;
-        let id = u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?);
-        let i = id.checked_sub(parent_id)? as usize;
-        if i >= parents.len() || seen[i] { return None; }
-        seen[i] = true;
-        if let Some(Ok(parent)) = name(&packet) {
-            let (target, _, child) = &parents[i];
-            result[*target] = Some(super::locations::join(&parent, child, false));
+    replies(output, parent_id, parents.len(), |i, packet| {
+        if let Some(Ok(parent)) = name(packet) {
+            let (target, _, child) = parents[i];
+            result[target] = Some(super::locations::join(&parent, child, false));
         }
-    }
+        Some(())
+    })?;
     Some(result)
 }
 
 type Paths = Vec<Option<String>>;
 
-// Read exactly one new owner witness. Do not return file data or retain a
-// handle across requests. A match requires the 32 bytes AND EOF at byte 32.
-fn witness(input: &mut impl Write, output: &mut impl Read, path: &str, expected: &[u8; 32],
-    serial: &mut u32) -> Option<bool> {
-    let first = serial.checked_add(1)?;
-    *serial = serial.checked_add(4)?;
-    let mut open = vec![3]; // SSH_FXP_OPEN, SSH_FXF_READ, no attributes
-    open.extend(first.to_be_bytes());
-    open.extend(u32::try_from(path.len()).ok()?.to_be_bytes());
-    open.extend(path.as_bytes());
-    open.extend(1u32.to_be_bytes());
-    open.extend(0u32.to_be_bytes());
-    frame(input, &open).ok()?;
-    let handle = reply(output)?;
-    if handle[1..5] != first.to_be_bytes() { return None; }
-    if handle[0] == 101 { return Some(false); }
-    let length = u32::from_be_bytes(handle.get(5..9)?.try_into().ok()?) as usize;
-    if handle[0] != 102 || length > 256 || length + 9 != handle.len() { return None; }
-
-    // Pipeline the two independent reads. CLOSE follows them on this handle.
-    // Replies may arrive out of order. A missing or duplicate id retires it.
-    for (index, offset, count) in [(1, 0u64, 32u32), (2, 32, 1), (3, 0, 0)] {
-        let mut packet = vec![if count == 0 { 4 } else { 5 }];
-        packet.extend((first + index).to_be_bytes());
-        packet.extend(&handle[5..]);
-        if count != 0 {
-            packet.extend(offset.to_be_bytes());
-            packet.extend(count.to_be_bytes());
-        }
-        frame(input, &packet).ok()?;
-    }
-    let mut answers = [None; 3];
-    for _ in 0..3 {
-        let packet = reply(output)?;
-        let id = u32::from_be_bytes(packet[1..5].try_into().ok()?);
-        let slot = id.checked_sub(first + 1)? as usize;
-        let item = answers.get_mut(slot)?;
-        if item.is_some() { return None; }
-        let field = u32::from_be_bytes(packet.get(5..9)?.try_into().ok()?);
-        *item = Some(match (slot, packet[0]) {
-            (0, 103) => field == 32 && &packet[9..] == expected,
-            (1, 101) => field == 1, // SSH_FX_EOF
-            (2, 101) if field == 0 => true,
-            (0, 101) | (1, 103) => false,
-            _ => return None,
-        });
-    }
-    Some(answers == [Some(true); 3])
+enum Proof {
+    Read([u8; 32]),
+    Create([u8; 32]),
 }
 
-/// Create the answer to an owner's write challenge. An existing file is never
-/// touched. `false` means that no file of ours is left behind.
-fn place(input: &mut impl Write, output: &mut impl Read, path: &str, content: &[u8; 32],
+// One new handle per challenge. A protocol failure retires the whole session.
+fn prove(input: &mut impl Write, output: &mut impl Read, path: &str, proof: Proof,
     serial: &mut u32) -> Option<bool> {
     let first = serial.checked_add(1)?;
     *serial = serial.checked_add(4)?;
-    let length = u32::try_from(path.len()).ok()?.to_be_bytes();
-    let mut open = vec![3]; // SSH_FXP_OPEN, WRITE | CREAT | EXCL, no attributes
-    open.extend(first.to_be_bytes());
-    open.extend(length);
-    open.extend(path.as_bytes());
-    open.extend(0x2au32.to_be_bytes());
-    open.extend(0u32.to_be_bytes());
-    frame(input, &open).ok()?;
-    let handle = reply(output)?;
-    if handle[1..5] != first.to_be_bytes() { return None; }
-    if handle[0] == 101 { return Some(false); }
-    if handle[0] != 102 { return None; }
+    let flags: u32 = match proof {
+        Proof::Read(_) => 1,
+        Proof::Create(_) => 0x2a, // WRITE | CREAT | EXCL
+    };
+    request(input, 3, first, path.as_bytes(), &[&flags.to_be_bytes(), &[0; 4]])?;
+    let packet = reply(output)?;
+    if packet[1..5] != first.to_be_bytes() { return None; }
+    if packet[0] == 101 { return Some(false); }
+    let length = u32::from_be_bytes(packet.get(5..9)?.try_into().ok()?) as usize;
+    if packet[0] != 102 || length > 256 || packet.len() != 9 + length { return None; }
+    let handle = &packet[9..];
 
-    let mut write = vec![6];
-    write.extend((first + 1).to_be_bytes());
-    write.extend(&handle[5..]);
-    write.extend(0u64.to_be_bytes());
-    write.extend(32u32.to_be_bytes());
-    write.extend(content);
-    frame(input, &write).ok()?;
-    let mut close = vec![4];
-    close.extend((first + 2).to_be_bytes());
-    close.extend(&handle[5..]);
-    frame(input, &close).ok()?;
-    let mut status = [None; 2];
-    for _ in 0..2 {
-        let packet = reply(output)?;
-        let slot = u32::from_be_bytes(packet[1..5].try_into().ok()?).checked_sub(first + 1)? as usize;
-        let item = status.get_mut(slot)?;
-        if packet[0] != 101 || item.is_some() { return None; }
-        *item = Some(packet.get(5..9)? == [0; 4]);
+    let mut ok = true;
+    match proof {
+        Proof::Read(expected) => {
+            // Require both matching bytes and EOF exactly at offset 32.
+            request(input, 5, first + 1, handle, &[&[0; 8], &32u32.to_be_bytes()])?;
+            request(input, 5, first + 2, handle, &[&32u64.to_be_bytes(), &1u32.to_be_bytes()])?;
+            request(input, 4, first + 3, handle, &[])?;
+            replies(output, first + 1, 3, |i, packet| {
+                let field = u32::from_be_bytes(packet.get(5..9)?.try_into().ok()?);
+                ok &= match (i, packet[0]) {
+                    (0, 103) => field == 32 && packet[9..] == expected,
+                    (1, 101) => field == 1,
+                    (2, 101) if field == 0 => true,
+                    (0, 101) | (1, 103) => false,
+                    _ => return None,
+                };
+                Some(())
+            })?;
+        }
+        Proof::Create(content) => {
+            request(input, 6, first + 1, handle, &[&[0; 8], &32u32.to_be_bytes(), &content])?;
+            request(input, 4, first + 2, handle, &[])?;
+            replies(output, first + 1, 2, |_, packet| {
+                if packet[0] != 101 { return None; }
+                ok &= packet.get(5..9)? == [0; 4];
+                Some(())
+            })?;
+            if !ok {
+                request(input, 13, first + 3, path.as_bytes(), &[])?;
+                let removed = reply(output)?;
+                if removed[0] != 101 || removed[1..5] != (first + 3).to_be_bytes()
+                    || !matches!(u32::from_be_bytes(removed.get(5..9)?.try_into().ok()?), 0 | 2) {
+                    return None;
+                }
+            }
+        }
     }
-    if status == [Some(true); 2] { return Some(true); }
-    let mut remove = vec![13];
-    remove.extend((first + 3).to_be_bytes());
-    remove.extend(length);
-    remove.extend(path.as_bytes());
-    frame(input, &remove).ok()?;
-    (reply(output)?[1..5] == (first + 3).to_be_bytes()).then_some(false)
+    Some(ok)
 }
 
 enum Request {
     Paths(Vec<String>, mpsc::SyncSender<Option<Paths>>),
-    Witness(String, [u8; 32], mpsc::SyncSender<Option<bool>>),
-    Place(String, [u8; 32], mpsc::SyncSender<Option<bool>>),
+    Proof(String, Proof, mpsc::SyncSender<Option<bool>>),
 }
 
 enum Outcome<T = Paths> { Complete(T), Failed, Busy }
@@ -237,12 +212,8 @@ impl Session {
                         let healthy = result.is_some();
                         if response.send(result).is_err() || !healthy { break; }
                     }
-                    Request::Witness(path, expected, response) => {
-                        let result = witness(&mut input, &mut output, &path, &expected, &mut serial);
-                        if response.send(result).is_err() || result.is_none() { break; }
-                    }
-                    Request::Place(path, content, response) => {
-                        let result = place(&mut input, &mut output, &path, &content, &mut serial);
+                    Request::Proof(path, proof, response) => {
+                        let result = prove(&mut input, &mut output, &path, proof, &mut serial);
                         if response.send(result).is_err() || result.is_none() { break; }
                     }
                 }
@@ -459,7 +430,7 @@ impl Runtime {
     pub(super) fn check_witness(&self, loc: &super::locations::Location, env: &super::rclone::Env,
         alias: &str, wire: &str, token: &str) -> Option<bool> {
         let expected = token.as_bytes().try_into().ok()?;
-        self.proof(loc, env, alias, wire, |send| Request::Witness(wire.to_owned(), expected, send))
+        self.proof(loc, env, alias, wire, |send| Request::Proof(wire.to_owned(), Proof::Read(expected), send))
             .map(|answer| answer.unwrap_or(false))
     }
 
@@ -468,7 +439,7 @@ impl Runtime {
     pub(super) fn place_witness(&self, loc: &super::locations::Location, env: &super::rclone::Env,
         alias: &str, wire: &str, content: &str) -> bool {
         let Ok(bytes) = content.as_bytes().try_into() else { return false; };
-        self.proof(loc, env, alias, wire, |send| Request::Place(format!("{wire}.write"), bytes, send)) == Some(Some(true))
+        self.proof(loc, env, alias, wire, |send| Request::Proof(format!("{wire}.write"), Proof::Create(bytes), send)) == Some(Some(true))
     }
 
     pub(super) fn resolve_sftp_paths(&self, peer: &Peer, ssh: &[String], paths: &[String]) -> Paths {
@@ -494,13 +465,18 @@ fn canonical(input: &mut impl Write, output: &mut impl Read, path: &str) -> Opti
 mod tests {
     use super::*;
 
-    fn named(id: u32, path: &str) -> Vec<u8> {
-        let mut packet = vec![104];
+    fn packet(kind: u8, id: u32, field: u32, data: &[u8]) -> Vec<u8> {
+        let mut packet = vec![kind];
         packet.extend(id.to_be_bytes());
-        packet.extend(1u32.to_be_bytes());
-        packet.extend((path.len() as u32).to_be_bytes());
-        packet.extend(path.as_bytes());
+        packet.extend(field.to_be_bytes());
+        packet.extend_from_slice(data);
         packet
+    }
+
+    fn named(id: u32, path: &str) -> Vec<u8> {
+        let mut value = packet(104, id, 1, &(path.len() as u32).to_be_bytes());
+        value.extend_from_slice(path.as_bytes());
+        value
     }
 
     #[test]
@@ -508,20 +484,16 @@ mod tests {
         let expected = [b'a'; 32];
         let check = |data: &[u8], eof: bool, second_id: u32| {
             let mut responses = Vec::new();
-            let mut packet = |kind, id: u32, size: u32, bytes: &[u8]| {
-                let mut buf = vec![kind];
-                buf.extend(id.to_be_bytes());
-                buf.extend(size.to_be_bytes());
-                buf.extend(bytes);
-                frame(&mut responses, &buf).unwrap();
+            let mut send = |kind, id, size, bytes: &[u8]| {
+                frame(&mut responses, &packet(kind, id, size, bytes)).unwrap();
             };
-            packet(102, 11, 1, b"h");
+            send(102, 11, 1, b"h");
             // Even a valid EOF can arrive before the body.
-            if eof { packet(101, second_id, 1, b""); } else { packet(103, second_id, 1, b"x"); }
-            packet(103, 12, data.len() as u32, data);
-            packet(101, 14, 0, b"");
+            if eof { send(101, second_id, 1, b""); } else { send(103, second_id, 1, b"x"); }
+            send(103, 12, data.len() as u32, data);
+            send(101, 14, 0, b"");
             let mut serial = 10;
-            let result = witness(&mut Vec::new(), &mut responses.as_slice(), "/test", &expected, &mut serial);
+            let result = prove(&mut Vec::new(), &mut responses.as_slice(), "/test", Proof::Read(expected), &mut serial);
             assert_eq!(serial, 14);
             result
         };
@@ -544,7 +516,9 @@ mod tests {
         let (mut input, mut output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         initialize(&mut input, &mut output).unwrap();
         let mut serial = 0;
-        let mut answer = |path: &std::path::Path, byte| place(&mut input, &mut output, path.to_str().unwrap(), &[byte; 32], &mut serial);
+        let mut answer = |path: &std::path::Path, byte| {
+            prove(&mut input, &mut output, path.to_str().unwrap(), Proof::Create([byte; 32]), &mut serial)
+        };
         assert_eq!(answer(&path, b'a'), Some(true));
         assert_eq!(answer(&path, b'b'), Some(false));
         assert_eq!(std::fs::read(&path).unwrap(), [b'a'; 32]);
@@ -557,29 +531,33 @@ mod tests {
 
     #[test]
     fn a_failed_write_answer_is_removed_before_the_fallback() {
+        let prove_write = |responses: &[u8]| {
+            let mut sent = Vec::new();
+            let result = prove(&mut sent, &mut &responses[..], "/proof", Proof::Create([b'a'; 32]), &mut 0);
+            let mut packets = sent.as_slice();
+            let kinds: Vec<u8> = std::iter::from_fn(|| reply(&mut packets).map(|p| p[0])).collect();
+            (result, kinds)
+        };
         let mut responses = Vec::new();
-        for (kind, id, field) in [(102u8, 1u32, 1u32), (101, 3, 0), (101, 2, 4), (101, 4, 0)] {
-            let mut packet = vec![kind];
-            packet.extend(id.to_be_bytes());
-            packet.extend(field.to_be_bytes());
-            if kind == 102 { packet.push(b'h'); }
-            frame(&mut responses, &packet).unwrap();
+        frame(&mut responses, &packet(102, 1, 2, b"h")).unwrap();
+        // A malformed handle must never be echoed in WRITE, CLOSE or REMOVE.
+        assert_eq!(prove_write(&responses), (None, vec![3]));
+        responses.clear();
+        frame(&mut responses, &packet(102, 1, 1, b"h")).unwrap();
+        assert_eq!(prove_write(&responses).0, None); // disconnected after OPEN
+        for (id, status) in [(3, 0), (2, 4), (4, 0)] {
+            frame(&mut responses, &packet(101, id, status, &[])).unwrap();
         }
-        let mut sent = Vec::new();
-        assert_eq!(place(&mut sent, &mut responses.as_slice(), "/proof", &[b'a'; 32], &mut 0), Some(false));
-        let mut packets = sent.as_slice();
-        let kinds: Vec<u8> = std::iter::from_fn(|| reply(&mut packets).map(|packet| packet[0])).collect();
-        assert_eq!(kinds, [3, 6, 4, 13]);
-        // A connection lost after OPEN leaves the outcome open.
-        assert_eq!(place(&mut Vec::new(), &mut &responses[..14], "/proof", &[b'a'; 32], &mut 0), None);
+        assert_eq!(prove_write(&responses), (Some(false), vec![3, 6, 4, 13]));
+        *responses.last_mut().unwrap() = 3; // failed removal is not a clean refusal
+        assert_eq!(prove_write(&responses), (None, vec![3, 6, 4, 13]));
     }
 
     #[test]
     fn batch_accepts_out_of_order_replies_and_resolves_absent_parent_once() {
         let mut output=Vec::new();
         frame(&mut output,&[2,0,0,0,3]).unwrap();
-        let mut absent=vec![101];absent.extend(2u32.to_be_bytes());absent.extend(2u32.to_be_bytes());
-        frame(&mut output,&absent).unwrap();
+        frame(&mut output, &packet(101, 2, 2, &[])).unwrap();
         frame(&mut output,&named(1,"/actual/source")).unwrap();
         frame(&mut output,&named(3,"/actual/parent")).unwrap();
         let mut input=Vec::new();
