@@ -264,8 +264,9 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
 }
 
 struct ResponseBody {
-    receiver: mpsc::Receiver<std::result::Result<Bytes,RpcError>>,
-    producer: JoinHandle<()>,
+    receiver: mpsc::Receiver<Bytes>,
+    producer: JoinHandle<std::result::Result<(),RpcError>>,
+    done: bool,
     remaining: Option<u64>,
 }
 impl Body for ResponseBody {
@@ -273,12 +274,23 @@ impl Body for ResponseBody {
     type Error=BoxError;
     fn poll_frame(mut self: Pin<&mut Self>, cx:&mut Context<'_>) -> Poll<Option<std::result::Result<Frame<Bytes>,BoxError>>> {
         match self.receiver.poll_recv(cx) {
-            Poll::Ready(Some(Ok(bytes))) => {
+            Poll::Ready(Some(bytes)) => {
                 if let Some(left) = &mut self.remaining { *left = left.saturating_sub(bytes.len() as u64); }
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Box::new(error)))),
-            Poll::Ready(None) => Poll::Ready(None), Poll::Pending => Poll::Pending,
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) if self.done => Poll::Ready(None),
+            // A full payload queue must never mask the producer's final error.
+            // Even a panic or cancellation is a truncated response, not EOF.
+            Poll::Ready(None) => {
+                let result = std::task::ready!(std::future::Future::poll(Pin::new(&mut self.producer), cx));
+                self.done = true;
+                Poll::Ready(match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(Err(Box::new(error) as BoxError)),
+                    Err(error) => Some(Err(Box::new(error) as BoxError)),
+                })
+            }
         }
     }
     fn size_hint(&self) -> SizeHint {
@@ -305,19 +317,18 @@ fn receive_body(mut reader:BoxReader,length:Option<u64>,limit:Option<u64>,deadli
                 }
                 bytes.truncate(count);
                 if let Some(left)=&mut remaining {*left-=count as u64;}
-                if sender.send(Ok(Bytes::from(bytes))).await.is_err() {return Ok(());}
+                if sender.send(Bytes::from(bytes)).await.is_err() {return Ok(());}
                 delivered.fetch_add(count as u64,Ordering::Relaxed);
             }
         };
-        let result=transfer_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())),renewable,&delivered,async {
+        transfer_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())),renewable,&delivered,async {
             tokio::select! {
                 result=transfer=>result,
                 _=changes.changed()=>Err(RpcError::unknown(ErrorCode::GrantRevoked,"存储授权或服务状态变化，数据流已停止。")),
             }
-        }).await.unwrap_or_else(|_|Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件读取超时。")));
-        if let Err(error)=result {let _=timeout(IDLE,sender.send(Err(error))).await;}
+        }).await.unwrap_or_else(|_|Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件读取超时。")))
     });
-    ResponseBody {receiver,producer,remaining:length}.boxed_unsync()
+    ResponseBody {receiver,producer,done:false,remaining:length}.boxed_unsync()
 }
 
 struct UploadBody { reader:BoxReader, remaining:Option<u64>, bytes:Arc<AtomicU64>, done:bool }
@@ -486,6 +497,28 @@ fn decode_response_error(bytes:&[u8])->RpcError {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn full_download_queue_cannot_erase_unknown_length_error() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_tx, changes) = tokio::sync::watch::channel(0);
+        let body = receive_body(Box::new(io::Cursor::new(vec![1u8; CHUNK * 3])), None, None,
+            now_ms() + 1_000, true, changes, slots.clone().acquire_owned().await.unwrap());
+        // The first two chunks fill the queue. Leave the third blocked past
+        // both the idle timeout and the old error-enqueue timeout.
+        let _released = slots.acquire().await.unwrap();
+        let error = body.collect().await.err().expect("timed out producer reported EOF");
+        assert_eq!(error.downcast_ref::<RpcError>().unwrap().code, ErrorCode::DeadlineExceeded);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_length_clean_eof_is_preserved() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_tx, changes) = tokio::sync::watch::channel(0);
+        let body = receive_body(Box::new(io::Cursor::new(b"abc")), None, None,
+            now_ms() + 1_000, true, changes, slots.acquire_owned().await.unwrap());
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "abc");
+    }
+
     #[tokio::test]
     async fn payload_progress_extends_only_the_renewable_lease() {
         let bytes = AtomicU64::new(0);
