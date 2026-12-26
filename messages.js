@@ -371,7 +371,10 @@ function createMessages(request, reveal) {
                 const result=await request(past.query);
                 if (!visible || past!==history || past.selected!==active || key(result.owner)!==key(data.owner)) return;
                 if (JSON.stringify(result.messages)!==JSON.stringify(past.rows)) {
-                    history=result.messages.length ? {...past,rows:result.messages} : null;
+                    // A receipt update keeps this cursor. An in-flight earlier()
+                    // still belongs to it until the user leaves the page.
+                    if (result.messages.length) past.rows=result.messages;
+                    else history=null;
                     paint();
                 }
             }
@@ -493,6 +496,9 @@ function createMessages(request, reveal) {
         wanted = [];
         requested = key(member);
         revision = '';
+        // The previous poll may only return "unchanged". The cleared view
+        // needs a fresh list immediately when that request settles.
+        if (listing) again = true;
         shown = [];
         feed.replaceChildren();
         ui('nav').replaceChildren();
