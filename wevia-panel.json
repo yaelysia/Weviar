@@ -1,0 +1,22 @@
+[
+  "agent-tools.js",
+  "agents.css",
+  "agents.js",
+  "ai-runtime.css",
+  "ai-runtime.js",
+  "android-control.js",
+  "console-ui.js",
+  "management.js",
+  "messages.css",
+  "messages.js",
+  "nodes.css",
+  "nodes.js",
+  "projects.css",
+  "projects.js",
+  "resources.css",
+  "storage.css",
+  "storage.js",
+  "streaming-markdown.js",
+  "vendor/markdown-it.min.js",
+  "wevia-ui.css"
+]

@@ -74,29 +74,11 @@ SKILL_TEMPLATE = ROOT / 'skills' / SKILL_NAME / 'SKILL.md'
 ENDPOINT = re.compile(r'[a-f0-9]{64}')
 USERNAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
-ASSETS = {
-    '/': ('nodes.html', 'text/html'),
-    '/wevia-ui.css': ('wevia-ui.css', 'text/css'),
-    '/nodes.css': ('nodes.css', 'text/css'),
-    '/projects.js': ('projects.js', 'application/javascript'),
-    '/console-ui.js': ('console-ui.js', 'application/javascript'),
-    '/projects.css': ('projects.css', 'text/css'),
-    '/nodes.js': ('nodes.js', 'application/javascript'),
-    '/android-control.js': ('android-control.js', 'application/javascript'),
-    '/storage.css': ('storage.css', 'text/css'),
-    '/resources.css': ('resources.css', 'text/css'),
-    '/storage.js': ('storage.js', 'application/javascript'),
-    '/messages.js': ('messages.js', 'application/javascript'),
-    '/agents.js': ('agents.js', 'application/javascript'),
-    '/streaming-markdown.js': ('streaming-markdown.js', 'application/javascript'),
-    '/ai-runtime.js': ('ai-runtime.js', 'application/javascript'),
-    '/ai-runtime.css': ('ai-runtime.css', 'text/css'),
-    '/agent-tools.js': ('agent-tools.js', 'application/javascript'),
-    '/vendor/markdown-it.min.js': ('vendor/markdown-it.min.js', 'application/javascript'),
-    '/agents.css': ('agents.css', 'text/css'),
-    '/messages.css': ('messages.css', 'text/css'),
-    '/management.js': ('management.js', 'application/javascript'),
-}
+ASSETS = {'/': ('nodes.html', 'text/html')}
+for _asset in json.loads((ROOT / 'wevia-panel.json').read_text(encoding='utf-8')):
+    if not re.fullmatch(r'(?:vendor/)?[A-Za-z0-9._-]+\.(?:js|css)', _asset):
+        raise ValueError(f'无效的面板资源 {_asset}')
+    ASSETS['/' + _asset] = (_asset, 'text/css' if _asset.endswith('.css') else 'application/javascript')
 
 
 def state_id(state):

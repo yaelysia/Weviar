@@ -110,8 +110,30 @@ fn build_catalog() {
     fs::write(path, serde_json::to_vec(&catalog).unwrap()).unwrap();
 }
 
+// Keep exact path matching in the binary. Neither the URL nor a runtime
+// change to the page should be able to add files to the serving list.
+fn build_panel() {
+    let names: Vec<String> = serde_json::from_str(include_str!("../wevia-panel.json")).unwrap();
+    let mut routes = String::from("match path {\n");
+    for name in names {
+        let file = name.strip_prefix("vendor/").unwrap_or(&name);
+        assert!(file.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)));
+        let mime = match file.rsplit_once('.') {
+            Some((_, "js")) => "application/javascript",
+            Some((_, "css")) => "text/css",
+            _ => panic!("unknown panel asset {name}"),
+        };
+        let url = format!("/{name}");
+        routes.push_str(&format!("    {url:?} => Some(({name:?}, {mime:?})),\n"));
+    }
+    routes.push_str("    _ => None,\n}");
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("panel.rs");
+    fs::write(path, routes).unwrap();
+}
+
 fn main() {
     build_catalog();
+    build_panel();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {

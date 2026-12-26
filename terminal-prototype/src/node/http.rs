@@ -123,30 +123,10 @@ async fn json_body(parts: &Parts, body: Incoming, limit: usize) -> Result<Value>
 }
 
 fn asset(path: &str) -> Option<(&'static str, &'static str)> {
-    Some(match path {
-        "/" => ("nodes.html", "text/html"),
-        "/wevia-ui.css" => ("wevia-ui.css", "text/css"),
-        "/nodes.css" => ("nodes.css", "text/css"),
-        "/projects.js" => ("projects.js", "application/javascript"),
-        "/console-ui.js" => ("console-ui.js", "application/javascript"),
-        "/projects.css" => ("projects.css", "text/css"),
-        "/nodes.js" => ("nodes.js", "application/javascript"),
-        "/android-control.js" => ("android-control.js", "application/javascript"),
-        "/storage.css" => ("storage.css", "text/css"),
-        "/resources.css" => ("resources.css", "text/css"),
-        "/storage.js" => ("storage.js", "application/javascript"),
-        "/messages.js" => ("messages.js", "application/javascript"),
-        "/agents.js" => ("agents.js", "application/javascript"),
-        "/streaming-markdown.js" => ("streaming-markdown.js", "application/javascript"),
-        "/ai-runtime.js" => ("ai-runtime.js", "application/javascript"),
-        "/ai-runtime.css" => ("ai-runtime.css", "text/css"),
-        "/agent-tools.js" => ("agent-tools.js", "application/javascript"),
-        "/vendor/markdown-it.min.js" => ("vendor/markdown-it.min.js", "application/javascript"),
-        "/agents.css" => ("agents.css", "text/css"),
-        "/messages.css" => ("messages.css", "text/css"),
-        "/management.js" => ("management.js", "application/javascript"),
-        _ => return None,
-    })
+    if path == "/" {
+        return Some(("nodes.html", "text/html"));
+    }
+    include!(concat!(env!("OUT_DIR"), "/panel.rs"))
 }
 
 async fn get(server: &Server, c: &Connection, req: &Parts, path: &str) -> Reply {
@@ -923,6 +903,7 @@ mod tests {
         assert_eq!(asset("/vendor/markdown-it.min.js").unwrap().0,"vendor/markdown-it.min.js");
         assert!(asset("/android-control.js").is_some());
         assert!(asset("/../nodes.js").is_none());
+        assert!(asset("/cc.js").is_none());
         assert!(asset("/nodes.js?other=1").is_none());
     }
 }

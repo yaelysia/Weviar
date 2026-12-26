@@ -41,6 +41,8 @@ python -B tools/prepare-node-release.py status --revision <提交或标签>
 | 手头已有的发行 ZIP | `python -B tools/test-node-package.py <ZIP> --smoke --require-rclone`。修改冒烟脚本的判断时，可用这个入口直接复现 |
 | 实际发行包的完整验收 | 用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建。`tools/test-node-package.py` 验证启动、页面资源、资源采样、存储、终端和更新，Linux CI 用 `--browser` 验证实际 HTTP 页面 |
 
+主控台的脚本与样式只允许 [wevia-panel.json](../wevia-panel.json) 中的相对文件名。添加或移除资源时同步修改 `nodes.html` 和这份清单。Rust 在构建时生成精确的 GET 路由，Python 和 PowerShell 源码兼容入口从同一清单建立映射。页面引用、文件内容和 MIME 类型由 `agent_console`、`windows_compat` 和实际发行包分别核对。独立协作台继续使用自己的资源范围。
+
 实际 ZIP 的冒烟验证隔离节点能启动，健康接口返回匹配的版本、协议和状态标识，页面响应与包内文件一致。首次启动尚未入域时织域端点允许为空。完整包验收复用此次构建及 ZIP。Rust 测试和 release 构建分别核对退出码，release 构建可用 `cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml`。依赖可用后运行真实 SSH、发行版 Rclone 和原生库相关用例，缺依赖导致的跳过要如实记录。
 
 桌面包的启动器、终端程序、系统库、网络组件和 Rclone 路径由 [PackageFiles](../tools/node_package.py) 按目标平台声明。构建、解包回归和发布前资产检查共用此清单。平台、文件内容、执行权限、版本和许可证仍由各入口单独核对。计算清单和构建缓存的文件摘要时分块读取，Python 3.10 也可运行验包测试。

@@ -35,15 +35,16 @@ class AgentConsoleTest(unittest.TestCase):
             self.assertEqual(rows[1],{'url':proxy.return_value.url})
             self.assertEqual(rows[1],rows[2])
 
-    def test_powershell_panel_serves_every_page_asset_with_its_mime_type(self):
+    def test_panel_allowlist_matches_every_page_asset_and_mime_type(self):
+        import workbench_node
         root=Path(wevia_claude.__file__).parent
-        ps=(root/'workbench-node.ps1').read_text()
         assets=re.findall(r'(?:src|href)="/([^"]+\.(?:css|js))"',(root/'nodes.html').read_text())
         self.assertIn('vendor/markdown-it.min.js',assets)
         self.assertIn('android-control.js',assets)
+        self.assertCountEqual(workbench_node.ASSETS, ['/', *('/'+name for name in assets)])
         for asset in assets:
             mime='application/javascript' if asset.endswith('.js') else 'text/css'
-            self.assertIn("'GET /%s' { $asset = '%s'; $type = '%s' }"%(asset,asset,mime),ps)
+            self.assertEqual(workbench_node.ASSETS['/'+asset],(asset,mime))
             self.assertTrue((root/asset).is_file())
 
     def test_sdk_probe_does_not_download_and_failed_install_is_not_published(self):

@@ -104,11 +104,14 @@ try {
 
     $tokens=$null; $errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $env:WEVIA_TEST_ROOT 'workbench-node.ps1'),[ref]$tokens,[ref]$errors)
-    $handler=$ast.Find({param($item) $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -eq 'Handle'},$false)
-    Invoke-Expression $handler.Extent.Text
+    foreach ($func in $ast.FindAll({param($item) $item -is [Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -in 'Handle','Get-PanelAssets'},$false)) {
+        Invoke-Expression $func.Extent.Text
+    }
+    $utf8=[Text.UTF8Encoding]::new($false)
+    $panelAssets=Get-PanelAssets $env:WEVIA_TEST_ROOT
     $script:panelReads=0
     function Get-Panel { $script:panelReads++; @{csrf='private-fixture'} }
-    function Send($response,$status,$type,$body) { $script:lastStatus=$status; $script:lastBody=$body }
+    function Send($response,$status,$type,$body) { $script:lastStatus=$status; $script:lastBody=$body; $script:lastType=$type }
     $request=[pscustomobject]@{UserHostName='127.0.0.1:18769';RemoteEndPoint=$source;LocalEndPoint=$destination;HttpMethod='GET';Url=[uri]'http://127.0.0.1:18769/api/nodes'}
     $context=[pscustomobject]@{Request=$request;Response=[pscustomobject]@{}}
     $nodeAccountSid=$nobody
@@ -117,6 +120,18 @@ try {
     $nodeAccountSid=[Security.Principal.WindowsIdentity]::GetCurrent().User
     Handle $context
     if ($lastStatus -ne 200 -or $panelReads -ne 1 -or $lastBody -notmatch 'private-fixture') { throw 'Valid account could not read its panel' }
+    $html=[IO.File]::ReadAllText((Join-Path $env:WEVIA_TEST_ROOT 'nodes.html'),$utf8)
+    foreach ($link in [regex]::Matches($html,'(?:src|href)="/([^"]+\.(?:js|css))"')) {
+        $name=$link.Groups[1].Value
+        $request.Url=[uri]"http://127.0.0.1:18769/$name"
+        Handle $context
+        $type=if ($name.EndsWith('.css')) { 'text/css' } else { 'application/javascript' }
+        $body=[IO.File]::ReadAllText((Join-Path $env:WEVIA_TEST_ROOT $name),$utf8)
+        if ($lastStatus -ne 200 -or $lastType -ne $type -or $lastBody -cne $body) { throw "Bad panel asset $name" }
+    }
+    $request.Url=[uri]'http://127.0.0.1:18769/cc.js'
+    Handle $context
+    if ($lastStatus -ne 404) { throw 'Served a non-panel script' }
 } finally {
     if ($accepted) { $accepted.Dispose() }
     $client.Dispose(); $listener.Stop()
