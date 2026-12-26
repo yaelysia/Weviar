@@ -1,4 +1,5 @@
 use super::*;
+use weviar_core::identity::hash;
 use serde_json::json;
 
 fn key(seed:u8)->String {
