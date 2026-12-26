@@ -54,7 +54,8 @@ class TransfersActivity : Activity() {
     private var visibleLimit = 50
     private var lastPresentation = ""
     private var pollIndex = 0
-    private val pollFailed = mutableSetOf<String>()
+    private val retries = TransferPollSchedule()
+    private var networkRevision = -1L
     private val observer: (JSONObject) -> Unit = { render(it) }
     private val poll = Runnable { queryNext() }
     private val connection = object : ServiceConnection {
@@ -119,6 +120,14 @@ class TransfersActivity : Activity() {
         members = (0 until roster.length()).mapNotNull { roster.optJSONObject(it) }
         val tasks = snapshot.optJSONObject("storage")?.optJSONArray("tasks") ?: JSONArray()
         moreTasks = snapshot.optJSONObject("storage")?.optBoolean("more_tasks") == true
+        val network = snapshot.optJSONObject("platform_status")?.optJSONObject("network")
+        val revision = network?.optLong("revision", -1L) ?: -1L
+        if (networkRevision != revision && network?.optBoolean("available") == true &&
+            !network.optBoolean("blocked") && !network.optBoolean("suspended")) {
+            retries.reconnected()
+            schedulePoll()
+        }
+        networkRevision = revision
         val signature = tasks.toString() + roster.toString() + localEndpoint + running + moreTasks
         if (signature == lastPresentation) return
         lastPresentation = signature
@@ -211,7 +220,7 @@ class TransfersActivity : Activity() {
     private fun updateRow(row: TaskViews, record: JSONObject) {
         val phase = transferPhase(record)
         val latest = record.optJSONObject("latest")
-        val job = latest?.optJSONObject("job")
+        val job = latest?.optJSONObject("job") ?: record.optJSONObject("job")
         row.name.text = job?.optString("name")?.takeIf { it.isNotBlank() }
             ?: if (record.optJSONObject("request")?.optBoolean("directory") == true) "文件夹复制" else "文件复制"
         val request = record.optJSONObject("request")
@@ -237,7 +246,7 @@ class TransfersActivity : Activity() {
         }.joinToString(" · ")
         row.statistics.visibility = if (row.statistics.text.isEmpty()) View.GONE else View.VISIBLE
         val queryError = record.optJSONObject("query_error")?.optString("message")?.takeIf { it.isNotBlank() }
-        row.note.text = queryError ?: when (phase) {
+        row.note.text = if (phase == "not_started") copyRejection(record) else queryError ?: when (phase) {
             "accepted" -> "已受理，尚未确认执行进度。"
             "cancelling" -> "取消已受理，等待执行端确认最终状态。"
             "missing" -> "原执行端未找到该任务，未重新提交。"
@@ -248,6 +257,7 @@ class TransfersActivity : Activity() {
         row.cancel.visibility = if (phase in setOf("running", "accepted")) View.VISIBLE else View.GONE
         // The existing resume endpoint explicitly supports native jobs only.
         row.resume.visibility = if (phase in setOf("cancelled", "error", "failed", "interrupted") && job?.optString("mode") == "native") View.VISIBLE else View.GONE
+        row.query.visibility = if (phase == "not_started") View.GONE else View.VISIBLE
         row.query.isEnabled = !busy
         row.cancel.isEnabled = !busy
         row.resume.isEnabled = !busy
@@ -297,7 +307,7 @@ class TransfersActivity : Activity() {
 
     private fun refresh() {
         if (!visible || busy) return
-        pollFailed.clear()
+        retries.reset()
         submit(JSONObject().put("op", "status"), manual = true) {
             status.text = "本机记录已刷新。"
             queryNext()
@@ -307,33 +317,44 @@ class TransfersActivity : Activity() {
     private fun queryNext() {
         if (!visible || isFinishing || isDestroyed) return
         if (busy || dialogOpen || !running || service == null) { schedulePoll(); return }
-        val active = records.filter { transferPhase(it) in setOf("running", "accepted", "cancelling") && it.optString("request_id") !in pollFailed }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val active = pollableIds().filter { retries.due(it) <= now }
         if (active.isEmpty()) { schedulePoll(); return }
         val selected = active[pollIndex.mod(active.size)]
-        pollIndex = (pollIndex + 1) % maxOf(1, active.size)
-        taskAction("copy_query", selected.optString("request_id"), automatic = true)
+        pollIndex = (pollIndex + 1) % active.size
+        taskAction("copy_query", selected, automatic = true)
     }
+
+    private fun pollableIds() = records.filter { transferPhase(it) in setOf("running", "accepted", "cancelling") }
+        .map { it.getString("request_id") }
 
     private fun schedulePoll() {
         handler.removeCallbacks(poll)
-        if (visible && running && !dialogOpen && !isFinishing && !isDestroyed &&
-            records.any { transferPhase(it) in setOf("running", "accepted", "cancelling") && it.optString("request_id") !in pollFailed }
-        ) handler.postDelayed(poll, 5000)
+        if (!visible || !running || busy || dialogOpen || isFinishing || isDestroyed) return
+        val next = pollableIds().minOfOrNull { retries.due(it) } ?: return
+        if (next != Long.MAX_VALUE)
+            handler.postDelayed(poll, maxOf(5000L, next - android.os.SystemClock.elapsedRealtime()))
     }
 
     private fun taskAction(op: String, id: String, automatic: Boolean = false) {
-        if (!automatic) pollFailed.remove(id)
-        submit(JSONObject().put("op", op).put("request_id", id), manual = !automatic, onFailure = { pollFailed.add(id) }) { result ->
+        if (!automatic) retries.clear(id)
+        fun failed(code: String) {
+            if (op == "copy_query") retries.failed(id, code, android.os.SystemClock.elapsedRealtime())
+        }
+        submit(JSONObject().put("op", op).put("request_id", id), manual = !automatic, onFailure = { failed("connection_closed") }) { result ->
             val error = result.optJSONObject("query_error")
             val latest = result.optJSONObject("latest")
             if (error != null) {
-                pollFailed.add(id)
+                failed(error.optString("code"))
                 status.text = error.optString("message", "请求尚未确认，请查询原执行端。")
-            } else if (!automatic) status.text = when {
-                latest?.optBoolean("found", true) == false -> "原执行端未找到任务，未重新提交。"
-                op == "copy_cancel" -> "取消请求已受理，等待执行端确认最终状态。"
-                op == "copy_resume" -> "已请求原任务恢复，将继续查询进度。"
-                else -> "已更新原执行端的任务状态。"
+            } else {
+                retries.clear(id)
+                if (!automatic) status.text = when {
+                    latest?.optBoolean("found", true) == false -> "原执行端未找到任务，未重新提交。"
+                    op == "copy_cancel" -> "取消请求已受理，等待执行端确认最终状态。"
+                    op == "copy_resume" -> "已请求原任务恢复，将继续查询进度。"
+                    else -> "已更新原执行端的任务状态。"
+                }
             }
         }
     }

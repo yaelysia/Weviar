@@ -60,6 +60,7 @@ class StorageActivity : Activity() {
     private var localEndpoint = ""
     private var localName = "本机"
     private var memberOptions = emptyList<JSONObject>()
+    private var rosterReady = false
     private var currentTarget: JSONObject? = null
     private var requestedEndpoint: String? = null
     private var unavailableEndpoint: String? = null
@@ -82,6 +83,7 @@ class StorageActivity : Activity() {
     private val observer: (JSONObject) -> Unit = { render(it) }
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            rosterReady = false
             service = (binder as CoreService.LocalBinder).service
             service?.observe(observer)
             if (!busy) refresh()
@@ -232,6 +234,10 @@ class StorageActivity : Activity() {
         AndroidNavigation.unread(this, ExchangeRepository.unread(state))
         if (isFinishing || isDestroyed) return
         val profile = state.optJSONObject("profile")
+        // A newly bound service publishes an empty snapshot before opening the
+        // core. Only a complete roster can invalidate a restored incarnation.
+        rosterReady = !profile?.optString("endpoint").isNullOrBlank() && state.optJSONArray("members") != null
+        if (!rosterReady) return
         localEndpoint = profile?.optString("endpoint").orEmpty()
         localName = profile?.optString("name")?.takeIf { it.isNotBlank() }?.let { "本机 · $it" } ?: "本机"
         val roster = state.optJSONArray("members") ?: JSONArray()
@@ -281,11 +287,14 @@ class StorageActivity : Activity() {
             else -> "查看文件复制与进度"
         }
         val submitted = pendingCopyId
-        if (submitted != null && (0 until tasks.length()).any { tasks.optJSONObject(it)?.optString("request_id") == submitted }) {
-            selectedSource = null
-            selectedDestination = null
-            pendingCopyId = null
-            showSelection()
+        if (submitted != null) {
+            val record = (0 until tasks.length()).mapNotNull { tasks.optJSONObject(it) }
+                .firstOrNull { it.optString("request_id") == submitted }
+            if (record != null && record.optString("state") != "submitting") {
+                pendingCopyId = null
+                if (transferPhase(record) == "not_started") status.text = "复制未执行 · " + copyRejection(record)
+                else { selectedSource = null; selectedDestination = null; showSelection() }
+            }
         }
         if (refreshPending && !busy) { refreshPending = false; refresh() }
     }
@@ -395,6 +404,7 @@ class StorageActivity : Activity() {
 
     private fun refresh(after: String? = null) {
         if (service == null) return
+        if (!rosterReady) { refreshPending = true; return }
         if (unavailableEndpoint != null) { showUnavailableDevice(); return }
         if (busy) { if (after == null) refreshPending = true; return }
         refreshPending = false
@@ -568,17 +578,23 @@ class StorageActivity : Activity() {
             .put("execution_candidates", JSONArray(candidates)), onFailure = {
                 // A lost reply may already have a persistent request. Never offer a new automatic submission.
                 val tasks = service?.snapshot()?.optJSONObject("storage")?.optJSONArray("tasks") ?: JSONArray()
-                if ((0 until tasks.length()).any { tasks.optJSONObject(it)?.optString("request_id") == id }) {
-                    selectedSource = null; selectedDestination = null; showSelection()
-                    status.text = "复制结果尚未确认，请到传输记录查询原执行端。"
-                    openTransfers()
-                } else pendingCopyId = null
-            }) {
-            selectedSource = null; selectedDestination = null; showSelection()
-            status.text = if (it.optString("state") == "accepted") "复制已受理，可在传输记录查看。"
-                else "复制结果尚未确认，请查询原执行端。"
-            openTransfers()
+                val record = (0 until tasks.length()).mapNotNull { tasks.optJSONObject(it) }
+                    .firstOrNull { it.optString("request_id") == id }
+                if (record != null) copySubmitted(record) else pendingCopyId = null
+            }, done = ::copySubmitted)
+    }
+
+    private fun copySubmitted(record: JSONObject) {
+        pendingCopyId = null
+        if (transferPhase(record) == "not_started") {
+            status.text = "复制未执行 · " + copyRejection(record)
+            showSelection()
+            return
         }
+        selectedSource = null; selectedDestination = null; showSelection()
+        status.text = if (record.optString("state") == "accepted") "复制已受理，可在传输记录查看。"
+            else "复制结果尚未确认，请查询原执行端。"
+        openTransfers()
     }
 
     private fun drainPendingInputs() {

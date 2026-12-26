@@ -262,6 +262,13 @@ internal object StorageContractProbe {
             check(original.outboxRecord(sendId).getString("state") == "pending")
             expect("not_found") { original.taskRecord(copyId) }
             assertions.put("failed_durable_submission_does_not_change_live_state")
+            original.prepareCopy(JSONObject(), JSONObject().put("request_id", copyId))
+            val denied = original.completeCopy(copyId, JSONObject().put("response", JSONObject()
+                .put("status", "error").put("error", JSONObject().put("execution", "not_started")
+                    .put("message", "destination is read only"))))
+            check(transferPhase(denied) == "not_started" && copyRejection(denied) == "destination is read only")
+            check(taskEvent("running", "complete") == StorageEvent.COMPLETE && taskEvent("complete", "complete") == null)
+            assertions.put("copy_rejection_and_single_terminal_notification")
             val envelope = original.prepareSend(sendId, JSONObject().put("member", caller))
             val refreshed = envelope.getJSONObject("content").getJSONArray("files").getJSONObject(0)
             check(refreshed.getLong("grant_version") == ref.getLong("grant_version") + 2)
