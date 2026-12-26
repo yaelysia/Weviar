@@ -445,7 +445,8 @@ function drawOverviewDevices(rows) {
         }
         update(2, percentOf(sample.cpu?.percent), () => txt(percentOf(sample.cpu?.percent)));
         update(3, resourceBytes(sample.memory?.available), () => txt(resourceBytes(sample.memory?.available)));
-        const gpus = (sample.gpus || []).map(gpu => resourceBytes(gpu.memory?.available)).join('，');
+        const gpus = sample.gpu_sampled_at && staleResource({sampled_at: sample.gpu_sampled_at})
+            ? '等待显存数据' : (sample.gpus || []).map(gpu => resourceBytes(gpu.memory?.available)).join('，');
         update(4, gpus, () => txt(gpus));
         const disk = fullestDisk(sample), text = disk ? disk.path + ' 剩 ' + resourceBytes(disk.available) : '';
         update(5, [text, disk && nearlyFull(disk)], () => txt(text, disk && nearlyFull(disk) ? 'near' : ''));
@@ -483,15 +484,18 @@ function renderResources() {
     show('device-sample-time', sampleTime(sample?.sampled_at * 1000, stale));
     const source = storageSource(id), canBrowse = isLocal || Boolean(source?.connection);
     $('device-open-storage').disabled = !canBrowse;
-    updateList('resource-detail', [id, sample?.cpu, sample?.memory, sample?.gpus], () => {
+    const gpuTime = sample?.gpu_sampled_at ? WeviarUI.updated(sample.gpu_sampled_at * 1000) : '';
+    updateList('resource-detail', [id, sample?.cpu, sample?.memory, sample?.gpus, sample?.gpu_status, gpuTime], () => {
         if (!sample) return ['CPU 占用', '可用内存', '可用显存'].map(label => metric(label, '…', '等待资源数据'));
         const {cpu, memory, gpus = []} = sample;
         return [
             metric('CPU 占用', percentOf(cpu?.percent), [cpu?.logical && cpu.logical + ' 核', cpu?.model].filter(Boolean).join('，'), cpu?.percent, 100),
             metric('可用内存', resourceBytes(memory?.available), memoryNote(memory), memory?.used, memory?.total),
             ...gpus.map(gpu => metric('可用显存', resourceBytes(gpu.memory?.available),
-                [gpu.name, Number.isFinite(gpu.percent) && '占用 ' + percentOf(gpu.percent)].filter(Boolean).join('，'), gpu.memory?.used, gpu.memory?.total)),
-            gpus.length ? null : metric('显卡', '没有独立显卡')
+                [gpu.name, Number.isFinite(gpu.percent) && '占用 ' + percentOf(gpu.percent),
+                    sample.gpu_status === 'partial' && '仅列出已识别的显卡', gpuTime].filter(Boolean).join('，'),
+                gpu.memory?.used, gpu.memory?.total)),
+            gpus.length ? null : metric('显卡', sample.gpu_status === 'complete' ? '没有独立显卡' : '未取得显卡信息', gpuTime)
         ];
     });
     updateList('device-disks', [id, source?.connection, canBrowse, sample?.disks, WeviarUI.assistantReady()], () => {

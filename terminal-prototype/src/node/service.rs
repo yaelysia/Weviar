@@ -70,7 +70,7 @@ pub struct Node {
     mesh_mode: AtomicBool,
     storage: runtime::Runtime,
     management: manage::Snapshots,
-    resources: Arc<Cache>,
+    resources: resources::ResourceCache,
     agents: Arc<Cache>,
     claude: Arc<Cache>,
     storage_ready: AtomicBool,
@@ -222,7 +222,7 @@ impl Node {
             peers,
             storage: runtime::Runtime::new(app.to_owned(), state.to_owned()),
             management: Default::default(),
-            resources: Cache::new(Value::Null),
+            resources: resources::ResourceCache::new(),
             agents: Cache::new(json!({})),
             claude: Cache::new(json!({"label":"正在检测 Claude Code","message":"","ready":false})),
             storage_ready: false.into(),
@@ -312,7 +312,7 @@ impl Node {
         });
     }
     pub fn resources(&self, force: bool) -> Value {
-        self.resources.refresh(force, 15, resources::collect)
+        self.resources.refresh(force)
     }
     fn device(&self) -> Value {
         self.peers.device()

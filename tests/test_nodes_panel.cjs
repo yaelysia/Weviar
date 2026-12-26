@@ -124,6 +124,14 @@ async function check() {
     reply = {...reply, local_resources: sampled, peers: [{...reply.peers[0], last_resources: sampled}]};
     await run('load()');
     assert.ok(words(get('resource-detail')).includes('Fixture CPU'));
+    assert.ok(words(get('resource-detail')).includes('未取得显卡信息'));
+    for (const [status, expected] of [['complete', '没有独立显卡'], ['unavailable', '未取得显卡信息'], ['partial', '未取得显卡信息']]) {
+        reply.peers[0].last_resources = {...sampled, gpu_status: status, gpu_sampled_at: sampled.sampled_at - 100};
+        await run('load()');
+        assert.ok(words(get('resource-detail')).includes(expected));
+    }
+    reply.peers[0].last_resources = sampled;
+    await run('load()');
     assert.ok(get('device-sample-time').textContent.includes('刚刚更新'), '过期设备的旧采样写明时间');
     assert.ok(words(get('device-disks')).includes('/data'));
     assert.equal(get('devices-all').hidden, true);

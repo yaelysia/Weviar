@@ -94,7 +94,10 @@ pub fn volumes() -> Vec<Volume> {
     }
 }
 
-pub fn gpus() -> Vec<String> {
+pub fn gpus() -> Vec<String> { graphics_inventory().0 }
+
+pub fn graphics_inventory() -> (Vec<String>, bool) {
+    let mut rows = Vec::new();
     #[cfg(target_env = "msvc")]
     {
         extern "C" {
@@ -105,13 +108,13 @@ pub fn gpus() -> Vec<String> {
             let name = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name,size) }).trim().to_owned();
             if !name.is_empty() && !super::virtual_gpu_name(&name) && !rows.contains(&name) {rows.push(name);}
         }
-        let mut rows = Vec::<String>::new();
         if unsafe { wevia_discrete_gpu(emit, (&mut rows as *mut Vec<String>).cast()) } != 0 {
-            return rows;
+            return (rows, true);
         }
     }
+    // Preserve usable DXCore rows on partial failure. The display-device
+    // fallback is heuristic and cannot prove that a discrete card is absent.
     unsafe {
-        let mut rows = Vec::new();
         for i in 0..128 {
             let mut device: DISPLAY_DEVICEW = mem::zeroed();
             device.cb = mem::size_of_val(&device) as u32;
@@ -120,7 +123,7 @@ pub fn gpus() -> Vec<String> {
             let name = string(&device.DeviceString);
             if super::known_discrete_gpu_name(&name) && !rows.contains(&name) { rows.push(name); }
         }
-        rows
+        (rows, false)
     }
 }
 
