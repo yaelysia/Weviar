@@ -311,6 +311,23 @@ pub(crate) fn seal_request(app:&Path,state:&Path,request:&Request)->Result<()>{
     Ok(())
 }
 
+// A lifecycle refusal is conclusive only while the exact sealed request
+// is still unadmitted. Never remove an archive an updater may have opened.
+pub(crate) fn reject_unadmitted(state:&Path,request:&Request,reason:&str)->Result<()>{
+    let folder=incoming(state,&request.id)?;
+    let guard=lock(&folder.join("stage.lock"))?;
+    guard.lock()?;
+    let mut row=read(&folder)?;
+    check_request(&row,request)?;
+    if row["phase"]!="prepared" || row["sealed"]!=true || !row["admitted_at"].is_null() {
+        return Ok(());
+    }
+    row["not_admitted"]=json!(true);
+    update(&folder,&mut row,"error",Some(format!("目标未受理安装，已释放暂存名额。{reason}请稍后新建分发任务。")))?;
+    for name in ["witness","upload.zip","sealed.zip"] { let _=fs::remove_file(folder.join(name)); }
+    Ok(())
+}
+
 // Called with the existing node lifecycle lock held. Do not hash large
 // packages here. Only a sealed receipt may launch the detached updater.
 pub(crate) fn admit(app:&Path,state:&Path,request:&Request,workbench:bool)->Result<Option<Child>>{
@@ -390,7 +407,8 @@ pub(crate) fn status(state:&Path,request:&Request)->Result<Value>{
     check_request(&row,request)?;
     request.identity(state)?;
     recover_install(state,&folder,&mut row)?;
-    Ok(json!({"phase":row["phase"],"message":row["message"],"request_id":request.id,"version":request.package.version}))
+    Ok(json!({"phase":row["phase"],"message":row["message"],"request_id":request.id,"version":request.package.version,
+        "sealed":row["phase"]=="prepared" && row["sealed"]==true,"not_admitted":row["not_admitted"]==true}))
 }
 pub(super) fn run_install(app:&Path,state:&Path,pid:u32,id:&str,workbench:bool)->Result<()>{
     let folder=incoming(state,id)?;
@@ -423,6 +441,36 @@ pub(super) fn run_install(app:&Path,state:&Path,pid:u32,id:&str,workbench:bool)-
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn refusal_after_sealing_releases_only_a_never_admitted_slot()->Result<()>{
+        let tmp=tempfile::tempdir()?;
+        let state=tmp.path();
+        let member=|id:&str|MemberRef{device:id.into(),member:id.into(),incarnation:id.into(),account:"user".into()};
+        let request=Request{id:"a".repeat(32),provider:member("from"),recipient:member("to"),
+            package:Package{repository:REPOSITORY.into(),version:"1.2.3".into(),target:"linux".into(),
+                name:"test.zip".into(),size:4,digest:"fixture".into()}};
+        let folder=incoming(state,&request.id)?;
+        fs::create_dir_all(&folder)?;
+        let root=folder.parent().unwrap();
+        let mut row=json!({"request":request,"created":now(),"phase":"prepared","sealed":true});
+        record(&folder.join("receipt.json"),&row)?;
+        fs::write(folder.join("sealed.zip"),b"test")?;
+        assert_eq!(expire_prepared(root)?,1);
+        reject_unadmitted(state,&request,"正在复制。")?;
+        assert_eq!(expire_prepared(root)?,0);
+        assert_eq!(read(&folder)?["not_admitted"],true);
+        assert!(!folder.join("sealed.zip").exists());
+        assert!(admit(state,state,&request,false).is_err());
+        row["phase"]=json!("installing");
+        row["admitted_at"]=json!(now());
+        record(&folder.join("receipt.json"),&row)?;
+        fs::write(folder.join("sealed.zip"),b"test")?;
+        reject_unadmitted(state,&request,"正在复制。")?;
+        assert_eq!(read(&folder)?["phase"],"installing");
+        assert!(folder.join("sealed.zip").exists());
+        Ok(())
+    }
+
     #[test]
     fn cache_pruning_respects_active_download_and_read_pins()->Result<()>{
         let dir=tempfile::tempdir()?;
