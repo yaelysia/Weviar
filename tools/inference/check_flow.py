@@ -226,6 +226,33 @@ def check_cancel_pending():
             raise AssertionError("lost the local cancellation")
 
 
+def check_comparable_prefix():
+    import json
+    from contextlib import contextmanager, redirect_stdout
+    from io import StringIO
+    from types import SimpleNamespace
+    import study
+    from model_profile import SMOL
+
+    @contextmanager
+    def open_session(*_):
+        start = lambda: launch([sys.executable, "-B", "-u", __file__, "b"])
+        with closing(Session(Stage("a"), start)) as session:
+            session.connect()
+            yield session
+
+    row = dict(name="prefix", prompt=[19, 20, 21, 4], count=9, expected=[*range(5, 13), EOS], model=SMOL.model_type)
+    args = SimpleNamespace(fixture=SimpleNamespace(read_text=lambda _: json.dumps(row)), role="a",
+                           reuse_prefix=True, cases=["prefix"], rounds=2, modes=["serial", "auto", "oracle"],
+                           depth=8, chunk=2, raw=False, merge=4, vote_codec="full", rtt_ms=0, kib_s=0, fault=None)
+    output = StringIO()
+    with patch.object(study, "open_session", open_session), redirect_stdout(output):
+        study.run(args)
+    results = [json.loads(line) for line in output.getvalue().splitlines()]
+    for mode in args.modes:
+        assert [row["stats"]["reused"] for row in results if row.get("mode") == mode] == [0, 3]
+
+
 def check(role):
     peer = "b" if role == "a" else "a"
     starts = 0
@@ -295,6 +322,7 @@ if __name__ == "__main__":
         check_tail()
         check_merge()
         check_cancel_pending()
+        check_comparable_prefix()
         check_forks()
         check_invalid_fork()
         print("ready-row merging, fork selection, stale descendants and boundary replay passed")
