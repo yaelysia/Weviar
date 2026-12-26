@@ -1,3 +1,4 @@
+const {checkAsync} = require('./frontend.cjs');
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const MarkdownIt=require('../vendor/markdown-it.min.js');
 const {StreamingMarkdown,hasReferenceDefinition}=require('../streaming-markdown.js');
@@ -43,12 +44,12 @@ const state={current:{state:{},messages:[]},document:{hidden:false},painting:fal
  mergeSessionHistory:()=>calls.push('history'),renderSummary:()=>calls.push('summary'),renderQuota:()=>calls.push('quota'),renderEvidence:()=>calls.push('evidence'),
  renderNative:()=>calls.push('native'),renderCodexQuestions:()=>calls.push('codex'),renderMessageMode:()=>calls.push('mode'),renderChat:async()=>calls.push('chat'),renderSessionUI:()=>calls.push('session'),renderTokenUsage:()=>calls.push('usage'),renderCaches:()=>calls.push('cache')};
 vm.createContext(state);vm.runInContext(page.slice(page.indexOf('let paintRegions='),page.indexOf('\nfunction acceptRealtime(')),state);
-(async()=>{
+checkAsync('Streaming markdown and incremental updates redraw only the affected regions', async () => {
  await state.paintProject(['partial']);assert.deepEqual(calls,['chat']);calls.length=0;
  await state.paintProject(['quota']);assert.deepEqual(calls,['quota','session']);calls.length=0;
  await state.paintProject(['usage_ledger']);assert.deepEqual(calls,['usage']);calls.length=0;
  await state.paintProject(['cache_management']);assert.deepEqual(calls,['cache']);calls.length=0;
  await state.paintProject(['codex_questions']);assert.deepEqual(calls,['codex']);calls.length=0;
  await state.paintProject();assert.ok(calls.includes('evidence')&&calls.includes('native'));
- console.log('PERFORMANCE_STREAMING_MARKDOWN_'+frames+'_FRAMES_AND_REGION_DISPATCH_OK');
-})().catch(error=>{console.error(error);process.exitCode=1});
+
+});

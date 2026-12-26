@@ -58,6 +58,8 @@ CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Nod
 
 - 两个网络组件（`tools/network_components.py`）按源码、补丁、工具链和构建步骤的摘要复用。组件先通过自身测试才会被记录，任何输入变化都会重新编译和测试。
 - `tests/` 下新增的 `test_*.py` 默认进入 Linux 节点回归。Windows 只重复依赖系统差异或直接驱动发行程序的部分，清单在 `tools/test-node.py`。旧协作台的文件同步模块不进入发行包，相应测试列在该脚本的 `retired` 组，CI 不运行。成员出借带宽的用例依赖机器有余力，在其余用例跑完后单独运行。
+- 前端快速回归每次并行运行两个独立的 Node 进程，浏览器脚本逐个执行。由 `tests/frontend.cjs` 的 `controls()` 隔离元素和事件，`loadScripts` 加载页面脚本，异步用例交给 `checkAsync` 验证是否真正结束。模拟请求在 10 秒内没有完成会报错。实际布局、滚动和浏览器焦点另用 Chrome 验证。
+- 协作台的工具详情与任务输出共用 `session-ui.js` 的 `openExecution`。继续读取时只追加新文本，切换详情后原请求不能再改写内容和按钮。工具读完隐藏按钮，任务读完仍可刷新。回归见 `tests/test_session_async.cjs`。
 - 本地 HTTP 夹具由 `tests/ports.py` 管理回环端口、线程和关闭顺序。协作台测试复用 `tests/test_dashboard.py` 的 `console_server`、`CONSOLE_AUTH` 和 `write_headers`，实际校验控制台实例凭据、HTTPS 来源和 CSRF。
 - 控制台 TLS 与定位测试使用 `tests/ports.py` 的 `console_identity()` 或 `console_home()` 隔离用户目录。`tools/test-node.py` 会给两个桌面平台传入本次构建的会话服务路径，验证浏览器和 Agent 能续接同一会话。
 - 协作台项目测试复用 `tests/test_dashboard.py` 的 `ProjectCase`，只在个别用例中需要项目时调用 `workbench(self)`。同步测试可用 `SyncCase` 或在指定步骤进入 `fixture.local_transfers()`。这些夹具在登记项目之前就注册清理，初始化失败也会还原状态和传输函数。

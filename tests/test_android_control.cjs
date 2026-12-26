@@ -1,3 +1,4 @@
+const {checkAsync} = require('./frontend.cjs');
 const assert = require('node:assert/strict');
 const {Controller, screenPoint} = require('../android-control.js');
 
@@ -10,7 +11,7 @@ const memory = () => {
 };
 const deferred = () => { let resolve; const promise = new Promise(done=>resolve=done); return {promise,resolve}; };
 
-async function check() {
+checkAsync('Android control keeps coordinates, receipts, stop and connection invalidation scoped', async () => {
     const blocked = new Controller(async () => ({active:false,owned:false,
         platform:{available:false,reason:'accessibility_not_granted'}}));
     blocked.select(target);
@@ -126,6 +127,5 @@ async function check() {
     replaced.resolve({state:'system_completed',observation});
     await assert.rejects(staleInput,/连接已经变化/);
     assert.equal(stale.target,null);assert.equal(stale.session,null);assert.equal(stale.observation,null);
-    console.log('Android control: transform, original receipt, stop and connection invalidation passed.');
-}
-check().catch(error=>{console.error(error);process.exitCode=1;});
+
+});

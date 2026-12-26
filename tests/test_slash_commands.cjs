@@ -1,19 +1,9 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
-const vm=require('node:vm');
-const path=require('node:path');
+const {controls,loadScripts}=require('./frontend.cjs');
 
 function check(){
- const elements=new Map(),document={activeElement:null,listeners:{},addEventListener(name,action){this.listeners[name]=action}};
- function element(tag='div',className='',text=''){
-  return {tagName:tag,className,textContent:text,children:[],listeners:{},attrs:{},value:'',hidden:false,selectionStart:0,selectionEnd:0,
-   classList:{toggle(){}},append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=nodes},
-   setAttribute(name,value){this.attrs[name]=value},removeAttribute(name){delete this.attrs[name]},
-   addEventListener(name,action){(this.listeners[name]??=[]).push(action)},dispatchEvent(event){for(const fn of this.listeners[event.type]||[])fn(event)},
-   focus(){document.activeElement=this;this.dispatchEvent({type:'focus'})},setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end},
-   scrollIntoView(){},contains(target){return target===this||this.children.some(c=>c.contains(target))}};
- }
- const $=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id)};
+ const {$,node:element,document}=controls();
  const commands=[
   {name:'clear',aliases:['reset','new'],description:'Start a new session with empty context; previous session stays on disk (resumable with /resume)',argumentHint:'[name]'},
   {name:'compact',description:'Free up context by summarizing the conversation so far'},
@@ -24,13 +14,12 @@ function check(){
  const state={$,node:element,document,Event:class{constructor(type,options){this.type=type;Object.assign(this,options)}},
   projectId:'one',current:{state:{native:{commands}}}};
  $('slash-input-wrap').append($('message-input'),$('slash-menu'));$('slash-menu').append($('slash-options'));
- vm.createContext(state);
- for(const file of ['native-commands.zh-CN.js','slash-commands.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),state);
- const input=$('message-input'),read=js=>vm.runInContext(js,state);
+ const read=loadScripts(state,'native-commands.zh-CN.js','slash-commands.js');
+ const input=$('message-input');
  function type(value,caret=value.length){input.value=value;input.setSelectionRange(caret,caret);input.focus();input.dispatchEvent({type:'input'})}
  function key(key,extras={}){const event={type:'keydown',key,prevented:false,preventDefault(){this.prevented=true},...extras};input.dispatchEvent(event);return event}
  type('/');assert.equal($('slash-menu').hidden,false);assert.equal($('slash-options').children.length,commands.length);
- assert.equal($('message-input').attrs['aria-expanded'],'true');
+ assert.equal($('message-input').getAttribute('aria-expanded'),'true');
  type('/new');assert.equal(read('slashState.rows[0].name'),'new');
  assert.ok(read('slashState.rows[0].help.description').includes('新会话'));
  assert.equal(key('Tab').prevented,true);assert.equal(input.value,'/new ');

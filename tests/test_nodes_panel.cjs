@@ -1,3 +1,4 @@
+const {checkAsync} = require('./frontend.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -5,7 +6,7 @@ const vm = require('node:vm');
 const {panel, content} = require('./panel.cjs');
 const words = node => content(node, ' ');
 
-async function check() {
+checkAsync('Device changes, native controls and membership writes keep the selected connection', async () => {
     const endpoint = 'a'.repeat(64);
     let reply = {
         local: {name: '本机', platform: 'linux', mode: 'workbench'},
@@ -60,9 +61,9 @@ async function check() {
     assert.equal(get('computer-main').hidden, true);
     assert.equal(get('phone-control').hidden, false);
     assert.equal(get('device-terminal').hidden, true);
-    get('phone-control').onclick();
+    get('phone-control').click();
     await new Promise(resolve => setImmediate(resolve));
-    get('android-refresh').onclick();
+    get('android-refresh').click();
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(phoneCalls, ['android.control.status','android.screen.inspect'].map(id => ['android-control', id, endpoint, 'phone']));
     assert.equal(get('android-image').hidden, true);
@@ -71,10 +72,10 @@ async function check() {
     const nodeOptions = get('android-nodes').children;
     const nodeReplacements = get('android-nodes').replacements;
     get('android-nodes').value = 'one';
-    get('android-nodes').onchange();
+    get('android-nodes').dispatchEvent({type: 'change'});
     assert.equal(get('android-nodes').children, nodeOptions, 'Selecting an element must reuse its current observation DOM');
     assert.equal(get('android-nodes').replacements, nodeReplacements, 'A control-state render must not rebuild the element list');
-    get('android-dismiss').onclick();
+    get('android-dismiss').click();
     reply = beforePhone;
     fetchNodes = beforeFetch;
 
@@ -211,9 +212,9 @@ async function check() {
     };
     const settled = async () => { while (run('Boolean(operation)')) await new Promise(resolve => setImmediate(resolve)); };
     get('mesh-application').value = code;
-    get('mesh-application').oninput();
+    get('mesh-application').dispatchEvent({type: 'input'});
     assert.equal(get('mesh-accept').disabled, false);
-    get('mesh-accept-form').onsubmit({preventDefault() {}});
+    get('mesh-accept-form').dispatchEvent({type: 'submit', preventDefault() {}});
     await settled();
     assert.deepEqual(membershipWrites.pop(), {action:'mesh-accept',code});
     assert.equal(get('mesh-application').value, '');
@@ -230,7 +231,7 @@ async function check() {
     assert.ok(words(conflicts[1]).includes('签名身份 ' + conflictTwo.member));
     const conflictButtons = conflicts[1].children.filter(node => node.tag === 'button');
     assert.equal(conflictButtons.length,1);
-    await conflictButtons[0].onclick();
+    await conflictButtons[0].click();
     await settled();
     assert.deepEqual(membershipWrites.pop(),{action:'mesh-retire',endpoint:gossip,member:conflictTwo.member,incarnation:conflictTwo.incarnation});
     reply = {...reply, mesh:{...mesh, domain:null, conflicted:true}};
@@ -239,14 +240,14 @@ async function check() {
     assert.match(get('mesh-domain').textContent,/身份有冲突/);
     reply = originalPanel;
     await run('load()');
-    await get('mesh-leave').onclick();
+    await get('mesh-leave').click();
     await settled();
     assert.deepEqual(membershipWrites.pop(), {action:'mesh-leave'});
     assert.equal(get('node-workspace').hidden === true, false);
     assert.equal(get('mesh-enroll').hidden,false);
     assert.match(get('mesh-propagation').textContent,/退出通知/);
     assert.equal(get('mesh-leave-row').hidden,true);
-    await get('mesh-request').onclick();
+    await get('mesh-request').click();
     assert.equal(get('mesh-code').value,code);
     assert.match(get('mesh-code-label').textContent,/10 分钟/);
     assert.equal(get('mesh-request-result').hidden,false);
@@ -277,23 +278,23 @@ async function check() {
         return {ok:true,json:async () => ({accepted:true})};
     };
     context.WeviarUI.confirm = async () => false;
-    await get('mesh-native-enable').onclick();
+    await get('mesh-native-enable').click();
     assert.equal(nativeWrites.length,0);
     context.WeviarUI.confirm = async request => {
         assert.match(request.impact,/v2/);
         assert.match(request.impact,/授权助手/);
         return true;
     };
-    await get('mesh-native-enable').onclick();
+    await get('mesh-native-enable').click();
     assert.deepEqual(nativeWrites,[{action:'mesh-native-enable'}]);
     assert.equal(get('mesh-native-enable').hidden,true);
     assert.match(get('mesh-native-status').textContent,/已启用/);
-    await get('mesh-native-enable').onclick();
+    await get('mesh-native-enable').click();
     assert.equal(nativeWrites.length,1,'already enabled must not write again');
     reply = nativePanel(false);
     await run('load()');
     failNative = true;
-    await get('mesh-native-enable').onclick();
+    await get('mesh-native-enable').click();
     assert.match(toasts.at(-1)[0],/请先更新授权助手/);
     assert.equal(toasts.at(-1)[1],'danger');
     assert.match(get('mesh-native-status').textContent,/尚未启用/);
@@ -304,17 +305,17 @@ async function check() {
         await run('load()');
         return true;
     };
-    await get('mesh-native-enable').onclick();
+    await get('mesh-native-enable').click();
     assert.equal(nativeWrites.length,2,'do not enable a different enrollment after confirmation');
     reply = nativePanel(undefined);
     await run('load()');
     assert.equal(get('mesh-native-enable').disabled,true);
-    await get('mesh-native-enable').onclick();
+    await get('mesh-native-enable').click();
     assert.equal(nativeWrites.length,2,'unknown native state is not evidence of support');
     reply = {...beforeNative,mesh:{domain:null,members:[]}};
     await run('load()');
     assert.equal(get('mesh-native-panel').hidden,true);
-    await get('mesh-native-enable').onclick();
+    await get('mesh-native-enable').click();
     assert.equal(nativeWrites.length,2);
     context.WeviarUI.confirm = originalConfirm;
     fetchNodes = membershipFetch;
@@ -327,12 +328,12 @@ async function check() {
         assert.deepEqual(JSON.parse(options.body), {action: 'exit-node'});
         return {ok: false, status: 400, json: async () => ({error: '正在安装更新'})};
     };
-    await get('exit-node').onclick();
+    await get('exit-node').click();
     assert.deepEqual(toasts.at(-1), ['正在安装更新','danger']);
     assert.equal(get('exit-node').disabled, false);
 
     fetchNodes = async () => ({ok: true, json: async () => ({accepted: true})});
-    await get('exit-node').onclick();
+    await get('exit-node').click();
     assert.equal(get('node-workspace').hidden, true);
     assert.equal(get('exit-view').hidden, false);
     assert.equal(get('main-nav').dataset.exited, 'true');
@@ -352,6 +353,4 @@ async function check() {
     };
     await run('update()');
     assert.equal(polled, false);
-}
-
-check().catch(error => { console.error(error); process.exitCode = 1; });
+});

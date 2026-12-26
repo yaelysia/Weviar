@@ -1,9 +1,12 @@
+const {checkAsync, controls} = require('./frontend.cjs');
 // Checks the renderer configuration used by the actual conversation page.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const MarkdownIt = require('../vendor/markdown-it.min.js');
 const page = fs.readFileSync(__dirname + '/../dashboard.html', 'utf8');
+const chatScript = new vm.Script(page.slice(page.indexOf('function chatAtBottom('), page.indexOf('\nfunction renderEvidence(')));
+const delivery = page.slice(page.indexOf('function renderDelivery('),page.indexOf('\nfunction chatAtBottom('));
 for (const script of page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) new vm.Script(script[1]);
 const config = page.split('\n').filter(line => line.startsWith('const markdown=') || line.startsWith('markdown.renderer.rules.link_open='));
 assert.equal(config.length, 2);
@@ -26,13 +29,21 @@ function fakeElement() {
     addEventListener(name, action) {this.listeners[name] = action;},
     get firstChild() {return this.childNodes[0];}};
 }
+function chatFixture(messages, overrides = {}) {
+  const box = fakeElement(), follow = fakeElement();
+  box.scrollTop = 0;
+  box.clientHeight = 200;
+  follow.checked = false;
+  const state = {projectId:'one', view:'chat', chatStamp:'', current:{messages,state:{}},
+    $:id=>id==='chat'?box:follow, node:fakeElement, time:()=>'', renderDelivery(){}, ...overrides};
+  chatScript.runInNewContext(state);
+  return {box, follow, state};
+}
 async function checkIncrementalChat(){
- const box=fakeElement(),follow=fakeElement();follow.checked=false;box.scrollTop=0;box.scrollHeight=1000;box.clientHeight=200;
  let formatted=0;
- const state={projectId:'one',view:'chat',chatStamp:'',current:{messages:Array.from({length:30},(_,i)=>({id:String(i),kind:'assistant',text:'body '+i})),state:{}},
-   $:id=>id==='chat'?box:follow,node:()=>fakeElement(),time:()=>'',renderDelivery:()=>{},
-   messageBody:()=>{formatted++;return fakeElement();}};
- vm.createContext(state);vm.runInContext(page.slice(page.indexOf('function chatAtBottom('),page.indexOf('\nfunction renderEvidence(')),state);
+ const messages=Array.from({length:30},(_,i)=>({id:String(i),kind:'assistant',text:'body '+i}));
+ const {state,box}=chatFixture(messages,{messageBody(){formatted++;return fakeElement()}});
+ box.scrollHeight=1000;
  await state.renderChat();const first=box.childNodes[0];assert.equal(formatted,30);
  for(let i=0;i<10;i++){state.current.state.partial_text='stream '+i;await state.renderChat();assert.equal(box.childNodes[0],first)}
  assert.equal(formatted,40,'Only the streaming bubble should parse Markdown');
@@ -66,9 +77,10 @@ function checkDesktopToolGroups(){
  rows=state.desktopConversationRows(tools,'project:session-b');assert.notEqual(rows[0],group,'Group state is scoped to its session');
 }
 async function checkLogViewRace(){
- const box=fakeElement(),follow=fakeElement();follow.checked=false;box.scrollTop=0;box.scrollHeight=100;box.clientHeight=100;let complete;
- const state={projectId:'one',view:'log',chatStamp:'',current:{messages:[],state:{session_id:'a'}},$:id=>id==='chat'?box:follow,node:()=>fakeElement(),time:()=>'',renderDelivery:()=>{},messageBody:()=>fakeElement(),request:()=>new Promise(resolve=>complete=resolve)};
- vm.createContext(state);vm.runInContext(page.slice(page.indexOf('function chatAtBottom('),page.indexOf('\nfunction renderEvidence(')),state);
+ let complete;
+ const {state,box}=chatFixture([], {view:'log', messageBody:fakeElement, request:()=>new Promise(resolve=>complete=resolve)});
+ state.current.state.session_id='a';
+ box.clientHeight=box.scrollHeight=100;
  const pending=state.renderChat();state.view='chat';await state.renderChat();const chat=box.firstChild;complete({text:'delayed log response'});await pending;
  assert.equal(box.firstChild,chat,'A late log request cannot replace the conversation after switching back');
  state.view='log';const second=state.renderChat(),waiting=box.firstChild;state.current=null;complete({text:'previous project log'});await second;
@@ -91,10 +103,10 @@ function checkEvidenceAndBackgroundRefresh(){
  state.liveReady=true;state.lastLiveAt=now;now+=1000;state.refreshPage();assert.equal(polls,3,'Healthy push must suppress the three-second polling path');
 }
 async function checkRealtime(){
- const elements=new Map(),sources=[];let renders=0;
+ const {$}=controls(),sources=[];let renders=0;
  class FakeSource{constructor(url){this.url=url;this.listeners={};sources.push(this)}addEventListener(name,action){this.listeners[name]=action}close(){this.closed=true}}
  const state={EventSource:FakeSource,projectId:'one',current:null,index:{quota:null},token:'old',liveSource:null,liveProject:'',liveReady:false,lastLiveAt:0,painting:false,repaint:false,
-   document:{hidden:false},$:id=>{if(!elements.has(id))elements.set(id,{style:{}});return elements.get(id)},newerQuota:(next,old)=>next||old,
+   document:{hidden:false},$,newerQuota:(next,old)=>next||old,
    renderSummary:()=>{},renderQuota:()=>{},renderEvidence:()=>{},renderNative:()=>{},renderMessageMode:()=>{},renderChat:async()=>{renders++},renderDelivery:()=>{},toast:e=>{throw Error(e)}};
  vm.createContext(state);vm.runInContext(page.slice(page.indexOf('function stopRealtime('),page.indexOf('\nasync function choose(')),state);
  state.connectRealtime('one');const source=sources[0];
@@ -122,19 +134,13 @@ async function checkRealtime(){
  assert.notEqual(state.current.state.partial_text,'wrong project');assert.equal(sources.length,3);assert.ok(renders>0);
 }
 async function checkScroll() {
-  const box = fakeElement(), follow = fakeElement();
-  box.clientHeight = 200;
+  const {state,box,follow}=chatFixture([{id:'1',kind:'event',text:'one'}, {id:'2',kind:'event',text:'two'}],
+    {projectId:'fixture', request:async()=>({text:'log'})});
   Object.defineProperty(box, 'scrollHeight', {get() {return 100 + this.childNodes.length * 500;}});
   let scrollTop = 0;
   Object.defineProperty(box, 'scrollTop', {get() {return scrollTop;},set(value) {
     scrollTop = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight));}});
   box.append(fakeElement(), fakeElement()); box.scrollTop = 900; follow.checked = true;
-  const state = {box, follow, projectId: 'fixture', view: 'chat', chatStamp: '',
-    current: {messages: [{id:'1',kind:'event',text:'one'}, {id:'2',kind:'event',text:'two'}],state:{}},
-    $: id => id === 'chat' ? box : follow, node: () => fakeElement(),
-    request: async () => ({text:'log'}), encodeURIComponent, renderDelivery: () => {}};
-  const source = page.slice(page.indexOf('function chatAtBottom('), page.indexOf('\nfunction renderEvidence('));
-  vm.createContext(state); vm.runInContext(source, state);
   await state.renderChat();
   state.current.messages.push({id:'3',kind:'event',text:'new'});
   await state.renderChat(); assert.equal(box.scrollTop, box.scrollHeight - box.clientHeight);
@@ -152,13 +158,12 @@ async function checkScroll() {
   follow.checked = true; follow.listeners.change(); assert.equal(box.scrollTop, box.scrollHeight - box.clientHeight);
 }
 function checkDelivery() {
-  const elements = new Map();
-  const state = {$: id => {if(!elements.has(id))elements.set(id,{style:{}});return elements.get(id);},
+  const {$,elements}=controls();
+  const state = {$,
     renderSummary:()=>{elements.get('status-value').textContent='正在处理'},
     current: {state:{phase:'queued',connected:true,last_poll_at:'2026-11-06T10:00:00Z'},
       pending_message_ids:['pending'],now:'2026-11-06T10:02:00Z'}};
-  const source = page.slice(page.indexOf('function renderDelivery('),page.indexOf('\nfunction chatAtBottom('));
-  vm.createContext(state);vm.runInContext(source,state);state.renderDelivery();
+  vm.runInNewContext(delivery,state);state.renderDelivery();
   assert.equal(elements.get('status-value').textContent,'连接无响应');
   assert.ok(elements.get('send-state').textContent.includes('待发送'));
   state.current.pending_message_ids=[];
@@ -189,8 +194,7 @@ function checkDelivery() {
   assert.equal(elements.get('status-value').textContent,'自动续接已暂停');
 }
 function checkMessageMode() {
-  const elements=new Map(),state={projectId:'one',current:{config:{}},
-    $:id=>{if(!elements.has(id))elements.set(id,{});return elements.get(id);}};
+  const {$,elements}=controls(),state={projectId:'one',current:{config:{}},$};
   const source=page.slice(page.indexOf('const messageModes='),page.indexOf('\nfunction time('));
   vm.createContext(state);vm.runInContext(source+'\nthis.modes=messageModes;',state);
   state.renderMessageMode();assert.equal(elements.get('message-mode').value,'steer');
@@ -204,14 +208,12 @@ function checkMessageMode() {
   assert.ok(page.includes('id="cfg-message-mode"'));
 }
 function checkQuota() {
-  const elements=new Map(),state={
-    $:id=>{if(!elements.has(id))elements.set(id,{style:{}});return elements.get(id);},
+  const {$,elements}=controls(),state={$,
     time:value=>value,
     index:{quota:{checked_at:'2026-11-09T00:33:00Z',usage:{five_hour:{utilization:0,resets_at:null},seven_day:{utilization:43,resets_at:'2026-11-11T09:00:00Z'}}}},
     current:{now:'2026-11-09T00:35:00Z',config:{auto_resume_on_limit:false},pending_message_ids:[],state:{phase:'quota_paused',quota_wait:{detected_at:'2026-11-07T21:31:00Z',reset_at:1794089400,next_check_at:1794089415,cancelled:false},last_rate_limit:{rateLimitType:'five_hour',status:'rejected',resetsAt:1794089400,unifiedWindows:{five_hour:{status:'rejected',utilization:1,resetsAt:1794089400}}}}}
   };
   const meter=page.slice(page.indexOf('function quotaStamp('),page.indexOf('\nfunction renderSummary('));
-  const delivery=page.slice(page.indexOf('function renderDelivery('),page.indexOf('\nfunction chatAtBottom('));
   vm.createContext(state);vm.runInContext(meter+'\n'+delivery,state);
   for(let frame=0;frame<4;frame++){
     state.renderQuota();state.renderDelivery();
@@ -239,4 +241,5 @@ checkDelivery();
 checkMessageMode();
 checkEvidenceAndBackgroundRefresh();
 checkDesktopToolGroups();
-Promise.all([checkScroll(),checkIncrementalChat(),checkConditionalRequests(),checkRealtime(),checkLogViewRace()]).then(() => console.log('MARKDOWN_SCROLL_DELIVERY_QUOTA_INCREMENTAL_CACHE_REALTIME_DESKTOP_GROUPS_CHECK_OK')).catch(error => {console.error(error);process.exitCode = 1;});
+checkAsync('Scroll, incremental chat, conditional reads and delayed log responses', () =>
+  Promise.all([checkScroll(), checkIncrementalChat(), checkConditionalRequests(), checkRealtime(), checkLogViewRace()]));

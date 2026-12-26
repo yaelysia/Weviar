@@ -1,11 +1,10 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const elements=new Map(),$=id=>{if(!elements.has(id))elements.set(id,{textContent:'',children:[],replaceChildren(){this.children=[]},append(...v){this.children.push(...v)}});return elements.get(id)};
-const node=(tag,cls,text)=>({tag,cls,text,children:[],append(...v){this.children.push(...v)}});
-const state={$,node,index:{quota:{}},Date,time:v=>v};vm.createContext(state);
-const source=fs.readFileSync('desktop-ui.js','utf8');vm.runInContext(fs.readFileSync('reset-cards.js','utf8'),state);
+const assert=require('node:assert/strict'),fs=require('node:fs'),{controls,loadScripts}=require('./frontend.cjs');
+const {$,node}=controls();
+const state={$,node,index:{quota:{}},Date,time:v=>v};
+const source=fs.readFileSync('desktop-ui.js','utf8');loadScripts(state,'reset-cards.js');
 state.renderResetCards(state.index.quota);assert.match($('reset-cards-detail').textContent,/尚无法确认/);
 state.index.quota={limit_resets:{eligible:false,ineligible_reason:'surface',grants:[]}};state.renderResetCards(state.index.quota);assert.match($('reset-cards-detail').textContent,/不代表没有卡/);assert.equal($('reset-cards-list').children.length,0);
-state.index.quota={checked_at:'now',limit_resets:{eligible:true,grants:[{resets_left:1,gives_back_weekly:true,ends_at:'2099-11-17T07:59:59Z'}]}};state.renderResetCards(state.index.quota);assert.match($('reset-cards-list').children[0].children[0].text,/Fable 重置卡 · 剩余 1 次/);assert.match($('reset-cards-list').children[0].children[1].text,/到期/);
-state.index.quota.limit_resets.grants[0].ends_at='2000-01-01T00:00:00Z';state.renderResetCards(state.index.quota);assert.match($('reset-cards-list').children[0].children[1].text,/已到期/);
+state.index.quota={checked_at:'now',limit_resets:{eligible:true,grants:[{resets_left:1,gives_back_weekly:true,ends_at:'2099-11-17T07:59:59Z'}]}};state.renderResetCards(state.index.quota);assert.match($('reset-cards-list').children[0].children[0].textContent,/Fable 重置卡 · 剩余 1 次/);assert.match($('reset-cards-list').children[0].children[1].textContent,/到期/);
+state.index.quota.limit_resets.grants[0].ends_at='2000-01-01T00:00:00Z';state.renderResetCards(state.index.quota);assert.match($('reset-cards-list').children[0].children[1].textContent,/已到期/);
 assert.ok(!source.includes("window.open('https://claude.ai"),'Claude account must remain in VPS browser');
 console.log('RESET_CARDS_COUNTS_EXPIRY_UNSUPPORTED_VPS_ENTRY_OK');
