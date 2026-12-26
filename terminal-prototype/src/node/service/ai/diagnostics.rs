@@ -124,7 +124,7 @@ impl PanelHost {
     pub(super) fn inspect(&self, name: &str, args: &Value) -> Result<Value> {
         let device = args["device"].as_str().context("缺少目标设备")?;
         let row = target(
-            &mcp::snapshot(&self.node)?,
+            &operations::snapshot(&self.node)?,
             device,
             self.allowed_read("device.directory.list"),
         )?;

@@ -19,8 +19,7 @@
     ],
     "direct_tool": "run_command",
     "summary": "执行短命令或多行脚本，可直接进入 WSL，返回退出码和输出。",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "terminal_command",
       "properties": {
@@ -80,8 +79,7 @@
     ],
     "direct_tool": "list_terminals",
     "summary": "列当前账户的持久终端，不接管。",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "device",
       "optional": [
@@ -98,8 +96,7 @@
     "scope": "device",
     "direct_tool": "list_terminal_shells",
     "summary": "查原生终端和可用 WSL 发行版。",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "device",
       "properties": {
@@ -121,8 +118,7 @@
     "profile": "remote_terminal",
     "direct_tool": "create_terminal",
     "summary": "创建持久终端，可选 WSL，支持 UI/CLI 接管。",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "base": "device",
       "properties": {
@@ -162,8 +158,7 @@
     "profile": "remote_terminal",
     "direct_tool": "read_terminal",
     "summary": "读当前终端屏幕、光标和修订号，不接管。",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "terminal_session"
   },
   {
@@ -177,8 +172,7 @@
     "profile": "remote_terminal",
     "direct_tool": "write_terminal",
     "summary": "写入 UTF-8 终端输入，accepted 仅表示入队。",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "terminal_session",
       "properties": {
@@ -200,8 +194,7 @@
       "resize terminal"
     ],
     "profile": "remote_terminal",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "base": "terminal_session",
       "properties": {
@@ -241,8 +234,7 @@
     ],
     "direct_tool": "close_terminal",
     "summary": "关闭终端及 Shell，可能终止交互程序。",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "terminal_session"
   },
   {
@@ -264,8 +256,7 @@
       "terminal.background.v1"
     ],
     "direct_tool": "start_background_command",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "terminal_command",
       "properties": {
@@ -319,8 +310,7 @@
     ],
     "profile": "task_owner",
     "direct_tool": "list_tasks",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "properties": {
         "owner_device": {
@@ -371,8 +361,7 @@
     "profile": "task_owner",
     "direct_tool": "get_task",
     "summary": "查原任务，失联时返回查询错误。",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "required": [
         "task"
@@ -391,8 +380,7 @@
     "profile": "task_owner",
     "direct_tool": "get_task_output",
     "summary": "读命令、复制、管理、Codex 或 GitHub 输出，按流使用游标。",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "properties": {
         "stream": {
@@ -444,8 +432,7 @@
     "profile": "task_owner",
     "direct_tool": "cancel_task",
     "summary": "请求取消命令、复制或 GitHub 监听。受理后须复查，已投递事件不可撤回。",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "properties": {
         "connection": {

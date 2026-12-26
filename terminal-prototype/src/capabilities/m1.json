@@ -8,7 +8,7 @@
       "node status"
     ],
     "profile": "device_diagnostics",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "device",
       "properties": {
@@ -28,7 +28,7 @@
       "connection config"
     ],
     "profile": "managed_device",
-    "read_only": true,
+    "effect": "read",
     "schema": "device"
   },
   {
@@ -43,7 +43,7 @@
       "interfaces"
     ],
     "profile": "device_diagnostics",
-    "read_only": true,
+    "effect": "read",
     "schema": "device"
   },
   {
@@ -55,7 +55,7 @@
       "probe peer"
     ],
     "profile": "device_diagnostics",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "properties": {
         "peer": {
@@ -82,7 +82,7 @@
       "management"
     ],
     "scope": "access_node",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "properties": {
         "force": {
@@ -102,8 +102,7 @@
       "receiver port"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "managed_write",
       "properties": {
@@ -128,8 +127,7 @@
       "enable receiver"
     ],
     "profile": "local_management",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "properties": {
         "ssh_port": {
@@ -151,8 +149,7 @@
       "disable receiver"
     ],
     "profile": "local_management",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "empty"
   },
   {
@@ -164,8 +161,7 @@
       "rename"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "managed_write",
       "properties": {
@@ -187,8 +183,7 @@
       "stop node"
     ],
     "profile": "local_management",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "empty"
   },
   {
@@ -200,7 +195,7 @@
       "release catalog"
     ],
     "profile": "local_management",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "required": [],
       "optional": [
@@ -217,7 +212,7 @@
       "update check"
     ],
     "profile": "managed_device",
-    "read_only": true,
+    "effect": "read",
     "schema": "device"
   },
   {
@@ -229,8 +224,7 @@
       "install update"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "managed_write",
       "properties": {
@@ -261,8 +255,7 @@
       "restart node"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "managed_write"
   },
   {
@@ -273,8 +266,7 @@
       "launcher registration"
     ],
     "profile": "local_management",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "properties": {
         "path": {
@@ -295,8 +287,7 @@
       "launcher refresh"
     ],
     "profile": "local_management",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "empty"
   },
   {
@@ -308,8 +299,7 @@
       "install skill"
     ],
     "profile": "device_environment",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "base": "managed_write",
       "required": [
@@ -327,8 +317,7 @@
       "agent cli update"
     ],
     "profile": "device_environment",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "managed_write",
       "properties": {
@@ -358,7 +347,7 @@
       "logs"
     ],
     "profile": "device_diagnostics",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "properties": {
         "kind": {
@@ -394,7 +383,7 @@
     "profile": "device_environment",
     "direct_tool": "list_agent_providers",
     "summary": "查询 Claude/Codex CLI、接单状态、Skill 和安装任务。",
-    "read_only": true,
+    "effect": "read",
     "schema": "device_connection"
   },
   {
@@ -406,7 +395,7 @@
       "refresh providers"
     ],
     "profile": "device_environment",
-    "read_only": true,
+    "effect": "read",
     "schema": "device_connection"
   },
   {
@@ -432,7 +421,7 @@
       "node.management.v1",
       "node.external-tools.v1"
     ],
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "device_connection",
       "properties": {
@@ -466,7 +455,7 @@
     "profile": "device_environment",
     "direct_tool": "get_environment",
     "summary": "查开发环境与工具版本，可异步刷新。",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "device",
       "properties": {
@@ -489,7 +478,7 @@
     "profile": "device_diagnostics",
     "direct_tool": "list_processes",
     "summary": "按名称或 PID 查进程及启动身份。",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "device",
       "properties": {
@@ -513,8 +502,7 @@
       "terminate process"
     ],
     "profile": "device_diagnostics",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "managed_write",
       "properties": {
@@ -543,7 +531,7 @@
       "power info"
     ],
     "profile": "managed_device",
-    "read_only": true,
+    "effect": "read",
     "schema": "device"
   },
   {
@@ -554,8 +542,7 @@
       "shutdown"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "managed_write"
   },
   {
@@ -566,8 +553,7 @@
       "reboot"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "managed_write"
   },
   {
@@ -578,8 +564,7 @@
       "sleep"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "managed_write"
   },
   {
@@ -591,8 +576,7 @@
       "WOL"
     ],
     "profile": "managed_device",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "managed_write",
       "properties": {
@@ -628,52 +612,15 @@
     "scope": "access_node",
     "direct_tool": "copy_files",
     "summary": "复制到目录，返回执行节点和任务 ID，检查过久时先返回准备中的任务。大文件填 notify_session 等通知，不必轮询。云盘由所属端执行，不跨节点云盘复制。结果未知时查原任务，勿重发。",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "properties": {
         "source": {
-          "base": "storage_location",
-          "properties": {
-            "source": {
-              "type": "string",
-              "description": "list_storage_sources 的原始 id，勿拼接"
-            },
-            "native_path": {
-              "type": "boolean",
-              "description": "保留项目返回的原生路径标记"
-            },
-            "connection": {
-              "type": "string",
-              "description": "远端来源的原连接代次"
-            },
-            "object_id": {
-              "type": "string",
-              "description": "原样保留对象 ID"
-            }
-          },
+          "base": "transfer_location",
           "description": "来源位置，保留连接代次和对象 ID"
         },
         "destination": {
-          "base": "storage_location",
-          "properties": {
-            "source": {
-              "type": "string",
-              "description": "list_storage_sources 的原始 id，勿拼接"
-            },
-            "native_path": {
-              "type": "boolean",
-              "description": "保留项目返回的原生路径标记"
-            },
-            "connection": {
-              "type": "string",
-              "description": "远端来源的原连接代次"
-            },
-            "object_id": {
-              "type": "string",
-              "description": "原样保留对象 ID"
-            }
-          },
+          "base": "transfer_location",
           "description": "已有目标目录，保留连接代次"
         },
         "directory": {
@@ -729,7 +676,7 @@
     "profile": "device_storage",
     "direct_tool": "list_transfers",
     "summary": "列所有者节点复制任务和进度。",
-    "read_only": true,
+    "effect": "read",
     "schema": "device_connection"
   },
   {
@@ -751,7 +698,7 @@
     ],
     "direct_tool": "get_transfer_results",
     "summary": "分页读逐文件结果，续页用 next。",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "transfer_access",
       "properties": {
@@ -787,8 +734,7 @@
     ],
     "direct_tool": "cancel_transfer",
     "summary": "请求取消复制，保留已复制文件。",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "transfer_access",
       "required": [
@@ -808,7 +754,7 @@
     "profile": "device_storage",
     "direct_tool": "get_transfer_log",
     "summary": "读取复制日志尾部，最多 32 KiB。",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "transfer_access",
       "required": [
@@ -829,7 +775,7 @@
     ],
     "profile": "device_storage",
     "requires_rclone": true,
-    "read_only": true,
+    "effect": "read",
     "schema": "device"
   },
   {
@@ -843,8 +789,7 @@
     ],
     "profile": "device_storage",
     "requires_rclone": true,
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "managed_write",
       "properties": {
@@ -947,7 +892,7 @@
       "create project"
     ],
     "profile": "local_project",
-    "read_only": false,
+    "effect": "write",
     "direct_tool": "create_project",
     "summary": "登记项目和首个目录，可离线，不创建物理目录。",
     "schema": {
@@ -980,7 +925,7 @@
       "rename project"
     ],
     "profile": "local_project",
-    "read_only": false,
+    "effect": "write",
     "schema": {
       "properties": {
         "name": {
@@ -1004,8 +949,7 @@
       "remove project"
     ],
     "profile": "local_project",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "required": [
         "project_id",
@@ -1022,7 +966,7 @@
       "add project directory"
     ],
     "profile": "local_project",
-    "read_only": false,
+    "effect": "write",
     "direct_tool": "add_project_directory",
     "summary": "添加目录登记，可离线，不创建或验证物理目录。",
     "schema": {
@@ -1052,7 +996,7 @@
       "update project directory"
     ],
     "profile": "local_project",
-    "read_only": false,
+    "effect": "write",
     "schema": {
       "required": [
         "project_id",
@@ -1074,8 +1018,7 @@
       "remove project directory"
     ],
     "profile": "local_project",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "required": [
         "project_id",
@@ -1098,7 +1041,7 @@
       "development"
     ],
     "scope": "access_node",
-    "read_only": false,
+    "effect": "write",
     "direct_tool": "create_directory",
     "summary": "创建单个本机或成员子目录，不覆盖、不递归，云盘不支持。",
     "schema": {
@@ -1144,7 +1087,7 @@
       "分享"
     ],
     "profile": "device_content",
-    "read_only": false,
+    "effect": "write",
     "schema": {
       "base": "content_device",
       "properties": {
@@ -1174,55 +1117,7 @@
             },
             "files": {
               "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "owner": {
-                    "type": "object",
-                    "properties": {
-                      "endpoint": {
-                        "type": "string"
-                      },
-                      "member": {
-                        "type": "string"
-                      },
-                      "incarnation": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "endpoint",
-                      "member",
-                      "incarnation"
-                    ],
-                    "additionalProperties": false
-                  },
-                  "root": {
-                    "type": "string"
-                  },
-                  "grant_version": {
-                    "type": "integer",
-                    "minimum": 0
-                  },
-                  "object_id": {
-                    "type": "string"
-                  },
-                  "version": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "owner",
-                  "root",
-                  "grant_version",
-                  "object_id"
-                ],
-                "additionalProperties": false,
-                "description": "原生 ObjectRef，含授权和版本，原样传回"
-              },
+              "items": "object_ref",
               "minItems": 1,
               "maxItems": 128
             }
@@ -1248,7 +1143,7 @@
       "分享"
     ],
     "profile": "device_content",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "content_device",
       "properties": {
@@ -1269,7 +1164,7 @@
       "分享"
     ],
     "profile": "device_content",
-    "read_only": false,
+    "effect": "write",
     "schema": {
       "base": "content_device",
       "properties": {
@@ -1296,7 +1191,7 @@
       "分享"
     ],
     "profile": "device_content",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "content_device",
       "properties": {

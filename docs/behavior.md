@@ -15,7 +15,7 @@
 | 终端、命令与后台 | 本机、SSH、WSL、持久 PTY、接回、尺寸、输入输出、历史、关闭、短命令、超时、截断、后台任务和取消；关闭视图不结束进程 | `native_http`、`node_routing`、`console_ui`、`terminal_agent` |
 | 更新、分发、回退 | 稳定版与指定实验版、原账户和状态目录、平台与摘要核验、代下载和收据、试运行、失败恢复、保留上一槽、启动器；复制和安装互斥 | `wevia_update`、`native_mesh`、`storage_lifetime`、`node::update` |
 | CLI、MCP 与能力发现 | `workbench` 设备、SSH、接回和派单；协商、直调、检索、描述、规范 ID、旧组件、受管会话凭证与 Tasks、分页和精简、结构化结果及媒体；禁止未授权转发 | `capabilities::catalog`、`wevia_capabilities`、`native_http`、`tools/test-node-package.py` 的 `verify_agent_discovery` |
-| MCP 目标与短命令 | 名称或前缀只匹配唯一目标，嵌套引用一起解析，短连接标识不能跨代。精简返回与完整返回保留同一执行语义。远端响应丢失后按原账户查收据，不能取消的短命令不提供取消 | `node::service::mcp`、`native_http`、`native_peer`、`terminal_agent` |
+| MCP 目标与短命令 | 名称或前缀只匹配唯一目标，嵌套引用一起解析，短连接标识不能跨代。精简返回与完整返回保留同一执行语义。远端响应丢失后按原账户查收据，不能取消的短命令不提供取消 | `node::service::operations`、`native_http`、`native_peer`、`terminal_agent` |
 
 ## 文件、项目与手机
 

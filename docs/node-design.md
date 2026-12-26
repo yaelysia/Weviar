@@ -52,7 +52,9 @@
 
 - 项目登记在有效成员间同步，按成员身份区分重新入域。远端目录选择核对成员代次、已核验的探测设备 ID 和当前存储连接。项目文件和 Agent 会话各自归所属节点和执行账户。每轮解析最新目录，成员确认退出或更换身份后清除旧上下文。
 - 项目 MCP 通过 `Node::operate` 和现有同步实现登记写入，保留离线登记。绑定 Agent 时，执行节点核对当前项目、主目录和成员代次。普通派单保留只读默认、完整参数及原 `request_id` 收据。项目新协议 `project.agent.mcp.v1` 保留项目绑定。Claude 原生 ID、会话与织域 `project_id` 分开，查询及操作保留实际 `owner_account`。
-- 通用工作进程在 `agent/`。Agent 共用节点 MCP，能力目录在 `terminal-prototype/src/capabilities/`，执行适配在 `node/service/mcp/`，按需用法在 `skills/weviar/`。任务记录归设备和 OS 账户，远端写入核对连接代次。受管 Claude 会话保留 Tasks 协商与票据。验证用合成 Agent 或协议夹具。Git 与同步沿用授权、状态和冲突语义。
+- 通用工作进程在 `agent/`。Agent 共用节点 MCP，能力目录在 `terminal-prototype/src/capabilities/`，[业务入口](../terminal-prototype/src/node/service/operations.rs)供 MCP、面板与中控调用，按需用法在 `skills/weviar/`。任务记录归设备和 OS 账户，远端写入核对连接代次。受管 Claude 会话保留 Tasks 协商与票据。验证用合成 Agent 或协议夹具。Git 与同步沿用授权、状态和冲突语义。
+- `operations/directory.rs` 负责目录投影和短标识解析。`target.rs` 选定账户、成员和连接，`tasks.rs` 负责终端与各类任务，`agents.rs` 负责组件和项目会话。选定的目标直接交给执行层，转发前仍核对当前绑定。旧终端协议与控制连接的重试策略保留在执行目标上。面板专有操作只接受固定路由，返回到会话缓存之前去掉组件配置与内联媒体。
+- 管理请求的精确字段集和成功时是否通知面板由 `node/manage` 的 `contract` 一起声明。通知与授权分开，刷新资源、重新探测等读取也可能触发面板更新。
 - 终端沿用 portable-pty、vt100 和独立的 `workbench-terminal`。节点重启保留持久终端。原生系统接口见 `system.rs` 和 `system/`，优先复用现有 libc 与 windows-sys。Python 专项组件按需使用 ABI 3 动态库。各功能只在首次使用时声明自己的 `ctypes` 签名。`ffi.rs` 负责复制借用的文件句柄、接收 JSON 和导出自有字符串。`wevia_native_system.py` 复制字符串后用原库的 `wevia_system_free` 释放。回调返回的缓冲区由 Python 保持到下一次调用或本次原生操作结束。回调异常先返回各接口约定的失败值，回到 Python 后再抛出。面板、索引和目录等不透明句柄只用配套的释放函数。
 - 织域 CC 在执行账户上浏览目录，用 PTY 跑交互式 Claude Code。网页与终端共用原生会话 ID。网页默认用聊天界面，从项目原生日志读正文，按需展开 CLI 的权限、模型和命令菜单。接回核对前台进程，按会话隔离后台回调和额度记录。网页辅助中文命令、附件、用量、额度恢复和重置卡浏览器。织域能力装在执行账户的用户级 MCP，保留既有会话、附件和任务收据归属。独立协作台的同步与验证流程服务原部署。
 - `wevia_http.py` 负责 Python 回环服务的监听和请求长度校验。节点与 TLS 协作台各有 32 个请求名额，节点另限 12 条持久控制连接。JSON 请求只接受单个十进制长度、完整正文，拒绝时先答复，再限量读走在途内容并关闭。管理、面板、目录、MCP 和协作台分别执行各自的来源、账户和令牌检查。Webhook 共用回环绑定，验签和正文限制独立。

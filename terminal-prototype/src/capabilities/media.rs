@@ -43,46 +43,68 @@ fn image(value: &Value) -> Result<Value, String> {
     Ok(json!({"type":"image", "mimeType":mime, "data":encoded}))
 }
 
-// Text-only clients need the compatibility JSON block. Clients explicitly
-// consuming structuredContent can skip it without losing images or errors.
-fn response(data:Value, mut content:Vec<Value>, error:bool, text:bool) -> Value {
-    if error || text {
-        content.insert(0,json!({"type":"text","text":data.to_string()}));
-    }
-    let mut result = json!({"isError":error});
-    result["content"] = Value::Array(content);
-    result["structuredContent"] = data;
-    result
-}
+// A business result has one trusted media interpretation. Only the external
+// MCP transport needs text compatibility blocks and a structuredContent envelope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format { Json, Image, Android }
 
-pub(super) fn result(value: Result<Value, String>, complete_image: bool, structured:bool) -> Value {
-    value.and_then(|data| {
-        let content = if complete_image { vec![image(&data)?] } else { Vec::new() };
-        Ok(response(data,content,false,!complete_image && !structured))
-    }).unwrap_or_else(|message|response(json!({"error":message}),vec![],true,true))
-}
-
-pub(super) fn android_result(value: Result<Value, String>, structured:bool) -> Value {
-    let mut data = match value { Ok(data) => data, Err(error) => return result(Err(error), false,structured) };
-    let mut images = Vec::new();
-    // These are the declared Android observation shapes, not arbitrary nested media.
-    for path in ["/image", "/observation/image", "/result/observation/image"] {
-        let Some(payload) = data.pointer_mut(path).filter(|v| v.get("data").is_some()) else { continue };
-        let rendered = image(payload);
-        if let Some(object) = payload.as_object_mut() { object.remove("data"); }
-        match rendered {
-            Ok(block) => images.push(block),
-            Err(message) => {
-                // An unavailable or invalid screenshot must not discard a usable tree.
-                if let Some(object) = payload.as_object_mut() {
-                    object.insert("available".into(), false.into());
-                    object.insert("error".into(), message.into());
+impl Format {
+    fn extract(self, data: &mut Value) -> Result<Vec<Value>, String> {
+        match self {
+            Self::Json => return Ok(Vec::new()),
+            Self::Image => return Ok(vec![image(data)?]),
+            Self::Android => {}
+        }
+        let mut images = Vec::new();
+        // A damaged screenshot must not discard a usable observation tree.
+        for path in ["/image", "/observation/image", "/result/observation/image"] {
+            let Some(payload) = data.pointer_mut(path).filter(|v| v.get("data").is_some()) else { continue };
+            let rendered = image(payload);
+            payload.as_object_mut().unwrap().remove("data");
+            match rendered {
+                Ok(block) => images.push(block),
+                Err(message) => {
+                    payload["available"] = false.into();
+                    payload["error"] = message.into();
                 }
             }
         }
+        Ok(images)
     }
-    let error = data["status"]=="error";
-    response(data,images,error,!structured)
+
+    fn split(self, value: Result<Value, String>) -> (Value, Vec<Value>, bool) {
+        match value.and_then(|mut data| Ok((self.extract(&mut data)?, data))) {
+            Ok((images, data)) => {
+                let error = self == Self::Android && data["status"] == "error";
+                (data, images, error)
+            }
+            Err(message) => (json!({"error": message}), Vec::new(), true),
+        }
+    }
+
+    pub(super) fn mcp(self, value: Result<Value, String>, structured: bool) -> Value {
+        let (data, mut content, error) = self.split(value);
+        if error || (self != Self::Image && !structured) {
+            content.insert(0, json!({"type":"text","text":data.to_string()}));
+        }
+        let mut result = json!({"isError":error});
+        result["content"] = Value::Array(content);
+        result["structuredContent"] = data;
+        result
+    }
+
+    pub(super) fn assistant(self, value: Result<Value, String>) -> Result<Value, String> {
+        let (mut data, images, error) = self.split(value);
+        if error { return Err(data.to_string()); }
+        if let Some(fields) = data.as_object_mut() {
+            fields.remove("_weviar_images");
+            if !images.is_empty() {
+                if fields.get("encoding").is_some_and(|v| v == "base64") { fields.remove("data"); }
+                fields.insert("_weviar_images".into(), Value::Array(images));
+            }
+        }
+        Ok(data)
+    }
 }
 
 #[cfg(test)]
@@ -97,13 +119,13 @@ mod tests {
     #[test]
     fn structured_only_keeps_images_error_details_and_full_json() {
         let data = json!({"revision":"original","output":"full output","next_offset":12});
-        let compact = result(Ok(data.clone()),false,true);
+        let compact = Format::Json.mcp(Ok(data.clone()), true);
         assert_eq!(compact["content"],json!([]));
         assert_eq!(compact["structuredContent"],data);
-        let picture = android_result(Ok(json!({"image":png(),"nodes":[1]})),true);
+        let picture = Format::Android.mcp(Ok(json!({"image":png(),"nodes":[1]})),true);
         assert_eq!(picture["content"][0]["type"],"image");
         assert_eq!(picture["structuredContent"]["nodes"],json!([1]));
-        let failed = android_result(Ok(json!({"status":"error","request_id":"original"})),true);
+        let failed = Format::Android.mcp(Ok(json!({"status":"error","request_id":"original"})),true);
         assert_eq!(failed["content"][0]["type"],"text");
         assert_eq!(failed["structuredContent"]["request_id"],"original");
     }
@@ -111,12 +133,12 @@ mod tests {
     #[test]
     fn complete_images_preserve_json_and_pages_remain_text() {
         let data = png();
-        let rendered = result(Ok(data.clone()), true, false);
+        let rendered = Format::Image.mcp(Ok(data.clone()), false);
         assert_eq!(rendered["content"][0]["type"], "image");
         assert_eq!(rendered["content"][0]["mimeType"], "image/png");
         assert_eq!(rendered["structuredContent"], data);
         assert_eq!(rendered["isError"], false);
-        let page = result(Ok(data), false, false);
+        let page = Format::Json.mcp(Ok(data), false);
         assert_eq!(page["content"][0]["type"], "text");
         assert_eq!(page["isError"], false);
     }
@@ -132,7 +154,7 @@ mod tests {
         let mut oversized = png();
         oversized["data"] = json!("a".repeat(INLINE_LIMIT.div_ceil(3) * 4 + 1));
         for value in [Ok(wrong_mime), Ok(wrong_size), Ok(invalid), Ok(oversized), Err("missing image".into())] {
-            let rendered = result(value, true, false);
+            let rendered = Format::Image.mcp(value, false);
             assert_eq!(rendered["isError"], true);
             assert_eq!(rendered["content"][0]["type"], "text");
         }
@@ -143,7 +165,7 @@ mod tests {
         let mut bytes = vec![0; INLINE_LIMIT];
         bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         let data = json!({"data":STANDARD.encode(&bytes), "encoding":"base64", "media_type":"image/png", "size":bytes.len()});
-        let rendered = result(Ok(data), true, false);
+        let rendered = Format::Image.mcp(Ok(data), false);
         assert_eq!(rendered["isError"], false);
         assert_eq!(rendered["content"].as_array().unwrap().len(), 1);
         assert_eq!(rendered["content"][0]["type"], "image");
@@ -154,6 +176,17 @@ mod tests {
         let (status, decoded, _) = crate::peer_control::read_reply(&mut std::io::Cursor::new(wire)).unwrap();
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_str::<Value>(decoded.get()).unwrap(), rpc);
+    }
+
+    #[test]
+    fn assistant_trusts_only_declared_images_and_keeps_error_receipts() {
+        let forged = json!({"_weviar_images":[png()], "data":"unchanged"});
+        assert_eq!(Format::Json.assistant(Ok(forged)).unwrap(), json!({"data":"unchanged"}));
+        let picture = Format::Image.assistant(Ok(png())).unwrap();
+        assert!(picture.get("data").is_none());
+        assert_eq!(picture["_weviar_images"][0]["data"], png()["data"]);
+        let error = json!({"status":"error","request_id":"original","state":"unknown"});
+        assert_eq!(Format::Android.assistant(Ok(error.clone())).unwrap_err(), error.to_string());
     }
 
     #[test]
@@ -187,7 +220,7 @@ mod tests {
         for value in [sample.clone(), json!({"state":"system_completed","observation":sample.clone()}),
             json!({"state":"completed","result":{"state":"system_completed","observation":sample.clone()}})] {
             let encoded = picture["data"].as_str().unwrap();
-            let rendered = android_result(Ok(value),false);
+            let rendered = Format::Android.mcp(Ok(value),false);
             assert_eq!(rendered["isError"], false);
             assert_eq!(rendered["content"].as_array().unwrap().len(), 2);
             assert_eq!(rendered["content"][1]["type"], "image");
@@ -202,13 +235,13 @@ mod tests {
     #[test]
     fn android_unavailable_images_keep_the_tree_and_execution_errors_keep_ids() {
         for image in [Value::Null, json!({"available":false,"reason":"secure_window"}), json!({"data":"invalid"})] {
-            let rendered = android_result(Ok(json!({"observation_id":"obs","nodes":[{"node_ref":"node"}],"image":image})),false);
+            let rendered = Format::Android.mcp(Ok(json!({"observation_id":"obs","nodes":[{"node_ref":"node"}],"image":image})),false);
             assert_eq!(rendered["isError"], false);
             assert_eq!(rendered["content"].as_array().unwrap().len(), 1);
             assert_eq!(rendered["structuredContent"]["nodes"][0]["node_ref"], "node");
             assert!(rendered["structuredContent"]["image"].get("data").is_none());
         }
-        let rendered = android_result(Ok(json!({"status":"error","request_id":"original","state":"unknown",
+        let rendered = Format::Android.mcp(Ok(json!({"status":"error","request_id":"original","state":"unknown",
             "error":{"code":"connection_closed","execution":"unknown"}})),false);
         assert_eq!(rendered["isError"], true);
         assert_eq!(rendered["structuredContent"]["request_id"], "original");

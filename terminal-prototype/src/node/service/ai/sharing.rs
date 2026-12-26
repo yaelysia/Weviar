@@ -654,7 +654,7 @@ pub(super) fn sync(node: &Node) -> Result<usize> {
         return Ok(0);
     }
     let mut failed = 0;
-    for row in mcp::snapshot(node)? {
+    for row in operations::snapshot(node)? {
         if row["local"] == true
             || row["reachable"] != true
             || !row["capabilities"]

@@ -566,11 +566,10 @@ mod acceptance {
 
     impl AndroidFixtureRequest {
         fn validate(&self, ticket: &str) -> Result<()> {
-            ensure!(matches!(self.id.as_str(), "android.control.open" | "android.control.status"
-                | "android.control.close" | "android.screen.inspect" | "android.input.execute"
-                | "android.input.receipt"), "fixture only accepts the six Android operations");
+            let write = crate::capabilities::android_write(&self.id)
+                .context("fixture only accepts the six Android operations")?;
             ensure!(self.arguments.is_object(), "fixture arguments must be an object");
-            if matches!(self.id.as_str(), "android.control.open" | "android.control.close" | "android.input.execute") {
+            if write {
                 ensure!(self.arguments["request_id"] == ticket,
                     "mutation request_id must equal its immutable file ticket");
             }

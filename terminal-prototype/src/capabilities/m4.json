@@ -8,8 +8,7 @@
       "监听配置"
     ],
     "profile": "github_receiver",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "github_receiver"
   },
   {
@@ -21,8 +20,7 @@
       "start webhook"
     ],
     "profile": "github_receiver",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": "github_receiver"
   },
   {
@@ -36,8 +34,7 @@
       "webhook"
     ],
     "profile": "github_receiver",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "direct_tool": "wait_for_github_event",
     "summary": "为指定 Claude 会话登记 GitHub Webhook 监听。无可用终端时排队，用 get_task_output 读取事件。",
     "schema": {

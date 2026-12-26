@@ -2,19 +2,11 @@
   {
     "id": "android.control.open",
     "description": "开启单一远程控制会话。先在手机开放控制并取得系统无障碍授权；已有他人会话不会被抢占。",
-    "required_capabilities": [
-      "android.control.open"
-    ],
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "base": "android_device",
       "properties": {
-        "request_id": {
-          "type": "string",
-          "maxLength": 128,
-          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
-        }
+        "request_id": "android_request_id"
       },
       "required": [
         "request_id"
@@ -25,30 +17,18 @@
   {
     "id": "android.control.status",
     "description": "查询控制会话及手机supported/granted/enabled/available状态；只向当前调用成员返回自有会话令牌。",
-    "required_capabilities": [
-      "android.control.status"
-    ],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "android_device",
     "profile": "android_control"
   },
   {
     "id": "android.control.close",
     "description": "关闭指定会话并丢弃未执行输入；系统当前手势按平台能力尽力终止。",
-    "required_capabilities": [
-      "android.control.close"
-    ],
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "base": "android_device",
       "properties": {
-        "request_id": {
-          "type": "string",
-          "maxLength": 128,
-          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
-        },
+        "request_id": "android_request_id",
         "session_id": {
           "type": "string"
         }
@@ -63,48 +43,23 @@
   {
     "id": "android.screen.inspect",
     "description": "读取有界结构树、窗口、方向和观察编号，可附截图ImageContent。树与截图非原子快照；执行前保留完整observation_id。",
-    "required_capabilities": [
-      "android.screen.inspect"
-    ],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
-      "base": "android_device",
-      "properties": {
-        "max_nodes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 500
-        },
-        "max_depth": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 24
-        },
-        "screenshot": {
-          "type": "boolean",
-          "description": "可选截图；无图时仍返回结构树和原因。"
-        }
-      }
+      "base": [
+        "android_device",
+        "android_inspection"
+      ]
     },
     "profile": "android_control"
   },
   {
     "id": "android.input.execute",
     "description": "在已开启会话执行有界短序列。元素绑定原观察；坐标为屏幕像素。系统完成与业务达成分别判断，结果未知时查询原编号。",
-    "required_capabilities": [
-      "android.input.execute"
-    ],
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "base": "android_device",
       "properties": {
-        "request_id": {
-          "type": "string",
-          "maxLength": 128,
-          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
-        },
+        "request_id": "android_request_id",
         "session_id": {
           "type": "string"
         },
@@ -138,54 +93,35 @@
           "items": {
             "anyOf": [
               {
-                "type": "object",
+                "base": "android_node_action",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "enum": [
                       "click"
                     ]
-                  },
-                  "node_ref": {
-                    "type": "string"
                   }
-                },
-                "required": [
-                  "kind",
-                  "node_ref"
-                ],
-                "additionalProperties": false
+                }
               },
               {
-                "type": "object",
+                "base": "android_node_action",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "enum": [
                       "long_click"
                     ]
-                  },
-                  "node_ref": {
-                    "type": "string"
                   }
-                },
-                "required": [
-                  "kind",
-                  "node_ref"
-                ],
-                "additionalProperties": false
+                }
               },
               {
-                "type": "object",
+                "base": "android_node_action",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "enum": [
                       "scroll"
                     ]
-                  },
-                  "node_ref": {
-                    "type": "string"
                   },
                   "direction": {
                     "type": "string",
@@ -196,14 +132,11 @@
                   }
                 },
                 "required": [
-                  "kind",
-                  "node_ref",
                   "direction"
-                ],
-                "additionalProperties": false
+                ]
               },
               {
-                "type": "object",
+                "base": "android_node_action",
                 "properties": {
                   "kind": {
                     "type": "string",
@@ -211,50 +144,28 @@
                       "set_text"
                     ]
                   },
-                  "node_ref": {
-                    "type": "string"
-                  },
                   "text": {
                     "type": "string",
                     "maxLength": 16384
                   }
                 },
                 "required": [
-                  "kind",
-                  "node_ref",
                   "text"
-                ],
-                "additionalProperties": false
+                ]
               },
               {
-                "type": "object",
+                "base": "android_touch",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "enum": [
                       "tap"
                     ]
-                  },
-                  "x": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
                   }
-                },
-                "required": [
-                  "kind",
-                  "x",
-                  "y"
-                ],
-                "additionalProperties": false
+                }
               },
               {
-                "type": "object",
+                "base": "android_touch",
                 "properties": {
                   "kind": {
                     "type": "string",
@@ -262,28 +173,12 @@
                       "long_press"
                     ]
                   },
-                  "x": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
-                  },
                   "duration_ms": {
                     "type": "integer",
                     "minimum": 200,
                     "maximum": 2000
                   }
-                },
-                "required": [
-                  "kind",
-                  "x",
-                  "y"
-                ],
-                "additionalProperties": false
+                }
               },
               {
                 "type": "object",
@@ -294,26 +189,10 @@
                       "swipe"
                     ]
                   },
-                  "from_x": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
-                  },
-                  "from_y": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
-                  },
-                  "to_x": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
-                  },
-                  "to_y": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 32767
-                  },
+                  "from_x": "coordinate",
+                  "from_y": "coordinate",
+                  "to_x": "coordinate",
+                  "to_y": "coordinate",
                   "duration_ms": {
                     "type": "integer",
                     "minimum": 50,
@@ -361,22 +240,7 @@
         },
         "observe_after": {
           "type": "object",
-          "properties": {
-            "max_nodes": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 500
-            },
-            "max_depth": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 24
-            },
-            "screenshot": {
-              "type": "boolean",
-              "description": "可选截图；无图时仍返回结构树和原因。"
-            }
-          },
+          "base": "android_inspection",
           "required": [],
           "additionalProperties": false
         }
@@ -404,19 +268,11 @@
   {
     "id": "android.input.receipt",
     "description": "按原request_id读取持久输入回执；查询不会重新执行动作，也不会恢复已失效会话。",
-    "required_capabilities": [
-      "android.input.receipt"
-    ],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "android_device",
       "properties": {
-        "original_request_id": {
-          "type": "string",
-          "maxLength": 128,
-          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
-        }
+        "original_request_id": "android_request_id"
       },
       "required": [
         "original_request_id"

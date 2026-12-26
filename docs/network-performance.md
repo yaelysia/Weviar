@@ -157,7 +157,7 @@ Iroh 在同一目标连接内选择 IP 直连或公共中继，路径可在连�
 
 ```sh
 cargo test --locked --manifest-path crates/weviar-core/Cargo.toml --features network --lib --test native_runtime --test native_storage --test native_rpc -- --test-threads=2
-cargo test --locked --manifest-path terminal-prototype/Cargo.toml --lib -- node::peers:: node::service::native node::service::mcp::tests storage::native node::transport::broker::tests peer_control::tests node::manage::tests node::service::membership::migration
+cargo test --locked --manifest-path terminal-prototype/Cargo.toml --lib -- node::peers:: node::service::native node::service::operations::directory::tests storage::native node::transport::broker::tests peer_control::tests node::manage::tests node::service::membership::migration
 node --test tests/test_console_ui.cjs tests/test_storage_ui.cjs
 ```
 

@@ -92,7 +92,7 @@ impl Policy {
         match self.grants.get(&op.id).map(String::as_str) {
             Some("ask") => Access::Ask,
             Some("allow") if op.confirm() => Access::Ask,
-            Some("allow") if op.read_only => Access::Read,
+            Some("allow") if op.read_only() => Access::Read,
             Some("allow") => Access::Write,
             _ => Access::Deny,
         }
@@ -180,7 +180,7 @@ impl PanelHost {
         })
     }
     fn device(&self, id: &str) -> Result<Value> {
-        mcp::snapshot(&self.node)?
+        operations::snapshot(&self.node)?
             .into_iter()
             .find(|row| row["id"] == id || (id == "local" && row["local"] == true))
             .context("设备已不在当前目录中")
@@ -200,22 +200,13 @@ impl PanelHost {
     }
     fn execute(&self, id: &str, args: &Value) -> Result<Value> {
         if let Some(action) = id.strip_prefix("panel.local.") {
-            let entry = lookup(id).context("未知面板操作")?;
-            let props = entry.schema["properties"].as_object().unwrap();
-            ensure!(
-                args.as_object().is_some_and(|a| a.len() == props.len())
-                    && props.iter().all(|(k, p)| if p["type"] == "boolean" {
-                        args[k].is_boolean()
-                    } else {
-                        args[k].is_string()
-                    }),
-                "面板参数不匹配"
-            );
+            lookup(id).context("未知面板操作")?.validate(args)
+                .map_err(|_| anyhow::anyhow!("面板参数不匹配"))?;
             let mut request = args.clone();
             request["action"] = json!(action);
             return self.node.operate(&request);
         }
-        capability_call(&self.node, id, args)
+        capabilities::assistant_call(&mut self.node.as_ref(), id, args).map_err(anyhow::Error::msg)
     }
 }
 
@@ -256,7 +247,7 @@ fn fill_location_connections(
 
 fn connection_for_source(node: &Node, rows: &[Value], source: &str) -> Option<String> {
     let probe = json!({"source": source});
-    let resolved = mcp::resolve(node, &probe).ok()?;
+    let resolved = operations::resolve(node, &probe).ok()?;
     let device = resolved["source"].as_str()?.strip_prefix("peer/")?;
     default_connection(rows, &json!({"device": device}))
 }
@@ -370,7 +361,8 @@ fn read_external_tools(node: &Arc<Node>, device: &str, connection: Option<&str>)
     if let Some(connection) = connection {
         args["connection"] = json!(connection);
     }
-    capability_call(node.as_ref(), "device.external_tools.list", &args)
+    capabilities::assistant_call(&mut node.as_ref(), "device.external_tools.list", &args)
+        .map_err(anyhow::Error::msg)
 }
 
 fn fetch_external_tools(
@@ -558,42 +550,6 @@ fn fit_external_tools(lists: &mut HashMap<usize, Value>) -> usize {
     total - kept
 }
 
-fn capability_call(node: &Node, id: &str, args: &Value) -> Result<Value> {
-    let mut host = node;
-    let reply=capabilities::rpc(&mut host,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-        "name":"call_capability","arguments":{"id":id,"arguments":args},"_meta":{"wevia/resultMode":"structured"}
-    }}),&node.version).context("未收到能力响应")?;
-    let result = &reply["result"];
-    ensure!(
-        reply["error"].is_null() && result["isError"] != true,
-        "{}",
-        result["content"][0]["text"]
-            .as_str()
-            .or_else(|| reply["error"]["message"].as_str())
-            .unwrap_or("能力调用失败")
-    );
-    let mut value = result
-        .get("structuredContent")
-        .unwrap_or(&result["content"])
-        .clone();
-    // Only accept media validated and emitted by the MCP image adapter.
-    if let Some(object) = value.as_object_mut() {
-        object.remove("_weviar_images");
-        let images: Vec<_> = result["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v["type"] == "image")
-            .collect();
-        if !images.is_empty() {
-            if object.get("encoding").is_some_and(|v| v == "base64") {
-                object.remove("data");
-            }
-            object.insert("_weviar_images".into(), json!(images));
-        }
-    }
-    Ok(value)
-}
 impl Host for PanelHost {
     fn validate_image(&self, url: &str) -> Result<()> {
         capabilities::validate_image_url(url)
@@ -602,7 +558,7 @@ impl Host for PanelHost {
         if !self.allowed_read("device.directory.list") {
             return Value::Null;
         }
-        let Ok(mut rows) = mcp::snapshot(&self.node) else {
+        let Ok(mut rows) = operations::snapshot(&self.node) else {
             return Value::Null;
         };
         // Keep the hub host visible even when the directory has many members.
@@ -677,7 +633,7 @@ impl Host for PanelHost {
             return false;
         }
         let schema = &row.schema;
-        let top = write_connection(schema, row.read_only)
+        let top = write_connection(schema, row.read_only())
             && params["connection"].is_null();
         if !top && !location_fields(schema).any(|field| {
             let location = &params[field];
@@ -685,10 +641,10 @@ impl Host for PanelHost {
         }) {
             return false;
         }
-        let Ok(rows) = mcp::snapshot(&self.node) else { return false };
+        let Ok(rows) = operations::snapshot(&self.node) else { return false };
         let mut changed = false;
         if top {
-            let resolved = mcp::resolve(&self.node, params).ok();
+            let resolved = operations::resolve(&self.node, params).ok();
             if let Some(connection) = default_connection(&rows, resolved.as_deref().unwrap_or(params)) {
                 params["connection"] = Value::String(connection);
                 changed = true;
@@ -702,12 +658,12 @@ impl Host for PanelHost {
         self.events && self.allowed_read("task.record.get")
     }
     fn device_name(&self, device: &str) -> String {
-        mcp::snapshot(&self.node)
+        operations::snapshot(&self.node)
             .map(|rows| device_label(&rows, device))
             .unwrap_or_else(|_| device.to_owned())
     }
     fn resolve_device_id(&self, device: &str) -> Result<String> {
-        let rows = mcp::snapshot(&self.node)?;
+        let rows = operations::snapshot(&self.node)?;
         resolve_device_ref(&rows, device)
     }
     fn preflight(&self, id: &str, params: &Value) -> Result<()> {
@@ -728,8 +684,8 @@ impl Host for PanelHost {
             return Ok(());
         }
         let row = lookup(id).context("未知操作")?;
-        let params = &*mcp::resolve(&self.node, params)?;
-        capabilities::ai_validate(params, &row.schema)
+        let params = &*operations::resolve(&self.node, params)?;
+        row.validate(params)
             .map_err(anyhow::Error::msg)?;
         // Only a new local request can be ruled out before submission.
         // Existing receipts remain readable after a worker is removed.
@@ -743,13 +699,13 @@ impl Host for PanelHost {
                 "当前执行账户缺少 Workbench 工作进程组件，命令未提交"
             );
         }
-        check_connection(&row.schema, row.read_only, || mcp::snapshot(&self.node), params)
+        check_connection(&row.schema, row.read_only(), || operations::snapshot(&self.node), params)
     }
     fn recover(&self, id: &str, params: &Value) -> Option<Value> {
         if self.validate().is_err() || self.mode(lookup("task.record.get")?) != Access::Read {
             return None;
         }
-        let resolved = mcp::resolve(&self.node, params).ok()?;
+        let resolved = operations::resolve(&self.node, params).ok()?;
         let p = &*resolved;
         let request = p["request_id"].as_str()?;
         let (kind, task_id) = match id {
@@ -758,7 +714,7 @@ impl Host for PanelHost {
             "terminal.background.start" => ("command", request.to_owned()),
             _ => return None,
         };
-        let rows = mcp::snapshot(&self.node).ok()?;
+        let rows = operations::snapshot(&self.node).ok()?;
         let device = diagnostics::target(&rows, p["device"].as_str()?, true).ok()?;
         if device["local"] != true
             && (p["connection"].is_null() || p["connection"] != device["connection"])
@@ -827,7 +783,7 @@ impl Host for PanelHost {
             .context("未授权的工具")?;
         ensure!(params.is_object(), "工具参数无效");
         let result = self.execute(&row.id, &params);
-        if row.read_only {
+        if row.read_only() {
             return Ok(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
         }
         result
@@ -853,7 +809,7 @@ impl Host for PanelHost {
         condition["identity"] = self.bound(device.context("缺少目标设备")?)?;
         if args["kind"] == "task" {
             let task = &args["task"];
-            capabilities::ai_validate(&json!({"task":task}), &required.schema)
+            required.validate(&json!({"task":task}))
                 .map_err(anyhow::Error::msg)?;
             ensure!(
                 task["owner_account"] == condition["identity"][3],

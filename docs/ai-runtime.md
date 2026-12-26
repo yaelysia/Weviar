@@ -67,8 +67,8 @@
 
 ### 复用现有实现
 
-- [能力目录](../terminal-prototype/src/capabilities/)与 [MCP 执行适配](../terminal-prototype/src/node/service/mcp/)继续维护参数、权限和业务路由。新增受限内部调用入口，和 MCP 走同一条校验及执行路径。调用身份由宿主注入，模型参数不能指定授权主体。成员增删仍走面板。
-- [命令及任务引用](../terminal-prototype/src/node/service/mcp/m2.rs)和[存储派单回执](../terminal-prototype/src/storage/dispatch_receipt.rs)沿用原任务语义。中控只记录引用和最近观察，不另建复制队列。没有回执能力的操作不能假定可安全重试。
+- [能力目录](../terminal-prototype/src/capabilities/)与[节点操作](../terminal-prototype/src/node/service/operations.rs)负责参数和路由。中控通过 `assistant_call` 直接校验并执行已授权的公开操作。MCP 和中控共享完整图片、字节页与 Android 混合结果的判断。只有校验通过的图像可交给模型，组件自行返回的 `_weviar_images` 会被移除。调用身份由宿主注入，模型参数不能指定授权主体。成员增删仍走面板。
+- [命令及任务引用](../terminal-prototype/src/node/service/operations/tasks.rs)和[存储派单回执](../terminal-prototype/src/storage/dispatch_receipt.rs)沿用原任务语义。中控只记录引用和最近观察，不另建复制队列。没有回执能力的操作不能假定可安全重试。
 - [现有 Agent 工作进程](../terminal-prototype/src/agent/worker.rs)继续执行专业派单。织域会话 ID、原生线程 ID、项目 ID 和 TaskRef 分开保存。下游只接收所需任务、证据和权限，返回摘要与原任务引用。
 - [Agent 页面](../agents.js)可复用消息展示、设备选择和账户校验。中控使用独立的会话入口，提供发送、追加、立即纠正、停止、恢复和按序补读事件。浏览器临时缓存不能承担执行恢复。
 - 连接、成员撤权、账户与路径校验遵循[节点设计](node-design.md)。手机可作为已有能力的执行目标。首版不要求 Android 承载推理运行时。

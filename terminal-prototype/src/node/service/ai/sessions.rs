@@ -231,7 +231,7 @@ impl PanelHost {
                 json!({"project_id":p["id"],"devices":choices,"next_action":"选择设备名再调用 find_sessions"}),
             );
         };
-        let row = diagnostics::target(&mcp::snapshot(&self.node)?, device, true)?;
+        let row = diagnostics::target(&operations::snapshot(&self.node)?, device, true)?;
         ensure!(
             row["reachable"] == true,
             "目标暂不可达，不能据此排除活动会话"
@@ -318,7 +318,7 @@ impl PanelHost {
             if row["local"] != true {
                 params["connection"] = row["connection"].clone()
             }
-            let live = mcp::panel_claude(&self.node, "agent.claude.live", &params)?;
+            let live = operations::panel_claude(&self.node, "agent.claude.live", &params)?;
             live_summary(&live, t)?
         } else {
             ensure!(self.allowed_read("task.record.get"), "未授权查询任务");

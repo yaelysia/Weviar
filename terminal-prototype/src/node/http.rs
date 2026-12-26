@@ -189,6 +189,20 @@ async fn get(server: &Server, c: &Connection, req: &Parts, path: &str) -> Reply 
     }
 }
 
+fn refresh_panel(data: &Value) -> bool {
+    match data["action"].as_str() {
+        Some("project-list" | "storage-browse" | "storage-status" | "storage-results"
+            | "storage-sources" | "storage-cloud-summary" | "storage-cloud-capacity"
+            | "messages-list" | "messages-receipt" | "update-catalog" | "update-distribution-status"
+            | "weviar-ai" | "route-probe") => false,
+        Some("route-settings") => data["save"] == true,
+        Some("node-manage") => data["operation"] != "external-tools-list",
+        Some("android-control" | "agent-codex" | "agent-claude") =>
+            capabilities::panel_mutates(data["id"].as_str().unwrap_or_default()),
+        _ => true,
+    }
+}
+
 async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, path: &str) -> Reply {
     if server.node.trial.load(Ordering::Acquire) {
         return reject(503, "新版正在验证，请稍后重试。");
@@ -303,74 +317,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     if !data.is_object() {
         return reject(400, "请求格式无效。");
     }
-    let github_read = data["operation"] == "github-owner"
-        && matches!(data["params"]["operation"].as_str(), Some("receiver_status" | "list" | "get" | "events"));
-    let cloud_read=data["operation"]=="cloud-route"
-        && matches!(data["params"]["request"]["action"].as_str(),Some("storage-browse"|"storage-file-info"|"storage-file-read"|"storage-cloud-capacity"));
-    let wake = if path == "/api/node-manage" {
-        !github_read && !cloud_read && !matches!(
-            data["operation"].as_str(),
-            Some(
-                "status"
-                    | "environment"
-                    | "external-tools-list"
-                    | "process-list"
-                    | "cloud-capacity"
-                    | "cloud-catalog"
-                    | "wsl-read"
-                    | "update-provider-status"
-                    | "update-provider-catalog"
-                    | "update-stage-status"
-                    | "agent-info"
-                    | "transfer-list"
-                    | "transfer-get"
-                    | "transfer-results"
-                    | "task-management-list"
-                    | "codex-task-list"
-                    | "codex-history"
-                    | "codex-sessions"
-                    | "codex-models"
-                    | "codex-limits"
-                    | "codex-task-get"
-                    | "codex-task-progress"
-                    | "agent-workspace"
-                    | "project-agent-sessions"
-                    | "task-management-get"
-                    | "task-management-log"
-                    | "logs"
-                    | "transfer-log"
-            )
-        )
-    } else {
-        !matches!(
-            data["action"].as_str(),
-            Some(
-                "project-list"
-                    | "storage-browse"
-                    | "storage-status"
-                    | "storage-results"
-                    | "storage-sources"
-                    | "storage-cloud-summary"
-                    | "storage-cloud-capacity"
-                    | "messages-list"
-                    | "messages-receipt"
-                    | "update-catalog"
-                    | "update-distribution-status"
-            )
-        )
-    };
-    let wake = wake && !(data["action"] == "android-control"
-        && matches!(data["id"].as_str(), Some("android.control.status" | "android.screen.inspect" | "android.input.receipt")));
-    let wake = wake && !(data["action"] == "node-manage" && data["operation"] == "external-tools-list");
     let target = path == "/api/node-manage";
-    let wake = wake && !(data["action"] == "agent-codex" && matches!(data["id"].as_str(),
-        Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models" | "agent.codex.limits")));
-    let wake = wake && !(data["action"] == "agent-claude" && matches!(data["id"].as_str(),
-        Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state" |
-            "agent.claude.live" | "agent.claude.options" | "agent.claude.limits" | "agent.claude.tool" | "agent.claude.extensions")));
-    let wake = wake && data["action"] != "weviar-ai";
-    let wake = wake && !(data["action"] == "route-settings" && data["save"] != true);
-    let wake = wake && data["action"] != "route-probe";
+    let wake = if target { manage::refresh_panel(&data) } else { refresh_panel(&data) };
     let res = blocking(move || {
         if !target && data["action"] == "weviar-ai" {
             node.ai_request(&data)

@@ -1,9 +1,19 @@
 //! Agent-facing catalog. The declared schema is shared by discovery, direct
 //! tools and generic calls. Existing business modules retain their own checks.
-use super::{definition, fields, Host, CLAUDE};
+use super::{definition, fields, media::Format, Host, CLAUDE};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, sync::{LazyLock, OnceLock}};
+
+// Independent of the HTTP verb: some providers use POST even for a read.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Effect {
+    Read,
+    Write,
+    #[default]
+    Destructive,
+}
 
 #[derive(Deserialize, Default)]
 pub(crate) struct Operation {
@@ -21,9 +31,7 @@ pub(crate) struct Operation {
     #[serde(default)]
     requires_rclone: bool,
     pub(crate) direct_tool: Option<String>,
-    pub(crate) read_only: bool,
-    #[serde(default)]
-    destructive: bool,
+    effect: Effect,
     pub(crate) schema: Value,
     #[serde(default)]
     component: Option<Value>,
@@ -53,13 +61,19 @@ impl Operation {
             description: description.into(),
             tags: vec!["panel".into()],
             scope: "access_node".into(),
-            destructive: name.starts_with("mesh-"),
+            effect: if name.starts_with("mesh-") { Effect::Destructive } else { Effect::Write },
             schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
             ..Self::default()
         }
     }
+    pub(crate) fn read_only(&self) -> bool {
+        self.effect == Effect::Read
+    }
+    fn destructive(&self) -> bool {
+        self.effect == Effect::Destructive
+    }
     pub(crate) fn confirm(&self) -> bool {
-        self.destructive && self.id.starts_with("panel.local.")
+        self.destructive() && self.id.starts_with("panel.local.")
     }
     pub(crate) fn grant_row(&self) -> Value {
         if self.id.starts_with("panel.local.") {
@@ -70,7 +84,7 @@ impl Operation {
         }
     }
     fn annotations(&self) -> Value {
-        json!({"readOnlyHint":self.read_only,"destructiveHint":self.destructive})
+        json!({"readOnlyHint":self.read_only(),"destructiveHint":self.destructive()})
     }
     fn brief(&self) -> Value {
         let mut row = json!({"id":self.id, "scope":self.scope,
@@ -186,7 +200,8 @@ pub(crate) fn operations() -> &'static [Operation] {
                 tags: vec!["development".into(), "agent".into()],
                 scope: "device".into(), required_capabilities: caps,
                 direct_tool: direct.map(str::to_owned),
-                read_only: a["method"] == "GET", destructive: a["method"] != "GET", component: Some(a.clone()),
+                effect: if a["method"] == "GET" { Effect::Read } else { Effect::Destructive },
+                component: Some(a.clone()),
                 schema: json!({"type":"object","properties":props,"required":req,"additionalProperties":false}),
                 ..Operation::default()
             });
@@ -450,9 +465,28 @@ fn describe_scoped<'a>(args:&Value,ops:impl Iterator<Item=&'a Operation>,public:
     let rows = Value::Array(ops.into_iter().map(|op| op.entry(true)).collect());
     Ok(Value::Object(Map::from_iter([("operations".into(), rows)])))
 }
-fn execute(host: &mut impl Host, op: &Operation, args: &Value) -> Result<Value,String> {
-    validate(args, &op.schema, "arguments")?;
-    host.native_operation(&op.id, args)
+impl Operation {
+    pub(crate) fn validate(&self, args: &Value) -> Result<(), String> {
+        validate(args, &self.schema, "arguments")
+    }
+
+    fn execute(&self, host: &mut impl Host, args: &Value) -> Result<Value, String> {
+        self.validate(args)?;
+        host.native_operation(&self.id, args)
+    }
+
+    fn format(&self) -> Format {
+        if self.result_format.as_deref() == Some("android") { Format::Android }
+        else if self.component.as_ref().is_some_and(|action| action["image"] == true) { Format::Image }
+        else { Format::Json }
+    }
+}
+
+// The caller applies grants and account binding. Only public operation IDs can
+// enter this path. Private panel intents and legacy component names stay out.
+pub(crate) fn assistant_call(host: &mut impl Host, id: &str, args: &Value) -> Result<Value, String> {
+    let op = find(id)?;
+    op.format().assistant(op.execute(host, args))
 }
 
 // Assistant-only overlay. Authorization is applied BEFORE scoring, counting,
@@ -480,8 +514,19 @@ pub(crate) fn ai_discover(
     }
 }
 
-pub(crate) fn ai_validate(args:&Value, schema:&Value)->Result<(),String>{
-    validate(args,schema,"arguments")
+pub(crate) fn android_write(id: &str) -> Option<bool> {
+    let op = find(id).ok()?;
+    (op.format() == Format::Android && id.starts_with("android.")).then(|| !op.read_only())
+}
+
+// The panel has a restricted set of extra Claude routes. Read-only POSTs
+// (options, usage, extensions) need no state broadcast.
+pub(crate) fn panel_mutates(id: &str) -> bool {
+    if matches!(id, "agent.claude.messages" | "agent.claude.live" | "agent.claude.options"
+        | "agent.claude.limits" | "agent.claude.tool") {
+        return false;
+    }
+    !find(id).is_ok_and(|op| op.read_only())
 }
 
 pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Result<Value,String> {
@@ -489,7 +534,7 @@ pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Resul
         return Err("未知 Codex 操作".into());
     }
     if !args.is_object() { return Err("Codex 参数无效".into()); }
-    execute(host, find(id)?, args)
+    find(id)?.execute(host, args)
 }
 
 // The panel can only use these fixed Claude routes. Reuse the MCP contract
@@ -557,7 +602,7 @@ pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String
         validate(args,&schema,"arguments")?;
         return Ok(json!({"method":"GET","path":"/api/cc-messages"}));
     }
-    validate(args,&op.schema,"arguments")?;
+    op.validate(args)?;
     let mut action = op.component.clone().ok_or("缺少 Claude Code 组件")?;
     if id == "agent.claude.register_project" {
         // A new Agent chat must not change the dedicated console's active project.
@@ -568,7 +613,7 @@ pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String
 
 pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
     let op = find(id).ok()?;
-    Some((op.component.as_ref()?, !op.read_only))
+    Some((op.component.as_ref()?, !op.read_only()))
 }
 pub(crate) fn direct(name: &str) -> Option<&'static Operation> {
     operations().iter().find(|op| op.direct_tool.as_deref() == Some(name))
@@ -578,12 +623,7 @@ fn requested(name: &str, args: &Value) -> Option<&'static Operation> {
 }
 
 pub(super) fn result(name: &str, args: &Value, value: Result<Value,String>, structured: bool) -> Value {
-    let op = requested(name, args);
-    if name == "call_capability" && op.is_some_and(|op| op.result_format.as_deref() == Some("android")) {
-        return super::media::android_result(value, structured);
-    }
-    let image = op.and_then(|op| op.component.as_ref()).is_some_and(|action| action["image"] == true);
-    super::media::result(value, image, structured)
+    requested(name, args).map_or(Format::Json, Operation::format).mcp(value, structured)
 }
 
 pub(super) fn mutates(request: &Value) -> bool {
@@ -596,7 +636,7 @@ pub(super) fn mutates(request: &Value) -> bool {
             .and_then(|def| args["operation"].as_str().and_then(|op| def["actions"].get(op)))
             .is_some_and(|action| action["method"] == "POST");
     }
-    requested(name, args).is_some_and(|op| !op.read_only)
+    requested(name, args).is_some_and(|op| !op.read_only())
 }
 
 pub(super) fn dispatch(host: &mut impl Host, name: &str, args: &Value) -> Option<Result<Value,String>> {
@@ -610,9 +650,9 @@ pub(super) fn dispatch(host: &mut impl Host, name: &str, args: &Value) -> Option
                 return Err("正式能力 ID 不能与旧式调用参数混用".into());
             }
             let op = find(args["id"].as_str().ok_or("能力 ID 无效")?)?;
-            execute(host, op, args.get("arguments").unwrap_or(&json!({})))
+            op.execute(host, args.get("arguments").unwrap_or(&json!({})))
         })()),
-        _ => direct(name).map(|op| execute(host, op, args)),
+        _ => direct(name).map(|op| op.execute(host, args)),
     }
 }
 
@@ -653,6 +693,10 @@ mod tests {
     #[test]
     fn claude_panel_reuses_session_contract_and_only_allows_scoped_routes() {
         let mut args=json!({"device":"peer","owner_account":"user","connection":"generation","id":"project","session":"sid"});
+        assert!(!panel_mutates("agent.claude.extensions"));
+        assert!(!panel_mutates("agent.claude.live"));
+        assert!(panel_mutates("agent.claude.configure"));
+        assert!(panel_mutates("agent.claude.mcp_reconnect"));
         let route=panel_claude_action("agent.claude.messages",&args).unwrap();
         assert_eq!(route["path"],"/api/cc-messages");
         let mut stream=args.clone();
@@ -692,7 +736,7 @@ mod tests {
     fn external_tools_registry_is_read_only_discoverable_and_version_gated() {
         let id="device.external_tools.list";
         let op=find(id).unwrap();
-        assert!(op.read_only && !op.destructive && op.direct_tool.is_none());
+        assert!(op.read_only() && !op.destructive() && op.direct_tool.is_none());
         let mut row=json!({"id":"local","local":true,"connection_state":"local","capabilities":["node.management.v1"]});
         assert_eq!(availability(op,&row)["state"],"not_reported");
         row["capabilities"].as_array_mut().unwrap().push(json!("node.external-tools.v1"));
@@ -753,9 +797,9 @@ mod tests {
         assert!(call("create_directory", json!({"location":{"source":"local","path":"/fixture"},"name":"child","recursive":true})).is_err());
         assert!(mutates(&json!({"method":"tools/call","params":{"name":"create_project","arguments":args}})));
         assert!(!mutates(&json!({"method":"tools/call","params":{"name":"list_projects"}})));
-        assert!(find("device.mesh.status").unwrap().read_only);
-        assert!(find("project.workspace.remove").unwrap().destructive);
-        assert!(!find("storage.directory.create").unwrap().destructive);
+        assert!(find("device.mesh.status").unwrap().read_only());
+        assert!(find("project.workspace.remove").unwrap().destructive());
+        assert!(!find("storage.directory.create").unwrap().destructive());
         assert_eq!(availability(find("storage.directory.create").unwrap(),
             &json!({"id":"local","local":true,"connection_state":"local","rclone_present":false}))["state"],
             "candidate", "ordinary local mkdir must remain discoverable without Rclone");
@@ -1017,13 +1061,17 @@ mod tests {
 
     #[test]
     fn android_operations_use_discovery_and_keep_strict_input_contracts() {
-        let ids = ["android.control.open","android.control.status","android.control.close",
-            "android.screen.inspect","android.input.execute","android.input.receipt"];
-        for id in ids {
+        let native = weviar_core::android_control::capability_entries();
+        assert_eq!(native.len(), 6);
+        assert_eq!(operations().iter().filter(|op| op.format() == Format::Android).count(), native.len());
+        for entry in native {
+            let id = entry["id"].as_str().unwrap();
+            assert_eq!(android_write(id), Some(!entry["read_only"].as_bool().unwrap()));
             let op = find(id).unwrap();
             assert!(op.direct_tool.is_none());
             assert!(op.component.is_none());
             assert_eq!(op.result_format.as_deref(), Some("android"));
+            assert_eq!(op.required_capabilities, [id]);
             // A bad screenshot degrades just the image, never the whole observation.
             let observation = json!({"nodes":[1],"image":{"data":"not-base64"}});
             let reply = result("call_capability", &json!({"id":id}), Ok(observation), false);

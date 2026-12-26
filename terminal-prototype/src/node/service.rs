@@ -360,7 +360,7 @@ impl Node {
         caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
         caps.push("weviar.ai.inference.v1");
-        if agents["command"] == true { caps.push(mcp::COMMAND_V2); }
+        if agents["command"] == true { caps.push(crate::terminal_agent::COMMAND_V2); }
         caps.push("weviar.ai.profiles.v1");
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);
@@ -714,7 +714,7 @@ impl Node {
             "messages-list" | "messages-send" | "messages-read" | "messages-receipt" =>
                 self.messages(op, v),
             "android-control" => self.android_control(str_field(v, "id")?, &v["arguments"]),
-            "agent-claude" => mcp::panel_claude(self, str_field(v,"id")?, &v["arguments"]),
+            "agent-claude" => operations::panel_claude(self, str_field(v,"id")?, &v["arguments"]),
             "agent-codex" => capabilities::panel_codex(&mut &*self,str_field(v,"id")?,&v["arguments"])
                 .map_err(anyhow::Error::msg),
             "project-list" => self.project_list(None),
@@ -878,13 +878,13 @@ impl Node {
                 self.peers.install_devices()?;
                 components::install_agent(&self.app, &self.state, str_field(v, "agent")?, self.port)
             }
-            "terminal-shells" => mcp::invoke(self, "terminal.shells.list", &json!({"device":id,"connection":v["connection"]})),
+            "terminal-shells" => operations::invoke(self, "terminal.shells.list", &json!({"device":id,"connection":v["connection"]})),
             "terminal-new" if v.get("cwd").is_some() || v.get("wsl_distribution").is_some() => {
                 let mut args = json!({"device":id,"connection":v["connection"]});
                 for key in ["cwd", "wsl_distribution"] {
                     if let Some(value) = v.get(key) { args[key] = value.clone(); }
                 }
-                mcp::invoke(self, "terminal.session.create", &args)
+                operations::invoke(self, "terminal.session.create", &args)
             }
             "terminal" if v.get("wsl_distribution").is_some() => {
                 self.terminal(id, op, "", v.get("connection"), Some(str_field(v, "wsl_distribution")?))
@@ -1298,7 +1298,7 @@ mod autostart;
 mod cloud_route;
 mod wsl_storage;
 mod update_distribution;
-mod mcp;
+mod operations;
 mod notices;
 mod copies;
 mod workspace_context;
@@ -1312,13 +1312,13 @@ mod native_android;
 impl capabilities::Host for &Node {
     fn native_catalog(&self) -> bool { true }
     fn catalog_devices(&mut self) -> std::result::Result<Vec<Value>, String> {
-        mcp::snapshot(self).map_err(|e| e.to_string())
+        operations::snapshot(self).map_err(|e| e.to_string())
     }
     fn native_operation(&mut self, id: &str, args: &Value) -> std::result::Result<Value, String> {
-        mcp::invoke(self, id, args).map_err(|e| e.to_string())
+        operations::invoke(self, id, args).map_err(|e| e.to_string())
     }
     fn devices(&mut self) -> std::result::Result<Value, String> {
-        mcp::snapshot(self).map(|rows| json!(rows.into_iter().map(|row| json!({
+        operations::snapshot(self).map(|rows| json!(rows.into_iter().map(|row| json!({
             "id":row["id"], "name":row["name"], "platform":row["platform"], "capabilities":row["capabilities"]
         })).collect::<Vec<_>>())).map_err(|e| e.to_string())
     }

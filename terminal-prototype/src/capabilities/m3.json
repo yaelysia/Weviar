@@ -12,8 +12,7 @@
       "agent"
     ],
     "scope": "access_node",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "direct_tool": "list_codex_devices",
     "summary": "查公布接单能力的 Codex 设备与连接代次。",
     "schema": "empty"
@@ -25,7 +24,7 @@
     "tags": ["agent"],
     "scope": "device",
     "required_capabilities": ["agent.codex.history.v1"],
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "codex_device",
       "properties": {
@@ -43,7 +42,7 @@
     "tags": ["agent"],
     "scope": "device",
     "required_capabilities": ["agent.codex.history.v1"],
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "base": "codex_device",
       "properties": {
@@ -64,8 +63,7 @@
     "tags": ["development", "agent"],
     "scope": "device",
     "required_capabilities": ["agent.codex.limits.v1"],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "codex_device"
   },
   {
@@ -85,8 +83,7 @@
       "agent.codex.owned.v1",
       "agent.codex"
     ],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "direct_tool": "list_codex_models",
     "summary": "查模型、思考档位和输入类型，不启动任务。",
     "schema": {
@@ -121,8 +118,7 @@
       "agent.codex.delegate",
       "terminal.background.v1"
     ],
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "direct_tool": "delegate_to_codex",
     "summary": "提交持久 Codex 任务并执行一轮。默认只读，明确授权才 write=true。保留返回的 task。",
     "schema": {
@@ -260,6 +256,7 @@
           "description": "原执行账户，恢复时原样传回"
         },
         "weviar_project": {
+          "base": "project_binding",
           "type": "object",
           "properties": {
             "project_id": {
@@ -269,18 +266,6 @@
             "directory_id": {
               "type": "string",
               "description": "执行节点的主目录登记 ID"
-            },
-            "working_directory": {
-              "type": "string",
-              "description": "登记的原生绝对路径，须一致"
-            },
-            "member": {
-              "type": "string",
-              "description": "原目录成员 ID"
-            },
-            "incarnation": {
-              "type": "string",
-              "description": "原目录入域代次"
             }
           },
           "required": [
@@ -320,19 +305,14 @@
     "required_capabilities": [
       "agent.codex.owned.v1"
     ],
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "direct_tool": "respond_to_task",
     "summary": "按真实 pending ID 和选项答复 Codex。审批须用户明确授权，null 表示跳过或拒绝。",
     "schema": {
       "properties": {
         "task": {
-          "type": "object",
+          "base": "task_reference",
           "properties": {
-            "owner_device": {
-              "type": "string",
-              "description": "任务所有者设备 ID"
-            },
             "owner_account": {
               "type": "string",
               "description": "原任务执行账户"
@@ -343,28 +323,8 @@
                 "codex"
               ],
               "description": "按原任务类型填写"
-            },
-            "id": {
-              "type": "string",
-              "description": "任务 ID，非 PID"
-            },
-            "category": {
-              "type": "string",
-              "enum": [
-                "codex",
-                "claude-code",
-                "power"
-              ],
-              "description": "仅 management 必填"
             }
           },
-          "required": [
-            "owner_device",
-            "kind",
-            "id",
-            "owner_account"
-          ],
-          "additionalProperties": false,
           "description": "原 Codex task 引用"
         },
         "request_id": {
@@ -405,8 +365,7 @@
       "agent.claude-code.console",
       "agent.claude-code.rename"
     ],
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -437,8 +396,7 @@
       "agent.claude-code.console",
       "agent.claude-code.fork"
     ],
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -461,8 +419,7 @@
     "id": "agent.claude.connect",
     "description": "连接已有 Claude 会话，不发送新指令。Connect to managed session.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -473,8 +430,7 @@
     "id": "agent.claude.stop",
     "description": "请求停止原生会话进程，保留历史及会话标识。Stop managed Claude session.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -485,8 +441,7 @@
     "id": "agent.claude.tool_detail",
     "description": "读取指定会话原生工具调用和分页结果。Read Claude tool details.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -515,8 +470,7 @@
       "读取实际工具结果中指定图片的 Base64 字节及 MIME，单次最多2MiB"
     ],
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "required": [
@@ -540,8 +494,7 @@
     "id": "agent.claude.task_output",
     "description": "分页读取 Claude 原生后台任务输出。Read native task output.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -566,8 +519,7 @@
     "id": "agent.claude.task_stop",
     "description": "请求停止指定原生后台任务。Stop Claude native task.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -592,8 +544,7 @@
     "id": "agent.claude.task_background",
     "description": "将当前原生工具操作转入后台；使用原生工具 ID。Background native task.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -615,8 +566,7 @@
     "id": "agent.claude.attachment_upload",
     "description": "将 Base64 附件上传至指定 Claude 会话草稿；返回附件 ID，不发送消息。Upload session attachment.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -643,8 +593,7 @@
     "id": "agent.claude.attachment_preview",
     "description": "读取会话附件的 UTF-8 文本预览及截断标记。Preview attachment.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "required": [
@@ -669,8 +618,7 @@
       "agent.claude-code.console",
       "agent.claude-code.extended.v1"
     ],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "required": [
@@ -690,8 +638,7 @@
     "id": "agent.claude.attachment_discard",
     "description": "移除尚未用于消息的会话草稿附件，沿用原有所有权检查。Discard draft attachment.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "required": [
@@ -707,8 +654,7 @@
     "id": "agent.claude.send_with_attachments",
     "description": "向指定原生 Claude 会话发送消息及已上传附件 ID；后续读取 session_state。Send with attachments.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -747,8 +693,7 @@
     "id": "agent.claude.file_suggestions",
     "description": "查询指定 Claude 项目会话内的文件名建议。Search project file suggestions.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -770,8 +715,7 @@
     "id": "agent.claude.project_settings",
     "description": "读取 Claude 控制台现有项目配置及 revision；项目空间迁移留给 P 系列。Read project settings.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "claude_project",
     "component": {
       "method": "GET",
@@ -782,8 +726,7 @@
     "id": "agent.claude.set_project_settings",
     "description": "按读取的 revision 完整提交现有 Claude 项目配置；执行端保留原校验。Update existing project settings.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_project",
       "properties": {
@@ -810,8 +753,7 @@
     "id": "agent.claude.rules",
     "description": "读取项目及当前会话生效的规则、系统提示。Read Claude project instructions.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_project",
       "optional": [
@@ -836,8 +778,7 @@
       "agent.claude-code.console",
       "agent.claude-code.extended.v1"
     ],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "claude_project",
     "component": {
       "method": "GET",
@@ -848,8 +789,7 @@
     "id": "agent.claude.refresh_models",
     "description": "请求刷新 Claude 原生模型目录；使用 models 查询实际结果。Refresh Claude model catalog.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_project",
       "properties": {
@@ -868,8 +808,7 @@
     "id": "agent.claude.runtime_settings",
     "description": "查询指定会话实际模型及思考强度设置。Read native runtime settings.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -880,8 +819,7 @@
     "id": "agent.claude.runtime_apply",
     "description": "设置指定会话模型及思考档位，返回实际确认结果。Apply native runtime settings.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -927,8 +865,7 @@
     "id": "agent.claude.permission_mode",
     "description": "切换指定会话的原生权限模式，仅允许已有界面模式；按用户授权操作。Change native permission mode.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -973,8 +910,7 @@
     "id": "agent.claude.context_usage",
     "description": "读取指定会话的实际原生上下文使用摘要。Read context usage.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -985,8 +921,7 @@
     "id": "agent.claude.token_usage",
     "description": "读取 Claude 控制台已有 Token 使用统计。Read usage ledger.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "device",
     "component": {
       "method": "GET",
@@ -997,8 +932,7 @@
     "id": "agent.claude.refresh_token_usage",
     "description": "请求刷新已有 Token 使用统计，不启动模型。Refresh usage ledger.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "device",
     "component": {
       "method": "POST",
@@ -1009,8 +943,7 @@
     "id": "agent.claude.extensions",
     "description": "查询指定会话的 MCP 连接、工具和 Skills 状态，不返回授权 Header。Read extensions.",
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -1021,8 +954,7 @@
     "id": "agent.claude.mcp_reconnect",
     "description": "手动重连指定 Claude 会话内的 MCP Server。Reconnect MCP server.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -1047,8 +979,7 @@
     "id": "agent.claude.reload_skills",
     "description": "重新加载指定原生会话的 Skills。Reload Skills.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -1062,8 +993,7 @@
     "id": "agent.claude.reload_plugins",
     "description": "重新加载指定原生会话的 Plugins。Reload Plugins.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -1077,8 +1007,7 @@
     "id": "agent.claude.quota_cancel",
     "description": "取消指定会话额度恢复后的本次自动续接，不删除现有任务。Cancel quota continuation.",
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": true,
+    "effect": "destructive",
     "schema": "claude_session",
     "component": {
       "method": "POST",
@@ -1103,8 +1032,7 @@
       "node.management.v1",
       "project.agent.mcp.v1"
     ],
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "direct_tool": "list_project_agent_sessions",
     "summary": "列项目会话及所有者引用，不启动会话。",
     "schema": {
@@ -1145,28 +1073,18 @@
       "agent.claude-code.console",
       "project.agent.mcp.v1"
     ],
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "direct_tool": "open_project_claude_session",
     "summary": "创建或恢复项目 Claude 草稿，不发消息，返回 session_ref。",
     "schema": {
-      "base": "project_agent",
+      "base": [
+        "project_agent",
+        "project_binding"
+      ],
       "properties": {
         "main_directory": {
           "type": "string",
           "description": "执行节点的主目录登记 ID"
-        },
-        "working_directory": {
-          "type": "string",
-          "description": "登记的原生绝对路径，须一致"
-        },
-        "member": {
-          "type": "string",
-          "description": "原目录成员 ID"
-        },
-        "incarnation": {
-          "type": "string",
-          "description": "原目录入域代次"
         },
         "session": {
           "type": "string",
@@ -1195,8 +1113,7 @@
       "图片分片"
     ],
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "properties": {
@@ -1227,8 +1144,7 @@
       "图片附件"
     ],
     "profile": "claude_console",
-    "read_only": true,
-    "destructive": false,
+    "effect": "read",
     "schema": {
       "base": "claude_session",
       "required": [
@@ -1250,8 +1166,7 @@
       "检查Claude版本"
     ],
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": "claude_project",
     "component": {
       "method": "POST",
@@ -1266,8 +1181,7 @@
       "自动检查设置"
     ],
     "profile": "claude_console",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "schema": {
       "base": "claude_project",
       "properties": {

@@ -2,7 +2,7 @@
 //! for the task on its owner and hands one message to the queue that already delivers
 //! GitHub events to a Claude session. It survives restarts of either node.
 use weviar_core::clock::seconds as now;
-use super::{dispatch::terminal_record, manage::Host, mcp, Node};
+use super::{dispatch::terminal_record, manage::Host, operations, Node};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -165,7 +165,7 @@ fn outcome(node: &Node, notice: &Value) -> Result<Option<Value>> {
         };
         return Ok(Some(copy_event(notice, &record, age)));
     }
-    let reply = match mcp::wait_command(node, task, REMOTE_WAIT) {
+    let reply = match operations::wait_command(node, task, REMOTE_WAIT) {
         Err(_) if age > KEEP => json!({"record":{"phase":"unknown","message":"长时间无法联系任务所在设备，请查询原任务"}}),
         // The submission can still be on its way.
         Ok(reply) if reply["missing"] == true && age < 60 => anyhow::bail!("任务尚未出现"),
