@@ -253,6 +253,12 @@ function Read-Peers {
         foreach ($value in (Get-Content -LiteralPath $registry -Raw -Encoding UTF8 | ConvertFrom-Json)) {
             if ($null -eq $value) { continue }
             $entry = New-Peer $value.endpoint $value.ssh_user $value.name
+            # Match the legacy probe's capability set even for imported records.
+            foreach ($node in @($value.result.node, $value.last_node)) {
+                if ($node -and $node.capabilities) {
+                    $node.capabilities = @($node.capabilities | Where-Object { $_ -notlike 'android.*' })
+                }
+            }
             $entry.result = $value.result
             $entry.last_node = if ($value.result.node) { $value.result.node } else { $value.last_node }
             $entry.last_checked = $value.last_checked
@@ -351,8 +357,9 @@ function Get-LocalNode {
     }
     $connection = Invoke-Pigeons -Action Status
     $codexAvailable = $false
-    $definition = $weviaCapabilities.PSObject.Properties[$claudeCapability].Value
-    $claudeAvailable = Test-WeviaComponent "http://127.0.0.1:$($definition.port)" $definition ([Environment]::UserName)
+    # wevia_claude verifies the current account, TLS descriptor, state and version.
+    # The fixed HTTP owner port does not serve the console.
+    $claudeAvailable = $script:claudeDiscovery.ready
     if (Test-Path -LiteralPath $codexProvider -PathType Leaf) {
         & $codexProvider codex-provider probe
         $codexAvailable = $LASTEXITCODE -eq 0
@@ -366,7 +373,7 @@ function Get-LocalNode {
             } catch { }
         }
         if ($codexAvailable) { 'agent.codex'; 'agent.codex.delegate' }
-        if ($claudeAvailable -and $script:claudeDiscovery.ready) { 'agent.claude-code'; 'agent.claude-code.console' }
+        if ($claudeAvailable) { 'agent.claude-code'; 'agent.claude-code.console' }
     )
     $script:localSnapshot = [ordered]@{
         protocol = 1; endpoint = [string]$connection.endpoint
@@ -628,6 +635,8 @@ function Handle($context) {
             'GET /resources.css' { $asset = 'resources.css'; $type = 'text/css' }
             'GET /messages.js' { $asset = 'messages.js'; $type = 'application/javascript' }
             'GET /messages.css' { $asset = 'messages.css'; $type = 'text/css' }
+            'GET /android-control.js' { $asset = 'android-control.js'; $type = 'application/javascript' }
+            'GET /vendor/markdown-it.min.js' { $asset = 'vendor/markdown-it.min.js'; $type = 'application/javascript' }
             'GET /agents.js' { $asset = 'agents.js'; $type = 'application/javascript' }
             'GET /streaming-markdown.js' { $asset = 'streaming-markdown.js'; $type = 'application/javascript' }
             'GET /ai-runtime.js' { $asset = 'ai-runtime.js'; $type = 'application/javascript' }

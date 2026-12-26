@@ -149,6 +149,11 @@ mod unix {
         }
     }
     pub struct BoundedWriter {pub stream:Stream,pub remaining:Option<u64>}
+    impl crate::storage::StorageWriter for BoundedWriter {
+        fn file(&self) -> Option<&tokio::fs::File> {
+            match &self.stream { Stream::File(file) => Some(file), Stream::Pipe(_) => None }
+        }
+    }
     impl AsyncWrite for BoundedWriter {
         fn poll_write(self:Pin<&mut Self>,cx:&mut Context<'_>,bytes:&[u8])->Poll<io::Result<usize>> {
             let this=self.get_mut();

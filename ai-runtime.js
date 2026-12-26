@@ -6,7 +6,7 @@ const weviarHome = (() => {
     const by = id => document.getElementById(id);
     const RECENT = 4;
     const runStates = {Running: ['处理中', 'busy'], WaitingModel: ['处理中', 'busy'], WaitingTool: ['处理中', 'busy'], Recovering: ['处理中', 'busy'],
-        WaitingUser: ['等你确认', 'warn'], WaitingEvent: ['等条件', 'none'], Paused: ['已暂停', 'none'],
+        WaitingUser: ['等你确认', 'warn'], Paused: ['已暂停', 'none'],
         Completed: ['已完成', 'none'], Cancelled: ['已停止', 'none'], Failed: ['失败', 'error']};
     const active = state => ['Running', 'WaitingModel', 'WaitingTool', 'Recovering'].includes(state);
     const ended = state => ['Completed', 'Cancelled', 'Failed'].includes(state);
@@ -27,10 +27,11 @@ const weviarHome = (() => {
         'content.item.send': '发送消息', 'android.control.open': '开始控制手机', 'android.control.close': '停止控制手机', 'android.screen.inspect': '查看手机屏幕', 'android.input.execute': '操作手机',
         'event.github.watch': '监听 GitHub 事件', 'panel.local.mesh-accept': '接纳设备', 'panel.local.mesh-retire': '把设备移出织域', 'panel.local.mesh-leave': '让本机退出织域', 'panel.local.mesh-create': '创建织域', 'panel.local.mesh-join-request': '生成申请码'};
     // 运行时写入的状态说明。空字符串表示卡片里已经写明，不再重复。
-    const statusNotes = {'已登记等待条件，期间不调用模型': '', '等待条件已触发，继续执行': '条件已经满足，接着做', '用户已停止': '你停止了这件事',
+    const statusNotes = {'已登记等待条件，期间不调用模型': '', '等待条件已触发，继续执行': '条件已经满足，接着做', '时间已到，继续执行': '时间到了，接着做', '等待已到期，继续执行': '等待到期了，接着做', '用户已停止': '你停止了这件事',
         '停止后续操作，等待已提交操作的回执': '已停止后面的操作，正在等已经提交的那一步返回结果', '已按当前授权重新登记原等待条件': '已按现在的权限继续等待',
+        '已取消等待': '取消了一条等待', '已开始跟踪指定会话，结束、异常或需要输入时会通知你': '开始跟踪会话，结束、异常或需要输入时会通知你',
         '已学习一条记忆，可在「记忆」中修改': '记住了一件事，可以在「记忆」里修改', '推理连接中断，从已确认进度切换推理设备': '推理中断，换一台设备从已确认的进度继续'};
-    const helpers = {find_sessions:'查找运行中的项目会话', watch_session:'跟踪会话', inspect_device:'查看设备概况和任务', inspect_agent:'检查 Agent 和会话', refresh_agent:'重新检测并验证会话', 'panel.local.detect-claude':'重新检测本机 Claude Code', wait_for_event: '等待条件', remember: '记住一件事', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
+    const helpers = {find_sessions:'查找运行中的项目会话', watch_session:'跟踪会话', inspect_device:'查看设备概况和任务', inspect_agent:'检查 Agent 和会话', refresh_agent:'重新检测并验证会话', 'panel.local.detect-claude':'重新检测本机 Claude Code', wait_for_event: '等待条件', remember: '记住一件事', recall: '查找记忆', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
 
     let request = null, supported = false, settings = null, sessions = [], reading = null, timer = null, lastTasks = 0;
     const details = new Map();
@@ -59,8 +60,12 @@ const weviarHome = (() => {
             || input.task || input.prompt || input.text || input.message || input.path || input.name || '';
         let pretty = raw.arguments || '';
         try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch { /* 保留原文。 */ }
-        return {name, label: verb(name), device: input.device || input.endpoint ? localId(input.device || input.endpoint) : '',
-            main: typeof main === 'string' ? main : JSON.stringify(main), directory: input.cwd || input.workspace || '', raw: pretty};
+        const at = input.device || input.device_id || input.endpoint || input.owner_device || input.task?.owner_device;
+        return {name, label: verb(name), device: at ? localId(at) : '',
+            inline: name === 'terminal.command.run' && typeof input.device === 'string' && input.device
+                && typeof input.command === 'string' && Object.keys(input).every(k=>k==='command'||k==='device')
+                && (!generic || Object.keys(args).every(k=>k==='id'||k==='arguments')),
+            main: typeof main === 'string' ? main : JSON.stringify(main), directory: input.cwd || input.workspace || input.working_directory || '', raw: pretty};
     }
 
     function involved(data) {
@@ -70,25 +75,67 @@ const weviarHome = (() => {
             if (device) add(localId(device));
         }
         for (const token of [data?.approval, data?.uncertain]) if (token) add(describe(token).device);
-        const wait = data?.wait?.condition;
-        if (wait?.device) add(localId(wait.device));
-        if (wait?.task?.owner_device) add(localId(wait.task.owner_device));
+        for (const wait of data?.waits || []) {
+            const condition = wait?.condition;
+            if (condition?.device) add(localId(condition.device));
+            if (condition?.task?.owner_device) add(localId(condition.task.owner_device));
+        }
         return ids.filter(id => id === LOCAL || devices.has(id));
     }
 
+    function waitingIssue(data) {
+        if (data?.waiting_problem) return true;
+        const current = revision();
+        return (data?.waits || []).some(wait => Boolean(wait?.problem) || (current && wait?.revision !== current));
+    }
     function stateOf(data) {
-        if (data?.state === 'WaitingEvent' && data.wait?.problem) return ['需要核对', 'warn'];
-        if (data?.state === 'WaitingEvent' && data.wait?.condition?.kind === 'session') return ['跟踪中', 'busy'];
-        if (data?.tracking === 'not_registered' && data.state === 'Completed') return ['仅查到状态', 'warn'];
         if (data?.state === 'Paused' && data.uncertain) return ['待核对', 'warn'];
+        const idle = data?.state === 'Completed' || data?.state === 'Cancelled';
+        if (idle && waitingIssue(data)) return ['需要核对', 'warn'];
+        if (idle && (data?.waits?.length || data?.waiting > 0)) return ['跟踪中', 'busy'];
         return runStates[data?.state] || ['', 'none'];
     }
 
-    /* 读取。明细只为没结束的和最近几条取一次，结束后不再重复读取。 */
+    let pastLimit = 20, hasOlder = false;
+    const inflight = new Map();
+    function readDetail(id) {
+        if (inflight.has(id)) return inflight.get(id);
+        const previous = details.get(id);
+        const cursor = previous?.version ? {known_version:previous.version, after:previous.events.length} : {};
+        const pending = call('get', {session:id, ...cursor}).then(result => {
+            const value = result.same
+                ? result.draft === previous.draft ? previous : {...previous,draft:result.draft}
+                : result.after ? {...result,events:previous.events.concat(result.events)} : result;
+            if (inflight.get(id) === pending) details.set(id,value);
+            return value;
+        }).finally(() => { if (inflight.get(id) === pending) inflight.delete(id); });
+        inflight.set(id, pending);
+        return pending;
+    }
+
+    async function listSessions() {
+        const page = await call('list'), rows = [...page.sessions];
+        let cursor = page.next;
+        // Walk only as far back as the user requested, then fetch older open
+        // sessions from their own index. The cursor is the last visible rowid.
+        while (cursor && rows.filter(row => ended(row.state)).length < pastLimit + RECENT) {
+            const older = await call('list', {before:cursor});
+            rows.push(...older.sessions);
+            cursor = older.next;
+        }
+        hasOlder = !!cursor;
+        while (cursor) {
+            const pending = await call('list', {before:cursor,open:true});
+            rows.push(...pending.sessions);
+            cursor = pending.next;
+        }
+        return {rows, version:page.revision};
+    }
+
     function sync() {
         if (!supported || reading) return reading || Promise.resolve();
         reading = (async () => {
-            const {sessions: rows, revision: version} = await call('list');
+            const {rows,version} = await listSessions();
             if (version && settings && settings.revision !== version) {
                 const previous = settings, next = await call('settings');
                 if (settings === previous) {
@@ -97,10 +144,11 @@ const weviarHome = (() => {
                 }
             }
             sessions = rows;
-            const wanted = rows.filter((row, i) => i < RECENT || !ended(row.state)).slice(0, 12)
-                .filter(row => !(ended(row.state) && details.get(row.id)?.state === row.state));
+            const wanted = rows.filter((row, i) => i < RECENT || !ended(row.state)).slice(0,12)
+                .filter(row => row.id !== talkPart?.current || !talkPart?.host)
+                .filter(row => !row.version || details.get(row.id)?.version !== row.version);
             await Promise.all(wanted.map(async row => {
-                try { details.set(row.id, await call('get', {session: row.id})); } catch { /* 下一轮再读。 */ }
+                try { await readDetail(row.id); } catch { /* 下一轮再读。 */ }
             }));
         })().catch(() => { /* 连接中断由外壳提示，这里保留上次的内容。 */ }).finally(() => { reading = null; });
         return reading.then(() => { line(); refresh(); talkPart?.observe(); });
@@ -131,7 +179,7 @@ const weviarHome = (() => {
     }
 
     /* 导航里的一句话 */
-    const waiting = () => sessions.filter(row => row.state === 'WaitingUser' || details.get(row.id)?.uncertain && row.state === 'Paused').length + outside().filter(row => row.state?.[1] === 'warn').length;
+    const waiting = () => sessions.filter(row => row.state === 'WaitingUser' || (row.uncertain || details.get(row.id)?.uncertain) && row.state === 'Paused').length + outside().filter(row => row.state?.[1] === 'warn').length;
     function line() {
         const count = waiting(), busy = sessions.filter(row => active(row.state)).length;
         setText('ai-line', !supported ? '查看设备和进度' : count ? count + ' 件事等你确认' : busy ? '正在处理 ' + busy + ' 件事'
@@ -144,10 +192,13 @@ const weviarHome = (() => {
         const rows = [];
         sessions.forEach((row, i) => {
             if (i >= RECENT && ended(row.state)) return;
-            const data = details.get(row.id), on = involved(data), token = data?.approval;
+            const cached = details.get(row.id);
+            const data = !row.version || row.version === cached?.version ? cached : null;
+            const on = involved(data), token = data?.approval;
             const what = token && describe(token);
-            rows.push({key: 'ai/' + row.id, ai: true, title: row.title, href: '#/run/' + row.id, state: stateOf(data || row), on: on.length ? on : [LOCAL], open: !ended(row.state),
-                note: what ? '中控想' + what.label : row.state === 'WaitingEvent' && data?.wait ? waitText(data.wait.condition) : '中控',
+            const stateData = data ? {...data, waiting: row.waiting, waiting_problem: row.waiting_problem, waits: undefined} : row;
+            rows.push({key: 'ai/' + row.id, ai: true, title: row.title, href: '#/run/' + row.id, state: stateOf(stateData), on: on.length ? on : [LOCAL], open: !ended(row.state),
+                note: what ? '中控想' + what.label : data?.waits?.length ? waitTitle(data.waits[0]) : '中控',
                 ask: token && {id: row.id, token, what}});
         });
         for (const row of outside()) rows.push({key: 'session/' + row.key, title: row.title || '没有标题的会话', href: row.href, state: row.state || ['已完成', 'none'], on: [row.device],
@@ -254,6 +305,7 @@ const weviarHome = (() => {
             if (note && note.textContent !== row.note) note.textContent = row.note;
             node?.querySelector('.strand')?.style.setProperty('--p', String(row.job ? transferRatio(row.job) : 0));
         }
+        return new Set(rows.map(row => row.key));
     }
 
     // Model choice is independent of editing a service or granting it local tools.
@@ -316,11 +368,21 @@ const weviarHome = (() => {
             if (tip.textContent !== text) tip.textContent = text;
         }
         setText('home-profile', profile()?.name || profile()?.model || '运行设置');
-        drawWeave();
-        const older = sessions.slice(RECENT).filter(row => ended(row.state));
-        by('home-past').hidden = !older.length;
-        updateList('home-past-list', older.slice(0, 20), () => older.slice(0, 20).map(row =>
-            link('#/run/' + row.id, 'row', create('span', row.title, 'grow cut'), badge(...stateOf(row)))));
+        const shown = drawWeave();
+        const older = sessions.filter(row => !shown.has('ai/' + row.id));
+        const open = older.filter(row => !ended(row.state));
+        const closed = older.filter(row => ended(row.state));
+        const visibleRows = open.concat(closed.slice(0,pastLimit));
+        const more = hasOlder || closed.length > pastLimit;
+        by('home-past').hidden = !visibleRows.length && !more;
+        updateList('home-past-list', [visibleRows,more], () => [
+            ...visibleRows.map(row => link('#/run/' + row.id, 'row', create('span', row.title, 'grow cut'), badge(...stateOf(row)))),
+            more && btn('加载更多会话', async () => {
+                pastLimit += 20;
+                if (hasOlder && closed.length < pastLimit) { if (reading) await reading; await sync(); }
+                else refresh();
+            }, 'plain')
+        ]);
     }
 
     /* 等你确认 */
@@ -332,7 +394,7 @@ const weviarHome = (() => {
     }
     // 首页只处理一眼能看全的请求，内容较长时先打开会话看完整参数。
     function askInline({id, token, what}) {
-        if (!what.main || what.main.length > 160 || what.main.includes('\n')) return [make('div', 'line', link('#/run/' + id, 'btn', '去处理'))];
+        if (!what.inline || !what.main || what.main.length > 160 || what.main.includes('\n')) return [make('div', 'line', link('#/run/' + id, 'btn', '去处理'))];
         const run = async (op, control) => {
             for (const item of control.parentElement.children) item.disabled = true;
             try { await decide(op, id, token); }
@@ -340,7 +402,7 @@ const weviarHome = (() => {
         };
         const allow = btn('允许本次', () => run('approve', allow), 'ai'), deny = btn('拒绝', () => run('deny', deny));
         allow.dataset.key = 'allow/' + id;
-        return [make('code', 'code', what.main), make('div', 'line', allow, deny)];
+        return [deviceTag(what.device), make('code', 'code', what.main), make('div', 'line', allow, deny)];
     }
 
     function waitText(condition) {
@@ -353,6 +415,11 @@ const weviarHome = (() => {
         if (condition?.kind === 'agent_ready') return '等 ' + deviceName(localId(condition.device)) + ' 的 ' +
             (condition.provider === 'claude' ? 'Claude Code' : 'Codex') + ' 就绪后验证会话，最晚等到 ' + WeviarUI.when(condition.until * 1000);
         return '等任务完成后继续';
+    }
+    function waitTitle(wait) {
+        const condition = wait?.condition || {};
+        if (condition.kind === 'online' || condition.kind === 'session') return waitText(condition);
+        return wait.detail || waitText(condition);
     }
 
     // Keep draft images in this tab. The same 2 MiB delegation envelope must also
@@ -383,7 +450,7 @@ const weviarHome = (() => {
         throw Error('图片太大，请裁剪后再发送。');
     }
 
-    function imageTray(input, changed, locked) {
+    function imageTray(input, changed, locked, removable = () => !locked()) {
         const picker = Object.assign(make('input'), {type:'file', multiple:true, accept:'image/png,image/jpeg,image/webp',hidden:true});
         const strip = make('div','ai-pictures');
         strip.hidden = true;
@@ -403,7 +470,7 @@ const weviarHome = (() => {
         function render() {
             strip.hidden = !items.length;
             strip.replaceChildren(...items.map((item,i) => {
-                const drop = button('', () => { if (!locked()) { items = items.filter(v=>v!==item); render(); input.focus(); } });
+                const drop = button('', () => { if (removable()) { items = items.filter(v=>v!==item); render(); input.focus(); } });
                 drop.setAttribute('aria-label','移除第 ' + (i+1) + ' 张图片');
                 drop.append(icon('x'));
                 const preview = item.url ? Object.assign(make('img'),{src:item.url,alt:'待发送图片 '+(i+1)}) :
@@ -451,7 +518,7 @@ const weviarHome = (() => {
     let talkPart;
     const talk = () => talkPart ||= (() => {
         let current = '', data = null, generation = 0, busy = false, poll = null, shown = 0, cols = [], host = '', failure = '';
-        const log = make('div', 'talk-log'), ask = make('div'), hint = create('p', '', 'meta talk-hint');
+        const log = make('div', 'talk-log'), waitsEl = make('div'), ask = make('div'), hint = create('p', '', 'meta talk-hint');
         const input = make('textarea'), send = button('', () => {}, 'send'), sendText = create('span', '发送', 'sr'), correct = btn('立即纠正', () => submit('correct'), 'plain'), tag = make('span', 'tag');
         const form = make('form', 'composer', input, make('div', 'composer-foot', tag, make('span', 'grow'), correct, send));
         const stop = btn('停止', () => submit('stop')), resume = btn('恢复', () => submit('resume')), status = make('span'), heading = create('h1', '', 'cut run-title');
@@ -470,7 +537,7 @@ const weviarHome = (() => {
             if (!b) return;
             const {limits} = b;
             const a = data.activity;
-            toolsDetail.textContent = [data.skills?.join('、'), a && '调用工具 ' + (a.tools || 0) + ' 次，其中查目录 ' + (a.lookups || 0) + ' 次、翻页 ' + (a.pages || 0) + ' 次。'].filter(Boolean).join(' · ');
+            toolsDetail.textContent = a && '调用工具 ' + (a.tools || 0) + ' 次。';
             toolsDetail.hidden = !toolsDetail.textContent;
             usageLine.textContent = '本轮 ' + b.calls + ' / ' + limits.calls + ' 步 · ' + used(b) + ' Token';
             usageDetail.textContent = '请求 ' + b.attempts + ' / ' + limits.attempts + ' 次，含重试和摘要。累计 Token ' +
@@ -487,10 +554,10 @@ const weviarHome = (() => {
         form.addEventListener('submit', event => { event.preventDefault(); submit(sendOp()); });
         input.addEventListener('keydown', event => { if (WeviarUI.sends(event)) { event.preventDefault(); submit(sendOp()); } });
         const markEmpty = () => send.toggleAttribute('data-empty', !input.value.trim() && !pictures.items.length);
-        const pictures = imageTray(input, markEmpty, () => busy || sendOp() === 'resolve');
+        const pictures = imageTray(input, markEmpty, () => busy || Boolean(data?.uncertain), () => !busy);
         input.addEventListener('input', markEmpty);
         const scroller = () => log.closest('.scroll, .body');
-        const sendOp = () => data?.state === 'Paused' && data.uncertain ? 'resolve' : active(data?.state) ? 'append' : 'start';
+        const sendOp = () => data?.state === 'Paused' && data.uncertain ? (ready() ? 'resolve' : 'resolve-stop') : active(data?.state) ? 'append' : 'start';
 
         // 选择时冻结页面引用，不把其他设备的名称当成用户指令。
         let context = '', attachedPage = null;
@@ -507,28 +574,27 @@ const weviarHome = (() => {
 
         function controls() {
             const state = data?.state || '', uncertain = state === 'Paused' && Boolean(data.uncertain), running = active(state);
-            const blocked = !ready() || state === 'WaitingUser' || state === 'WaitingEvent' || (state === 'Paused' && !uncertain);
+            const blocked = (!ready() && !uncertain) || state === 'WaitingUser' || (state === 'Paused' && !uncertain);
+            const hasWaits = Boolean(data?.waits?.length);
             input.disabled = blocked || busy;
             pictures.disable(blocked || busy || uncertain);
             send.disabled = busy || blocked;
-            sendText.textContent = send.title = uncertain ? '提交核对结果' : running ? '追加' : '发送';
+            sendText.textContent = send.title = uncertain ? (ready() ? '提交核对结果' : '登记并停止') : running ? '追加' : '发送';
             markEmpty();
             correct.hidden = !running;
-            stop.hidden = !current || uncertain || ended(state) || !state || data?.wait?.condition?.kind === 'session';
+            stop.hidden = !current || uncertain || ended(state) || !state;
             resume.hidden = state !== 'Paused' || uncertain || Boolean(data?.budget?.hit || data?.budget?.malformed);
             drawUsage(data?.budget);
             correct.disabled = stop.disabled = resume.disabled = busy;
-            for (const control of ask.querySelectorAll('button')) control.disabled = busy;
-            input.placeholder = !ready() ? '先在设置里选择模型' : uncertain ? '写下核对的结果，例如：命令已经执行，输出正常' : state === 'WaitingUser' ? '先处理上面的请求'
-                : state === 'WaitingEvent' ? '正在等条件，要补充要求请先立即继续' : state === 'Paused' ? '恢复后可以继续' : running ? '追加要求，会在下一步之前生效' : current ? '继续这件事' : '说出目标就行';
+            for (const control of [...ask.querySelectorAll('button'), ...waitsEl.querySelectorAll('button')]) control.disabled = busy;
+            input.placeholder = !ready() && !uncertain ? '先在设置里选择模型' : uncertain ? '写下核对的结果，例如：命令已经执行，输出正常' : state === 'WaitingUser' ? '先处理上面的请求'
+                : state === 'Paused' ? '恢复后可以继续' : running ? '追加要求，会在下一步之前生效' : hasWaits ? '可以继续发话，等待中的事不受影响' : current ? '继续这件事' : '说出目标就行';
             const [label, tone] = data ? stateOf(data) : ['', 'none'];
             status.replaceChildren(label ? badge(label, tone) : '');
             const worker = data?.route?.worker;
             const ongoing = running && data?.ongoing?.length ? '正在处理 · ' + data.ongoing.map(row=>verb(row.name)).join('、') : '';
-            const phase = running && ({no_active:'已核对项目，未找到活跃会话',located:'已找到运行中的会话',verify:'已受理，正在核对结果',verified:'已取得验证结果',diagnosis:'已取得诊断信息',
-                blocked:'上一步遇到问题，正在核对原因',discovery:'正在查找可用操作'})[data?.phase];
             hint.textContent = failure || (state === 'Paused' && !uncertain && !data.budget?.hit && data.error) || (state === 'Failed' && data.error)
-                || ongoing || phase || (state === 'WaitingModel' && !data.draft ? (data.activity?.tools ? '正在根据工具结果整理下一步' : '正在分析你的要求') : '') || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
+                || ongoing || (state === 'WaitingModel' && !data.draft ? (data.activity?.tools ? '正在根据工具结果整理下一步' : '正在分析你的要求') : '') || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
             hint.hidden = !hint.textContent;
             hint.classList.toggle('near', Boolean(failure || state === 'Failed'));
         }
@@ -551,7 +617,7 @@ const weviarHome = (() => {
                 ask.replaceChildren(card);
                 return;
             }
-            const item = data?.state === 'Paused' && data.uncertain ? data.uncertain : data?.approval || data?.wait;
+            const item = data?.state === 'Paused' && data.uncertain ? data.uncertain : data?.approval;
             const stamp = item?.ticket ? data.state + item.ticket + (item.revision === revision()) + (item.notice || '') + (item.problem || '') : '';
             if (ask.dataset.stamp === stamp) return;
             ask.dataset.stamp = stamp;
@@ -559,33 +625,54 @@ const weviarHome = (() => {
             const card = make('section', 'ask'), act = (label, op, kind = '') => { const control = btn(label, () => submit(op, item.ticket), kind); control.dataset.op = op; return control; };
             card.dataset.ai = '';
             card.setAttribute('aria-label', '等你确认');
-            if (data.wait) {
-                const stale = item.revision !== revision() || item.problem;
-                const c = item.condition, watching = c.kind === 'session';
-                card.setAttribute('aria-label', watching ? '会话跟踪' : '等待条件');
-                card.append(make('p', '', create('b', waitText(c))));
-                if (watching) {
+            const what = describe(item), uncertain = Boolean(data.uncertain), at = what.device ? deviceTag(what.device) : null;
+            const more = make('details', 'sub', create('summary', '完整参数'), create('pre', '操作 ' + what.name + '\n' + what.raw, 'code'));
+            more.open = !what.main;
+            card.append(...[make('p', '', make('b', '', ...(uncertain ? ['不确定「' + what.label + '」有没有执行', at ? '，请到 ' : '', at, at ? ' 上核对' : ''] : ['要', at ? '在 ' : '', at, at ? ' 上' : '', what.label + '吗？']))),
+                what.main ? create('code', what.main, 'code') : null, what.directory ? create('p', '目录 ' + what.directory, 'sub mono') : null,
+                create('p', uncertain ? '把核对的结果写在下面。确认之前不会重新执行。' : '只允许这一次，之后同类操作仍会先问你。', 'sub'),
+                uncertain ? (ready() ? act('只登记核对结果并停止', 'resolve-stop', 'plain') : null) : make('div', 'line', act('允许本次', 'approve', 'ai'), act('拒绝', 'deny')), more].filter(Boolean));
+            ask.replaceChildren(card);
+        }
+
+        function drawWaits() {
+            const list = data?.waits || [];
+            const idle = ready() && ['Completed', 'Cancelled'].includes(data?.state);
+            const key = list.map(wait => [wait.ticket, wait.revision, wait.problem || '', wait.notice || '', wait.detail || '', revision(), idle].join(':')).join('|');
+            if (waitsEl.dataset.stamp === key) return;
+            waitsEl.dataset.stamp = key;
+            waitsEl.replaceChildren(...list.map(wait => {
+                const c = wait.condition || {}, stale = Boolean(wait.problem) || wait.revision !== revision();
+                const card = make('section', 'ask'), actions = make('div', 'line');
+                card.dataset.ai = '';
+                card.dataset.wait = wait.ticket;
+                card.setAttribute('aria-label', '等待中的事');
+                card.append(make('p', '', create('b', waitTitle(wait))));
+                if (c.kind === 'session') {
                     const extra = {progress:'、有新进展',disconnect:'、连接中断'}[c.trigger] || '';
-                    const t = c.target, sid = t.session_ref?.session || t.task?.id;
+                    const target = c.target || {}, sid = target.session_ref?.session || target.task?.id;
                     if (sid) {
-                        const path = [localId(c.device), t.session_ref ? 'claude' : 'task', sid].map(encodeURIComponent).join('/');
+                        const path = [localId(c.device), target.session_ref ? 'claude' : 'task', sid].map(encodeURIComponent).join('/');
                         card.append(link('#/sessions/' + path, 'link', create('span','打开原会话')));
                     }
-                    card.append(create('p', '结束、异常、需要输入' + extra + '时继续，最晚等到 ' + WeviarUI.when(c.until * 1000) + '。', 'sub'));
+                    card.append(create('p', '结束、异常、需要输入' + extra + '时继续。', 'sub'));
                 }
-                card.append(create('p', item.problem || (stale ? '中控的权限已经改过，不会自动继续。要接着等，请按现在的权限恢复。' :
-                    item.notice || '等待期间不会调用模型，关掉页面也不影响。' + (watching ? '停止跟踪不会停止原会话。' : '')), stale || item.notice ? 'sub near' : 'sub'),
-                    make('div', 'line', stale ? act('按当前权限恢复等待', 'rearm', 'ai') : null, act('立即继续', 'continue'), act(watching ? '停止跟踪' : '停止等待', 'stop', 'plain')));
-            } else {
-                const what = describe(item), uncertain = Boolean(data.uncertain), at = what.device ? deviceTag(what.device) : null;
-                const more = make('details', 'sub', create('summary', '完整参数'), create('pre', '操作 ' + what.name + '\n' + what.raw, 'code'));
-                more.open = !what.main;
-                card.append(...[make('p', '', make('b', '', ...(uncertain ? ['不确定「' + what.label + '」有没有执行', at ? '，请到 ' : '', at, at ? ' 上核对' : ''] : ['要', at ? '在 ' : '', at, at ? ' 上' : '', what.label + '吗？']))),
-                    what.main ? create('code', what.main, 'code') : null, what.directory ? create('p', '目录 ' + what.directory, 'sub mono') : null,
-                    create('p', uncertain ? '把核对的结果写在下面。确认之前不会重新执行。' : '只允许这一次，之后同类操作仍会先问你。', 'sub'),
-                    uncertain ? null : make('div', 'line', act('允许本次', 'approve', 'ai'), act('拒绝', 'deny')), more].filter(Boolean));
-            }
-            ask.replaceChildren(card);
+                card.append(create('p', c.until != null ? '最晚等到 ' + WeviarUI.when(c.until * 1000) : '不设最晚时间', 'sub'));
+                if (wait.problem) card.append(create('p', wait.problem, 'sub near'));
+                else if (wait.revision !== revision()) card.append(create('p', '中控的权限已经改过，不会自动继续。要接着等，请按现在的权限恢复。', 'sub near'));
+                else if (wait.notice) card.append(create('p', wait.notice, 'sub near'));
+                function add(label, op, style) {
+                    const button = btn(label, () => submit(op, wait.ticket), style);
+                    button.dataset.op = op;
+                    button.dataset.ticket = wait.ticket;
+                    actions.append(button);
+                }
+                if (stale) add('按当前权限恢复', 'rearm', 'ai');
+                else if (idle) add('立即继续', 'continue');
+                add('取消', 'unwait', 'plain');
+                card.append(actions);
+                return card;
+            }));
         }
 
         const block = () => { const last = log.lastElementChild; return last && !last.hasAttribute('data-me') ? last : null; };
@@ -692,8 +779,14 @@ const weviarHome = (() => {
 
         function draw(reset) {
             const box = scroller(), follow = reset || !box || box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-            const next = [...new Set((data?.events || []).map(event => event.receipt?.task?.owner_device).filter(Boolean).map(localId))];
             const events = data?.events || [];
+            const rebuild = reset || events.length < shown;
+            const owners = new Set(rebuild ? [] : cols);
+            for (let i = rebuild ? 0 : shown; i < events.length; i++) {
+                const owner = events[i].receipt?.task?.owner_device;
+                if (owner) owners.add(localId(owner));
+            }
+            const next = [...owners];
             if (reset || events.length < shown || next.join() !== cols.join()) { log.replaceChildren(); shown = 0; cols = next; }
             const working = log.querySelector('[data-ongoing]');
             const keepOpen = working?.open;
@@ -713,6 +806,7 @@ const weviarHome = (() => {
                 live.dataset.draft = 'yes';
                 answer().append(live);
             }
+            drawWaits();
             drawAsk();
             controls();
             retitle();
@@ -724,33 +818,43 @@ const weviarHome = (() => {
             if (heading.textContent !== text) heading.textContent = text;
         }
         // 别的窗口或首页也能处理同一个会话，列表读到新状态时对话跟着更新。
+        function waitsKey(value) {
+            return (value?.waits || []).map(wait => [wait.ticket, wait.revision, wait.problem || '', wait.notice || ''].join(':')).join('|');
+        }
         function observe() {
             if (!host || !current) return;
             retitle();
+            const listed = sessions.find(row => row.id === current);
+            // 旧版列表没有版本号。同一状态下票据也可能发生变化，需按原频率读取详情。
+            if (!busy && data && (!listed?.version || listed.version !== data.version || listed.state !== data.state)) {
+                if (!active(data.state)) read(false, true);
+                return;
+            }
             const next = details.get(current);
             if (!busy && next && data && !active(data.state) && next !== data && (next.state !== data.state || next.events.length !== data.events.length
-                || (next.approval || next.wait || next.uncertain)?.ticket !== (data.approval || data.wait || data.uncertain)?.ticket)) read();
+                || waitsKey(next) !== waitsKey(data)
+                || (next.approval || next.uncertain)?.ticket !== (data.approval || data.uncertain)?.ticket)) read();
         }
         function mark() {
             const box = scroller();
             latest.hidden = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 160;
         }
 
-        async function read(reset = false) {
+        async function read(reset = false, observing = false) {
             clearTimeout(poll);
             const seq = ++generation;
             if (!current) { data = null; draw(true); return; }
             try {
-                const next = await call('get', {session: current});
+                const next = await readDetail(current);
                 if (seq !== generation) return;
+                const changed = reset || failure || next !== data;
                 failure = '';
                 data = next;
-                details.set(current, next);
-                draw(reset);
+                if (changed) draw(reset);
                 if (!host) return;
                 if (active(data.state)) poll = setTimeout(() => read(), 500);
-                else if (data.state === 'WaitingEvent') poll = setTimeout(() => read(), 3500);
-                else sync();
+                else if ((data.state === 'Completed' || data.state === 'Cancelled') && data.waits?.length) poll = setTimeout(() => read(), 3500);
+                else if (!observing) sync();
             } catch (error) {
                 if (seq !== generation) return;
                 failure = error.message;
@@ -761,10 +865,11 @@ const weviarHome = (() => {
 
         async function submit(op, ticket) {
             if (busy) return;
-            const writes = ['start', 'append', 'correct', 'resolve'].includes(op), text = writes ? input.value.trim() : '';
-            if (writes && !text && (op==='resolve' || !pictures.items.length)) return input.focus();
-            if (op==='resolve' && pictures.items.length) return WeviarUI.toast('核对回执只收文字，请先移除图片。','warn');
-            if (op === 'resolve') ticket = data.uncertain.ticket;
+            const resolving = op === 'resolve' || op === 'resolve-stop';
+            const writes = resolving || ['start', 'append', 'correct'].includes(op), text = writes ? input.value.trim() : '';
+            if (writes && !text && (resolving || !pictures.items.length)) return input.focus();
+            if (resolving && pictures.items.length) return WeviarUI.toast('核对回执只收文字，请先移除图片。','warn');
+            if (resolving) ticket = data.uncertain.ticket;
             const attached = context && op === 'start' && !current ? attachedPage : undefined;
             const seq = ++generation;
             clearTimeout(poll);
@@ -776,9 +881,11 @@ const weviarHome = (() => {
                 const value = await call(op, {session: current, revision: revision(), text, page: attached, ticket, inline_images});
                 if (seq !== generation) return;
                 if (writes) { drafts.delete(current); input.value = ''; pictures.set(); setContext(''); }
-                if (op === 'resolve' || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
+                if (resolving || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
+                if (['unwait', 'continue', 'rearm'].includes(op)) delete waitsEl.dataset.stamp;
                 const fresh = current !== value.id;
                 current = value.id;
+                inflight.delete(current);
                 if (fresh && host === 'run') move({active: HOME, run: current}, true);
                 failure = '';
                 busy = false;
@@ -804,6 +911,7 @@ const weviarHome = (() => {
             pictures.set(drafts.get(id)?.images);
             failure = '';
             delete ask.dataset.stamp;
+            delete waitsEl.dataset.stamp;
             log.replaceChildren();
             shown = 0;
             return read(true);
@@ -817,7 +925,7 @@ const weviarHome = (() => {
             if (host !== 'run') {
                 detach();
                 host = 'run';
-                const back = link('#/', 'btn plain icon', icon('back')), box = make('div', 'scroll', make('div', 'talk', log, ask));
+                const back = link('#/', 'btn plain icon', icon('back')), box = make('div', 'scroll', make('div', 'talk', log, waitsEl, ask));
                 back.setAttribute('aria-label', '返回中控');
                 box.addEventListener('scroll', mark);
                 setContext('');
@@ -834,7 +942,7 @@ const weviarHome = (() => {
                 header.firstChild.classList.add('side-ai');
                 const full = btn('打开中控页', () => { const run = current; WeviarUI.side.close(); move({active: HOME, run}); }, 'plain');
                 header.lastChild.before(status, full);
-                const box = make('div', 'body', log, ask);
+                const box = make('div', 'body', log, waitsEl, ask);
                 box.addEventListener('scroll', mark);
                 root.append(box, make('div', 'foot', make('div', 'talk-send', latest, hint, usage, make('div', 'line side-act', resume, stop), form)));
                 setContext(id ? '' : subject());
@@ -870,19 +978,18 @@ const weviarHome = (() => {
 
     async function begin(text, fromForm = false) {
         const input = by('home-goal');
-        if (modelBusy || homeBusy || (!text && !homeImages.items.length)) return;
-        if (!fromForm && homeImages.items.length) { input.value=text; input.focus(); return; }
+        if (modelBusy || homeBusy || (!text && !(fromForm && homeImages.items.length))) return false;
         homeBusy = true;
         by('home-send').disabled = input.disabled = true;
         homeImages.disable(true);
         try {
-            const inline_images = homeImages.items.length ? await homeImages.urls() : undefined;
+            const inline_images = fromForm && homeImages.items.length ? await homeImages.urls() : undefined;
             const data = await call('start', {session: '', revision: revision(), text, inline_images});
-            input.value = '';
-            homeImages.set();
+            if (fromForm) { input.value = ''; homeImages.set(); }
             move({active: HOME, run: data.id});
             sync();
-        } catch (error) { WeviarUI.toast(error.message, 'danger'); }
+            return true;
+        } catch (error) { WeviarUI.toast(error.message, 'danger'); return false; }
         finally { homeBusy = false; by('home-send').disabled = input.disabled = false; homeImages.disable(false); }
     }
     // 中控栏里直接交代。侧栏已经打开时接着那段对话说，否则另开一段。
@@ -959,30 +1066,42 @@ const weviarHome = (() => {
 
     /* 记忆 */
     function memory() {
+        const kinds = {preference: '偏好', fact: '事实', howto: '做法'};
+        const kindLabel = kind => kinds[kind] || kinds.fact;
+        const deviceText = id => {
+            if (!id) return '';
+            if (id === 'local' || id === selfId()) return deviceName('local');
+            const known = devices.get(id) || snapshot?.directory?.find(row => row.id === id);
+            return known ? known.name || id : id;
+        };
         WeviarUI.side.open('memory', '中控的记忆', root => {
             const status = create('p', '', 'sub'), list = make('div'), form = make('form', 'memory-form');
-            const name = make('input', 'input'), value = make('textarea', 'input'), save = btn('保存', () => {}, 'primary');
+            const name = make('input', 'input'), kind = make('select', 'input'), value = make('textarea', 'input'), device = make('input', 'input'), save = btn('保存', () => {}, 'primary');
             name.name = 'name'; name.required = true; name.maxLength = 50;
+            kind.name = 'kind'; kind.append(new Option('事实', 'fact'), new Option('偏好', 'preference'), new Option('做法', 'howto'));
             value.name = 'value'; value.required = true; value.maxLength = 650; value.rows = 3;
+            device.name = 'device'; device.maxLength = 200; device.placeholder = '做法适用的设备名或 ID，可留空'; device.autocomplete = 'off';
             save.type = 'submit';
-            form.append(make('label', 'field', '名称', name), make('label', 'field', '内容', value), make('div', 'line', make('span', 'grow'), save));
+            form.append(make('label', 'field', '名称', name), make('label', 'field', '类型', kind), make('label', 'field', '内容', value), make('label', 'field', '适用设备', device), make('div', 'line', make('span', 'grow'), save));
             root.append(make('div', 'body', status, list, make('h3', '', '新增或修改'), form));
             async function change(op, args = {}) {
                 try {
                     const data = await call('memory-' + op, {revision: revision(), ...args});
-                    status.textContent = data.enabled ? '中控会记住你的偏好。你保存或删除过的条目，它不会再改。' : '没有开启记忆，可以在设置的「中控 AI」里打开。';
+                    status.textContent = data.enabled ? '中控会记住你的偏好、事实和做法。你保存或删除过的条目，它不会再改。' : '没有开启记忆，可以在设置的「中控 AI」里打开。';
                     list.replaceChildren(...(data.memories.length ? data.memories : [null]).map(item => {
                         if (!item) return create('p', '还没有记忆。', 'sub');
-                        const edit = btn('修改', () => { name.value = item.name; value.value = item.value; value.focus(); }, 'plain');
+                        const edit = btn('修改', () => { name.value = item.name; value.value = item.value; kind.value = kinds[item.kind] ? item.kind : 'fact'; device.value = item.device || ''; value.focus(); }, 'plain');
                         const remove = btn('删除', async () => {
                             if (await WeviarUI.confirm({title: '删除记忆', description: '删除「' + item.name + '」？', impact: '中控之后不会自动重新记住它。', confirmLabel: '删除记忆'})) change('remove', {name: item.name});
                         }, 'plain');
-                        return make('div', 'row', make('div', 'grow', item.name, create('p', item.value), create('p', (item.pinned ? '你保存的，' : '中控记下的，') + WeviarUI.when(item.updated * 1000), 'meta')), edit, remove);
+                        const scope = item.device ? '适用设备 ' + deviceText(item.device) : (item.kind === 'howto' ? '适用设备 通用' : '');
+                        const meta = [item.pinned ? '你保存的' : '中控记下的', kindLabel(item.kind), scope, WeviarUI.when(item.updated * 1000)].filter(Boolean).join('，');
+                        return make('div', 'row', make('div', 'grow', item.name, create('p', item.value), create('p', meta, 'meta')), edit, remove);
                     }));
                     if (op !== 'list') form.reset();
                 } catch (error) { status.textContent = error.message; }
             }
-            form.addEventListener('submit', event => { event.preventDefault(); change('save', {name: name.value, value: value.value}); });
+            form.addEventListener('submit', event => { event.preventDefault(); change('save', {name: name.value, value: value.value, kind: kind.value, device: device.value}); });
             change('list');
         });
     }
@@ -1051,7 +1170,7 @@ const weviarAiSettings = (() => {
             make('section', 'sect', create('h2', '等待、记忆和图片'),
                 row('等条件满足后继续', '支持跟踪 Claude Code 会话和 Codex 任务，也可以等设备上线、Agent 就绪或到点。跟踪需要持续允许对应的项目和状态查询。等待期间不调用模型。', toggle('events', '等条件满足后继续')),
                 create('p', '', 'sub ai-watch-access'),
-                row('记住我的偏好', '随时可以查看、修改或删除。', btn('查看记忆', () => weviarHome.memory(), 'plain'), toggle('memory', '记住我的偏好')),
+                row('记住我的偏好', '你保存的内容可跨模型使用。中控记下的内容只在读取、操作和图片权限一致时使用。', btn('查看记忆', () => weviarHome.memory(), 'plain'), toggle('memory', '记住我的偏好')),
                 row('把图片交给模型', '允许粘贴或选择图片，也包括已授权的工具图片和手机截图。每条消息最多两张，需要模型支持图片。', toggle('vision', '把图片交给模型'))),
             make('details', 'fold sect', create('summary', '推理设备'), create('p', '可以让其他设备代为调用模型。对方会收到对话内容，用它自己的密钥，允许对方用本机的模型后，对方可以直接使用当前服务，不会收到密钥。若要为本机已有配置选择代推理设备，双方的地址、模型和思考强度须一致。', 'sub'),
                 row('优先交给其他设备', '失败时回到本机。', toggle('prefer_remote', '优先交给其他设备')), make('div', 'ai-members')),
@@ -1061,7 +1180,13 @@ const weviarAiSettings = (() => {
         form.addEventListener('input', event => { if (event.target.name !== 'models' && event.target !== search) { dirty = true; note(); } });
         form.addEventListener('change', drawWatchAccess);
         profiles.addEventListener('change', () => { select(profiles.value); dirty = true; });
-        models.addEventListener('change', () => { if (models.value) model.value = models.value; });
+        models.addEventListener('change', () => {
+            if (models.value && models.value !== model.value) {
+                model.value = models.value;
+                dirty = true;
+                note();
+            }
+        });
         url.addEventListener('input', () => { models.hidden = true; });
         key.addEventListener('input', () => { field('clear_key').checked = false; models.hidden = true; });
         field('clear_key').addEventListener('change', () => { if (field('clear_key').checked) key.value = ''; models.hidden = true; });

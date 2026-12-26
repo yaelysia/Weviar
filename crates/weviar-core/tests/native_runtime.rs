@@ -75,6 +75,11 @@ fn direct_native_nodes_survive_identity_reload_and_apply_retirement() {
 
     left.start(r#"{"direct_only":true}"#).unwrap();
     assert_direct_status(&call(&left, &target, "first-read"), &target.member);
+    let mut invalid = target.clone();
+    invalid.direct_addresses = vec!["127.0.0.1:0".into()];
+    let rejected = call(&left, &invalid, "invalid-warm-hint");
+    assert_eq!(rejected["response"]["error"]["execution"], "not_started");
+    assert_direct_status(&call(&left, &target, "valid-warm-hint"), &target.member);
     left.stop().unwrap();
     drop(left);
 

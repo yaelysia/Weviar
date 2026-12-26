@@ -18,6 +18,34 @@ from tests import test_dashboard as fixtures
 
 
 class AgentConsoleTest(unittest.TestCase):
+    def test_powershell_console_uses_current_account_proxy_and_rebinds_after_restart(self):
+        import io, json
+        replies = io.StringIO()
+        descriptors = [FileNotFoundError(), {'instance':'first','owner':'me','port':1},
+                       {'instance':'second','owner':'me','port':2}]
+        with patch('wevia_console.read_descriptor',side_effect=descriptors), \
+                patch('wevia_console.Proxy') as proxy, \
+                patch.object(wevia_claude.capabilities,'component_ready',return_value=True):
+            proxy.return_value.url = 'http://127.0.0.1:1234'
+            wevia_claude.compatibility_console('.',io.StringIO('open\n'*3),replies)
+            self.assertEqual(proxy.call_count,2)
+            self.assertEqual(proxy.return_value.close.call_count,2)
+            rows = [json.loads(line) for line in replies.getvalue().splitlines()]
+            self.assertIn('error',rows[0])
+            self.assertEqual(rows[1],{'url':proxy.return_value.url})
+            self.assertEqual(rows[1],rows[2])
+
+    def test_powershell_panel_serves_every_page_asset_with_its_mime_type(self):
+        root=Path(wevia_claude.__file__).parent
+        ps=(root/'workbench-node.ps1').read_text()
+        assets=re.findall(r'(?:src|href)="/([^"]+\.(?:css|js))"',(root/'nodes.html').read_text())
+        self.assertIn('vendor/markdown-it.min.js',assets)
+        self.assertIn('android-control.js',assets)
+        for asset in assets:
+            mime='application/javascript' if asset.endswith('.js') else 'text/css'
+            self.assertIn("'GET /%s' { $asset = '%s'; $type = '%s' }"%(asset,asset,mime),ps)
+            self.assertTrue((root/asset).is_file())
+
     def test_sdk_probe_does_not_download_and_failed_install_is_not_published(self):
         with tempfile.TemporaryDirectory() as home:
             target=Path(home)/'sdk'

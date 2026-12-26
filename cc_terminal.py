@@ -544,6 +544,9 @@ def submit_message(info, text):
         return {'accepted':False,'needs_terminal':True}
     cursor = input_cursor(info)
     bridge.save(Path(info['run'])/'input.json', {'at':time.time()})
+    if 'upload' in text and 'attachments' in text:
+        import attachments
+        attachments.claim_terminal_files(info['route'], text, info['session'])
     if not paste_message(info,text,identity):
         return {'accepted':False,'partial':True,'needs_terminal':True,'cursor':cursor}
     return {'accepted':True,'cursor':cursor}
@@ -556,8 +559,16 @@ def session_files(project, sid):
     result = []
     for path in (wb.folder(route)/'attachments').glob('*/metadata.json'):
         item = wb.read(path, {})
-        if item and item.get('session_id') in (sid,None) and (path.parent/'data').is_file():
-            result.append({k:item.get(k) for k in ('id','name','size')})
+        if item and item.get('session_id') in (sid,None):
+            import attachments
+            try:
+                _, body = attachments.get(route,item['id'])
+            except ValueError:
+                continue
+            view = {k:item.get(k) for k in ('id','name','size')}
+            if item.get('terminal_upload') and (path.parent/'draft').is_file():
+                view.update(draft=True,path=str(body))
+            result.append(view)
     return result
 
 
@@ -954,7 +965,48 @@ def parked_binding(project, identifier, pids, terminal):
             return info
 
 
-def open_session(project, identifier, fresh, rows, cols, *, continuation=None, terminal=None):
+def review_stopped_inputs(route, sid, reviewed):
+    """Only an interactive user may release unknown receipts. Never mark them sent."""
+    import attachments
+    if not isinstance(reviewed, list):
+        raise ValueError('原会话仍有待交付的消息，请先核对交付状态')
+    # cc-open runs on the execution account. Check for a late native receipt
+    # before offering a review and again before accepting the user's decision.
+    wb.refresh_input_receipts(route, stopped=True)
+    base = wb.folder(route)
+    with wb.LOCK:
+        if any((base/'outbox').glob('*.json')):
+            raise ValueError('原会话仍有待交付的消息，请先核对交付状态')
+        pending = sorted(wb.awaiting_inputs(route))
+        if not pending:
+            return
+        batch = [(path, wb.read(path, {})) for path in pending[:5]]
+        entries = []
+        for path, receipt in batch:
+            if (receipt.get('session_id') or wb.state(route).get('session_id')) != sid:
+                raise ValueError('待核对的消息不属于当前会话，请检查原会话')
+            if receipt.get('delivery_state') not in ('uncertain', 'legacy_unverified'):
+                raise ValueError('原会话仍有待交付的消息，请先在受管会话核对交付状态')
+            message = receipt.get('message', {})
+            text = ' '.join(message.get('text', '').split())
+            entries.append({'id':path.name, 'preview':text[:120] + ('…' if len(text)>120 else ''),
+                            'attachments':len(message.get('attachments', ()))})
+        if not reviewed:
+            return {'input_review':entries}
+        if reviewed != [path.name for path, _ in batch]:
+            raise ValueError('待核对的消息已变化，请重新打开会话')
+        archive = base/'reviewed-cli'
+        archive.mkdir(exist_ok=True)
+        for path, receipt in batch:
+            for item in receipt.get('message', {}).get('attachments', ()):
+                (attachments.path(route, item['id'])/'draft').unlink(missing_ok=True)
+            path.replace(archive/path.name)
+        if len(pending) > len(batch):
+            return {'more_inputs':True}
+        wb.update_state(route, input_receipts_pending=False)
+
+
+def open_session(project, identifier, fresh, rows, cols, *, continuation=None, terminal=None, reviewed_inputs=None):
     import remote_session
     identifier = sessions.validate_id(identifier)
     with wb.session_start_lock('interactive:' + identifier):
@@ -986,26 +1038,46 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
             row = next((r for r in listing['sessions'] if r['session_id'] == identifier), None)
             if not route and not row:
                 raise ValueError('当前项目找不到所选会话，请刷新历史')
-            if row and row.get('cwd'):
+            pinned = sessions.native_workspace(route) if route else None
+            native_cwd = (row or {}).get('cwd') or pinned
+            if native_cwd:
                 import native_features
-                cwd = native_features.validated_workspace(cwd,row['cwd'])
+                cwd = native_features.validated_workspace(cwd,native_cwd)
+                if pinned and str(cwd) != pinned:
+                    raise ValueError('原会话工作树已变化，请重新核对')
         if route:
             state = wb.state(route)
             control = remote_session.session_paths({'root':state['remote_root'], 'control_id':state.get('control_id')})[2]
             if ((control/'session.json').exists() and remote_session.alive(control)
                     or remote_session.legacy_session_running(cwd, identifier)):
                 raise ValueError('该会话仍在原进程中运行，退出后可从这里接续')
-            if any(any((wb.folder(route)/d).glob('*.json')) for d in ('outbox','awaiting-cli')):
+            if any((wb.folder(route)/'outbox').glob('*.json')):
                 raise ValueError('原会话仍有待交付的消息，请先核对交付状态')
+            if any(wb.awaiting_inputs(route)):
+                review = review_stopped_inputs(route, identifier, reviewed_inputs)
+                if review:
+                    return review
             fresh = bool(state.get('fresh_session') and not sessions.has_conversation(route) and not row)
         cli, prefix = cli_command()
         if not route:
-            route = sessions.create(project, identifier, fresh=fresh)
+            route = sessions.create(project, identifier, fresh=fresh, native_cwd=str(cwd))
         intent = wb.read(record(route), {})
         run = Path(intent['run']) if intent.get('run') and not intent.get('terminal') else wb.folder(route) / 'terminal-runs' / uuid.uuid4().hex
         run.mkdir(parents=True, exist_ok=True, mode=0o700)
         bridge.save(run/'settings.json', hook_settings(run))
         args = ['--session-id' if fresh else '--resume', identifier, '--settings', str(run/'settings.json')]
+        binding = (sessions.route_info(route) or {}).get('weviar_project')
+        if binding:
+            import weviar_project_session as projects
+            binding = {**binding, 'working_directory': str(cwd)}
+            context = projects.current(binding)
+            extra = projects.native_dirs(context)
+            for directory in extra:
+                args.extend(['--add-dir',directory])
+            # Keep the hook independent of the dashboard process. It checks
+            # the binding on every submit, including after a context reset.
+            bridge.save(run/'project.json', {'session':identifier, 'binding':binding, 'extra':extra,
+                                            'app':str(Path(__file__).resolve().parent)})
         if continuation is not None:
             args.extend(['--',continuation])
         intent = {'route':route,'session':identifier,'run':str(run)}
@@ -1040,8 +1112,20 @@ def _with_preview(info, value, result):
     return result
 
 
-def operate(project, value):
+def operate(project, value, *, upload=None):
     route = sessions.resolve(project, value.get('session'), require=True)
+    if value.get('action') == 'attachment':
+        import attachments
+        if upload is None:
+            import base64, io
+            data = base64.b64decode(value.get('data',''), validate=True)
+            upload = io.BytesIO(data), len(data)
+        with attachments.terminal_upload(route, value.get('name'), *upload) as publish:
+            return _operate(project, route, value, publish)
+    return _operate(project, route, value)
+
+
+def _operate(project, route, value, publish=None):
     with wb.session_start_lock('interactive:' + wb.state(route)['session_id']):
         info = wb.read(record(route), {})
         key = value.get('terminal')
@@ -1081,18 +1165,8 @@ def operate(project, value):
         if action == 'resize':
             return rpc('cc-size', key, {'rows':value.get('rows'),'cols':value.get('cols')})
         if action == 'attachment':
-            import attachments
             write_identity(actual)
-            name = value.get('name')
-            if (not isinstance(name,str) or not name or Path(name).name != name or
-                    os.name == 'nt' and (':' in name or Path(name).is_reserved() or name.endswith((' ','.')))):
-                raise ValueError('执行设备不支持此附件名')
-            item = attachments.upload(route,name,value.get('data'))
-            meta, source = attachments.get(route,item['id'])
-            target = source.parent/'upload'/meta['name']
-            target.parent.mkdir()
-            shutil.copyfile(source,target)
-            return {'path':str(target),'name':meta['name']}
+            return publish(actual['session'])
         if action == 'cancel-wait':
             run = Path(info['run'])
             failure = run_event(info, 'limit.json')
@@ -1236,7 +1310,7 @@ def resume_limit(route, info):
     if waiting and time.time() < waiting['after']:
         # A reset card can restore quota before the scheduled reset. Reuse a
         # newer manual refresh without polling the subscription endpoint.
-        refreshed = wb.reset_seconds(wb.read(wb.STATE/'quota.json',{}).get('checked_at'))
+        refreshed = wb.reset_seconds(wb.read(subscription.cache_path(wb.STATE),{}).get('checked_at'))
         if not refreshed or refreshed <= waiting.get('checked',failure['at']):
             return
         fresh_after = refreshed

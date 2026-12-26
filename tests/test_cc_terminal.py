@@ -227,6 +227,93 @@ class TerminalReattachment(unittest.TestCase):
                 self.command('write',data='x')
             rpc.assert_not_called()
 
+    def test_managed_input_without_extension_prevents_takeover(self):
+        (self.markers/f'{self.pid}.json').unlink()
+        identifier = str(uuid.uuid4())
+        with patch.dict(cc.os.environ,{'WEVIA_CLAUDE_STATE':str(wb.STATE)}), patch.object(cc.sessions,'catalog',return_value={'sessions':[{'session_id':self.foreground}]}), \
+                patch.object(cc,'rpc',return_value={'ended':True}):
+            for phase in ('submitted','uncertain'):
+                wb.await_input(self.route,{'id':identifier},{'delivery_state':phase,'session_id':self.foreground})
+                with self.assertRaisesRegex(ValueError, '交付状态'):
+                    cc.open_session(self.project,self.foreground,False,30,100)
+        self.assertTrue(wb.confirm_awaiting_input(self.route,identifier,self.foreground))
+        self.assertFalse(list(wb.awaiting_inputs(self.route)))
+
+    def test_takeover_rechecks_native_receipts_and_only_releases_reviewed_unknowns(self):
+        import activity
+        (self.markers/f'{self.pid}.json').unlink()
+        sid, identifier = self.foreground, str(uuid.uuid4())
+        message = {'id':identifier, 'text':'原指令', 'delivery':'queued'}
+        wb.await_input(self.route, message, {'delivery_state':'submitted','session_id':sid})
+        status = {'delivery_state':'queued','session_id':sid}
+        def take(reviewed):
+            return cc.open_session(self.project,sid,False,30,100,reviewed_inputs=reviewed)
+        with patch.dict(cc.os.environ,{'WEVIA_CLAUDE_STATE':str(wb.STATE)}), \
+                patch.object(cc.sessions,'catalog',return_value={'sessions':[{'session_id':sid}]}), \
+                patch.object(cc,'rpc',return_value={'ended':True,'pid':311,'id':'opened'}), \
+                patch.object(wb,'rpc',return_value={'messages':{identifier:status}}) as receipts, \
+                patch.object(cc,'cli_command',return_value=('claude',[])) as command:
+            with self.assertRaisesRegex(ValueError, '交付状态'):
+                take([identifier])
+            status['delivery_state']='uncertain'
+            self.assertEqual(take([])['input_review'],[{'id':identifier,'preview':'原指令','attachments':0}])
+            with self.assertRaisesRegex(ValueError,'已变化'):
+                take([str(uuid.uuid4())])
+            outbox=wb.folder(self.route)/'outbox'/'pending.json'
+            wb.bridge.save(outbox, message)
+            with self.assertRaisesRegex(ValueError,'交付状态'):
+                take([identifier])
+            outbox.unlink()
+            command.assert_not_called()
+            self.assertEqual(take([identifier])['terminal'],'opened')
+            self.assertTrue(all(call.args[1]=='message_status' for call in receipts.call_args_list))
+        self.assertFalse(list(wb.awaiting_inputs(self.route)))
+        self.assertEqual(wb.read(wb.folder(self.route)/'reviewed-cli'/identifier)['message'],message)
+        self.assertFalse(activity.with_input_receipts(self.route,[message])[0].get('cli_confirmed'))
+
+    def test_takeover_late_receipt_needs_no_manual_review(self):
+        import activity
+        sid, identifier = self.foreground, str(uuid.uuid4())
+        message = {'id':identifier, 'text':'原指令', 'delivery':'queued'}
+        wb.await_input(self.route, message, {'delivery_state':'submitted','session_id':sid})
+        status = {'delivery_state':'confirmed','session_id':sid}
+        with patch.object(wb,'rpc',return_value={'messages':{identifier:status}}):
+            self.assertIsNone(cc.review_stopped_inputs(self.route, sid, []))
+        self.assertTrue(activity.with_input_receipts(self.route,[message])[0]['cli_confirmed'])
+        self.assertFalse(list(wb.awaiting_inputs(self.route)))
+
+    def test_terminal_upload_keeps_one_copy_and_discards_only_unclaimed_files(self):
+        import io, attachments
+        args = dict(terminal=self.terminal,session=self.foreground,action='attachment',name='demo file')
+        body = b'x'*(1024*1024)
+        def upload(length):
+            with patch.object(cc,'current_binding',return_value=self.info),patch.object(cc,'write_identity'):
+                return cc.operate(self.project,args,upload=(io.BytesIO(body),length))
+        with self.assertRaisesRegex(ValueError,'中断'):
+            upload(len(body)+1)
+        self.assertEqual(list((wb.folder(self.route)/'attachments').iterdir()),[])
+        item = upload(len(body))
+        root = attachments.path(self.route,item['id'])
+        self.assertFalse((root/'data').exists())
+        self.assertEqual(attachments.get(self.route,item['id'])[1].read_bytes(),body)
+        self.assertTrue(cc.session_files(self.project,self.foreground)[0]['draft'])
+        attachments.discard(self.route,item['id'])
+        self.assertFalse(root.exists())
+        item = upload(len(body))
+        attachments.claim_terminal_files(self.route,'@'+json.dumps(item['path']),self.foreground)
+        with self.assertRaisesRegex(ValueError,'已用于消息'):
+            attachments.discard(self.route,item['id'])
+
+    def test_old_managed_route_uses_the_original_terminal_tree_without_catalog(self):
+        tree=self.workspace.parent/'old-tree'
+        tree.mkdir()
+        wb.bridge.save(cc.record(self.route),dict(self.info,cwd=str(tree)))
+        with patch('native_features._project_directories',return_value={tree,self.workspace}):
+            self.assertEqual(cc.sessions.native_workspace(self.route),str(tree))
+            tree.rmdir()
+            with self.assertRaisesRegex(ValueError,'工作树'):
+                cc.sessions.native_workspace(self.route)
+
     def test_worktree_file_suggestions_share_the_verified_launch_directory(self):
         import native_runtime
         tree=self.workspace.parent/'other'
@@ -1136,6 +1223,32 @@ class TerminalReattachment(unittest.TestCase):
                 rpc.assert_called_once_with('cc-screen',self.terminal)
             with self.assertRaises(ValueError):
                 cc.submit_message(self.info,'中止粘贴\x1b[201~\r')
+
+    def test_project_hook_updates_context_and_rejects_changed_dirs(self):
+        import cc_hook, weviar_project_session as projects
+        self.run.mkdir()
+        wb.bridge.save(self.run/'project.json', dict(session=self.foreground, binding={}, extra=[], app=str(wb.ROOT)))
+        context=dict(working_directory=str(self.workspace),project={'name':'新的摘要'},directories=[])
+        with patch.object(projects,'current',return_value=context), patch('builtins.print') as emit, patch.object(sys,'path',sys.path[:]):
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertIn('新的摘要',json.loads(emit.call_args.args[0])['hookSpecificOutput']['additionalContext'])
+            context['directories'].append(dict(path=str(self.run),access='local',native_available=True))
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertEqual(json.loads(emit.call_args.args[0])['decision'],'block')
+
+    def test_project_hook_blocks_a_broken_definition_or_incomplete_response(self):
+        from http.client import IncompleteRead
+        import cc_hook, weviar_project_session as projects
+        self.run.mkdir()
+        settings=self.run/'project.json'
+        wb.bridge.save(settings, dict(session=self.foreground, binding={}, extra=[], app=str(wb.ROOT)))
+        with patch.object(projects,'current',side_effect=IncompleteRead(b'')), patch('builtins.print') as emit, patch.object(sys,'path',sys.path[:]):
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertEqual(json.loads(emit.call_args.args[0])['decision'],'block')
+            settings.write_text('{')
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertEqual(emit.call_count,2)
+            self.assertEqual(json.loads(emit.call_args.args[0])['decision'],'block')
 
     def test_hook_copied_to_session_state_runs_without_the_installation(self):
         self.run.mkdir()

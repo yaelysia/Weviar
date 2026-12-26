@@ -413,14 +413,6 @@ async fn handle(
     let (parts, body) = req.into_parts();
     let path = parts.uri.to_string();
     #[cfg(windows)]
-    if matches!(connection.source, Source::OwnerPipe)
-        && (parts.method != Method::POST || path != "/api/node-manage")
-    {
-        let mut res = reject(403, "此连接只接受节点管理请求。");
-        res.headers_mut().insert("connection", "close".parse().unwrap());
-        return Ok(res);
-    }
-    #[cfg(windows)]
     let http11 = parts.version == Version::HTTP_11;
     let control = parts.version == Version::HTTP_11
         && peer_control::ROUTES.contains(&path.as_str())
@@ -428,6 +420,16 @@ async fn handle(
         && !parts.headers.contains_key("origin")
         && header(&parts.headers, "host") == Some(&server.host)
         && !server.node.trial.load(Ordering::Acquire);
+    #[cfg(windows)]
+    if matches!(connection.source, Source::OwnerPipe)
+        && (parts.method != Method::POST || path != "/api/node-manage")
+        && !(control && ((parts.method == Method::GET && path == "/api/node-info")
+            || (parts.method == Method::POST && path == "/api/directory")))
+    {
+        let mut res = reject(403, "此连接只接受节点管理请求。");
+        res.headers_mut().insert("connection", "close".parse().unwrap());
+        return Ok(res);
+    }
     let mut res = match parts.method {
         Method::GET => get(&server, &connection, &parts, &path).await,
         Method::POST => post(&server, &connection, parts, body, &path).await,

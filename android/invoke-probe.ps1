@@ -30,7 +30,9 @@ if (-not $ReadResultOnly) {
     if ($LASTEXITCODE -ne 0) { throw 'Broadcast result is uncertain. Read this request ID; do not replay it.' }
 }
 $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-do {
+$firstRead = $true
+$finalRead = $false
+while ($true) {
     # Windows PowerShell may decode adb's UTF-8 through the console code page.
     $resultBase64 = (& $AdbPath -s $Serial shell run-as $PackageName base64 "files/probe-results/$RequestId.json" 2>$null) -join ''
     if ($LASTEXITCODE -eq 0 -and $resultBase64) {
@@ -43,6 +45,24 @@ do {
         $raw
         exit 0
     }
+    if ($finalRead) { break }
+    $expired = [DateTime]::UtcNow -ge $deadline
+    if ($ReadResultOnly -and ($firstRead -or $expired)) {
+        # A separate status action cannot dispatch, replay or finalize the request.
+        $firstRead = $false
+        $status = (& $AdbPath -s $Serial shell am broadcast `
+            -n "$PackageName/org.weviar.android.ProbeReceiver" `
+            -a 'org.weviar.android.PROBE_STATUS' --es request_id $RequestId 2>&1) -join ' '
+        if ($LASTEXITCODE -eq 0 -and $status -match 'result=1([123])\b') {
+            if ($Matches[1] -eq '3') { $finalRead = $true; continue }
+            if ($Matches[1] -eq '2' -or $expired) {
+                $phase = if ($Matches[1] -eq '1') { 'running' } else { 'unknown' }
+                @{ok=$false; request_id=$RequestId; state=$phase; message='Registered without a confirmed result. No action was replayed.'} | ConvertTo-Json -Compress
+                exit 0
+            }
+        }
+    }
+    if ($expired) { break }
     Start-Sleep -Milliseconds 250
-} while ([DateTime]::UtcNow -lt $deadline)
+}
 throw 'No result observed. Use -ReadResultOnly with the same ID; do not submit a replacement action.'

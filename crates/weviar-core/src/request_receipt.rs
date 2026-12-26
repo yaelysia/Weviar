@@ -14,7 +14,7 @@ pub(crate) enum Claim { New, Existing(Reply) }
 pub(crate) struct Record {
     version: u8,
     pub(crate) caller: MemberRef,
-    request_id: String,
+    pub(crate) request_id: String,
     pub(crate) fingerprint: String,
     pub(crate) response: Option<Reply>,
 }

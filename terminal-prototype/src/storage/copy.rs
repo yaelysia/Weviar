@@ -296,6 +296,15 @@ fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
     Ok(contains_path(a, b, true)? || contains_path(b, a, true)?)
 }
 
+#[derive(Debug)]
+pub(crate) struct SlotsFull;
+impl std::fmt::Display for SlotsFull {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("最多同时进行 2 个复制任务，请等待当前任务完成。")
+    }
+}
+impl std::error::Error for SlotsFull {}
+
 pub(super) fn check_running(
     jobs: &[Value],
     remotes: &[(&str, &str)],
@@ -306,10 +315,7 @@ pub(super) fn check_running(
     let Some(job) = running.next() else {
         return Ok(());
     };
-    ensure!(
-        running.next().is_none(),
-        "最多同时进行 2 个复制任务，请等待当前任务完成。"
-    );
+    if running.next().is_some() { return Err(SlotsFull.into()); }
 
     for (remote, _) in cloud::scope(&job["source"], &job["destination"]) {
         ensure!(
@@ -809,6 +815,9 @@ impl Runtime {
                 return Err(error);
             }
         };
+        // Older peers do not pin a native version across separate opens.
+        // Keep their single-stream copy path even if ModTime is available.
+        if !grants.versioned_read { segments=None; }
         let source_arg=grants.argument(&source);
         let target_arg=grants.argument(&target);
         if grants.managed() {
@@ -871,7 +880,7 @@ impl Runtime {
             }
             if proof_parent.is_some() { plan["proof_notice"] = json!(true); }
             let expected = if directory { None } else { actual["Size"].as_u64() };
-            let (now, old, cloud_flags) = self.copy_budget(&folder, &jobs, &remotes, expected, max_file_bytes)?;
+            let (now, old, cloud_flags) = self.copy_budget(&folder, &jobs, &remotes, expected, max_file_bytes, None)?;
             self.remove_history(&old)?;
             let job=folder.join(&id);
             ensure!(!job.try_exists()?,"复制任务编号已存在。");
@@ -923,7 +932,7 @@ impl Runtime {
                     commands.push(rclone::cli(&exe, "mkdir", &[&target_arg], &["--dry-run=false", "--use-json-log"]));
                 }
                 self.launch_transfer(&job, row, &env, json!({"commands":commands,"peer":plan,
-                    "segments":segments,"mkdir_if_missing":mkdir_if_missing}))?;
+                    "segments":segments,"mkdir_if_missing":mkdir_if_missing}), None)?;
             }
             Ok(json!({"job":id,"task_owner":task_owner}))
         })?;
@@ -934,15 +943,19 @@ impl Runtime {
     // even for a local copy. Internal reads never evict user history.
     pub(super) fn copy_budget(
         &self, folder: &Path, jobs: &[Value], scopes: &[(&str, &str)],
-        expected: Option<u64>, read_limit: Option<u64>,
+        expected: Option<u64>, read_limit: Option<u64>, previous: Option<&Value>,
     ) -> Result<(f64, Vec<Value>, Vec<String>)> {
         let clock = now();
         let old = history_to_remove(jobs, read_limit.is_some());
-        if old.is_empty() && scopes.is_empty() && read_limit.is_none() {
+        if old.is_empty() && scopes.is_empty() && read_limit.is_none() && previous.is_none() {
             return Ok((clock, old, Vec::new()));
         }
         let mut ledger = self.ledger.lock().unwrap();
         ledger.retain(&old, folder, clock)?;
+        if let Some(row) = previous {
+            ledger.retain(std::slice::from_ref(row), folder, clock)?;
+            if scopes.is_empty() { return Ok((clock, old, Vec::new())); }
+        }
         let flags = ledger.flags(scopes, jobs, folder, clock, expected,
             &std::env::var("RCLONE_DISABLE").unwrap_or_default(), read_limit)?;
         Ok((clock, old, flags))
@@ -962,7 +975,7 @@ fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
     }
     let running = jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] == "running").count();
     jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] != "running"
-        && (row["mode"]!="native" || row["phase"]=="complete"))
+        && (row["mode"]!="native" || row["phase"]=="complete" || row["checkpoint_discarded"]==true))
         .skip(11usize.saturating_sub(running)).cloned().collect()
 }
 

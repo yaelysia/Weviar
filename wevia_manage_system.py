@@ -547,8 +547,7 @@ def switch_port(node, port):
         previous, running = node.listen_port, node.receiver_status()[0]
         enabled, receiver = node.receiver_enabled, node.roost
         if not enabled and not running:
-            wevia_update.write_json(node.receiver, {'enabled': False, 'port': port})
-            node.listen_port = port
+            node.set_disabled_port(port)
             return {'accepted': True, 'message': '已保存转发端口，接入仍然关闭。'}
         if port == previous and running:
             return {'accepted': True}

@@ -18,10 +18,29 @@ function hasReferenceDefinition(text){
 }
 class StreamingMarkdown {
  constructor(markdown){this.markdown=markdown;this.reset()}
- reset(){this.text='';this.starts=[];this.blocks=[];this.env={}}
+ reset(){this.text='';this.starts=[];this.blocks=[];this.env={};this.fence=null}
+ appendCode(text){
+  const open=this.fence, added=text.slice(this.text.length);
+  if(!open||/[\0\r]/.test(added))return;
+  // The closing marker can be split across deliveries. Inspect the unfinished
+  // line plus the newly arrived text, leaving completed code lines untouched.
+  if(open.close.test(text.slice(open.line)))return;
+  const newline=added.lastIndexOf('\n');
+  if(newline>=0)open.line=this.text.length+newline+1;
+  open.html+=this.markdown.utils.escapeHtml(added);
+  this.blocks[this.blocks.length-1]=open.html+open.suffix;
+  this.text=text;
+  return {retain:this.blocks.length,html:[],append:added};
+ }
  update(text){
   if(text===this.text)return {retain:this.blocks.length,html:[]};
-  if(!text.startsWith(this.text)||this.env.references)this.reset();
+  if(!text.startsWith(this.text))this.reset();
+  else if(this.fence){
+   const update=this.appendCode(text);
+   if(update)return update;
+  }
+  this.fence=null;
+  if(this.env.references)this.reset();
   let retain=Math.max(0,this.blocks.length-2),start=this.starts[retain]||0,tail=text.slice(start);
   if(start&&hasReferenceDefinition(tail)){
    this.reset();retain=0;start=0;tail=text;
@@ -39,12 +58,31 @@ class StreamingMarkdown {
    this.starts.push(start+lines[tokens[starts[i]].map[0]]);
    this.blocks.push(html[i]);
   }
+  const last=tokens.at(-1);
+  if(last?.type==='fence'&&last.level===0&&!this.markdown.options.highlight&&last.markup.length<=128){
+   const source=text.slice(this.starts.at(-1)),first=source.indexOf('\n'),suffix='</code></pre>\n';
+   // Nested/indented fences need markdown-it's container and indentation rules.
+   if(first>=0&&source.startsWith(last.markup)&&last.content===source.slice(first+1)&&html.at(-1).endsWith(suffix)){
+    const close=new RegExp('^ {0,3}'+last.markup[0]+'{'+last.markup.length+',}[ \\t]*$','m');
+    this.fence={close,line:text.lastIndexOf('\n')+1,html:html.at(-1).slice(0,-suffix.length),suffix};
+   }
+  }
   this.text=text;
   return {retain,html};
  }
 }
 function updateStreamingBody(body,state,text,prepare){
  const update=state.parser.update(text);
+ if(update.append!==undefined){
+  const code=state.nodes.at(-1)?.find(node=>node.nodeName==='PRE')?.querySelector('code');
+  if(code){
+   if(code.lastChild?.nodeType===3)code.lastChild.appendData(update.append);
+   else code.append(document.createTextNode(update.append));
+   return;
+  }
+  update.retain--;
+  update.html=[state.parser.blocks.at(-1)];
+ }
  const fragment=document.createDocumentFragment();
  for(const nodes of state.nodes.splice(update.retain))for(const child of nodes)body.removeChild(child);
  for(const html of update.html){

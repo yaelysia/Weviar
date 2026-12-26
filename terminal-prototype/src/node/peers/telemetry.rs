@@ -76,6 +76,12 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
     }
     if classified {
         result["gpu_classification"] = "discrete-v1".into();
+        if matches!(v["gpu_status"].as_str(), Some("complete" | "partial" | "unavailable")) {
+            result["gpu_status"] = v["gpu_status"].clone();
+        }
+        if v["gpu_sampled_at"].as_f64().is_some_and(|time| time > 0.0 && time < 1e11) {
+            result["gpu_sampled_at"] = v["gpu_sampled_at"].clone();
+        }
     }
     if matches!(v["sampler"].as_str(), Some("rust" | "android-api")) {
         result["sampler"] = v["sampler"].clone();
@@ -86,6 +92,19 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graphics_freshness_is_independent_of_host_sample() {
+        let mut sample = json!({"sampled_at":42,"gpu_classification":"discrete-v1",
+            "gpu_status":"partial","gpu_sampled_at":12,"gpus":[]});
+        let value = valid_resources(&sample).unwrap();
+        assert_eq!(value["gpu_status"], "partial");
+        assert_eq!(value["gpu_sampled_at"], 12);
+        sample["gpu_status"] = "bad".into();
+        sample["gpu_sampled_at"] = (-1).into();
+        let value = valid_resources(&sample).unwrap();
+        assert!(value["gpu_status"].is_null() && value["gpu_sampled_at"].is_null());
+    }
+
     #[test]
     fn android_metrics_keep_volume_scope_and_unsupported_values() {
         let sample = json!({"sampled_at":1,"sampler":"android-api","os":"Android","arch":"x86_64",

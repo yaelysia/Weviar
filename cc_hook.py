@@ -29,9 +29,33 @@ def atomic_write(path, data):
             temporary.unlink(missing_ok=True)
 
 
+def project_context(run, sid):
+    path = run / 'project.json'
+    if not path.is_file():
+        return
+    from http.client import HTTPException
+    # Native CLI additional directories are fixed at launch.
+    try:
+        spec = json.loads(path.read_text(encoding='utf-8'))
+        if sid != spec['session']:
+            return
+        sys.path.insert(0, spec['app'])
+        import weviar_project_session as projects
+        context = projects.current(spec['binding'])
+        if projects.native_dirs(context) != spec['extra']:
+            raise ValueError('项目目录已变更')
+        response = {'hookSpecificOutput':{'hookEventName':'UserPromptSubmit',
+                                          'additionalContext':projects.render(context)}}
+    except (ImportError, OSError, HTTPException, ValueError, KeyError, TypeError):
+        response = {'decision':'block', 'reason':'项目目录已变化或暂不可用，请核对项目并重新接续。'}
+    print(json.dumps(response))
+
+
 def hook(run, event):
     sid = str(uuid.UUID(event['session_id']))
     kind = event.get('hook_event_name')
+    if kind == 'UserPromptSubmit':
+        project_context(run, sid)
     record = {'session': sid, 'at': time.time()}
     if kind in ('SessionStart', 'UserPromptSubmit', 'SessionEnd'):
         name = 'activity.json'

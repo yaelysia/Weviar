@@ -131,6 +131,23 @@ impl Peers {
         self.control_until(id, user, pairing, payload, &channel, Instant::now() + Duration::from_secs(70))
     }
 
+    fn windows_forward(&self, id:&str, user:&str, pairing:&str, port:u16, channel:&Channel,
+        deadline:Instant, remaining:Duration) -> std::io::Result<(Vec<String>,peer_control::WindowsForward)> {
+        let prepare = || -> Result<_> {
+            let ssh = self.ssh(id, user, pairing)?;
+            let helper = peer_control::windows_pipe_command(port, true)
+                .replace("__owner-pipe-relay", "__owner-pipe-info");
+            let (status, bytes, _) = legacy_until(&ssh,
+                &["-n", "-T", "-o", "StrictHostKeyChecking=yes", "peer", &helper],
+                None, deadline.min(Instant::now() + remaining),
+                || channel.is_closed() || self.checked(&lock(&self.inner), id, user, pairing).is_err())?;
+            ensure!(status.success(), "Windows 管理转发定位失败。");
+            self.checked(&lock(&self.inner), id, user, pairing)?;
+            Ok((ssh, peer_control::WindowsForward::parse(&bytes)?))
+        };
+        prepare().map_err(std::io::Error::other)
+    }
+
     fn control_until(
         &self,
         id: &str,
@@ -161,21 +178,7 @@ impl Peers {
         };
         let body = serde_json::to_vec(payload)?;
         if let Some(native) = owner_pipe {
-            let make = |remaining: Duration| -> std::io::Result<_> {
-                let prepare = || -> Result<_> {
-                    let ssh = self.ssh(id, user, pairing)?;
-                    let helper = peer_control::windows_pipe_command(port, true)
-                        .replace("__owner-pipe-relay", "__owner-pipe-info");
-                    let (status, bytes, _) = legacy_until(&ssh,
-                        &["-n", "-T", "-o", "StrictHostKeyChecking=yes", "peer", &helper],
-                        None, deadline.min(Instant::now() + remaining),
-                        || channel.is_closed() || self.checked(&lock(&self.inner), id, user, pairing).is_err())?;
-                    ensure!(status.success(), "Windows 管理转发定位失败。");
-                    self.checked(&lock(&self.inner), id, user, pairing)?;
-                    Ok((ssh, peer_control::WindowsForward::parse(&bytes)?))
-                };
-                prepare().map_err(std::io::Error::other)
-            };
+            let make = |remaining| self.windows_forward(id,user,pairing,port,channel,deadline,remaining);
             // Windows SSH exec may drop subsequent writes while stdin stays
             // open. Deliver one complete request and EOF before reading back.
             // Both the persistent and compatibility paths occupy the same
@@ -221,7 +224,7 @@ impl Peers {
 
     pub(super) fn probe(&self, id: &str, user: &str, token: &str) -> Result<Value> {
         let started = Instant::now();
-        let (control_port, timeout, windows) = {
+        let (control_port, timeout, windows, forward) = {
             let reg = lock(&self.inner);
             let entry = &self.checked(&reg, id, user, token)?.entry;
             let timeout = if entry["mesh_member"].is_string() {
@@ -229,30 +232,35 @@ impl Peers {
             } else {
                 30
             };
-            (peer_control_port(entry), timeout, reported(entry)["platform"] == "windows")
+            let node=reported(entry);
+            let forward=node["capabilities"].as_array().is_some_and(|caps|
+                caps.iter().any(|c|c==peer_control::WINDOWS_PROBE_FORWARD)
+                && caps.iter().any(|c|c==peer_control::WINDOWS_MANAGEMENT_FORWARD));
+            (peer_control_port(entry), timeout, node["platform"] == "windows", forward)
         };
         let deadline = started + Duration::from_secs(timeout);
         let port = control_port.unwrap_or(self.port);
         let fallback_port = control_port.unwrap_or(18769);
         let native = self.ssh(id, user, token)?;
         let ch = self.probe_channel(id, user, token)?;
-        let make = || Ok(native.clone());
-        // The persistent owner relay starts a Unix executable via SSH. A
-        // previously verified Windows node uses the existing read-only GET,
-        // rather than opening a doomed Unix relay before every probe.
-        let shared = if windows {
-            None
-        } else {
-            Some(ch.request(
-                make,
-                port,
-                "/api/node-info",
-                None,
-                probe_remaining(deadline)?,
-            ))
+        let request = |path:&str, body:Option<&[u8]>, budget:Duration| {
+            if windows {
+                ch.request_forward(|left|self.windows_forward(id,user,token,port,&ch,deadline,left),
+                    port,path,body,budget)
+            } else {
+                ch.request(||Ok(native.clone()),port,path,body,budget)
+            }
+        };
+        // Older Windows owner pipes only allow management. A read-only
+        // legacy GET can discover the new capability without sending a POST.
+        let shared = if windows && !forward { None } else {
+            Some(request("/api/node-info",None,probe_remaining(deadline)?))
         };
         let (status, value, route, shared) = match shared {
-            Some(Ok(Reply(status, raw, route, _))) => (status, as_json(&raw)?, route.to_owned(), true),
+            // A downgraded Windows owner pipe may still authenticate but
+            // reject GET as a management-only request. Rediscover via curl.
+            Some(Ok(Reply(status, raw, route, _))) if !windows || !matches!(status,403|404) =>
+                (status, as_json(&raw)?, route.to_owned(), true),
             Some(Err(peer_control::Error::Busy | peer_control::Error::Closed)) => {
                 bail!("目标节点控制通道繁忙或已关闭。");
             }
@@ -316,10 +324,7 @@ impl Peers {
                     serde_json::to_vec(&json!({"recipient":id,"devices":rows}))?
                 };
                 let data = {
-                    let Reply(code, body, _, _) = ch
-                        .request(
-                            make,
-                            port,
+                    let Reply(code, body, _, _) = request(
                             "/api/directory",
                             Some(&outgoing),
                             Duration::from_secs(30).min(probe_remaining(deadline)?),

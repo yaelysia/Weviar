@@ -39,8 +39,10 @@ fn decorate(entry:&mut Value,location:&Value) {
 pub(super) fn operate(rt:&Runtime,host:&impl Host,request:&Value)->Result<Option<Value>> {
     let action=request["action"].as_str().unwrap_or("");
     if action=="storage-copy" {
-        let source=member(host,&request["source"])?;
-        let destination=member(host,&request["destination"])?;
+        let select = |location: &Value| member(host,location)
+            .map_err(|e|native_client::before_submit(weviar_core::rpc::ErrorCode::MemberRevoked,e));
+        let source=select(&request["source"])?;
+        let destination=select(&request["destination"])?;
         if source.is_some()||destination.is_some() {
             return super::native_transfer::start(rt,host,request,source,destination).map(Some);
         }

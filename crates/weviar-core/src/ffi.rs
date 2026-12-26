@@ -89,8 +89,9 @@ impl NativeCore {
             };
             let request = DataRequest::new(request_id, DataOperation::Read {
                 object, offset: 0, length: output.length,
-            }, std::time::Duration::from_secs(300));
-            let receipt = self.node.data_get(target, request, output.into_writer()?.writer)?;
+            // Compatibility deadline for v1 peers without progress leases.
+            }, std::time::Duration::from_secs(24 * 60 * 60));
+            let receipt = self.node.receive_attachment(target, request, output.into_writer()?.writer)?;
             anyhow::ensure!(receipt.state == DataState::Completed, "附件未完整接收。");
             Ok(receipt.bytes_transferred)
         };
@@ -245,6 +246,19 @@ impl StorageProvider for ForeignStorage {
             tokio::task::spawn_blocking(move||provider.open_read(request)).await.map_err(platform_error)?
                 .map_err(platform_callback_error)?.into_reader()
         })
+    }
+    fn witness_write(&self, context: StorageContext, intent_id: String)
+        -> Option<Box<dyn FnOnce(u64, String, Option<String>) -> StorageFuture<()> + Send>> {
+        let provider = self.provider.clone();
+        Some(Box::new(move |bytes, digest, writer_stamp| {
+            // Internal provider callback only, not a remotely callable operation.
+            let request = envelope(&context, json!({"method":"storage.write_closed",
+                "intent_id":intent_id, "bytes":bytes, "digest":digest, "writer_stamp":writer_stamp}));
+            Box::pin(async move {
+                platform_result(tokio::task::spawn_blocking(move || provider.control(request))
+                    .await.map_err(platform_error)?).map(|_| ())
+            })
+        }))
     }
     fn resume_write(&self,context:StorageContext,request:WriteRequest,previous:String,hash:String)->StorageFuture<WriteStream> {
         let provider=self.provider.clone();

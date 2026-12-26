@@ -134,7 +134,8 @@ def sample(line):
     except (ValueError, UnicodeError):
         return None
     count = network_bytes(event)
-    return (event, count) if count is not None else None
+    marker = isinstance(event, dict) and type(event.get('weviaCloudAttempt')) is int
+    return (event, count, marker) if count is not None or marker else None
 
 
 def sample_speed(event):
@@ -144,11 +145,16 @@ def sample_speed(event):
 
 def active_stats(lines):
     count = last = None
+    base = 0
     for line in lines:
         if point := sample(line):
-            last, value = point
-            if count is None or value > count:
-                count = value
+            event, value, marker = point
+            if marker:
+                base = count or 0
+            if value is not None:
+                last = event
+                if count is None or base + value > count:
+                    count = base + value
     return count, sample_speed(last) if last else None
 
 
@@ -184,6 +190,7 @@ class TrafficScan:
     """Read each append-only Rclone stats log once, retaining minute deltas."""
     def __init__(self):
         self.offset = 0
+        self.attempt_base = 0
         self.identity = None
         self.count = None
         self.speed = None
@@ -200,9 +207,11 @@ class TrafficScan:
                     self.identity = identity
                 if info.st_size == self.offset:
                     return self
-                native = wevia_native_storage.scan_traffic(stream, self.offset, self.count, created, now)
+                native = None if self.attempt_base else wevia_native_storage.scan_traffic(
+                    stream, self.offset, self.count, created, now)
                 if native is not None:
                     self.offset = native['offset']
+                    self.attempt_base = native.get('attempt_base', 0)
                     if native['count'] is not None:
                         self.count, self.speed = native['count'], native['speed']
                     for minute, amount in native['buckets'].items():
@@ -219,7 +228,14 @@ class TrafficScan:
                     point = sample(line)
                     if point is None:
                         continue
-                    event, count = point
+                    event, count, marker = point
+                    if marker:
+                        self.attempt_base = self.count or 0
+                    if count is None:
+                        continue
+                    if count == 0 and (self.count or 0) > self.attempt_base:
+                        self.uncertain = True
+                    count += self.attempt_base
                     self.speed = sample_speed(event)
                     delta = max(0, count - (self.count or 0))
                     self.count = max(count, self.count or 0)

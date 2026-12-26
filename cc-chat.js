@@ -6,6 +6,7 @@ const markdown=window.markdownit({html:false,linkify:true,breaks:true});
 markdown.renderer.rules.image=(tokens,i)=>markdown.utils.escapeHtml(tokens[i].content||'图片');
 let chat=null, suggestionTimer, suggestionIndex=-1, composerLoaded=false;
 
+const draftVersions=new Map();
 function draftKey(){
     return 'cc:draft:'+project+':'+(chat?.session||'new');
 }
@@ -60,7 +61,10 @@ function importDraft(data){
         renderPending(chat);
         if(chat.after)run(()=>checkEarlierReceipts(chat,chat.after))();
     }
-    if(data.text)editor.value=data.text;
+    if(data.text){
+        editor.value=data.text;
+        draftVersions.set(draftKey(),crypto.randomUUID());
+    }
     rememberDraft();updateComposer();
     $('send-state').textContent='已导入本机草稿，未发送。请核对原生记录。';
 }
@@ -80,6 +84,16 @@ $('draft-file').onchange=run(async e=>{
     const data=JSON.parse(await file.text());
     if(seq===selection)importDraft(data);
 });
+function settleDraft(attempt){
+    if(draftVersions.get(attempt.key)!==attempt.version)return;
+    try{
+        if(sessionStorage.getItem(attempt.key)===attempt.text)sessionStorage.removeItem(attempt.key);
+    }catch{}
+    if(composerLoaded&&draftKey()===attempt.key&&editor.value===attempt.text){
+        editor.value='';
+        rememberDraft();updateComposer();
+    }
+}
 function finishAttempt(view,entry,response){
     // The request belongs to this session even after the tab has switched views.
     const owner=chat?.pendingKey===view.pendingKey?chat:readPending(view.pendingKey);
@@ -88,6 +102,7 @@ function finishAttempt(view,entry,response){
     if(response.accepted)owner.pending[index].cursor=response.cursor;
     else if(owner===view&&editor.value===entry.text&&!response.partial)owner.pending.splice(index,1);
     const saved=savePending(owner);
+    if(saved&&response.accepted)settleDraft(entry);
     if(owner===chat&&owner!==view){
         renderPending(owner);
         if(response.accepted&&owner.after)run(()=>checkEarlierReceipts(owner,owner.after))();
@@ -441,12 +456,13 @@ async function sendChat(command){
             $('send-state').textContent='请先完成原生交互，再发送草稿';
             return;
         }
-        const slash=/^\/([\w:-]+)(?:\s|$)/.exec(text.trimStart());
-        const normalMessage=!command&&!(slash&&Object.hasOwn(nativeCommandZh,slash[1]));
-        const entry=normalMessage?{id:crypto.randomUUID(),text}:null;
+        const normalMessage=!command&&!terminalSlashCommand(text);
+        const attempt={key:draftKey(),version:draftVersions.get(draftKey()),text};
+        const entry=normalMessage?{id:crypto.randomUUID(),...attempt}:null;
         if(entry){view.pending.push(entry);savePending(view)}
         const response=await terminalApi(target,'message',normalMessage?{text}:{text,preview:revision});
         const saved=entry&&finishAttempt(view,entry,response);
+        if(!entry&&!command&&response.accepted)settleDraft(attempt);
         if(target!==opened)return;
         if(!response.accepted){
             const hint=response.partial?'可能已部分输入，请核对原生输入框，勿直接重发或按回车。':'请先核对终端里的提示或已有输入。';
@@ -455,14 +471,12 @@ async function sendChat(command){
             return;
         }
         if(!normalMessage){
-            if(!command&&editor.value===text){editor.value='';rememberDraft()}
             showNative('正在打开原生命令…');
             view.automatic=true;
             paintFrame(target,response.preview);
             $('send-state').textContent='已交给 Claude Code';
         }else{
             if(!panel.inert)hideNative(false);
-            if(saved&&editor.value===text){editor.value='';rememberDraft()}
             $('send-state').textContent=saved?'已送入终端，等待原生会话确认':'浏览器无法保存，请保留草稿并核对原生记录';
             renderPending(view);$('empty').hidden=true;
             // A poll can observe the new log line before the write response arrives.
@@ -496,7 +510,7 @@ function suggest(){
     suggestionTimer=setTimeout(run(async()=>{
         let items;
         if(slash){
-            items=Object.entries(nativeCommandZh).filter(([name,h])=>(name+h.description).includes(slash[1]))
+            items=terminalCommandHelp.filter(([name,h])=>(name+h.description).includes(slash[1]))
                 .map(([name,h])=>['/'+name+'　'+h.description,'/'+name+' ']);
         }else{
             const data=await request(query('/api/file-suggestions',{id:scope.id,session:scope.session,query:match[1]}));
@@ -510,7 +524,7 @@ function suggest(){
         list.hidden=!list.childElementCount;
     }),slash?0:150);
 }
-editor.oninput=e=>{rememberDraft();updateComposer();if(!e.isComposing)suggest()};
+editor.oninput=e=>{draftVersions.set(draftKey(),crypto.randomUUID());rememberDraft();updateComposer();if(!e.isComposing)suggest()};
 editor.onkeydown=e=>{
     if(e.isComposing||e.keyCode===229)return;
     const list=$('suggestions');

@@ -526,11 +526,16 @@ class Coordinator:
                 if gate and not gate.get('busy'):self.call('end',lease=gate['lease'])
 
     def run(self):
-        failures=0
+        failures = idle = 0
         while not wb().live.STOPPING.is_set():
             self.wake.clear()
             try:
                 self.cycle();failures=0
+                current = status(self.project)
+                if current.get('phase') == 'synced' and not current.get('pending'):
+                    idle = min(6, idle + 1)
+                else:
+                    idle = 0
                 # Consume heartbeat frames, keeping the control stream bounded.
                 if self.channel:
                     while self.channel.next(timeout=0) is not None:pass
@@ -546,7 +551,9 @@ class Coordinator:
                 self.close()
                 update(self.project,phase='retrying',error=f'同步线程异常退出：{error}')
                 return
-            self.wake.wait(min(30,2**min(failures,5)) if failures else 3)
+            if failures or self.wake.wait(0):
+                idle = 0
+            self.wake.wait(min(30,2**min(failures,5)) if failures else 3 + idle)
         self.close()
 
 

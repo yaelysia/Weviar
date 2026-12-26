@@ -64,7 +64,7 @@ def route_hint(log):
     for line in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log.decode("utf-8", "replace")).splitlines():
         if line.startswith("Weviar member relay "):
             route = "member_relay"
-        elif route != "member_relay" and line.strip() in ("Weviar native path direct", "Weviar native path relay"):
+        elif route != "member_relay" and line.strip() in ("Weviar native path direct", "Weviar native path relay", "Weviar native path proxy"):
             route = line.strip().rsplit(" ", 1)[1]
         elif route != "member_relay" and "iroh::_events::path::selected:" in line:
             if "network_path=Ip(" in line:
@@ -80,7 +80,7 @@ def diagnostics(log):
     # Only permit fixed stage names and integer timings in the report.
     for line in log.decode("utf-8", "replace").splitlines():
         match = re.fullmatch(
-            r"Weviar network stage (pigeons_ensure|pigeons_spawn|member_prepare|member_challenge|member_auth|resident_open|route_native|route_member|route_failed) ([0-9]{1,15})",
+            r"Weviar network stage (pigeons_ensure|pigeons_spawn|member_prepare|member_challenge|member_auth|resident_open|route_native|route_member|route_forced|route_failed) ([0-9]{1,15})",
             line.strip())
         if match:
             stages.append({"stage": match[1], "ms": int(match[2]) / 1000})

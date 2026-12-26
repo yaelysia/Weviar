@@ -49,17 +49,21 @@ def save(path, value):
     temporary.replace(path)
 
 
+def config_dir():
+    return Path(os.environ.get('CLAUDE_CONFIG_DIR') or HOME/'.claude').resolve()
+
+
 def installation():
     result = subprocess.run([str(CLI), '--version'], capture_output=True, text=True, timeout=15, check=True)
     target = CLI.resolve(strict=True)
-    config = read(HOME/'.claude.json', {})
+    config = read(Path(os.environ.get('CLAUDE_CONFIG_DIR') or HOME)/'.claude.json', {})
     return {'installed_version': version(result.stdout), 'executable': str(CLI), 'resolved_executable': str(target),
             'installation': config.get('installMethod') or ('native' if target.parent.name == 'versions' else 'unknown')}
 
 
 def channel_for(project):
     channel = 'latest'
-    for path in (HOME/'.claude/settings.json', project / '.claude/settings.json', project / '.claude/settings.local.json',
+    for path in (config_dir()/'settings.json', project / '.claude/settings.json', project / '.claude/settings.local.json',
                  Path('/etc/claude-code/managed-settings.json')):
         value = read(path, {})
         if value.get('autoUpdatesChannel') in ('latest', 'stable'):channel = value['autoUpdatesChannel']
@@ -86,7 +90,7 @@ MODEL_ENV = re.compile(r'ANTHROPIC_(?:MODEL|SMALL_FAST_MODEL|DEFAULT_[A-Z]+_MODE
 def model_settings():
     """The user settings that choose a model, effort and permission mode.
     Hooks, credentials and endpoints stay out of the probe."""
-    try:value = json.loads((HOME/'.claude/settings.json').read_text(encoding='utf-8-sig'))
+    try:value = json.loads((config_dir()/'settings.json').read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):value = {}
     value = value if isinstance(value, dict) else {}
     part = lambda key:value[key] if isinstance(value.get(key), dict) else {}
@@ -145,7 +149,7 @@ def health(chosen=None):
         finally:
             terminate(child, 5)
             child.stdin.close();child.stdout.close()
-            store = HOME/'.claude/projects'/re.sub('[^a-zA-Z0-9]', '-', directory)
+            store = config_dir()/'projects'/re.sub('[^a-zA-Z0-9]', '-', directory)
             if store.is_dir() and store.name.startswith('-tmp-workbench-update-check-'):shutil.rmtree(store)
 
 

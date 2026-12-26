@@ -26,21 +26,42 @@ def output(repo, *args):
 
 def describe(repo):
     repo = Path(repo)
-    top = run(repo, 'rev-parse', '--show-toplevel', check=False)
+    top = run(repo, 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--show-object-format', check=False)
     if top.returncode:
         if (repo/'.git').exists():
             return {'available':False, 'reason':top.stderr.decode(errors='replace').strip(), 'blocked':True}
         return {'available':False, 'reason':'此目录尚未初始化 Git', 'nested':False}
-    if Path(os.fsdecode(top.stdout).removesuffix('\n')).resolve() != repo.resolve():
+    root, git_path, object_format = os.fsdecode(top.stdout).removesuffix('\n').rsplit('\n',2)
+    if Path(root).resolve() != repo.resolve():
         return {'available':False, 'reason':'所选项目是另一 Git 仓库的子目录，请选择仓库根目录', 'nested':True}
-    gitdir = Path(output(repo, 'rev-parse', '--absolute-git-dir'))
+    gitdir = Path(git_path)
     marker = gitdir / 'workbench-align.json'
     if marker.is_file():
         with alignment_guard(gitdir) as acquired:
             if acquired and marker.is_file():
                 recover_alignment(repo, marker)
-    head = run(repo, 'rev-parse', '--verify', 'HEAD', check=False)
-    branch = run(repo, 'symbolic-ref', '--quiet', 'HEAD', check=False)
+    # One NUL-delimited snapshot covers HEAD, branch, index/worktree flags
+    # and conflicts. Renames carry a second record with the original path.
+    records = iter(run(repo,'status','--porcelain=v2','--branch','-z','--untracked-files=normal').stdout.split(b'\0'))
+    head = branch = None
+    dirty = staged = False
+    conflicts = []
+    for record in records:
+        if record.startswith(b'# branch.oid '):
+            if not record.endswith(b'(initial)'):
+                head = record[13:].decode()
+        elif record.startswith(b'# branch.head '):
+            if record[14:] != b'(detached)':
+                branch = record[14:].decode(errors='replace')
+        elif record and not record.startswith(b'#'):
+            dirty = True
+            if record[:1] == b'u':
+                conflicts.append(record.split(b' ',10)[-1].decode(errors='replace'))
+                staged = True
+            elif record[:1] in (b'1',b'2'):
+                staged |= record[2:3] != b'.'
+                if record[:1] == b'2':
+                    next(records)
     prefixes=('refs/heads/','refs/tags/')
     all_refs=dict(line.split(' ',1) for line in output(repo,'for-each-ref','--format=%(refname) %(objectname)',
                   *prefixes,'refs/remotes/workbench-local/','refs/remotes/workbench-cloud/','refs/workbench/').split('\n') if line)
@@ -48,14 +69,10 @@ def describe(repo):
     imports={k:v for k,v in all_refs.items() if k not in refs}
     operation=next((name for name in ('MERGE_HEAD','rebase-merge','rebase-apply','CHERRY_PICK_HEAD','REVERT_HEAD')
                     if (gitdir/name).exists()),None)
-    conflicts = run(repo,'diff','--name-only','--diff-filter=U','-z').stdout.decode(errors='replace').split('\0')
-    return {'available':True, 'head':head.stdout.decode().strip() if head.returncode==0 else None,
-            'branch':branch.stdout.decode().removesuffix('\n').removeprefix('refs/heads/') if branch.returncode==0 else None, 'refs':refs,'imports':imports,
-            'format':output(repo,'rev-parse','--show-object-format'),
+    return {'available':True,'head':head,'branch':branch,'refs':refs,'imports':imports,
+            'format':object_format,
             'index':hashlib.sha256(run(repo,'ls-files','--stage','-z').stdout).hexdigest(),
-            'dirty':bool(run(repo,'status','--porcelain=v1','-z','--untracked-files=normal').stdout),
-            'staged':run(repo,'diff','--cached','--quiet','--',check=False).returncode==1,
-            'operation':operation, 'conflicts':[name for name in conflicts if name]}
+            'dirty':dirty, 'staged':staged, 'operation':operation, 'conflicts':conflicts}
 
 
 def assert_state(repo, expected, index=False):

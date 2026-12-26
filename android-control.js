@@ -34,6 +34,7 @@
             this.epoch = 0;
             this.sessionEpoch = 0;
             this.statusRequest = 0;
+            this.receiptRequest = 0;
             this.opening = false;
             this.busy = false;
             this.closing = false;
@@ -124,6 +125,9 @@
         async execute(action) {
             if (this.busy || this.closing) throw new Error('上一次操作还没有结束。');
             if (!this.session || !this.observation?.observation_id) throw new Error('先开始控制，再读取屏幕。');
+            if (action.kind === 'set_text' && (typeof action.text !== 'string' ||
+                action.text.includes('\0') || new TextEncoder().encode(action.text).length > 16384))
+                throw new Error('输入文字不能包含空字符或超过 16384 个 UTF-8 字节。');
             const session = this.session, epoch = this.epoch, requestId = this.makeId();
             const observationId = this.observation.observation_id;
             this.last = {request_id: requestId, state: 'submitting'};
@@ -149,10 +153,18 @@
         }
         async receipt() {
             if (!this.last?.request_id) throw new Error('还没有操作过。');
-            const original = this.last.request_id;
+            if (this.last.state === 'submitting') throw new Error('操作正在提交，请稍候再核对。');
+            const original = this.last.request_id, query = ++this.receiptRequest;
             const value = await this.invoke('android.input.receipt', {original_request_id: original});
             if (this.last?.request_id !== original) return value;
-            this.last = {request_id: original, state: value.result?.state || value.error?.execution || value.state, result: value};
+            const state = value.state === 'completed' ? (value.result?.state || value.error?.execution) : value.state;
+            const confirmed = ['not_started','submitted','system_completed','cancelled','failed'];
+            if (query !== this.receiptRequest && !confirmed.includes(state)) return value;
+            if (value.status === 'error') throw new Error('核对失败，已保留原操作记录。' + (value.error?.message || ''));
+            if (value.original_request_id !== original || ![...confirmed, 'unknown','not_found'].includes(state))
+                throw new Error('回执与原操作不符，已保留原操作记录。');
+            if (confirmed.includes(this.last.state) && state !== this.last.state) return value;
+            this.last = {request_id: original, state, result: value};
             this.message = value.error?.message || value.result?.error?.message || '';
             this.saveLast(); this.changed();
             // A historical receipt never restores a session or an actionable observation.
@@ -182,7 +194,7 @@
             get('refresh').disabled = !model.target || model.busy || model.closing;
             get('query-status').disabled = !model.target || model.opening || model.closing;
             get('dismiss').disabled = model.opening || model.closing;
-            get('receipt').disabled = !model.target || !model.last?.request_id;
+            get('receipt').disabled = !model.target || !model.last?.request_id || model.last.state === 'submitting';
             get('last').textContent = model.last ? '上次操作：' + (labels[model.last.state] || model.last.state || '未知') + '，编号 ' + model.last.request_id : '还没有操作过';
             get('observation').textContent = observation
                 ? ['屏幕编号 ' + observation.observation_id, '方向 ' + observation.display?.rotation + '°',

@@ -252,7 +252,41 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
         return report('Claude Code 检测失败', f'{stage}失败：{error}')
 
 
+def compatibility_console(profile, requests, replies):
+    """Keep the native, account-bound proxy alive for the PowerShell panel."""
+    import wevia_console
+    proxy = instance = None
+    state = Path(os.environ.get('WEVIA_CLAUDE_STATE') or profile).resolve()
+    try:
+        for line in requests:
+            if line.strip() != 'open':
+                break
+            try:
+                descriptor = wevia_console.read_descriptor(state)
+                if not proxy or instance != descriptor['instance']:
+                    if proxy:
+                        proxy.close()
+                        proxy = None
+                    proxy = wevia_console.Proxy(descriptor)
+                    instance = descriptor['instance']
+                if not capabilities.component_ready(proxy.url, capabilities.CLAUDE, descriptor['owner']):
+                    raise RuntimeError('控制台未就绪')
+                result = {'url':proxy.url}
+            except (OSError, RuntimeError, ValueError):
+                if proxy:
+                    proxy.close()
+                    proxy = None
+                result = {'error':'当前账户的 Claude Code 控制台不可用，请重新检测或升级织域节点。'}
+            print(json.dumps(result,ensure_ascii=True),file=replies,flush=True)
+    finally:
+        if proxy:
+            proxy.close()
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--console-proxy':
+        compatibility_console(sys.argv[2],sys.stdin,sys.stdout)
+        sys.exit(0)
     if sys.argv[1:] == ['--install-user-mcp']:
         print(json.dumps(install_user_mcp(), ensure_ascii=False))
         sys.exit(0)

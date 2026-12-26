@@ -34,6 +34,33 @@ class UsageLedgerCheck(unittest.TestCase):
         second=self.scan();self.assertEqual(second['bytes_read'],0);self.assertEqual(self.period(second),period)
         self.assertNotIn('msg1',json.dumps(value));self.assertEqual(self.db.stat().st_mode&0o777,0o600)
 
+    def test_bad_identifier_does_not_hide_adjacent_rows_or_break_resume(self):
+        malformed=self.row('bad',input_tokens=99)
+        malformed['message']['id']=['bad']
+        self.write(self.row('before',input_tokens=1),malformed,self.row('after',input_tokens=2))
+        report=self.scan()
+        self.assertEqual(report['invalid_lines'],1)
+        self.assertEqual(self.period(report)['total_tokens'],3)
+        self.assertEqual(self.scan()['bytes_read'],0)
+
+    def test_switching_config_isolates_ledger_and_metadata(self):
+        import cli_updates, model_catalog, subscription, workbench
+        paths=set()
+        with patch.object(workbench, 'NODE_STATE', True):
+            for index in (1,2,1):
+                config=self.root/str(index)
+                logs=config/'projects'
+                logs.mkdir(parents=True,exist_ok=True)
+                (logs/'s.jsonl').write_text(json.dumps(self.row(str(index),input_tokens=index))+'\n')
+                (config/'settings.json').write_text(json.dumps(dict(model=str(index),autoUpdatesChannel='stable')))
+                with patch.dict('os.environ', CLAUDE_CONFIG_DIR=str(config)):
+                    self.assertTrue(model_catalog.settings_changed(0))
+                    self.assertEqual(cli_updates.model_settings()['model'],str(index))
+                    self.assertEqual(cli_updates.channel_for(self.root),'stable')
+                    paths.add(subscription.cache_path(self.root))
+                    self.assertEqual(self.period(ledger.scan(logs,self.db,self.quota,self.now))['total_tokens'],index)
+        self.assertEqual(len(paths),2)
+
     def test_partial_append_is_retried_and_file_replacement_detected(self):
         raw=json.dumps(self.row(input_tokens=1,output_tokens=5));self.path.write_text(raw[:40])
         self.assertEqual(self.period(self.scan())['total_tokens'],0)

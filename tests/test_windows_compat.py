@@ -45,6 +45,37 @@ if ($pidReads -ne 4 -or $healthReads -ne 1) { throw 'Incomplete PID reached the 
 '''
         check_powershell(self, code)
 
+    def test_selected_alpha_and_source_fallback_use_the_same_version_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copy(update.ROOT/'wevia-update.ps1', root)
+            (root/'workbench-node.ps1').touch()
+            script = r"""
+$ErrorActionPreference='Stop'
+. (Join-Path $env:WEVIA_TEST_ROOT 'wevia-update.ps1')
+$target = Get-WeviaUpdateTarget $env:WEVIA_TEST_ROOT
+if ($target.version -cne $env:EXPECTED) { throw "Unexpected version $($target.version)" }
+"""
+            def check_target(expected):
+                check_powershell(self, script, {'WEVIA_TEST_ROOT': str(root), 'EXPECTED': expected})
+
+            for selected, baseline, expected in [('1.2.3-alpha.3', '1.2.2', '1.2.3-alpha.3'),
+                                                  ('1.2.3', '1.2.3-alpha.9', '1.2.3'),
+                                                  ('1.2.3-alpha.1', '1.2.3-alpha.2', '1.2.3-alpha.2')]:
+                update.write_json(root/'wevia-release.json', {'version': baseline})
+                slot = f'v{selected}-' + 'a'*32
+                app = root / 'updates/versions' / slot / 'app'
+                app.mkdir(parents=True)
+                (app.parent/'Wevia.exe').touch()
+                update.write_json(app/'wevia-release.json', {'version': selected, 'node_runtime': 'rust'})
+                update.write_json(root/'updates/current.json', {'slot': slot, 'version': selected})
+                check_target(expected)
+
+            # A stable pointer must not accept an Alpha slot with the same leading version.
+            update.write_json(app/'wevia-release.json', {'version':'1.2.3', 'node_runtime':'rust'})
+            update.write_json(root/'updates/current.json', {'slot':slot, 'version':'1.2.3'})
+            check_target(baseline)
+
     def test_loopback_guard_checks_real_client_tuple_and_sid(self):
         code = r'''
 $ErrorActionPreference='Stop'

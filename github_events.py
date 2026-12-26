@@ -737,7 +737,7 @@ class Store:
         if not self.path.exists():
             return None
         with self.connection(write=True) as db:
-            event = db.execute('''SELECT m.seq, m.event_data, m.state, w.id, w.purpose FROM github_matches m
+            event = db.execute('''SELECT m.seq, m.delivery_id, m.event_data, m.state, w.id, w.purpose FROM github_matches m
                 JOIN github_watches w ON w.id=m.watch_id WHERE w.route=? AND w.session=?
                 AND m.state IN ('queued','sending','unconfirmed') ORDER BY m.seq LIMIT 1''', (route, session)).fetchone()
             if event is None or event['state']=='unconfirmed':
@@ -745,11 +745,26 @@ class Store:
             if event['state'] == 'queued':
                 db.execute("UPDATE github_matches SET state='sending' WHERE seq=?", (event['seq'],))
                 self._gather(db, event['seq'], 'sending')
-            return dict(seq=event['seq'], watch_id=event['id'], purpose=event['purpose'], **json.loads(event['event_data']))
+            return {**json.loads(event['event_data']), 'seq':event['seq'], 'watch_id':event['id'],
+                    'purpose':event['purpose'], 'delivery_id':event['delivery_id']}
 
-    def sent(self, seq):
+    def sent(self, seq, identifier=None):
         with self.connection(write=True) as db:
-            db.execute("UPDATE github_matches SET state='sent' WHERE (seq=? OR batch=?) AND state IN ('sending','cancelled')", (seq,seq))
+            if identifier:
+                row = db.execute('SELECT watch_id,delivery_id FROM github_matches WHERE seq=?', (seq,)).fetchone()
+                if not row or message_id(row) != identifier:
+                    return
+            db.execute("UPDATE github_matches SET state='sent' WHERE (seq=? OR batch=?) AND state IN ('sending','cancelled','review')", (seq,seq))
+
+    def check_managed(self, seq, identifier, started, *, stopped=False):
+        if not stopped and time.time() < started + NATIVE_CONFIRM_SECONDS:
+            return False
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM github_matches WHERE seq=? AND state='sending'", (seq,)).fetchone()
+        if not row or message_id(row) != identifier:
+            return True
+        return self.check_native(row, {'started':started,'source':None,'after':0},
+                                 reason='受管会话尚未确认交付，请核对原记录')
 
     def release(self, seq):
         with self.connection(write=True) as db:

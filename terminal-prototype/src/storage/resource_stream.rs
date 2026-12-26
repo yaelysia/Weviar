@@ -251,9 +251,16 @@ mod tests{
     fn idle_listener_stops_without_polling() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let server = Server::start(temp.path())?;
-        let port = server.port();
-        drop(server);
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        // The accept loop owns the listener and a strong reference to stop.
+        // Its ephemeral port can be reused immediately by an unrelated test.
+        let stopped = Arc::downgrade(&server.stop);
+        let (done, exit) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(server);
+            let _ = done.send(());
+        });
+        exit.recv_timeout(Duration::from_secs(3))?;
+        assert!(stopped.upgrade().is_none(), "listener thread is still alive");
         Ok(())
     }
 

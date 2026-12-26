@@ -255,7 +255,7 @@ class ExchangeActivity : Activity() {
         val peerFilter = box.peers.find { conversationKey(it) == conversationId }
         conversation.text = (peerFilter?.label ?: "全部设备") + " ▾"
         filters.removeAllViews()
-        listOf("全部", "收到", "发出", "待发送").forEachIndexed { index, label ->
+        listOf("全部", "收到", "发出", "待发送", "未读").forEachIndexed { index, label ->
             val active = index == filter
             filters.addView(ui.text(label, 14f, if (active) ui.colors.onAccent else ui.colors.secondary, active).apply {
                 gravity = Gravity.CENTER
@@ -273,12 +273,17 @@ class ExchangeActivity : Activity() {
                 1 -> it.incoming
                 2 -> !it.incoming && it.status != Delivery.DRAFT
                 3 -> it.status == Delivery.DRAFT
+                4 -> it.unread
                 else -> true
             }
         }
+        if (box.historical) feed.addView(ui.button("当前含一页历史消息 · 返回最新") {
+            limit = 20
+            repository.older(latest = true)
+        })
         val panel = ui.card(0)
         feed.addView(panel)
-        if (items.isEmpty()) panel.addView(ui.text(listOf("还没有消息记录", "还没有收到内容", "还没有发出内容", "没有待发送内容")[filter],
+        if (items.isEmpty()) panel.addView(ui.text(listOf("还没有消息记录", "还没有收到内容", "还没有发出内容", "没有待发送内容", "没有未读消息")[filter],
             14f, ui.colors.secondary).apply { gravity = Gravity.CENTER; minimumHeight = ui.dp(96) })
         items.take(limit).forEachIndexed { i, m ->
             if (i > 0) panel.addView(ui.divider())
@@ -301,6 +306,7 @@ class ExchangeActivity : Activity() {
             panel.addView(row.view)
         }
         if (items.size > limit) feed.addView(ui.button("查看更多") { limit += 20; renderFeed() })
+        else if (box.more) feed.addView(ui.button("查看更早一页") { limit += 20; repository.older() })
     }
 
     private fun details(m: Message) {

@@ -295,10 +295,7 @@ impl Settings {
                 (4096..=2_000_000).contains(&window),
                 "上下文窗口应在 4096 到 2000000 之间。"
             );
-            ensure!(
-                max_tokens > 0 && max_tokens <= window - 2048,
-                "最大输出必须为正整数，并至少保留 2048 的输入空间。"
-            );
+            ensure!(max_tokens > 0, "最大输出必须为正整数。");
             ensure!(
                 matches!(
                     effort.as_str(),
@@ -328,7 +325,7 @@ impl Settings {
             );
             Ok(ids)
         };
-        Ok(Profile {
+        let profile = Profile {
             id: if id.is_empty() { nonce()? } else { id },
             name: if name.is_empty() { model.clone() } else { name },
             url,
@@ -354,7 +351,21 @@ impl Settings {
             sealed,
             share: old.and_then(|p| p.share.clone()),
             use_env_file,
-        })
+        };
+        if !models_only {
+            let tools = super::Policy::from_profile(&profile).tools();
+            let required = weviar_agent::minimum_input(&profile.config(false)?, tools);
+            ensure!(
+                window > required,
+                "当前工具与系统说明至少需要 {required} 的输入空间，请增大窗口或减少工具。"
+            );
+            let limit = window - required;
+            ensure!(
+                max_tokens <= limit,
+                "当前窗口与工具设置下，最大输出不能超过 {limit}，也可以增大窗口。"
+            );
+        }
+        Ok(profile)
     }
     pub(super) fn edit(mut self, node: &super::Node, path: &Path, v: &Value) -> Result<Value> {
         self.check(v)?;

@@ -68,6 +68,7 @@ impl Node {
         let changed = mesh::publish_native_access(&self.state, &access)?;
         let _ = self.apply_mesh();
         self.native_context()?;
+        self.peers.native_enabled();
         Ok(json!({"accepted":true,"changed":changed,"protocol":1,"member":member}))
     }
 

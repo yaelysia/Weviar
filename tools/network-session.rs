@@ -1493,7 +1493,8 @@ mod tests {
         let opened = pool.open_class(EndpointAddr::new(target), 1).await?;
         assert!(!carried(&opened.connection));
         pool.note_use(&opened, 1).await;
-        let (mut remote, _) = gateway.accept().await?;
+        let (mut remote, _) = tokio::time::timeout(Duration::from_secs(10), gateway.accept())
+            .await.context("initial gateway connection timed out")??;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let mut local = TcpStream::connect(listener.local_addr()?).await?;
         let (socket, _) = listener.accept().await?;
@@ -1522,11 +1523,13 @@ mod tests {
             }
             anyhow::Ok(())
         };
-        talk(50).await?;
+        tokio::time::timeout(Duration::from_secs(10), talk(50))
+            .await.context("initial session echo timed out")??;
         let moved = tokio::time::timeout(Duration::from_secs(20), handover(0)).await??;
         let slot = pool.slot(target).await?;
         assert!(slot.peer.lock().await.connection.as_ref().is_some_and(carried));
-        talk(200).await?;
+        tokio::time::timeout(Duration::from_secs(20), talk(200))
+            .await.context("echo after switching to the direct path timed out")??;
         direct::tests::sever(&theirs, client.id());
         direct::tests::sever(&ours, target);
         let begun = Instant::now();

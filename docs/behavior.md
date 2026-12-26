@@ -24,9 +24,10 @@
 | 文件浏览与资料 | 单双栏、选择、拖放、目录创建、分页、搜索与预读、磁盘与云盘、路径歧义、本机/SSH/WSL/手机来源、失效与刷新；正文有界快照、续页重验、完整图与字节分片 | `storage_ui`、`storage_browse`、`storage_metadata`、`storage_disk`、`storage::file_read` |
 | 复制与后台活动 | 保护同名内容、排队、预检、选执行端、旧节点、资源路径证明、并发租约、SFTP/归档、分段恢复与摘要、进度、结果、日志、取消和重启；未知结果只查原收据 | `dispatch_d0`、`wevia_storage`、`native_copy_concurrency`、`storage_lifetime`、`native_mesh` |
 | 复制启动与交接 | 慢准备可先取得任务，准备与执行共享原任务归属。进程启动失败、取消和重试不能覆盖原收据或提前放开租约。只有确认未受理的自动派单可以换执行端 | `node::service::copies`、`storage::starts`、`dispatch_d0`、`native_mesh` |
-| 云盘 | 所属端 Rclone 连接池、路由、容量、上传下载额度和限速、账本与异常结算；不转移凭据 | `cloud_details`、`cloud_ledger_queries`、`native_system`、`node_performance` |
+| 手机复制恢复与放弃 | 本机任务的每次启动单独计入进度，迟到的工作进程不能覆盖新进度。复用暂存前核对来源和暂存版本，放弃恢复后不复活旧任务。部分写入核对文件意图、请求、偏移和原收据 | `storage::native_transfer`、`storage::receipt`、`native_copy_concurrency`、`storage_ui` |
+| 云盘 | 所属端 Rclone 连接池、路由、容量、上传下载额度和限速、分进程累计、跨日账本与异常结算，不转移凭据 | `cloud_details`、`cloud_ledger_queries`、`native_system`、`node_performance` |
 | 项目 | 创建、改名、移除、登记和调整目录、离线登记及跨成员同步；移除登记不删文件，重入域后旧目录不可授权；每轮核对实际主目录和账户 | `mesh_project_sync`、`project_agents_mcp`、`mesh_sync_ui`、`native_mesh` |
-| 消息、系统分享与文件对象 | 文本、链接、附件、独立草稿、读取、通知、已读与保存回执、结果核对；SAF 授权、ObjectRef 版本与 FD 唯一所有者、手机文件级恢复 | `android_a5`、`console_ui`、`weviar-core/tests/native_storage.rs`、`tests/android`、[A3](ANDROID_A3.md) |
+| 消息、系统分享与文件对象 | 文本、链接、附件、独立草稿、读取、通知、按成员统计未读，按时间与编号翻页，保存回执与结果核对。SAF 授权、ObjectRef 版本与 FD 唯一所有者、手机文件级恢复 | `android_a5`、`console_ui`、`weviar-core/tests/native_storage.rs`、`tests/android`、[A3](ANDROID_A3.md) |
 | Android 设备、存储、任务和设置 | 前后台、网络和电量、连接恢复、本地目录开放与撤销、屏幕授权与锁屏、观察、输入回执、停止；APK 官方或成员代下载、摘要与本机确认安装 | `android_control`、`android_apk`、`android_native_build`、`publish_android`、[原生验证范围](ANDROID_NATIVE_A6.md) |
 
 ## 中控、会话与协作台
@@ -35,15 +36,17 @@
 | --- | --- | --- |
 | 中控首页、全局唤起与设置 | 配置与密钥隔离、模型探测、授权版本、分项确认、流式推理、视觉、预算、工具配对、追加/纠正/暂停/取消、未知写入恢复、等待、记忆与跨成员委托失联回退 | `weviar-agent`、`ai_runtime`、`ai_autonomy`、`console_ui` |
 | 模型共享与委托 | 只使用、保管密钥、管理配置分别授权，保留旧配置迁移、地址变更、密钥轮换、离线保管、冲突与撤权处理。发起端的会话、记忆和工具授权不随配置迁移 | `node::service::ai`、`ai_autonomy`、`console_ui` |
-| 预算、上下文与运行轨迹 | 识别重复失败、预留回答预算，可追加预算或只收尾。修复轮次不提交工具，新输入恢复正常调用。授权收紧隔离旧结果、摘要与记忆，公开轨迹遮蔽敏感字段。本机仍能查原始记录 | `weviar-agent`、`ai_autonomy`、`console_ui` |
+| 中控工具与后台等待 | 直接工具和目录入口遵守同一授权、参数校验、连接代次、审批与原收据。最多 16 条后台等待。按单条票据取消、立即继续或恢复，自动跟进与用户提问共存，未知结果不重发 | `weviar-agent`、`node::service::ai`、`ai_autonomy`、`console_ui` |
+| 用户记忆和自动记忆 | 可按设备保存与查询，跨模型复用。自动记忆按读取、操作和图片授权约束快照、检索与覆盖。升级保留旧表，删除留下标记，撤权隔离未发送的旧上下文 | `weviar-agent`、`ai_autonomy`、`console_ui` |
+| 预算、上下文与运行轨迹 | 识别重复失败、预留回答预算，可追加预算或只收尾。修复轮次不提交工具，新输入恢复正常调用。授权收紧隔离旧结果、摘要与原权限下的自动记忆，公开轨迹遮蔽敏感字段。本机仍能查原始记录 | `weviar-agent`、`ai_autonomy`、`console_ui` |
 | 图片输入与模型视觉 | 选择或粘贴图片、仅图片输入、追加与纠正。检查格式、大小、张数、模型能力及授权。有效回复后清除已消费内容，暂停恢复保留尚未确认的输入。工具图像与文字降级保持配对 | `weviar-agent`、`capabilities::media`、`ai_autonomy`、`console_ui` |
 | 任务与会话跟踪 | 按目标成员、项目、执行账户与具体任务或会话核对，等待、超时、重启、同一条件只唤醒一次。停止跟踪不终止下游任务。组件刷新后以实际会话复查 | `node::service::ai::sessions`、`ai_autonomy`、`console_ui` |
-| 会话、项目 Agent | 跨设备列表、搜索和归档、分组、历史、续接与分叉、项目绑定和普通目录、工作树、模型/强度/权限、审批、队列、附件、文件引用、斜杠、草稿与工具详情 | `project_agents_mcp`、`session_drafts`、`model_catalog`、`runtime_inputs`、`console_ui` |
+| 会话、项目 Agent | 跨设备列表、搜索和归档、分组、历史、续接与分叉、项目绑定和普通目录、工作树、模型/强度/权限、审批、队列、附件、文件引用、斜杠、分账户及多标签页草稿与工具详情 | `project_agents_mcp`、`session_drafts`、`model_catalog`、`runtime_inputs`、`console_ui` |
 | Codex 派单与任务 | 设备公布、只读查询、App Server、受管和继承模式、工作区与评审、问题和终止、后台输出和回执；重启后按原执行节点、账户和任务号继续 | `native_codex`、`node_codex_dispatch`、`codex_delegation`、`codex_worktrees`、`agent_lifecycle` |
 | Claude Code 协作台 | 原生历史及旧记录迁移、项目与会话隔离、SDK/CLI 检测、WebSocket/请求降级、证书与账户、终端接回、按键与读屏、消息确认和未确认草稿、通知、权限、附件与扩展；未确认输入不自动重发 | `cc_terminal`、`cc_history_migration`、`console_proxy`、`input_delivery`、`agent_recovery`、`runtime_switch` |
 | 额度、组件更新和事件 | 账本、用量、额度恢复、重置卡浏览器、CLI/SDK 更新及空闲续接，GitHub 接收器、Webhook 验签、持续监听、去重、补发和取消 | `usage_ledger`、`reset_cards`、`cli_updates`、`agent_component_update`、`github_events` |
 | 会话输入和完成通知 | 等候投递时可编辑下一条，失败可取回原文。切回页面、恢复连接和终态时补读，保持滚动位置与展开详情。按任务归属合并通知，取消与投递并发时保留可核验状态 | `input_delivery`、`session_drafts`、`github_events`、`console_ui` |
-| 源码节点和独立旧协作台 | 无原生库时的 Python 路径、ABI 3、旧协议、同步、Git 历史与冲突、缓存和固定数据、验证和产物；不因未随发行包提供而删除 | `native_system`、`dashboard`、`git_history`、`project_sync`、`sync_*`、`performance`、`tools/test-node.py` 的 `retired` 组 |
+| 源码节点和独立旧协作台 | 无原生库时的 Python 路径、ABI 3、旧协议、同步、大文件和二进制预览禁止误写、Git 历史与冲突、缓存和固定数据、验证和产物；不因未随发行包提供而删除 | `native_system`、`dashboard`、`git_history`、`project_sync`、`sync_*`、`performance`、`tools/test-node.py` 的 `retired` 组 |
 | 开发、实验和交付 | 合成夹具、网络测量、分布式与分片推理实验、Android 构建与验包、桌面双平台打包、缓存命中与失效、冒烟和发布保护 | `tools/bench-network.py`、`tools/inference/check*.py`、`node_package_assets`、`node_release`、`node_publish`、[开发说明](development.md) |
 
 完整的可调用操作应从目标节点的 `tools/list` 和分页 `list_capabilities(detail="schema")` 读取；不能用静态目录行数代替。兼容组件别名、账户和连接字段也由运行时组装。变更目录时比较两版的完整响应、工具集修订号及实际调用，另测无权限、旧连接和错误输入。

@@ -138,7 +138,16 @@ pub(crate) fn known_discrete_gpu_name(name: &str) -> bool {
         .iter().any(|s|n.contains(s))
 }
 
+#[cfg(windows)]
+pub(crate) use platform::graphics_inventory;
+
 pub(crate) fn snapshot() -> String {
+    snapshot_with_gpus(&platform::gpus())
+}
+
+// The native service samples graphics separately so a slow driver cannot
+// delay CPU, memory or volume publication. Keep the existing FFI snapshot.
+pub(crate) fn snapshot_with_gpus(graphics: &[String]) -> String {
     let load = {
         let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
         platform::cpu_ticks().and_then(|now| last.replace(now).and_then(|before| utilization(before, now)))
@@ -154,7 +163,7 @@ pub(crate) fn snapshot() -> String {
     let volumes: Vec<_> = platform::volumes().iter().map(|v| format!(
         r#"{{"path":{},"name":{},"filesystem":{},"total":{},"used":{},"available":{}}}"#,
         quote(&v.path), quote(&v.name), quote(&v.filesystem), v.total, v.used, v.available)).collect();
-    let gpus: Vec<_> = platform::gpus().iter().map(|name| format!(r#"{{"name":{}}}"#, quote(name))).collect();
+    let gpus: Vec<_> = graphics.iter().map(|name| format!(r#"{{"name":{}}}"#, quote(name))).collect();
     format!(r#"{{"cpu":{{"model":{},"percent":{}}},"memory":{},"volumes":[{}],"gpus":[{}]}}"#,
         quote(MODEL.get_or_init(platform::model)), number(load), memory, volumes.join(","), gpus.join(","))
 }

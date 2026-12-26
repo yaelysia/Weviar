@@ -17,8 +17,6 @@ use std::{
 
 use ledger::{ReserveCheck, NORMAL_PROOF_BYTES, STORED_PROOF_BYTES as PROOF_LIMIT};
 use weviar_core::identity::{hex, hex_id, key_line, payload, verify_prefixed, AUTH_CONTEXT, MIGRATION_CONTEXT};
-#[cfg(test)]
-use weviar_core::identity::hash;
 pub use weviar_core::identity::{MemberRef, NativeAccess, Profile, SshAccess};
 const ENDED_CONTEXT: &[u8] = b"Weviar/admission-ended/v1\0";
 
@@ -419,9 +417,15 @@ pub(crate) fn export_snapshot(state:&Path) -> Result<WireSnapshot> {
 pub fn export(state:&Path) -> Result<Value> {
     Ok((*export_snapshot(state)?.value).clone())
 }
-pub(super) fn roster_revision(state:&Path) -> Result<Option<(String, Vec<Profile>, Vec<Profile>, Vec<Profile>, String)>> {
+pub(super) type Retirements = BTreeMap<String,(String,String)>;
+pub(super) fn roster_revision(state:&Path) -> Result<Option<(String, Vec<Profile>, Vec<Profile>, Vec<Profile>, String, Retirements)>> {
     let Some(s) = load(state)? else { return Ok(None); };
-    Ok(Some((s.proof.domain.clone(),s.view.active(),history_of(&s).to_vec(),s.view.conflicted(),s.wire()?.digest)))
+    // Project all historical recipients from this one verified revision.
+    let retired=s.view.latest.iter().filter_map(|(id,p)| {
+        s.view.removed.contains(&Instance::from(p)).then(||
+            (id.clone(),(p.member.clone(),p.incarnation.clone())))
+    }).collect();
+    Ok(Some((s.proof.domain.clone(),s.view.active(),history_of(&s).to_vec(),s.view.conflicted(),s.wire()?.digest,retired)))
 }
 pub fn history(state:&Path) -> Result<Vec<Profile>> {
     Ok(load(state)?.map_or_else(Vec::new, |s| history_of(&s).to_vec()))

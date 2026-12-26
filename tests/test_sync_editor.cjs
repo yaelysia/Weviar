@@ -13,8 +13,17 @@ assert.match(syncStatus({phase:'git_operation'}),/Git 操作待完成/);
 
 const {controls, loadScripts,checkAsync} = require('./frontend.cjs');
 
+function editorControls(id) {
+  const ui = controls(), manual = ui.node('option');
+  ui.$(id).querySelector = selector => {
+    assert.equal(selector, 'option[value="manual"]');
+    return manual;
+  };
+  return {...ui, manual};
+}
+
 async function check() {
-  const {$,elements,node,document}=controls(),calls=[];
+  const {$,elements,node,document,manual}=editorControls('sync-choice'),calls=[];
   let failScan=false,nextGitState=null;
   let server={id:'m_'+'a'.repeat(24),revision:'v1',status:'review',bidirectional:true,local_permissions:'posix-user',cloud_version:'initial',captured_at:'2026-11-09T08:00:00Z',git:{ready:false,reason:'No Git in fixture'},unresolved:1,created_at:'2026-11-09T08:00:00Z',files:[
     {path:'doc.md',resolved:false,resolution:'auto'},{path:'code.py',resolved:true,resolution:'cloud'}]};
@@ -58,6 +67,30 @@ async function check() {
   const run=loadScripts(state,'sync-editor.js');
   await state.openSyncReview('doc.md');
   assert.equal(elements.get('sync-base').textContent,'doc.md base');
+  const original=state.request;
+  for(const flag of ['limited','binary']){
+    state.request=async(path,payload)=>{
+      const reply=await original(path,payload);
+      if(reply.versions)Object.assign(reply.versions.result,{[flag]:true,text:null});
+      return reply;
+    };
+    await state.loadSyncFile('doc.md');
+    assert.equal(elements.get('sync-result').disabled,true);
+    assert.equal(elements.get('sync-executable').disabled,true);
+    assert.equal(elements.get('sync-save').disabled,true);
+    await elements.get('sync-save').click();
+    assert.equal(calls.some(c=>c.path==='/api/sync-resolve'),false,'Missing preview must never save empty text');
+    assert.equal(manual.disabled, true);
+    $('sync-choice').dispatchEvent({type:'change',target:{value:'cloud'}});
+    assert.equal(elements.get('sync-save').disabled,false);
+    await elements.get('sync-save').click();
+    assert.equal(calls.at(-2).payload.choice,'cloud');
+    server.revision='v1';server.files[0].resolved=false;server.unresolved=1;
+    calls.length=0;
+  }
+  state.request=original;
+  await state.loadSyncFile('doc.md');
+  assert.equal(manual.disabled, false);
   assert.equal(elements.get('sync-apply').disabled,true);
   elements.get('sync-result').value='合并后的中文🙂';elements.get('sync-result').dispatchEvent({type:'input'});
   await state.loadSyncFile('code.py');
@@ -142,7 +175,7 @@ async function check() {
 }
 
 async function checkAutomaticPanel() {
-  const {$:get,node,document}=controls();
+  const {$:get,node,document}=editorControls('project-sync-choice');
   let revision='r1',posted;
   const file={path:'a.txt',resolution:'auto',conflicted:true,local_changed:true,cloud_changed:true};
   const state={projectId:'one',evidence:'files',current:{sync:{id:'p',files:[file]},project_sync:{pending:[file]},config:{},jobs:[]},

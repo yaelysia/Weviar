@@ -10,6 +10,7 @@ mod progress;
 mod trace;
 pub use provider::generate;
 mod context;
+pub use context::estimate;
 mod provider;
 pub use provider::{probe, probe_with};
 #[cfg(test)]
@@ -30,6 +31,30 @@ use std::{
 
 mod skills;
 use skills::SYSTEM;
+
+fn inference_tools(config: &Value, mut tools: Vec<Value>) -> Vec<Value> {
+    if config["events"] != true {
+        tools.retain(|t| t["function"]["name"] != "refresh_agent");
+    }
+    tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取被省略的长结果或查找关键字。offset 从 0 开始；limit 为字符数，默认按单条上限换算；query 不区分大小写，最多返回 20 处命中的字符位置和前后各 200 字。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"query":{"type":"string"}},"required":["ref"]}}}));
+    continuity::add_tools(config, &mut tools);
+    tools
+}
+
+fn request_overhead(tools: &[Value]) -> usize {
+    context::estimate(&json!(tools)) + 512
+}
+
+/// Reserve the same tools and base instructions as the first inference, plus a short prompt.
+pub fn minimum_input(config: &Value, tools: Vec<Value>) -> u64 {
+    let tools = inference_tools(config, tools);
+    let messages = [
+        json!({"role":"system","content":SYSTEM}),
+        json!({"role":"user","content":"你好"}),
+    ];
+    let margin = config["window"].as_u64().unwrap_or(32768) / 20;
+    (request_overhead(&tools) + messages.iter().map(context::estimate).sum::<usize>() + 256) as u64 + margin
+}
 
 pub struct Inference<'a> {
     pub config: &'a Value,
@@ -52,19 +77,76 @@ pub trait Host: Send + Sync + 'static {
     fn environment(&self) -> Value {
         Value::Null
     }
-    fn focus(&self, _input: &str) -> Option<String> {
-        None
-    }
     fn authority(&self) -> Result<Value> {
         Ok(Value::Null)
     }
-    fn preflight(&self, _name: &str, _args: &Value) -> Result<()> {
+    // Convert a model tool name and its raw arguments into the canonical
+    // operation ID and business parameters. This is the only conversion point.
+    fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
+        if name == "call_capability" {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .context("缺少能力 ID")?;
+            let params = args.get("arguments").cloned().context("缺少操作参数")?;
+            ensure!(params.is_object(), "工具参数必须为对象");
+            Ok((id.to_owned(), params))
+        } else {
+            Ok((name.to_owned(), args.clone()))
+        }
+    }
+    // Fill runtime-known defaults (for example the current remote connection)
+    // into the assistant tool call before the message is persisted.
+    fn prepare_message(&self, _message: &mut Value) {}
+    fn preflight(&self, _id: &str, _params: &Value) -> Result<()> {
         Ok(())
     }
-    fn recover(&self, _name: &str, _args: &Value) -> Option<Value> {
+    fn can_follow_task(&self) -> bool {
+        false
+    }
+    // Human-facing device label for wait descriptions. Fall back to the ID.
+    fn device_name(&self, device: &str) -> String {
+        device.to_owned()
+    }
+    // Resolve a device name or "local" to the stored device ID for memories.
+    fn resolve_device_id(&self, device: &str) -> Result<String> {
+        ensure!(device != "local", "请使用设备名称或真实设备 ID");
+        Ok(device.to_owned())
+    }
+    // Shared terminal/waiting-input rule for task observations and receipts.
+    fn task_observation(&self, task: &Value, result: &Value) -> Option<Value> {
+        let phase = ["phase", "dispatch_phase", "state"]
+            .iter()
+            .find_map(|key| result.get(*key).and_then(Value::as_str))
+            .or_else(|| result["record"]["phase"].as_str())
+            .or_else(|| result["record"]["state"].as_str())
+            .or_else(|| result["record"]["status"].as_str())
+            .unwrap_or("");
+        matches!(
+            phase,
+            "completed"
+                | "complete"
+                | "done"
+                | "success"
+                | "succeeded"
+                | "failed"
+                | "error"
+                | "cancelled"
+                | "canceled"
+                | "exited"
+                | "stopped"
+                | "timed_out"
+                | "question"
+                | "waiting_input"
+                | "rejected"
+        )
+        .then(|| json!({"task": task, "phase": phase, "result": result}))
+    }
+    fn recover(&self, _id: &str, _params: &Value) -> Option<Value> {
         None
     }
-    fn access(&self, _name: &str, _args: &Value) -> Access {
+    fn access(&self, _id: &str, _params: &Value) -> Access {
         Access::Read
     }
     fn validate(&self) -> Result<()> {
@@ -99,9 +181,28 @@ struct Inner {
     jobs: HashMap<String, Active>,
 }
 pub struct Runtime(Mutex<Inner>);
+fn settle_receipt(s: &mut Value, req: &Value, active: bool) -> Result<()> {
+    ensure!(
+        !active
+            && s["inflight"]["ticket"].is_string()
+            && req["ticket"] == s["inflight"]["ticket"],
+        "操作已变化"
+    );
+    let note = text(&req["text"]).trim();
+    ensure!(!note.is_empty() && note.len() <= 4000, "请填写实际核对结果");
+    let result = json!({"user_verified":note});
+    let call = s["inflight"]["call"].clone();
+    actions::record(s, &call, result);
+    s["inflight"] = Value::Null;
+    Ok(())
+}
+
+fn event_count(s: &Value) -> usize {
+    count(s, "_event_base") as usize + s["events"].as_array().unwrap().len()
+}
 fn event(s: &mut Value, kind: &str, text: &str) {
-    let events = s["events"].as_array_mut().unwrap();
-    events.push(json!({"seq":events.len()+1,"kind":kind,"text":text}));
+    let seq = event_count(s) + 1;
+    s["events"].as_array_mut().unwrap().push(json!({"seq":seq,"kind":kind,"text":text}));
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -112,37 +213,237 @@ fn push(s: &mut Value, m: Value) {
 fn count(s: &Value, k: &str) -> u64 {
     s[k].as_u64().unwrap_or_default()
 }
-fn new_id(db: &Connection) -> rusqlite::Result<String> {
-    db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
-}
 impl Inner {
-    fn load(&self, id: &str) -> Result<Value> {
-        let body: String = self
-            .db
-            .query_row("SELECT body FROM sessions WHERE id=?", [id], |r| r.get(0))
+    fn version(&self, id: &str) -> Result<i64> {
+        self.db.query_row("SELECT version FROM session_list WHERE id=?", [id], |r| r.get(0))
+            .context("未找到会话")
+    }
+    // Mutations append to the journal. Keep its immutable prefix in SQLite
+    // instead of rebuilding thousands of Value maps under the runtime lock.
+    // Repairing a legacy closing answer and reading a trace need the full log.
+    fn snapshot(&self, id: &str, full: bool) -> Result<(i64, Value)> {
+        let (version, body, base): (i64, String, Option<u64>) = self.db.query_row(
+            "SELECT s.rowid, CASE WHEN l.head_bytes IS NULL THEN body
+                    ELSE CAST(substr(CAST(body AS BLOB),1,l.head_bytes) AS TEXT) || '[]}' END,
+                    l.event_count
+             FROM sessions s LEFT JOIN session_list l
+               ON NOT ?2 AND l.version=s.rowid AND l.id=s.id AND l.head_bytes IS NOT NULL
+             WHERE s.id=?1",
+            params![id,full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .context("未找到会话")?;
-        let mut s = serde_json::from_str(&body)?;
+        let mut s: Value = serde_json::from_str(&body)?;
+        if let Some(base) = base { s["_event_base"] = json!(base); }
         budget::recover_final(&mut s);
-        Ok(s)
+        Ok((version, s))
+    }
+    fn load(&self, id: &str) -> Result<Value> {
+        Ok(self.snapshot(id, false)?.1)
+    }
+    fn pause(&mut self, s: &mut Value, reason: String) -> Result<()> {
+        s["state"] = json!("Paused");
+        s["error"] = json!(reason);
+        self.save(s)?;
+        self.jobs.remove(text(&s["id"]));
+        Ok(())
     }
     fn save(&self, s: &Value) -> Result<()> {
-        self.db.execute(
-            "INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
-            params![text(&s["id"]), serde_json::to_string(s)?],
+        let tx = self.db.unchecked_transaction()?;
+        Self::persist(&tx, s)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn persist(db: &Connection, s: &Value) -> Result<()> {
+        let id = text(&s["id"]);
+        let count = event_count(s);
+        let broken = budget::broken_final(s);
+        let head_bytes = if count < 256 {
+            db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
+                params![id, serde_json::to_string(s)?])?;
+            None
+        } else {
+            // Emit the event array last. The byte boundary belongs only to this
+            // exact SQLite row and is never trusted across a restart or rollback.
+            let fields = s.as_object().context("会话结构无效")?.iter()
+                .filter(|(k,_)| !matches!(k.as_str(), "events" | "_event_base"))
+                .collect::<std::collections::BTreeMap<_,_>>();
+            let mut head = serde_json::to_string(&fields)?;
+            head.pop();
+            head.push_str(r#","events":"#);
+            let mut tail = serde_json::to_string(&s["events"])?;
+            tail.push('}');
+            if let Some(base) = s["_event_base"].as_u64() {
+                // Copy the previous array up to (but excluding) its closing ]}.
+                // BLOB slicing counts bytes, even for UTF-8 and escaped strings.
+                tail.replace_range(..1, if count > base as usize { "," } else { "" });
+                let changed = db.execute(
+                    "INSERT OR REPLACE INTO sessions(id,body)
+                     SELECT s.id, ?2 || substr(CAST(body AS BLOB),l.head_bytes+1,
+                         length(CAST(body AS BLOB))-l.head_bytes-2) || ?3
+                     FROM sessions s JOIN session_list l ON l.version=s.rowid AND l.id=s.id
+                     WHERE s.id=?1 AND l.head_bytes IS NOT NULL AND l.event_count=?4",
+                    params![id,head,tail,base],
+                )?;
+                ensure!(changed == 1, "会话记录已变化，请重新读取");
+            } else {
+                db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,? || ?)", params![id,head,tail])?;
+            }
+            (!broken).then_some(head.len())
+        };
+        let state = if broken { "Paused" } else { text(&s["state"]) };
+        let wait = continuity::wait_list(s);
+        db.execute(
+            "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain,head_bytes,event_count,wait_json,idle)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            params![db.last_insert_rowid(),id,text(&s["title"]),state,s["inflight"].is_object(),head_bytes,count,wait,continuity::idle(s)],
         )?;
         Ok(())
     }
+
+    fn list(&self, req: &Value, revision: &Value) -> Result<Value> {
+        let before = req["before"].as_i64().unwrap_or(i64::MAX);
+        let filter = if req["open"] == true {
+            "AND (state NOT IN ('Completed','Cancelled','Failed') OR wait_json IS NOT NULL)"
+        } else {
+            ""
+        };
+        let mut q = self.db.prepare(&format!(
+            "SELECT version,id,title,state,uncertain,wait_json FROM session_list
+             WHERE version < ? {filter} ORDER BY version DESC LIMIT 201"
+        ))?;
+        let mut rows = q.query_map([before], |r| {
+            let mut row = json!({"version":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,
+                "title":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"uncertain":r.get::<_,bool>(4)?});
+            if let Some(raw) = r.get::<_, Option<String>>(5)? {
+                let waits: Vec<Value> = serde_json::from_str(&raw).map_err(|err|
+                    rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(err)))?;
+                row["waiting"] = json!(waits.len());
+                if waits.iter().any(|wait| !text(&wait["problem"]).trim().is_empty()
+                    || (revision.is_string() && wait["revision"] != *revision)) {
+                    row["waiting_problem"] = json!(true);
+                }
+            }
+            Ok(row)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = (rows.len() > 200).then(|| rows[199]["version"].clone());
+        rows.truncate(200);
+        Ok(json!({"sessions":rows,"next":next}))
+    }
+}
+fn attach_job(g: &mut Inner, id: &str) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(old) = g.jobs.insert(
+        id.to_owned(),
+        Active {
+            cancel: cancel.clone(),
+            draft: String::new(),
+        },
+    ) {
+        old.cancel.store(true, Ordering::Release)
+    }
+    cancel
+}
+// Shared validation and normalization for user actions and automatic wake-ups.
+// Returns whether the session changed and must be saved.
+fn prepare_session(s: &mut Value, config: &Value, append: bool) -> Result<bool> {
+    ensure!(
+        !text(&config["url"]).is_empty() && !text(&config["model"]).is_empty(),
+        "请先在「设置 → 中控 AI」里填写地址和模型并保存。"
+    );
+    let endpoint = text(&config["url"]);
+    let loopback = endpoint
+        .strip_prefix("http://")
+        .and_then(|url| url.split('/').next())
+        .is_some_and(|authority| {
+            matches!(authority.split(':').next(), Some("localhost" | "127.0.0.1"))
+                && !authority.contains('@')
+        });
+    ensure!(
+        (endpoint.starts_with("https://") || loopback)
+            && !endpoint.contains(['@', '?', '#', '\\']),
+        "模型请求仅允许 HTTPS 或本机回环 HTTP，地址不得包含凭据、查询参数或片段"
+    );
+    let mut binding = json!([endpoint, config["model"], config["reads"]]);
+    if let Some(profile) = config["profile"].as_str().filter(|p| *p != "env") {
+        binding.as_array_mut().unwrap().push(json!(profile));
+    }
+    ensure!(
+        s["binding"].is_null() || s["binding"] == binding,
+        "模型、地址或数据授权已更改，请新建会话"
+    );
+    let mut changed = false;
+    if s["binding"] != binding {
+        s["binding"] = binding;
+        changed = true;
+    }
+    // Do not let a resumed conversation replay data obtained with wider grants.
+    if !append && continuity::restrict(s, config) {
+        changed = true;
+    }
+    // Upgrade the assistant's own header in sessions opened by the read-only version.
+    if s["messages"][0]["role"] == "system" && s["messages"][0]["content"] != json!(SYSTEM) {
+        s["messages"][0]["content"] = json!(SYSTEM);
+        changed = true;
+    }
+    Ok(changed)
 }
 impl Runtime {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let mut db = Connection::open(path)?;
+        Self::from_connection(Connection::open(path)?)
+    }
+    fn from_connection(mut db: Connection) -> Result<Arc<Self>> {
         // Create/migrate the local store and recover interrupted operations atomically.
         let tx = db.transaction()?;
         continuity::init(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));
-        UPDATE sessions SET body=json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复') WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+        CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));")?;
+        // A panel connected before a restart still has the old rowid. Recovery
+        // must change the version too, otherwise polling reports "same" forever.
+        tx.execute_batch("INSERT OR REPLACE INTO sessions(id,body)
+            SELECT id,json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复')
+            FROM sessions WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
+        // The old partial index reparses the entire JSON on every replacement.
+        // Waiting conditions now use the same transactional list projection.
+        // Older releases recreate their index when opening this database.
+        tx.execute_batch("DROP INDEX IF EXISTS waiting_sessions;")?;
+        continuity::migrate(&tx)?;
+        // Keep only compact summaries in this connection. Existing session JSON
+        // remains readable by older releases. Every save replaces its rowid.
+        tx.execute_batch("CREATE TEMP TABLE session_list(
+            version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER,
+            head_bytes INTEGER, event_count INTEGER, wait_json TEXT, idle INTEGER);
+            CREATE INDEX session_list_wait ON session_list(id) WHERE wait_json IS NOT NULL;
+            CREATE INDEX session_list_open ON session_list(version)
+            WHERE state NOT IN ('Completed','Cancelled','Failed') OR wait_json IS NOT NULL;
+            CREATE TEMP TABLE tool_page(version INTEGER,seq INTEGER,section TEXT,body TEXT);")?;
+        // Project interrupted legacy answers before filtering open sessions.
+        // Do not retain (or repeatedly parse) final responses in the list index.
+        {
+            let mut query = tx.prepare("SELECT rowid,id,coalesce(json_extract(body,'$.title'),''),
+                json_extract(body,'$.state'),json_type(body,'$.inflight') IS 'object',
+                CASE WHEN json_extract(body,'$.state')='Completed'
+                     AND json_type(body,'$.closing')='text'
+                     AND json_extract(body,'$.messages[#-1].role')='assistant'
+                     AND json_type(body,'$.messages[#-1].tool_calls') IS NOT 'array'
+                     AND json_type(body,'$.messages[#-1].content')='text'
+                     THEN json_extract(body,'$.messages[#-1].content') END,
+                CASE WHEN json_array_length(body,'$.waits')>0 THEN body END
+                FROM sessions")?;
+            let mut insert = tx.prepare("INSERT INTO session_list(version,id,title,state,uncertain,wait_json,idle) VALUES(?,?,?,?,?,?,?)")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut state: String = row.get(3)?;
+                if row.get::<_, Option<String>>(5)?.is_some_and(|s| budget::malformed(&s)) {
+                    state = "Paused".to_owned();
+                }
+                let pending = row.get::<_, Option<String>>(6)?
+                    .map(|body| serde_json::from_str::<Value>(&body)).transpose()?;
+                let wait = pending.as_ref().and_then(continuity::wait_list);
+                let idle = pending.as_ref().is_some_and(continuity::idle);
+                insert.execute(params![row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?, state, row.get::<_, bool>(4)?, wait, idle])?;
+            }
+        }
         tx.commit()?;
         Ok(Arc::new(Self(Mutex::new(Inner {
             db,
@@ -165,43 +466,64 @@ impl Runtime {
         } else {
             input
         };
-        let mut inner = self.lock()?;
         let op = text(&req["op"]);
+        // Situation lookups may read the network or other devices; never hold the session lock.
+        let environment = if matches!(op, "start" | "append" | "correct") {
+            host.environment()
+        } else {
+            Value::Null
+        };
+        let mut inner = self.lock()?;
         let mut id = text(&req["session"]).to_owned();
         if op == "list" {
-            let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END FROM sessions ORDER BY rowid DESC LIMIT 200")?;
-            let rows = q
-                .query_map([], |r| {
-                    Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"state":if r.get::<_,Option<String>>(3)?.is_some_and(|s|budget::malformed(&s)){"Paused".to_owned()}else{r.get::<_,String>(2)?}}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok(json!({"sessions":rows}));
+            return inner.list(req, &config["revision"]);
         }
         if op.starts_with("memory-") {
-            return continuity::manage(&inner.db, &config, req);
+            return continuity::manage(&inner.db, &config, host.as_ref(), req);
         }
-        let mut s = if id.is_empty() && op == "start" {
-            id = new_id(&inner.db)?;
-            json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
-        } else {
-            inner.load(&id)?
-        };
         if op == "get" {
-            let mut activity = s["activity"].clone();
-            if s["state"] == "WaitingEvent" {
-                if !activity.is_object() {
-                    activity = json!({})
-                }
-                activity["tools"] = json!(count(&activity, "tools") + 1);
+            let version = inner.version(&id)?;
+            let draft = inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("");
+            if req["known_version"] == version {
+                return Ok(json!({"id":id,"version":version,"same":true,"draft":draft}));
             }
+            let draft = draft.to_owned();
+            let body: String = inner.db.query_row(
+                "SELECT body FROM sessions WHERE id=?", [&id], |r| r.get(0)
+            )?;
+            drop(inner);
+            let mut s = serde_json::from_str(&body)?;
+            budget::recover_final(&mut s);
+            let events = s["events"].as_array().context("会话事件缺失")?;
+            let after = req["after"].as_u64().filter(|n| *n <= events.len() as u64).unwrap_or(0) as usize;
+            let waits = s["waits"].as_array().map(Vec::as_slice).unwrap_or_default();
             return Ok(
-                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"phase":s["progress"]["phase"],"skills":s["skills"],"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
+                json!({"id":id,"events":&events[after..],"after":after,"version":version,"state":s["state"],"error":s["error"],"approval":s["approval"],"waits":waits,"uncertain":s["inflight"],"budget":budget::report(&s),"activity":s["activity"],"ongoing":trace::ongoing(host.as_ref(), &s),"route":s["route"],"draft":draft}),
             );
         }
+        let mut s = if id.is_empty() && op == "start" {
+            id = inner
+                .db
+                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
+        } else {
+            inner.snapshot(&id, op == "tool-detail")?.1
+        };
         let active = inner.jobs.contains_key(&id);
+        // Closing a manually checked receipt must not open a new inference
+        // request, require credentials or expose history to a new profile.
+        if op == "resolve-stop" {
+            settle_receipt(&mut s, req, active)?;
+            actions::abandon(&mut s);
+            s["state"] = json!("Cancelled");
+            s["error"] = Value::Null;
+            event(&mut s, "status", &format!("已登记核对结果并停止：{}", input));
+            inner.save(&s)?;
+            return Ok(json!({"id":id}));
+        }
         if op == "stop" {
             ensure!(
-                active || matches!(text(&s["state"]), "Paused" | "WaitingUser" | "WaitingEvent"),
+                active || matches!(text(&s["state"]), "Paused" | "WaitingUser"),
                 "当前没有可停止的任务"
             );
             if !s["inflight"].is_null() && active {
@@ -221,60 +543,25 @@ impl Runtime {
             }
             return Ok(json!({"id":id}));
         }
-        ensure!(
-            !text(&config["url"]).is_empty() && !text(&config["model"]).is_empty(),
-            "请先在「设置 → 中控 AI」里填写地址和模型并保存。"
-        );
-        let endpoint = text(&config["url"]);
-        let loopback = endpoint
-            .strip_prefix("http://")
-            .and_then(|url| url.split('/').next())
-            .is_some_and(|authority| {
-                matches!(authority.split(':').next(), Some("localhost" | "127.0.0.1"))
-                    && !authority.contains('@')
-            });
-        ensure!(
-            (endpoint.starts_with("https://") || loopback)
-                && !endpoint.contains(['@', '?', '#', '\\']),
-            "模型请求仅允许 HTTPS 或本机回环 HTTP，地址不得包含凭据、查询参数或片段"
-        );
-        let mut binding = json!([endpoint, config["model"], config["reads"]]);
-        if let Some(profile) = config["profile"].as_str().filter(|p| *p != "env") {
-            binding.as_array_mut().unwrap().push(json!(profile));
+        if op == "unwait" {
+            let ticket = text(&req["ticket"]);
+            ensure!(!ticket.is_empty(), "缺少等待票据");
+            let index = continuity::find_wait_index(&s, ticket).context("等待已变化")?;
+            s["waits"].as_array_mut().unwrap().remove(index);
+            event(&mut s, "status", "已取消等待");
+            inner.save(&s)?;
+            return Ok(json!({"id":id}));
         }
-        ensure!(
-            s["binding"].is_null() || s["binding"] == binding,
-            "模型、地址或数据授权已更改，请新建会话"
-        );
-        s["binding"] = binding;
-        // Do not let a resumed conversation replay data obtained with wider grants.
-        if !matches!(op, "append") {
-            continuity::restrict(&mut s, &config);
-        }
+        prepare_session(&mut s, &config, op == "append")?;
         if op == "tool-detail" {
-            return trace::details(&inner, &s, req);
-        }
-        // Upgrade the assistant's own header in sessions opened by the read-only version.
-        if s["messages"][0]["role"] == "system" {
-            s["messages"][0]["content"] = json!(SYSTEM);
+            return trace::details(host.as_ref(), &inner, &s, req);
         }
         ensure!(
             s["inflight"].is_null() || op == "resolve",
             "请先核对原操作，不能重放结果未知的写入"
         );
         if op == "resolve" {
-            ensure!(
-                !active
-                    && s["inflight"]["ticket"].is_string()
-                    && req["ticket"] == s["inflight"]["ticket"],
-                "操作已变化"
-            );
-            let note = text(&req["text"]).trim();
-            ensure!(!note.is_empty() && note.len() <= 4000, "请填写实际核对结果");
-            let result = json!({"user_verified":note});
-            let call = s["inflight"]["call"].clone();
-            actions::record(&mut s, &call, result);
-            s["inflight"] = Value::Null;
+            settle_receipt(&mut s, req, active)?;
         }
         if matches!(op, "approve" | "deny") {
             ensure!(
@@ -301,95 +588,49 @@ impl Runtime {
                 )
             }
         }
-        if op == "rearm" {
-            ensure!(
-                !active
-                    && config["events"] == true
-                    && s["state"] == "WaitingEvent"
-                    && s["wait"]["ticket"].is_string()
-                    && s["wait"]["ticket"] == req["ticket"],
-                "等待或授权已变化"
-            );
-            let condition = &s["wait"]["condition"];
-            if condition["kind"] != "delay" {
+        if matches!(op, "rearm" | "continue") {
+            ensure!(config["events"] == true, "等待条件未开启");
+            let ticket = text(&req["ticket"]);
+            ensure!(!ticket.is_empty(), "缺少等待票据");
+            let index = continuity::find_wait_index(&s, ticket).context("等待或授权已变化")?;
+            if op == "continue" {
+                let wait = &s["waits"][index];
+                ensure!(!active && continuity::idle(&s), "请在当前轮次结束后继续");
                 ensure!(
-                    host.bind_condition(condition)?["identity"] == condition["identity"],
-                    "等待对象身份变化，请重新指定"
+                    wait["problem"].is_null() && wait["revision"] == config["revision"]
+                        && wait["authority"] == host.authority()?,
+                    "等待或授权已变化"
                 );
+                host.validate()?;
+                continuity::resume_wait(&mut s, index, &config, None);
+            } else {
+                let wait = &mut s["waits"][index];
+                let condition = &wait["condition"];
+                if condition["kind"] != "delay" {
+                    ensure!(
+                        host.bind_condition(condition)?["identity"] == condition["identity"],
+                        "等待对象身份变化，请重新指定"
+                    );
+                }
+                wait["authority"] = host.authority()?;
+                wait["problem"] = Value::Null;
+                wait["notice"] = Value::Null;
+                wait["revision"] = config["revision"].clone();
+                event(&mut s, "status", "已按当前授权重新登记原等待条件");
+                inner.save(&s)?;
+                return Ok(json!({"id":id}));
             }
-            s["wait"]["problem"] = Value::Null;
-            s["wait"]["notice"] = Value::Null;
-            s["wait"]["revision"] = config["revision"].clone();
-            s["wait"]["authority"] = host.authority()?;
-            event(&mut s, "status", "已按当前授权重新登记原等待条件");
-            inner.save(&s)?;
-            return Ok(json!({"id":id}));
-        }
-        if op == "continue" {
-            ensure!(
-                !active && s["state"] == "WaitingEvent" && s["wait"]["ticket"] == req["ticket"],
-                "等待已变化"
-            );
-            let wait = s["wait"].take();
-            if wait["condition"]["kind"] == "session" {
-                s["tracking"] = json!("interrupted")
-            }
-            actions::settle_wait(
-                &mut s,
-                &wait,
-                json!({"interrupted":"用户要求立即继续，条件未确认"}),
-            )?;
-        }
-        if op == "wake" {
-            ensure!(
-                !active
-                    && s["state"] == "WaitingEvent"
-                    && s["wait"]["ticket"].is_string()
-                    && s["wait"]["ticket"] == req["ticket"]
-                    && s["wait"]["revision"] == config["revision"]
-                    && s["wait"]["authority"] == host.authority()?,
-                "等待条件或授权已变化"
-            );
-            let wait = s["wait"].take();
-            if wait["condition"]["kind"] == "session" {
-                s["tracking"] = json!("ended");
-                s["targets"] = Value::Null;
-                s["facts"] = Value::Null;
-                event(&mut s, "status", "本次会话跟踪已结束，正在整理结果");
-            }
-            event(&mut s, "status", "等待条件已触发，继续执行");
-            if wait["condition"]["kind"] == "agent_ready" {
-                let observation = progress::normalize(req["observation"].clone());
-                let status = if progress::failed(&observation)
-                    || observation["finding"] == "agent_wait_timeout"
-                {
-                    "未执行或失败"
-                } else {
-                    "已返回"
-                };
-                event(&mut s, "tool", &format!("inspect_agent · {status}"));
-                let e = s["events"].as_array_mut().unwrap().last_mut().unwrap();
-                e["synthetic"] = json!(true);
-                e["device"] = wait["condition"]["device"].clone();
-                e["provider"] = wait["condition"]["provider"].clone();
-                e["finding"] = observation["finding"].clone();
-                e["error_code"] = observation["error_code"].clone();
-            }
-            actions::settle_wait(&mut s, &wait, req["observation"].clone())?;
         }
         match op {
             "start" => {
                 ensure!(
-                    !active
-                        && !matches!(text(&s["state"]), "Paused" | "WaitingEvent" | "WaitingUser"),
+                    !active && !matches!(text(&s["state"]), "Paused" | "WaitingUser"),
                     "请先恢复或停止当前轮次"
                 );
                 s["turn"] = json!(count(&s, "turn") + 1);
                 s["activity"] = json!({});
                 s["page"] = skills::page(&req["page"]);
-                for key in ["facts", "targets", "coverage", "tracking", "skills"] {
-                    s[key] = Value::Null
-                }
+                s["targets"] = Value::Null;
                 s["calls"] = json!(0);
                 s["tokens"] = json!(0);
                 s["attempts"] = json!(0);
@@ -398,7 +639,7 @@ impl Runtime {
                 budget::grant(&mut s, &config, false)?;
             }
             "append" | "correct" => ensure!(active, "当前没有运行中的轮次"),
-            "approve" | "deny" | "resolve" | "wake" | "continue" => {}
+            "approve" | "deny" | "resolve" | "continue" => {}
             "resume" => {
                 ensure!(!active && s["state"] == "Paused", "当前不可恢复");
                 if budget::exhausted(&s) {
@@ -429,11 +670,8 @@ impl Runtime {
                 if !s["pending"].is_array() {
                     s["pending"] = json!([])
                 }
-                let entry = if uploads.is_empty() {
-                    json!(input)
-                } else {
-                    pictures::message(&mut s, input, uploads)?
-                };
+                let mut entry = pictures::message(&mut s, input, uploads)?;
+                entry["context"] = situation(&inner.db, &s, &config, &environment)?;
                 s["pending"].as_array_mut().unwrap().push(entry);
                 inner.save(&s)?;
                 return Ok(json!({"id":id}));
@@ -443,38 +681,31 @@ impl Runtime {
             budget::reset_answer_mode(&mut s);
             s["stopping"] = json!(false);
             actions::abandon(&mut s);
-            s["focus"] = Value::Null;
             s["progress"] = Value::Null;
             consume(&mut s);
             if op == "correct" {
-                s["skill_start"] = json!(s["messages"].as_array().unwrap().len());
-                for key in ["facts", "targets", "tracking", "coverage", "page"] {
+                for key in ["targets", "page"] {
                     s[key] = Value::Null
                 }
             }
             if op == "start" {
-                s["initial_candidates"] = json!(host.candidates());
                 s["turn_start"] = json!(s["messages"].as_array().unwrap().len());
             }
-            let message = pictures::message(&mut s, input, uploads)?;
+            let mut message = pictures::message(&mut s, input, uploads)?;
+            message["context"] = situation(&inner.db, &s, &config, &environment)?;
             push(&mut s, message);
         }
         s["state"] = json!("Running");
         s["error"] = Value::Null;
         s["generation"] = json!(count(&s, "generation") + 1);
         inner.save(&s)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(old) = inner.jobs.insert(
-            id.clone(),
-            Active {
-                cancel: cancel.clone(),
-                draft: String::new(),
-            },
-        ) {
-            old.cancel.store(true, Ordering::Release)
-        }
+        let cancel = attach_job(&mut inner, &id);
+        drop(inner);
+        self.spawn_job(id.clone(), cancel, config, host);
+        Ok(json!({"id":id}))
+    }
+    fn spawn_job(self: &Arc<Self>, key: String, cancel: Arc<AtomicBool>, config: Value, host: Arc<dyn Host>) {
         let rt = self.clone();
-        let key = id.clone();
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rt.run(&key, &cancel, &config, &*host)
@@ -493,7 +724,6 @@ impl Runtime {
                 }
             }
         });
-        Ok(json!({"id":id}))
     }
 
     // Only completed turns can enter a rolling summary. The first goal and all
@@ -508,20 +738,23 @@ impl Runtime {
     ) -> Result<Vec<Value>> {
         let raw = s["messages"].as_array().context("会话历史缺失")?;
         let boundary = (count(s, "private_before") as usize).min(raw.len());
-        if boundary > 0 {
-            // Keep the user's instructions. Never summarize across a revoked boundary.
-            return Ok(raw
-                .iter()
-                .enumerate()
-                .filter(|(i, m)| *i == 0 || *i >= boundary || m["role"] == "user")
-                .map(|(_, m)| m.clone())
-                .collect());
-        }
-        let first = 2.min(raw.len());
+        // Preserve the user's pre-revocation instructions verbatim, but
+        // allow later completed turns to participate in a new summary.
+        let first = boundary.max(2).min(raw.len());
         let from = (count(&s["summary"], "until") as usize).clamp(first, raw.len());
         let until = (count(s, "turn_start") as usize).clamp(from, raw.len());
         let view = |end: usize, summary: &str| {
-            let mut v = raw[..first].to_vec();
+            let mut v = Vec::new();
+            for (i, message) in raw[..first].iter().enumerate() {
+                if i == 0 || i >= boundary {
+                    v.push(message.clone());
+                } else if message["notice"].is_null() && message["role"] == "user" {
+                    // Old situation snapshots and notices can contain data from wider grants.
+                    let mut user = message.clone();
+                    user.as_object_mut().unwrap().remove("context");
+                    v.push(user);
+                }
+            }
             if !summary.is_empty() {
                 v.push(json!({"role":"assistant","content":format!("历史摘要，仅供参考，需复核旧状态：{summary}")}))
             }
@@ -530,28 +763,42 @@ impl Runtime {
         };
         let previous = text(&s["summary"]["text"]);
         let current = view(from, previous);
-        if until <= from || count(s, "summaries") > 0 || !budget::can_summarize(s, config) {
-            return Ok(current);
-        }
-        let current_size = context::fit(&current);
-        if current_size <= budget {
+        if until <= from
+            || count(s, "summaries") > 0
+            || !budget::can_summarize(s, config)
+            || current.iter().map(context::estimate).sum::<usize>() <= budget
+        {
             return Ok(current);
         }
         // Keep each source bounded. A failed summary never replaces the source.
         let mut source = previous.to_owned();
+        let mut source_cost = if source.is_empty() {
+            0
+        } else {
+            context::estimate(&json!(source))
+        };
         let mut boundary = source.len();
         let mut end = from;
         for (idx, m) in raw.iter().enumerate().take(until).skip(from) {
+            // Summary material must not carry private fields or another endpoint's reasoning.
+            let rendered = context::model_messages(std::slice::from_ref(m), "", "omit");
+            let body = rendered
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
             let row = format!(
                 "\n{}: {}",
                 text(&m["role"]),
-                m.to_string().chars().take(600).collect::<String>()
+                body.chars().take(600).collect::<String>()
             );
-            if source.len() + row.len() > budget / 2 {
+            let row_cost = context::estimate(&json!(row));
+            if source_cost + row_cost > budget / 2 {
                 break;
             }
             source.push_str(&row);
-            if raw.get(idx + 1).is_some_and(|next| next["role"] == "user") {
+            source_cost += row_cost;
+            if raw[idx + 1]["role"] == "user" {
                 end = idx + 1;
                 boundary = source.len()
             }
@@ -562,13 +809,6 @@ impl Runtime {
         // Do not include a partial turn in the summary input.
         source.truncate(boundary);
         let id = text(&s["id"]);
-        {
-            let g = self.lock()?;
-            check(cancel)?;
-            let mut live = g.load(id)?;
-            live["summaries"] = json!(1);
-            g.save(&live)?;
-        }
         let mut cfg = config.clone();
         cfg["max_tokens"] = json!(512.min(count(config, "max_tokens")));
         let prompt = [
@@ -576,16 +816,19 @@ impl Runtime {
             json!({"role":"user","content":source}),
         ];
         let out = self
-            .infer(id, &cfg, &prompt, &[], cancel, host, &mut |_| {})
-            .unwrap_or(Value::Null);
+            .infer(id, &cfg, &prompt, &[], cancel, host, None, &mut |_| {})
+            .ok().flatten().unwrap_or(Value::Null);
         let summary = text(&out["message"]["content"]).trim();
         let candidate = view(end, summary);
         let useful = out["finish_reason"] == "stop"
             && !summary.is_empty()
-            && context::fit(&candidate) < current_size;
+            && candidate.iter().map(context::estimate).sum::<usize>()
+                < current.iter().map(context::estimate).sum::<usize>();
         let g = self.lock()?;
         check(cancel)?;
         let mut live = g.load(id)?;
+        // No available worker also counts as this turn's single summary attempt.
+        live["summaries"] = json!(1);
         if out.is_object() {
             budget::charge(&mut live, &out, &prompt, &[]);
         }
@@ -600,23 +843,16 @@ impl Runtime {
         Ok(if useful { candidate } else { current })
     }
     fn run(&self, id: &str, cancel: &AtomicBool, config: &Value, host: &dyn Host) -> Result<()> {
-        let mut tools = host.tools();
-        if config["events"] != true {
-            tools.retain(|t| t["function"]["name"] != "refresh_agent");
-        }
-        tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取长结果。继续时将上次的 next 直接作为 offset（从 0 开始），不要重读预览，不用字节数作偏移。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}}}));
-        continuity::add_tools(config, &mut tools);
+        let tools = tools_for(host, config);
         let window = config["window"].as_u64().unwrap_or(32768) as usize;
-        let mut budget = window.saturating_sub(
-            context::estimate(&json!(tools)) + count(config, "max_tokens") as usize + 512,
-        );
+        let mut budget = history_budget(config, &tools, window);
         let mut retries = 0;
         loop {
             host.validate()?;
-            let mut s = {
+            let (version, mut s) = {
                 let g = self.lock()?;
                 check(cancel)?;
-                g.load(id)?
+                g.snapshot(id, false)?
             };
             if s["stopping"] == true {
                 let mut g = self.lock()?;
@@ -624,6 +860,7 @@ impl Runtime {
                 let mut current = g.load(id)?;
                 actions::abandon(&mut current);
                 current["state"] = json!("Cancelled");
+                current["stopping"] = json!(false);
                 g.save(&current)?;
                 g.jobs.remove(id);
                 return Ok(());
@@ -635,13 +872,11 @@ impl Runtime {
                 continue;
             }
             consume(&mut s);
-            if let Some(input) = s["messages"]
+            if s["messages"]
                 .as_array()
                 .and_then(|m| m.last())
-                .filter(|m| m["role"] == "user")
+                .is_some_and(|m| m["role"] == "user")
             {
-                s["focus"] = json!(host.focus(text(&input["content"])));
-                skills::select(&mut s);
                 s["progress"] = Value::Null;
             }
             budget::check_turn(&s)?;
@@ -650,25 +885,17 @@ impl Runtime {
                 image_count == 0 || config["vision"] == true,
                 "图片发送已关闭，请开启后恢复，或停止并重新发送文字"
             );
-            let mut working = self.history(&s, config, budget, cancel, host)?;
-            s["environment"] = host.environment();
-            skills::inject(&s, &mut working, &tools);
-            progress::guide(&s, &mut working);
-            if config["memory"] == true {
-                let g = self.lock()?;
-                continuity::inject(&g.db, config, &mut working, budget)?;
-            }
+            let working = self.history(&s, config, budget, cancel, host)?;
             let images = s["images"]
                 .as_array()
                 .filter(|a| !a.is_empty() && config["vision"] == true);
-            let context::Prepared {
-                mut messages,
-                compacted,
-                estimate,
-            } = context::prepare(
+            let mut prepared = context::prepare(
                 &working,
                 budget.saturating_sub((image_count + images.map_or(0, Vec::len)) * 1024),
             )?;
+            let Value::Array(mut messages) = prepared["messages"].take() else {
+                bail!("无法构造上下文")
+            };
             if image_count > 0 {
                 pictures::attach(&mut messages, &s)?
             }
@@ -679,36 +906,7 @@ impl Runtime {
                 blocks.extend_from_slice(images);
                 messages.push(json!({"role":"user","content":blocks}));
             }
-            {
-                let mut g = self.lock()?;
-                check(cancel)?;
-                let mut current = g.load(id)?;
-                if current["events"] != s["events"] {
-                    continue;
-                }
-                for key in [
-                    "messages",
-                    "focus",
-                    "skills",
-                    "progress",
-                    "answer_only",
-                    "repair_answer",
-                    "closing",
-                ] {
-                    current[key] = s[key].take();
-                }
-                current["pending"] = Value::Null;
-                current["state"] = json!("WaitingModel");
-                budget::check_turn(&current)?;
-                if compacted && current["compact_at"] != messages.len() {
-                    event(&mut current, "status", "上下文已精简，原始记录保留");
-                    current["compact_at"] = json!(messages.len());
-                }
-                current["checkpoint"] = json!({"through":current["messages"].as_array().unwrap().len(),"estimate":estimate,"compacted":compacted,"model":config["model"]});
-                g.save(&current)?;
-                g.jobs.get_mut(id).unwrap().draft.clear();
-            }
-            let response = self.infer(id, config, &messages, &tools, cancel, host, &mut |chunk| {
+            let response = self.infer(id, config, &messages, &tools, cancel, host, Some((version, s, prepared)), &mut |chunk| {
                 if let Ok(mut g) = self.lock() {
                     if !cancel.load(Ordering::Acquire) {
                         if let Some(job) = g.jobs.get_mut(id) {
@@ -718,7 +916,8 @@ impl Runtime {
                 }
             });
             let out = match response {
-                Ok(out) => out,
+                Ok(Some(out)) => out,
+                Ok(None) => continue, // An append invalidated the prepared prompt.
                 Err(e) if e.to_string().starts_with("retry:") && retries < 2 => {
                     retries += 1;
                     for _ in 0..10 * retries {
@@ -749,16 +948,22 @@ impl Runtime {
                 }
             };
             retries = 0;
-            host.validate()?;
+            let authorization = host.validate();
+            // Resolve runtime defaults before taking the session lock; the stored
+            // assistant message is the single source for approval and receipts.
+            let mut prepared = out["message"].clone();
+            if authorization.is_ok() { host.prepare_message(&mut prepared); }
             let mut g = self.lock()?;
             check(cancel)?;
             let mut s = g.load(id)?;
             let closing = s["closing"].is_string();
             budget::charge(&mut s, &out, &messages, if closing { &[] } else { &tools });
-            // Even a truncated completion costs tokens. It must not run a partial tool.
+            // Keep the charge and pause atomic. No tool is accepted on either path.
+            if let Err(error) = authorization {
+                return g.pause(&mut s, error.to_string());
+            }
             if out["finish_reason"] == "length" {
-                g.save(&s)?;
-                bail!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens"))
+                return g.pause(&mut s, format!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens")));
             }
             let malformed = budget::malformed(text(&out["message"]["content"]));
             let unexpected = closing
@@ -770,7 +975,7 @@ impl Runtime {
                 s["calls"] = json!(count(&s, "calls") + 1);
                 let retry = s["repair_answer"] != true
                     && !s["pending"].is_array()
-                    && budget::retry_fits(&s, &messages, config);
+                    && budget::retry_fits(host, &s, &messages, config);
                 g.jobs.get_mut(id).unwrap().draft.clear();
                 if s["pending"].is_array() {
                     budget::reset_answer_mode(&mut s);
@@ -788,32 +993,41 @@ impl Runtime {
                     g.save(&s)?;
                     continue;
                 }
-                g.save(&s)?;
-                bail!("模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。")
+                return g.pause(&mut s, "模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。".into());
             }
-            let mut message = out["message"].clone();
-            ensure!(message["role"] == "assistant", "无效的模型回复角色");
-            actions::assign_requests(&g.db, &mut message)?;
-            let msg = &message;
-            ensure!(
-                out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
-                "响应被截断或未正常完成，未执行工具"
-            );
-            let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
-            ensure!(
-                calls.is_some() || !text(&msg["content"]).trim().is_empty(),
-                "模型返回空内容"
-            );
-            if let Some(calls) = calls {
-                let mut ids = std::collections::HashSet::new();
+            // Validation failures must still settle provider usage. Avoid
+            // writing a second full snapshot on every successful response.
+            let validated = (|| -> Result<Value> {
+                let mut message = prepared;
+                ensure!(message["role"] == "assistant", "无效的模型回复角色");
+                actions::assign_requests(host, &g.db, &mut message)?;
+                let msg = &message;
                 ensure!(
-                    calls.len() <= 8
-                        && calls
-                            .iter()
-                            .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
-                    "工具调用编号异常或数量过多"
+                    out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
+                    "响应被截断或未正常完成，未执行工具"
                 );
-            }
+                let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
+                ensure!(
+                    calls.is_some() || !text(&msg["content"]).trim().is_empty(),
+                    "模型返回空内容"
+                );
+                if let Some(calls) = calls {
+                    let mut ids = std::collections::HashSet::new();
+                    ensure!(
+                        calls.len() <= 8
+                            && calls
+                                .iter()
+                                .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
+                        "工具调用编号异常或数量过多"
+                    );
+                }
+                Ok(message)
+            })();
+            let msg = match validated {
+                Ok(message) => message,
+                Err(error) => return g.pause(&mut s, error.to_string()),
+            };
+            let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
             s["calls"] = json!(count(&s, "calls") + 1);
             if s["repair_answer"] == true {
                 s["answer_only"] = Value::Null;
@@ -832,10 +1046,6 @@ impl Runtime {
                 event(&mut s, "assistant", text(&msg["content"]))
             }
             let done = calls.is_none() && !s["pending"].is_array();
-            if done && s["tracking"] == "located" {
-                s["tracking"] = json!("not_registered");
-                event(&mut s, "status", "本轮只查到了会话，未登记持续跟踪");
-            }
             s["state"] = json!(if done {
                 "Completed"
             } else if calls.is_some() {
@@ -852,6 +1062,44 @@ impl Runtime {
         }
     }
 }
+fn tools_for(host: &dyn Host, config: &Value) -> Vec<Value> {
+    inference_tools(config, host.tools())
+}
+
+fn history_budget(config: &Value, tools: &[Value], window: usize) -> usize {
+    // Keep 5% of the window as headroom in addition to output and framing.
+    let margin = window / 20;
+    window.saturating_sub(request_overhead(tools) + count(config, "max_tokens") as usize + margin)
+}
+
+fn situation(
+    db: &Connection,
+    s: &Value,
+    config: &Value,
+    environment: &Value,
+) -> Result<Value> {
+    let mut object = serde_json::Map::new();
+    if !s["page"].is_null() {
+        object.insert("page".into(), s["page"].clone());
+    }
+    if !environment.is_null() {
+        object.insert("environment".into(), environment.clone());
+    }
+    if config["memory"] == true {
+        let (memory, omitted) = continuity::snapshot(db, config)?;
+        if !memory.is_null() {
+            object.insert("memory".into(), memory);
+        }
+        if omitted > 0 {
+            object.insert(
+                "memory_omitted".into(),
+                json!(continuity::omitted_memory_note(omitted)),
+            );
+        }
+    }
+    Ok(Value::Object(object))
+}
+
 fn check(c: &AtomicBool) -> Result<()> {
     ensure!(!c.load(Ordering::Acquire), "已取消");
     Ok(())

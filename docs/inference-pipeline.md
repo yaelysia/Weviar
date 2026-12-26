@@ -114,6 +114,6 @@ python -B "$SRC/study.py" run "$LAB/reference.jsonl" "$@" \
 ```
 
 - `serial` 在每个位置等确认。`auto` 使用实际候选。`oracle` 仅供测量，将独立参考答案提供给 A 作提议，仍执行目标计算并等待 B 逐位置核验。互斥词表对照提前提供需要的冷词行并计入传输。该对照估计给定协议与窗口下可省去的等待，不是物理极限。
-- 每条确认与独立完整 FP32 模型比对。比较就绪到首次确认、最后一次确认、相邻确认最长间隔、收尾开销和字节数。每轮逆转策略顺序。先分别记录初始化时间、路径类别和硬件组合。不同硬件、链路和时段的倍率不能直接归因于单项优化。
+- 每条确认与独立完整 FP32 模型比对。比较就绪到首次确认、最后一次确认、相邻确认最长间隔、收尾开销和字节数。默认每轮逆转策略顺序。指定 `--reuse-prefix` 时，每种策略单独启动会话，按相同的题目和轮次顺序回放。每组开头单列初始化时间，每条样本的 `stats.reused` 记录实际复用量。先分别记录初始化时间、路径类别和硬件组合。不同硬件、链路和时段的倍率不能直接归因于单项优化。
 - `--rtt-ms` 和 `--kib-s` 在已建立的进程管道中额外施加往返传播延迟与每方向带宽约束，不能模拟所有链路现象。`--fault kill` 只终止实验创建的主 SSH 子进程。`--fault both` 暂停主通道双向交付，`--fault shared` 同时暂停主备，时间由 `--pause-ms` 控制。
 - 设计借鉴 [Petals 的阶段恢复](https://arxiv.org/abs/2312.08361)、[PipeInfer 的异步推测](https://arxiv.org/abs/2407.11798)、[Tuned Lens 的层间预测](https://arxiv.org/abs/2303.08112)、[Megatron-LM 的词表分区](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/tensor_parallel/layers.py)和 [FR-Spec 的高频候选](https://arxiv.org/abs/2502.14856)。本原型把互斥投影、输入行按需返回和可补传的分数判定放在同一个双机协议中。

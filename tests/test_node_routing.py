@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from http.client import HTTPConnection
 from io import BytesIO, StringIO
 import json
+import sys
 from pathlib import Path
 import tempfile
 from threading import Event, Lock, Thread
@@ -176,6 +177,52 @@ class NodeRoutingTest(unittest.TestCase):
         self.assertTrue(result['isError'])
         self.assertEqual(result['structuredContent']['error'], 'tunnel unavailable')
 
+    def test_nondefault_control_port_and_windows_owner_pipe_do_not_replay(self):
+        endpoint = 'a' * 64
+        peer = self.node.peers[endpoint] = {'endpoint': endpoint, 'ssh_user': 'alice', 'control_port': 24111}
+        info = {'protocol': 1, 'endpoint': endpoint, 'name': 'PC', 'platform': 'windows',
+                'capabilities': [wb.wevia_peer_control.WINDOWS_PIPE], 'control_version': 1}
+        with patch.object(self.node, 'ssh_command', return_value=['ssh', '-tt', 'peer']), \
+                patch.object(self.node.peer_control, 'channel') as channel, \
+                patch.object(wb.subprocess, 'run') as get:
+            channel.return_value.request.side_effect = wb.wevia_peer_control.ConnectionLost
+            get.return_value = Mock(returncode=0, stdout=json.dumps(info), stderr=b'')
+            peer['result'] = self.node.probe(endpoint, 'alice')
+            self.assertEqual(channel.return_value.request.call_args.args[1], 24111)
+            self.assertIn('127.0.0.1:24111/api/node-info', get.call_args.args[0][-1])
+            self.assertEqual(peer['result']['node']['control_version'], 1)
+            # A previously identified Windows peer skips the Unix relay.
+            get.return_value.stdout = json.dumps({**info, 'capabilities': []})
+            unsupported = self.node.probe(endpoint, 'alice')
+            channel.return_value.request.assert_called_once()
+            self.assertNotIn('control_version', unsupported['node'])
+            self.assertIn('仅能探测', unsupported['message'])
+
+        script = self.root / 'pipe.py'
+        script.write_text(r"""
+import json, sys
+from pathlib import Path
+header, body = sys.stdin.buffer.read().split(b'\r\n\r\n')
+assert b'Connection: close' in header and b'Host: 127.0.0.1:24111' in header
+assert 'StrictHostKeyChecking=yes' in sys.argv and sys.argv[-1].endswith('__owner-pipe-relay 24111')
+with Path(__file__).with_suffix('.log').open('a') as log:
+    print(json.loads(body)['operation'], file=log)
+if json.loads(body)['operation'] == 'status':
+    sys.stdout.buffer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
+""", encoding='utf-8')
+        command = [sys.executable, '-B', str(script), '-tt', 'peer']
+        def invoke(operation):
+            return self.node.control_request(endpoint, 'alice', '/api/node-manage',
+                                             {'operation': operation}, native=command, timeout=5)
+        self.addCleanup(self.node.windows_control.close)
+        self.assertEqual(invoke('status')[:2], (200, {}))
+        with self.assertRaises(wb.wevia_peer_control.ConnectionLost):
+            invoke('rename')
+        self.assertEqual(script.with_suffix('.log').read_text().splitlines(), ['status', 'rename'])
+        peer['control_port'] = '24111'
+        with self.assertRaisesRegex(ValueError, '控制端口'):
+            invoke('status')
+
     def test_invalid_peer_metadata_stays_ssh_only(self):
         endpoint = 'a' * 64
         info = {'protocol': 1, 'endpoint': endpoint, 'name': 'peer', 'platform': 'linux', 'capabilities': 'wrong type'}
@@ -196,7 +243,8 @@ class NodeRoutingTest(unittest.TestCase):
                     'proxy': Mock(url=f'http://127.0.0.1:{port}')}
         generation = self.node.storage.peer_connection(endpoint, peer)
         self.node.component_tunnels[('local', 'local', capabilities.CLAUDE)] = cached(10000)
-        self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)] = cached(10001)
+        self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)] = remote = cached(10001)
+        stale = remote['proxy']
         with patch.object(self.node, 'local', return_value={'endpoint': 'b' * 64}), \
                 patch.object(wb.wevia_loopback, 'account_name', return_value='bob'), \
                 patch('wevia_console.read_descriptor', return_value={'instance': 'running'}), \
@@ -209,7 +257,22 @@ class NodeRoutingTest(unittest.TestCase):
             with patch.object(self.node, 'ssh_command', side_effect=ValueError('new connection')):
                 with self.assertRaisesRegex(ValueError, 'new connection'):
                     self.node.component_url(endpoint, capabilities.CLAUDE)
-            self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)]['proxy'].close.assert_called_once()
+            stale.close.assert_called_once()
+            self.assertIsNone(remote['proxy'])
+
+    def test_close_during_proxy_creation_releases_unregistered_handle_once(self):
+        proxy = Mock()
+        def create(*args, **kwargs):
+            self.node.close_peer_components()
+            return proxy
+        with patch.object(self.node, 'local', return_value={'endpoint': 'b'*64}), \
+                patch('wevia_console.read_descriptor', return_value={'instance': 'running'}), \
+                patch('wevia_console.Proxy', side_effect=create):
+            with self.assertRaisesRegex(ValueError, '设备连接已变化'):
+                self.node.component_url('local', capabilities.CLAUDE)
+        self.node.close_peer_components()
+        proxy.close.assert_called_once()
+        self.assertFalse(self.node.component_tunnels)
 
 
     def test_node_service_recovers_receiver_and_keeps_last_verified_capabilities(self):

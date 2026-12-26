@@ -65,6 +65,12 @@ class TestNetworkBench(unittest.TestCase):
             {"stage": "pigeons_ensure", "ms": 40.7}, {"stage": "member_auth", "ms": 0.1},
             {"stage": "route_native", "ms": 50.0}], "connections": []})
 
+    def test_proxy_and_forced_route_timing(self):
+        log = b"Weviar native path proxy\nWeviar network stage route_forced 1234\n"
+        self.assertEqual(bench.diagnostics(log), {"route": "proxy", "stages": [
+            {"stage": "route_forced", "ms": 1.234}], "connections": []})
+        self.assertEqual(bench.route_hint(b"Weviar member relay hidden\n" + log), "member_relay")
+
     def test_resident_diagnostics(self):
         log = (b"Weviar native path relay\nWeviar network connection reused\n"
                b"Weviar network stage resident_open 840\n")

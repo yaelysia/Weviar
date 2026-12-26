@@ -17,6 +17,9 @@ from wevia_platform import BACKGROUND
 ROUTES = {'/api/node-info', '/api/directory', '/api/node-manage'}
 ROUTE_HINT = re.compile(rb'iroh::_events::path::selected:.*?network_path=(Ip|Relay)\(')
 MAX_REPLY = 8 * 1024 * 1024
+WINDOWS_PIPE = 'node.management.windows-pipe.v2'
+UNIX_RELAY = 'node.management.unix-relay.v1'
+
 
 
 class BorrowedReader:
@@ -35,7 +38,8 @@ class BorrowedReader:
 
 
 class Channel:
-    def __init__(self):
+    def __init__(self, windows=False):
+        self.windows = windows
         self.serial = threading.Lock()
         self.lock = threading.Lock()
         self.closed = False
@@ -81,7 +85,14 @@ class Channel:
             native = native() if callable(native) else native
             self.route = ''
             trust = ['-o', 'StrictHostKeyChecking=yes']
-            relay = f'exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{port}" __owner-relay {port}'
+            if self.windows:
+                if not strict or type(port) is not int or not 0 < port <= 65535:
+                    raise ValueError('Windows 账户中继仅处理指定端口的管理请求。')
+                # Same one-shot native helper as peer_control/owner-pipe-v2.cmd.
+                relay = (r'cmd.exe /d /v:on /c start "Wevia management relay" /b /wait '
+                         rf'"!USERPROFILE!\AppData\Local\ClaudeWorkbench\Wevia management-{port}.exe" __owner-pipe-relay {port}')
+            else:
+                relay = f'exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{port}" __owner-relay {port}'
             self.child = child = subprocess.Popen(
                 [*native[:-2], *trust, '-T', 'peer', relay],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -120,7 +131,7 @@ class Channel:
                     continue
                 code, value, close = result
                 route = self.route
-                if close:
+                if close or self.windows:
                     self.disconnect()
                 return code, value, route
             raise ConnectionLost('等待目标节点响应超时。')
@@ -128,18 +139,21 @@ class Channel:
             self.used_at = time.monotonic()
             self.serial.release()
 
-    @staticmethod
-    def exchange(child, port, path, data, outcome):
+    def exchange(self, child, port, path, data, outcome):
         try:
             headers = [f'{"GET" if data is None else "POST"} {path} HTTP/1.1',
-                       f'Host: 127.0.0.1:{port}', 'Connection: keep-alive', 'X-Wevia-Control: 1']
+                       f'Host: 127.0.0.1:{port}', 'Connection: close' if self.windows else 'Connection: keep-alive', 'X-Wevia-Control: 1']
             payload = b''
             if data is not None:
                 payload = json.dumps(data, ensure_ascii=False).encode('utf-8')
                 headers.extend(['Content-Type: application/json', 'X-Wevia-Management: 1',
                                 f'Content-Length: {len(payload)}'])
             child.stdin.write(('\r\n'.join(headers) + '\r\n\r\n').encode() + payload)
-            child.stdin.flush()
+            if self.windows:
+                # Windows SSH exec requires EOF before it returns the reply.
+                child.stdin.close()
+            else:
+                child.stdin.flush()
             with HTTPResponse(BorrowedReader(child.stdout)) as response:
                 response.begin()
                 if response.length is None or response.length > MAX_REPLY:
@@ -154,7 +168,8 @@ class Channel:
 
 
 class SourcePool:
-    def __init__(self):
+    def __init__(self, windows=False):
+        self.windows = windows
         self.channels = {}
         self.closed = False
 
@@ -163,7 +178,7 @@ class SourcePool:
         if self.closed:
             raise ConnectionLost('节点正在退出。')
         if key not in self.channels:
-            self.channels[key] = Channel()
+            self.channels[key] = Channel(self.windows)
         return self.channels[key]
 
     def reap(self):

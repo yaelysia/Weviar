@@ -288,6 +288,11 @@ impl Node {
             return Ok(None);
         }
         let operation = v["action"].as_str().unwrap_or("");
+        // A panel stop for a published local attempt must never cancel a
+        // subsequent preflight that happens to share this request ID.
+        if operation == "storage-cancel" && v["task_scope"] == "local" && !v["attempt"].is_null() {
+            return Ok(None);
+        }
         let Some(found) = self.copies.find(self, id, operation == "storage-cancel")? else { return Ok(None) };
         Ok(match (operation, found) {
             ("storage-transfer-record", Found::Pending(row) | Found::Ended(row)) => Some(row),

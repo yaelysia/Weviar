@@ -154,6 +154,8 @@ def catalog(project, refresh=False):
                 continue
             info = route_info(route) or {}
             row = by_id.setdefault(identifier, {'session_id': identifier, 'title': info.get('title') or '当前会话', 'last_modified': 0})
+            if info.get('native_cwd'):
+                row['cwd'] = info['native_cwd']
             row.update(route_id=route,phase=state.get('phase'),alive=state.get('cli_alive',False),title=_conversation_title(state, info, native_row))
             if state.get('last_input_at'):
                 row['last_modified']=max(row.get('last_modified') or 0,int(datetime.fromisoformat(state['last_input_at']).timestamp()*1000))
@@ -161,7 +163,7 @@ def catalog(project, refresh=False):
                 **({'warning': warning} if warning else {})}
 
 
-def create(project, identifier=None, title=None, fresh=True, *, weviar_project=None):
+def create(project, identifier=None, title=None, fresh=True, *, weviar_project=None, native_cwd=None):
     w = wb()
     project = project_id(project)
     with w.LOCK:
@@ -172,6 +174,8 @@ def create(project, identifier=None, title=None, fresh=True, *, weviar_project=N
             return existing
         route = 'v_' + uuid.uuid4().hex
         info = {'project_id': project, 'session_id': identifier, 'title': title or '', 'created_at': w.now()}
+        if native_cwd and w.NODE_STATE:
+            info['native_cwd'] = native_cwd
         if weviar_project is not None:
             info['weviar_project'] = weviar_project
         data = routes()
@@ -206,13 +210,44 @@ def new_draft(project):
         return route
 
 
+def native_workspace(route):
+    """Recover old routes from their terminal metadata or native catalog."""
+    w = wb()
+    if not w.NODE_STATE:
+        return None
+    import native_features
+    info = route_info(route) or {}
+    project = project_id(route)
+    root = w.config(project)['workspace']
+    cwd = info.get('native_cwd')
+    if not cwd and info:
+        state = w.state(route)
+        identifier = state.get('session_id')
+        terminal = w.read_cached(w.folder(route) / 'interactive-terminal.json', {})
+        if terminal.get('route') == route and terminal.get('session') == identifier:
+            cwd = terminal.get('cwd')
+        if not cwd and state.get('inherited_history'):
+            cached = w.read_cached(w.folder(project) / 'session-catalog.json', {})
+            cwd = next((row.get('cwd') for row in cached.get('sessions', ())
+                        if row['session_id'] == identifier), None)
+            if not cwd and identifier:
+                # A previous release may have created the route without first
+                # visiting the catalog. Prefer the native transcript to guessing
+                # that the session belongs to the parent directory.
+                from pathlib import Path
+                log = native_features.project_transcript(Path(root), identifier)
+                if log:
+                    cwd = (native_features._transcript_entry(log, log.stat()) or {}).get('cwd')
+    return str(native_features.validated_workspace(root, cwd)) if cwd else None
+
+
 def activate(project, identifier):
     w = wb()
     identifier = validate_id(identifier)
     route = runtime(project, identifier)
     if route is None:
-        w.rpc(project, 'session_operation', action='history', session_id=identifier, offset=0, limit=1)
-        route = create(project, identifier, fresh=False)
+        history = w.rpc(project, 'session_operation', action='history', session_id=identifier, offset=0, limit=1)
+        route = create(project, identifier, fresh=False, native_cwd=history.get('cwd'))
     if not has_conversation(route):
         return {'session_id':identifier,'route_id':route,'message':'已打开会话草稿；发送首条消息后启动'}
     if not w.state(route).get('cli_alive'):
@@ -253,7 +288,8 @@ def fork(project, identifier, message_id=None, title=None):
     value = wb().rpc(project, 'session_operation', action='fork', session_id=validate_id(identifier), message_id=message_id, title=title)
     source = runtime(project, identifier)
     binding = (route_info(source) or {}).get('weviar_project') if source else None
-    route = create(project, value['session_id'], title=title, fresh=False, weviar_project=binding)
+    cwd = value.get('cwd') or ((route_info(source) or {}).get('native_cwd') if source else None)
+    route = create(project, value['session_id'], title=title, fresh=False, weviar_project=binding, native_cwd=cwd)
     if binding:
         from weviar_project_session import cache_path
         snapshot = wb().read(cache_path(wb(), source), None)

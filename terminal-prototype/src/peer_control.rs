@@ -27,6 +27,7 @@ pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-ma
 pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v1";
 
 pub(crate) const WINDOWS_NATIVE_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v2";
+pub(crate) const WINDOWS_PROBE_FORWARD: &str = "node.management.windows-probe.v1";
 pub(crate) const WINDOWS_MANAGEMENT_FORWARD: &str = "node.management.windows-forward.v1";
 pub(crate) const FORWARD_MAGIC: &[u8; 4] = b"WVP1";
 pub(crate) const FORWARD_TOKEN_BYTES: usize = 32;
@@ -542,6 +543,13 @@ impl Channel {
     {
         self.request_with(|_| command().map(|argv| (argv, None)),
             port, route, payload, timeout, false)
+    }
+
+    pub(crate) fn request_forward<F>(&self, command:F, port:u16, route:&str,
+        payload:Option<&[u8]>, timeout:Duration) -> Result<Reply,Error>
+    where F: Fn(Duration) -> io::Result<(Vec<String>, WindowsForward)> {
+        self.request_with(|remaining|command(remaining).map(|(argv,info)|(argv,Some(info))),
+            port,route,payload,timeout,true)
     }
 
     pub(crate) fn request_windows<F, G>(&self, command: Option<F>, port: u16,

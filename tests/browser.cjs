@@ -37,6 +37,7 @@ async function runScenario(exercise) {
     }
     if (!document.body) await new Promise(resolve => addEventListener('DOMContentLoaded', resolve, {once: true}));
     const result = errors.length ? 'UI_FAIL ' + errors.join('\n') : 'UI_PASS';
+    if (window.reportReload) return window.reportReload(errors.length ? result : 'CONSOLE_PASS');
     document.body.textContent = result;
     if (parent !== window) parent.postMessage(result, '*');
 }
@@ -45,7 +46,7 @@ function pageTest(title, exercise, options = {}) {
     test(title, t => browserCheck(t, exercise, options));
 }
 
-function browserCheck(t, exercise, {claude, narrow, budget = 14000, timeout = 35000}) {
+function browserCheck(t, exercise, {claude, narrow, reload, budget = 14000, timeout = 35000}) {
     const file = claude ? 'cc.html' : 'nodes.html';
     const bins = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome','chromium','chromium-browser'];
     const chrome = bins.find(bin => process.platform === 'win32' && path.isAbsolute(bin)
@@ -68,6 +69,14 @@ function browserCheck(t, exercise, {claude, narrow, budget = 14000, timeout = 35
     const harness = '<script>(' + runScenario + ')(' + exercise + ')</script>';
     let page = path.join(dir,'index.html');
     fs.writeFileSync(page,html.replace('<head>','<head>'+harness));
+    if (reload) {
+        // Preserve sessionStorage across a real navigation without a virtual clock.
+        const result = spawnSync(process.execPath, [path.join(root, 'tools/test-node-browser.cjs'), '--console-reload', page],
+            {encoding: 'utf8', timeout, env: {...process.env, CHROME_BIN: chrome}});
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+        return;
+    }
     if (narrow) {
         const child = pathToFileURL(page).href;
         page = path.join(dir,'viewport.html');

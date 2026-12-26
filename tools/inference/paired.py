@@ -10,10 +10,35 @@ import subprocess
 import sys
 import time
 
-import torch
-from transformers import AutoTokenizer, TextStreamer
 from channel import exact, serve
-from shards import Stage
+
+
+class PeerClosed(EOFError):
+    """Only transport failures can restart the peer."""
+
+
+class PeerStream:
+    def __init__(self, proc):
+        self.proc = proc
+
+    @staticmethod
+    def _io(operation, *args):
+        try:
+            return operation(*args)
+        except (EOFError, BrokenPipeError, ConnectionResetError) as error:
+            raise PeerClosed("inference peer disconnected") from error
+
+    def read(self, size):
+        data = self._io(self.proc.stdout.read, size)
+        if size and not data:
+            raise PeerClosed("inference peer stopped before completion")
+        return data
+
+    def write(self, data):
+        return self._io(self.proc.stdin.write, data)
+
+    def flush(self):
+        self._io(self.proc.stdin.flush)
 
 
 class Conversation:
@@ -63,9 +88,9 @@ class Conversation:
                     if not isinstance(event, list) or not 0 < len(event) <= current["count"] or any(
                             type(i) is not int or not 0 <= i < 49152 for i in event):
                         raise ValueError("invalid committed tokens")
+                    publish(list(event))
                     current["prompt"].extend(event)
                     current["count"] -= len(event)
-                    publish(event)
                 elif tag == b"END1" and current is not None:
                     if current["count"] and current["prompt"][-1] != 2:
                         raise ValueError("premature termination")
@@ -78,11 +103,12 @@ class Conversation:
             self.proc = subprocess.Popen(self.command, stdin=-1, stdout=-1,
                                          env={**os.environ, "WEVIAR_TRAFFIC": "interactive"})
             try:
-                serve(self.stage, self.proc.stdout, self.proc.stdin, control)
+                stream = PeerStream(self.proc)
+                serve(self.stage, stream, stream, control)
                 if current is None and self.proc.wait(timeout=10) == 0:
                     return
-                raise EOFError("peer stopped before completion")
-            except (EOFError, BrokenPipeError, ConnectionResetError):
+                raise PeerClosed("peer stopped before completion")
+            except PeerClosed:
                 # Only restart pure inference. The known prompt plus all
                 # already delivered tokens define the next greedy step.
                 if current is None or restored:
@@ -121,6 +147,9 @@ def main():
     args = p.parse_args()
     if not (0 < args.tokens < 1024 and 0 <= args.draft <= 16 and 1 <= args.window <= 4):
         p.error("invalid generation parameters")
+    import torch
+    from transformers import AutoTokenizer, TextStreamer
+    from shards import Stage
     torch.set_num_threads(args.threads)
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True, trust_remote_code=False)
     stage = Stage(args.b, "b", cpu_mib=args.cpu_mib, context=1024)

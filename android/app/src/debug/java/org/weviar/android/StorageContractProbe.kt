@@ -2,6 +2,8 @@ package org.weviar.android
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.database.sqlite.SQLiteDatabase
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
@@ -50,6 +52,16 @@ internal object StorageContractProbe {
             ParcelFileDescriptor.AutoCloseOutputStream(ParcelFileDescriptor.adoptFd(descriptor.fd)).use {
                 it.write(payload); it.flush()
             }
+            fun closeWitness(key: String, stream: String, bytes: ByteArray) {
+                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                val operation = JSONObject().put("method", "storage.write_closed").put("intent_id", key)
+                    .put("bytes", bytes.size).put("digest", digest)
+                val result = bridge.control(JSONObject().put("caller", caller).put("request_id", stream)
+                    .put("operation", operation).toString())
+                check(JSONObject(result).getBoolean("ok"))
+            }
+            if (realSaf) closeWitness(intent, testId + "-stream", payload)
             expect("invalid_state") { store.openWrite(envelope) }
             expect("incomplete") { control("storage.finish", JSONObject().put("intent_id", intent).put("bytes_written", payload.size - 1)) }
             val completed = control("storage.finish", JSONObject().put("intent_id", intent).put("bytes_written", payload.size))
@@ -87,6 +99,45 @@ internal object StorageContractProbe {
             val unmatched = control("storage.list", JSONObject().put("reference", parent).put("query", "absent-file"))
             check(unmatched.getInt("total") == 1 && unmatched.getInt("matched") == 0 && unmatched.getJSONArray("entries").length() == 0)
             assertions.put("directory_total_and_matched")
+            if (realSaf) {
+                val partial = testId + "-partial"
+                val started = control("storage.begin_write", JSONObject().put("parent", parent)
+                    .put("name", "partial.bin").put("intent_id", partial).put("size", payload.size + 1))
+                val stream = testId + "-part"
+                val writer = store.openWrite(JSONObject().put("caller", caller).put("request_id", stream)
+                    .put("operation", JSONObject().put("method", "storage.open_write").put("intent_id", partial)))
+                ParcelFileDescriptor.AutoCloseOutputStream(writer.fd).use { it.write(payload) }
+                closeWitness(partial, stream, payload)
+                expect("incomplete") { control("storage.finish", JSONObject().put("intent_id", partial)
+                    .put("bytes_written", payload.size + 1)) }
+                val persisted = JSONObject(File(context.noBackupFilesDir, "storage/state.json").readText())
+                val path = persisted.getJSONObject("objects").getJSONObject(
+                    started.getJSONObject("object").getString("object_id")).getString("locator")
+                val uri = android.net.Uri.parse(path)
+                val replacement = payload.clone().also { it[0] = 1 }
+                requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(replacement) }
+                expect("conflict") { control("storage.abort", JSONObject().put("intent_id", partial)) }
+                requireNotNull(context.contentResolver.openInputStream(uri)).use { check(it.readBytes().contentEquals(replacement)) }
+                assertions.put("interrupted_document_preserves_same_size_user_edit")
+                // An edit between closing the FD and the platform callback must not
+                // acquire a valid finish receipt merely by keeping the same size.
+                val late = testId + "-late"
+                val lateObject = control("storage.begin_write", JSONObject().put("parent", parent)
+                    .put("name", "late.bin").put("intent_id", late).put("size", payload.size))
+                val lateWriter = store.openWrite(JSONObject().put("caller", caller).put("request_id", late)
+                    .put("operation", JSONObject().put("method", "storage.open_write").put("intent_id", late)))
+                ParcelFileDescriptor.AutoCloseOutputStream(lateWriter.fd).use { it.write(payload) }
+                val latePath = JSONObject(File(context.noBackupFilesDir, "storage/state.json").readText())
+                    .getJSONObject("objects").getJSONObject(lateObject.getJSONObject("object").getString("object_id"))
+                    .getString("locator")
+                val lateUri = android.net.Uri.parse(latePath)
+                requireNotNull(context.contentResolver.openOutputStream(lateUri, "wt")).use { it.write(replacement) }
+                closeWitness(late, late, payload)
+                expect("conflict") { control("storage.finish", JSONObject().put("intent_id", late)
+                    .put("bytes_written", payload.size)) }
+                requireNotNull(context.contentResolver.openInputStream(lateUri)).use { check(it.readBytes().contentEquals(replacement)) }
+                assertions.put("write_close_callback_cannot_certify_later_edit")
+            }
             return JSONObject().put("ok", true).put("provider", if (realSaf) "real_saf" else "app_managed").put("not_native_network", true)
                 .put("assertions", assertions).put("bytes", payload.size).put("cleanup", "fixture_files_removed")
         } finally {
@@ -129,7 +180,66 @@ internal object StorageContractProbe {
             catch (error: StorageStore.Failure) { check(error.code == code) }
         }
         try {
-            val original = constructor.newInstance(isolated).also { it.setOwner(caller) }
+            // Migrate a legacy mailbox with actionable items just outside its last 100 rows.
+            val legacy = File(directory, "history-fixture").apply { mkdirs() }
+            val messages = JSONArray()
+            val transfers = JSONArray()
+            val sent = JSONArray()
+            repeat(102) { index ->
+                messages.put(JSONObject().put("sender", caller).put("item_id", "m$index").put("request_id", "r$index")
+                    .put("read_at_ms", if (index == 0) JSONObject.NULL else 100L))
+                transfers.put(JSONObject().put("request_id", "t$index").put("state", if (index == 0) "accepted" else "complete"))
+                sent.put(JSONObject().put("request_id", "s$index").put("state", if (index == 0) "pending" else "received"))
+            }
+            val old = JSONObject().put("inbox", messages).put("tasks", transfers).put("outbox", sent)
+            val history = StorageHistory(legacy, old)
+            check(!old.has("inbox") && history.unread() == 1L)
+            for ((box, field, prefix) in listOf(Triple("inbox","item_id","m"), Triple("outbox","request_id","s"),
+                Triple("tasks","request_id","t"))) {
+                val view = JSONObject()
+                val latest = history.window(box, view)
+                check(latest.length() == 101 && view.getBoolean("more_$box"))
+                check(latest.getJSONObject(0).getString(field) == prefix + "0")
+                history.older(box)
+                val all = history.window(box, view)
+                check(all.length() == 102 && !view.getBoolean("more_$box"))
+                check(all.getJSONObject(1).getString(field) == prefix + "1")
+            }
+            history.older("tasks", latest = true)
+            repeat(300) { i ->
+                history.put("tasks", JSONObject().put("request_id", "t${102 + i}").put("state", "complete"))
+            }
+            val page = JSONObject()
+            check(history.window("tasks", page).length() == 101)
+            val seen = mutableSetOf<String>()
+            do {
+                val rows = history.window("tasks", page)
+                check(rows.length() <= 201)
+                for (i in 0 until rows.length()) seen.add(rows.getJSONObject(i).getString("request_id"))
+                if (!page.getBoolean("more_tasks")) break
+                history.older("tasks")
+            } while (true)
+            check(page.getBoolean("historical_tasks") && seen.size == 402)
+            history.older("tasks", latest = true)
+            check(history.window("tasks", page).length() == 101 && !page.getBoolean("historical_tasks"))
+            assertions.put("legacy_history_page_keeps_pending_and_unread")
+            val original = constructor.newInstance(isolated)
+            val cold = "b".repeat(32)
+            val coldSource = File(directory, "cold.txt").apply { writeText("cold") }
+            original.beginShareImport(cold)
+            try {
+                val part = original.stageShare(cold, android.net.Uri.fromFile(coldSource), "cold.txt",
+                    "text/plain", CancellationSignal()) { false }
+                original.enqueueShare(JSONObject(), listOf(part), cold)
+                expect("unavailable") { original.prepareSend(cold, JSONObject().put("member", caller)) }
+            } finally { original.endShareImport(cold) }
+            original.setOwner(caller)
+            val coldFile = original.prepareSend(cold, JSONObject().put("member", caller))
+                .getJSONObject("content").getJSONArray("files").getJSONObject(0)
+            check(coldFile.getJSONObject("owner").getString("endpoint") == caller.getString("endpoint"))
+            original.control(request("storage.stat", JSONObject().put("reference", coldFile)))
+            original.completeSend(cold, null)
+            assertions.put("cold_share_binds_owner_before_first_send")
             val root = original.localStatus().getJSONArray("roots").getJSONObject(0).getJSONObject("object")
             val persisted = File(directory, "storage/state.json")
             val managed = File(directory, "storage/" + root.getString("root"))
@@ -154,17 +264,69 @@ internal object StorageContractProbe {
 
             val shared = File(directory, "shared-source.txt").apply { writeText("unicode share") }
             val displayName = "测".repeat(80) + ".txt"
-            val imported = original.importShare(android.net.Uri.fromFile(shared), displayName, "text/plain")
+            val oversized = "f".repeat(32)
+            original.beginShareImport(oversized)
+            try {
+                expect("payload_too_large") {
+                    original.enqueueShare(JSONObject().put("kind", "text").put("text", "x\n".repeat(21_800)),
+                        emptyList(), oversized)
+                }
+                expect("not_found") { original.outboxRecord(oversized) }
+            } finally { original.endShareImport(oversized) }
+            assertions.put("escaped_body_fits_but_full_request_too_large")
+
+            val sendId = java.util.UUID.randomUUID().toString().replace("-", "")
+            val beforeBatch = original.revision
+            check(original.beginShareImport(sendId) == null)
+            val parts = List(2) {
+                original.stageShare(sendId, android.net.Uri.fromFile(shared), displayName, "text/plain", CancellationSignal()) { false }
+            }
+            val draft = try {
+                original.enqueueShare(JSONObject().put("kind", "text").put("text", "fixture"), parts, sendId)
+            } finally { original.endShareImport(sendId) }
+            // One metadata write and one row commit regardless of file count.
+            check(original.revision == beforeBatch + 2)
+            check(original.beginShareImport(sendId)?.optString("state") == "pending")
+            val ref = draft.getJSONObject("content").getJSONArray("files").getJSONObject(0)
+            val imported = original.control(request("storage.stat", JSONObject().put("reference", ref)))
             check(imported.getString("name") == displayName)
             val importedBytes = ParcelFileDescriptor.AutoCloseInputStream(original.openRead(request("storage.open_read",
-                JSONObject().put("reference", imported.getJSONObject("object")))).fd).use { it.readBytes() }
+                JSONObject().put("reference", ref))).fd).use { it.readBytes() }
             check(importedBytes.contentEquals(shared.readBytes()))
-            // Exercise the real store with two attachments. A missing receipt,
-            // a partial download or a restart must never look like completion.
-            val ref = imported.getJSONObject("object")
-            val sendId = java.util.UUID.randomUUID().toString().replace("-", "")
-            original.enqueueShare(JSONObject().put("kind", "text").put("text", "fixture"), listOf(ref, ref), sendId)
+            original.setEnabled("outbox", false)
+            expect("permission_denied") { original.prepareSend(sendId, JSONObject().put("member", caller)) }
+            original.setEnabled("outbox", true)
+            assertions.put("batched_share_visibility_and_grant_check")
+            val db = File(directory, "storage/history.db")
+            val copyId = "a".repeat(32)
+            SQLiteDatabase.openDatabase(db.path, null, SQLiteDatabase.OPEN_READWRITE).use { connection ->
+                // Fail exactly at durable submission. A later unrelated save must
+                // not turn an unsubmitted item into a sending or unknown row.
+                connection.execSQL("CREATE TRIGGER no_send BEFORE UPDATE ON history BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+                connection.execSQL("CREATE TRIGGER no_task BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+                try {
+                    check(runCatching { original.prepareSend(sendId, JSONObject().put("member", caller)) }.isFailure)
+                    check(runCatching { original.prepareCopy(JSONObject(), JSONObject().put("request_id", copyId)) }.isFailure)
+                } finally {
+                    connection.execSQL("DROP TRIGGER no_send")
+                    connection.execSQL("DROP TRIGGER no_task")
+                }
+            }
+            check(original.outboxRecord(sendId).getString("state") == "pending")
+            expect("not_found") { original.taskRecord(copyId) }
+            assertions.put("failed_durable_submission_does_not_change_live_state")
+            original.prepareCopy(JSONObject(), JSONObject().put("request_id", copyId))
+            val denied = original.completeCopy(copyId, JSONObject().put("response", JSONObject()
+                .put("status", "error").put("error", JSONObject().put("execution", "not_started")
+                    .put("message", "destination is read only"))))
+            check(transferPhase(denied) == "not_started" && copyRejection(denied) == "destination is read only")
+            check(taskEvent("running", "complete") == StorageEvent.COMPLETE && taskEvent("complete", "complete") == null)
+            assertions.put("copy_rejection_and_single_terminal_notification")
             val envelope = original.prepareSend(sendId, JSONObject().put("member", caller))
+            val refreshed = envelope.getJSONObject("content").getJSONArray("files").getJSONObject(0)
+            check(refreshed.getLong("grant_version") == ref.getLong("grant_version") + 2)
+            original.control(request("storage.stat", JSONObject().put("reference", refreshed)))
+            check(!original.outboxRecord(sendId).has("request"))
             original.completeSend(sendId, null)
             fun reply(row: JSONObject) = JSONObject().put("response", JSONObject().put("status", "ok").put("result", row))
             expect("not_found") { original.completeReceiptQuery(sendId, reply(JSONObject().put("found", false))) }
@@ -208,16 +370,19 @@ internal object StorageContractProbe {
             }
             check(ExchangeProvider.mime("test.mp3", "application/octet-stream") == "audio/mpeg")
             assertions.put("exchange_receipt_miss_duplicate_resume_bytes_read_mime")
-            original.discardImported(listOf(imported.getJSONObject("object")))
             assertions.put("long_unicode_share_name_preserves_content")
             val beforeCancelledImport = File(directory, "storage/outbox").list()!!.toSet()
             shared.writeBytes(ByteArray(256 * 1024) { 7 })
             var cancellationChecks = 0
-            expect("cancelled") {
-                original.importShare(android.net.Uri.fromFile(shared), "cancelled.bin", "application/octet-stream") {
-                    ++cancellationChecks >= 4
+            val cancelled = "c".repeat(32)
+            original.beginShareImport(cancelled)
+            try {
+                expect("cancelled") {
+                    original.stageShare(cancelled, android.net.Uri.fromFile(shared), "cancelled.bin",
+                        "application/octet-stream", CancellationSignal()) { ++cancellationChecks >= 4 }
                 }
-            }
+            } finally { original.endShareImport(cancelled) }
+            check(!File(directory, "storage/share-staging/$cancelled").exists())
             check(File(directory, "storage/outbox").list()!!.toSet() == beforeCancelledImport)
             assertions.put("cancelled_share_import_removes_partial_file")
 
@@ -247,7 +412,42 @@ internal object StorageContractProbe {
             val stream = request("storage.open_write", JSONObject().put("intent_id", intent))
             ParcelFileDescriptor.AutoCloseOutputStream(original.openWrite(stream).fd).use { it.write(payload) }
             val before = original.control(request("storage.stat", JSONObject().put("reference", obj)))
+            // Both the former temporary name pattern and its UUID-shaped variant are legal user names.
+            val outboxRoot = original.localStatus().getJSONArray("roots").let { rows ->
+                (0 until rows.length()).map { rows.getJSONObject(it).getJSONObject("object") }
+                    .first { it.getString("root") == "outbox" }
+            }
+            val userName = ".weviar-import-report.part"
+            val userIntent = testId + "-reserved"
+            original.control(request("storage.begin_write", JSONObject().put("parent", outboxRoot)
+                .put("name", userName).put("intent_id", userIntent).put("size", payload.size)))
+            ParcelFileDescriptor.AutoCloseOutputStream(original.openWrite(request("storage.open_write",
+                JSONObject().put("intent_id", userIntent))).fd).use { it.write(payload) }
+            original.control(request("storage.finish", JSONObject().put("intent_id", userIntent)
+                .put("bytes_written", payload.size)))
+            val oldStyle = File(directory, "storage/outbox/.weviar-import-" + "f".repeat(32) + ".part")
+            oldStyle.writeBytes(payload)
+            val unfinished = File(directory, "storage/share-staging/import-unfinished.part").apply { writeBytes(payload) }
+            val interrupted = "d".repeat(32)
+            original.beginShareImport(interrupted)
+            val partial = original.stageShare(interrupted, android.net.Uri.fromFile(shared), "partial",
+                "application/octet-stream", CancellationSignal()) { false }.staged
+            val published = File(directory, "storage/outbox/" + partial.name)
+            android.system.Os.link(partial.path, published.path)
+            val second = File(partial.parentFile, "e".repeat(32)).apply { writeBytes(payload) }
+            val unrelated = File(published.parentFile, second.name).apply { writeText("other") }
             val reopened = constructor.newInstance(isolated)
+            check(!partial.exists() && !published.exists() && !second.exists() && unrelated.readText() == "other")
+            check(reopened.beginShareImport(interrupted) == null)
+            reopened.endShareImport(interrupted)
+            assertions.put("interrupted_batch_cleans_only_uncommitted_links")
+            val listed = reopened.control(request("storage.list", JSONObject().put("reference", outboxRoot)))
+                .getJSONArray("entries")
+            val names = (0 until listed.length()).map { listed.getJSONObject(it).getString("name") }
+            check(userName in names && oldStyle.name in names && !unfinished.exists())
+            check(oldStyle.readBytes().contentEquals(payload))
+            check(File(directory, "storage/outbox/$userName").readBytes().contentEquals(payload))
+            assertions.put("shared_root_name_survives_private_staging_cleanup")
             val receipt = reopened.control(request("storage.receipt", JSONObject().put("intent_id", intent)))
             check(receipt.getString("state") == "unknown")
             assertions.put("restart_preserves_unknown")

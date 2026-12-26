@@ -121,6 +121,11 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
             phase=if alive {"queued"}else{"unknown"};
         }
     }
+    if v["status"] == "working" {
+        if let Ok(offset) = store::read(&dir.join("progress-offset.json")) {
+            if offset.is_u64() { v["progress_offset"] = offset; }
+        }
+    }
     if phase=="running" && v["stage"]=="已排队" {phase="queued";}
     let mut pending=if v["status"]=="working" && phase!="unknown" {tasks::owner_pending(base,key)?}else{vec![]};
     let mut detail_budget=256*1024;
@@ -470,6 +475,9 @@ fn compact_record(mut value:Value)->Value {
     value
 }
 fn publish_summary(dir:&Path, stamp:&StatusStamp, record:&Value)->io::Result<()> {
+    if !matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed")) {
+        return Ok(());
+    }
     store::save(&dir.join("list-summary.json"),&json!({"version":1,"status_stamp":stamp,"record":record}))
 }
 pub(super) fn refresh_list_summary(dir:&Path)->io::Result<()> {
@@ -650,7 +658,7 @@ fn output(base:&Path,v:&Value)->Result<Value> {
     let format=v["format"].as_str().unwrap_or("text");
     ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let mut result=match File::open(path) {
-        Ok(mut f)=>terminal_agent::page(&mut f,offset,limit,format)?,
+        Ok(mut f)=>terminal_agent::page(&mut f,offset,limit,format,status["status"]=="working")?,
         Err(e) if e.kind()==io::ErrorKind::NotFound=>{
             ensure!(offset==0,"输出位置超出已有内容");
             json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false})
@@ -813,6 +821,17 @@ mod project_tests {
         let second=child();
         assert_eq!(second["reads"],0,"a fresh process must reuse persistent summaries");
         assert_eq!(second["value"],first["value"]);
+    }
+
+    #[test]
+    fn active_jobs_do_not_publish_throwaway_summaries() {
+        let base=tempfile::tempdir().unwrap();
+        let dir=fixture(base.path(),1,"working");
+        refresh_list_summary(&dir).unwrap();
+        for _ in 0..2 {
+            assert_eq!(list_record(&dir).unwrap()["status"],"working");
+            assert!(!dir.join("list-summary.json").exists());
+        }
     }
 
     #[test]
@@ -981,5 +1000,32 @@ mod project_tests {
         assert!(normalize(base.path(),&project_arguments(&review,main).unwrap()).is_ok());
         review["write"]=json!(true);
         assert!(normalize(base.path(),&project_arguments(&review,main).unwrap()).is_err());
+    }
+
+    #[test]
+    fn answered_question_leaves_waiting_input_immediately() {
+        let base = tempfile::tempdir().unwrap();
+        let key = "codex_000000000000000000000001";
+        let dir = base.path().join(key);
+        node::private_directory(&dir).unwrap();
+        let question_id = "a".repeat(32);
+        store::save(
+            &dir.join("questions.json"),
+            &json!([{"id":question_id,"questions":[{"id":"q1","question":"选哪个",
+                "options":[{"label":"A"}],"isOther":false}],"blocking":true}]),
+        )
+        .unwrap();
+        store::save(
+            &dir.join("status.json"),
+            &json!({"id":key,"status":"working","owner_managed":true,"worker_key":"worker",
+                "stage":"运行中","name":"测试任务"}),
+        )
+        .unwrap();
+        let _lock = store::lock(&dir.join("runner.lock"), true).unwrap();
+        assert_eq!(snapshot(base.path(), key).unwrap()["phase"], "waiting_input");
+        tasks::owner_answer(base.path(), key, &json!(question_id), &json!({"q1":"A"})).unwrap();
+        let after = snapshot(base.path(), key).unwrap();
+        assert_eq!(after["phase"], "running", "{after}");
+        assert!(after["pending"].as_array().is_some_and(Vec::is_empty), "{after}");
     }
 }

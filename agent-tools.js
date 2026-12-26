@@ -270,7 +270,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
                 close(true);
             };
             const levels = now ? now.levels : shared(p), effort = (value, label, hint) => {
-                const on = value === level || (!value && !level), item = option('e/' + (value || 'default'), [hint ? lines(label, hint) : create('span', label, 'grow'), value && value === now.usual ? create('span', '默认', 'meta') : null, on && tick()], pick(value), {role: 'radio', on});
+                const on = value === level || (!value && !level), item = option('e/' + (value || 'default'), [hint ? lines(label, hint) : create('span', label, 'grow'), value && value === now?.usual ? create('span', '默认', 'meta') : null, on && tick()], pick(value), {role: 'radio', on});
                 item.title = value;
                 return item;
             };
@@ -288,7 +288,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             root.toggleAttribute('data-rail', fresh);
             if (fresh) {
                 const nav = make('nav', '', ...[['codex', 'Codex'], ['claude', 'Claude Code']].map(([id, name]) => {
-                    const off = !available.includes(id), item = option('a/' + id, [agentMark(id), create('span', name, 'sr')], () => { query = ''; choosePlace({device: p.target.device, path: p.dir, binding: p.binding}, p, {provider: id}); loadQuota(page()); draw(); }, {role: 'tab', on: id === p.provider, off});
+                    const off = !available.includes(id), item = option('a/' + id, [agentMark(id), create('span', name, 'sr')], () => { query = ''; choosePlace({device: p.target.device, path: p.dir, binding: p.binding, project_id: p.projectId, directory_id: p.directoryId}, p, {provider: id}); loadQuota(page()); draw(); }, {role: 'tab', on: id === p.provider, off});
                     item.title = name + (off ? '：' + deviceName(p.target.device) + ' 上没有安装，或版本太旧' : '');
                     return item;
                 }));
@@ -327,21 +327,45 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         field.dispatchEvent(new Event('input', {bubbles: true}));
     }
     const workspaceKey = p => JSON.stringify([p.owner, p.target.connection, p.dir]);
-    function workspace(p, view) {
+    function workspace(p, view, args = {}) {
         if (!p.dir) return Promise.reject(Error('先选择目录。'));
         if (!p.panel) return Promise.reject(Error('更新这台设备的织域后才能使用。'));
-        return client.manage(p, 'agent-workspace', {workspace: p.dir, view});
+        return client.manage(p, 'agent-workspace', {workspace: p.dir, view, ...args});
     }
     function filePanel(p) {
-        const key = workspaceKey(p);
-        if (fileList?.key !== key || Date.now() - fileList.at > 30000) {
-            const request = fileList = {key, at: Date.now(), files: fileList?.key === key ? fileList.files : null};
-            workspace(p, 'files').then(data => { request.files = data.files; }, failure => { request.error = failure.message; }).finally(draw);
+        const text = query.trim().toLowerCase(), key = JSON.stringify([workspaceKey(p), text]);
+        async function load(request, offset) {
+            if (request !== fileList || request.loading) return;
+            request.loading = true;
+            try {
+                const data = await workspace(p, 'files', {query: text, offset}).catch(error => {
+                    if (!offset && error.message.includes('节点管理参数不匹配')) return workspace(p, 'files');
+                    throw error;
+                });
+                request.files = [...(request.files || []), ...data.files.filter(name => name.toLowerCase().includes(text))];
+                request.next = data.next;
+                request.legacy = !data.paged && data.files.length >= 500;
+            } catch (failure) { request.error = failure.message; }
+            finally { request.loading = false; if (request === fileList) draw(); }
         }
-        const {files, error: failure} = fileList, text = query.trim().toLowerCase(), found = files?.filter(name => name.toLowerCase().includes(text)).slice(0, 80);
-        return [JSON.stringify([kind, key, text, files?.length, failure]), () => [make('div', 'pop-col pop-short', searchBox('按路径搜索这个目录里的文件'), column('main', 'listbox', '文件', ...(failure ? [none(failure)] : !files ? [none('正在读取文件…')]
-            : found.length ? found.map(name => { const at = name.lastIndexOf('/') + 1; return option('f/' + name, [icon('file'), create('span', name.slice(at)), create('span', name.slice(0, at), 'grow cut meta')], () => { close(); insert('@' + JSON.stringify(name) + ' '); }); })
-                : [none('没有匹配的文件。')])))]];
+        if (fileList?.key !== key || Date.now() - fileList.at > 30000) {
+            const request = fileList = {key, at: Date.now()};
+            if (text) setTimeout(() => load(request, 0), 150);
+            else load(request, 0);
+        }
+        const request = fileList, {files, error: failure, next, loading, legacy} = request;
+        return [JSON.stringify([kind, key, files?.length, next, loading, failure]), () => {
+            const rows = (files || []).map(name => {
+                const at = name.lastIndexOf('/') + 1;
+                return option('f/' + name, [icon('file'), create('span', name.slice(at)), create('span', name.slice(0, at), 'grow cut meta')], () => { close(); insert('@' + JSON.stringify(name) + ' '); });
+            });
+            if (failure) rows.push(none(failure));
+            else if (loading || !files) rows.push(none('正在读取文件…'));
+            else if (next != null) rows.push(option('more', '继续加载文件', () => { load(request, next); draw(); }));
+            else if (legacy) rows.push(none('旧版设备仅返回部分文件，请更新后搜索。'));
+            else if (!rows.length) rows.push(none('没有匹配的文件。'));
+            return [make('div', 'pop-col pop-short', searchBox('按路径搜索这个目录里的文件'), column('main', 'listbox', '文件', ...rows))];
+        }];
     }
     function commandPanel(p) {
         const text = query.trim().toLowerCase().replace(/^\//, '');
@@ -356,7 +380,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         }];
     }
     const visitNew = p => agentPage.start({device: p.target.device, path: p.dir, binding: p.binding, provider: p.provider, model: modelNow(p)?.slug, modelName: modelNow(p)?.name, effort: effortNow(p) || undefined, perm: permNow(p) || undefined,
-        project_id: p.binding?.project.project_id, directory_id: p.binding?.project.directory_id});
+        project_id: p.binding?.project.project_id || p.projectId, directory_id: p.binding?.project.directory_id || p.directoryId});
 
     for (const name of ['place', 'who', 'can', 'add']) ui(name).addEventListener('click', () => show(name));
     box.addEventListener('keydown', keys);
@@ -705,12 +729,12 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             const summary = await workspace(p, 'summary');
             if (!valid()) return;
             page().git = summary;
-            Object.assign(request, {summary, files: summary.git ? changes(summary.status, '') : []});
+            Object.assign(request, {summary, files: summary.git ? changes(summary.entries || summary.status, '') : []});
             drawWork(false);
             if (summary.git) {
                 const data = await workspace(p, 'diff');
                 if (!valid()) return;
-                Object.assign(request, {files: changes(summary.status, data.diff || ''), limited: data.limited});
+                Object.assign(request, {files: changes(summary.entries || summary.status, data.diff || ''), limited: data.limited || summary.limited});
             }
         } catch (failure) { if (valid()) request.error = failure.message; }
         finally { if (valid()) { request.loading = false; drawWork(false); controls(); } }
@@ -718,11 +742,25 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     // 按文件拆开统一差异，没有纳入 Git 的新文件只列名字。
     function changes(status, text) {
         const files = new Map();
-        for (const line of status.split('\n').filter(Boolean)) files.set(line.slice(3).replace(/^"|"$/g, '').replace(/^.* -> /, ''), {fresh: line.startsWith('??'), plus: 0, minus: 0, text: ''});
+        if (Array.isArray(status)) {
+            for (const line of status) files.set(line.slice(3), {fresh: line.startsWith('??'), plus: 0, minus: 0, text: ''});
+        } else for (const line of status.split('\n').filter(Boolean)) files.set(line.slice(3).replace(/^"|"$/g, '').replace(/^.* -> /, ''), {fresh: line.startsWith('??'), plus: 0, minus: 0, text: ''});
+        // core.quotePath=false still quotes control characters, quotes and backslashes.
+        const unquote = path => {
+            if (!path?.startsWith('"') || !path.endsWith('"')) return path;
+            const escapes = {a:'\x07', b:'\b', t:'\t', n:'\n', v:'\v', f:'\f', r:'\r'};
+            return path.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, c) =>
+                c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : escapes[c] || c);
+        };
         for (const part of text.split(/^(?=diff --git )/m)) {
-            const name = /^\+\+\+ b\/(.*)$/m.exec(part)?.[1] || /^--- a\/(.*)$/m.exec(part)?.[1] || /^diff --git a\/(.*) b\//.exec(part)?.[1];
+            const hunk = part.search(/^@@/m), header = hunk < 0 ? part : part.slice(0, hunk);
+            const path = prefix => unquote(prefix?.[1].replace(/\t$/, ''));
+            const to = path(/^\+\+\+ (.*)$/m.exec(header)), from = path(/^--- (.*)$/m.exec(header));
+            const name = path(/^rename to (.*)$/m.exec(header)) || path(/^copy to (.*)$/m.exec(header)) ||
+                (to && to !== '/dev/null' ? to : from)?.replace(/^[ab]\//, '') ||
+                /^diff --git a\/(.+) b\/\1$/m.exec(header)?.[1];
             if (!name) continue;
-            const body = part.split('\n').slice(part.split('\n').findIndex(line => line.startsWith('@@'))), row = files.get(name) || {};
+            const body = hunk < 0 ? [] : part.slice(hunk).split('\n'), row = files.get(name) || {};
             files.set(name, {...row, text: body.join('\n').trimEnd(), plus: body.filter(line => /^\+/.test(line)).length, minus: body.filter(line => /^-/.test(line)).length});
         }
         return [...files].map(([name, row]) => ({name, ...row}));
@@ -746,7 +784,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
                 item.setAttribute('aria-expanded', String(open));
                 item.append(create('span', row.name, 'grow mono cut'), ...(row.fresh ? [create('span', '新文件', 'meta')] : [create('span', '+' + row.plus, 'mono plus'), create('span', '-' + row.minus, 'mono minus')]));
                 return open && row.text ? [item, diffView(row.text)] : [item];
-            }), create('p', '与最近一次提交比较，可能包含你自己的修改。' + (data.limited ? '改动较大，只显示后面一部分。' : ''), 'meta side-note'), make('div', 'line', again)];
+            }), create('p', '与最近一次提交比较，可能包含你自己的修改。' + (data.limited ? '改动较大，仅显示部分文件或内容。' : ''), 'meta side-note'), make('div', 'line', again)];
     }
     function taskTab(p) {
         const rows = (p.live?.tasks || []).map(row => make('div', 'row', make('div', 'grow', row.description || '后台任务'), badge({running: '处理中', completed: '已完成', failed: '失败', killed: '已停止', stopped: '已停止'}[row.status] || row.status || '未知', {running: 'busy', failed: 'error'}[row.status])));
@@ -760,8 +798,8 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             create('h3', p.label + ' 的剩余额度', 'side-h'), ...quotaView(p)];
     }
     function infoTab(p) {
-        const others = (p.binding?.directories || feed.projectOf(p.target.device, p.dir)?.binding.directories || []).filter(dir => !(dir.deviceId === p.target.device && dir.project.working_directory === p.dir));
-        const facts = [['设备', deviceTag(p.target.device)], ['Agent', p.label], ['运行账户', p.account], ['目录', p.dir && create('span', p.dir, 'mono')], ['项目', p.binding?.name || feed.projectOf(p.target.device, p.dir)?.name],
+        const others = (p.binding?.directories || []).filter(dir => !(dir.deviceId === p.target.device && dir.project.working_directory === p.dir));
+        const facts = [['设备', deviceTag(p.target.device)], ['Agent', p.label], ['运行账户', p.account], ['目录', p.dir && create('span', p.dir, 'mono')], ['项目', p.binding?.name],
             ['其他目录', others.length && make('span', '', ...others.flatMap((dir, i) => [i ? create('br') : '', deviceTag(dir.deviceId), create('span', ' ' + (!dir.target ? '现在用不了' : dir.deviceId === p.target.device ? '已加入' : '按需访问'), 'meta')]))]].filter(([, value]) => value);
         const diagnosis = [['会话 ID', p.thread?.thread_id], ['任务编号', p.task], ['模型', p.live?.model || p.currentModel], ['权限', p.mode], ['启动方式', p.cc && p.thread ? p.thread.managed ? '由织域启动' : '在织域以外启动' : '']].filter(([, value]) => value);
         const list = rows => make('dl', 'facts', ...rows.flatMap(([label, value]) => [create('dt', label), make('dd', typeof value === 'string' && label !== 'Agent' && rows === diagnosis ? 'mono' : '', value)]));

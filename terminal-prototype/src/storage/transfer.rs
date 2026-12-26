@@ -19,14 +19,12 @@ impl super::runtime::Runtime {
     /// The caller has already published the running receipt under the admission lock.
     /// Always reap a spawned worker, including a failed handoff on stdin.
     pub(super) fn launch_transfer(&self, job: &Path, mut row: Value, env: &super::rclone::Env,
-                                 request: Value) -> Result<()> {
+                                 request: Value, publishing: Option<File>) -> Result<()> {
         let native = request.get("native").is_some();
         let start = launcher(&self.app).and_then(|program| {
             let mut cmd = std::process::Command::new(program);
             cmd.arg("__storage-transfer").arg(job).envs(env);
-            if !native {
-                cmd.env("RCLONE_LOG_FILE", "").env("RCLONE_SYSLOG", "false").env("RCLONE_LOG_SYSTEMD", "false");
-            }
+            cmd.env("RCLONE_LOG_FILE", "").env("RCLONE_SYSLOG", "false").env("RCLONE_LOG_SYSTEMD", "false");
             cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
             node::detached(&mut cmd);
             Ok(cmd.spawn()?)
@@ -34,6 +32,9 @@ impl super::runtime::Runtime {
         let error = match start {
             Err(error) => error,
             Ok(mut child) => {
+                // The worker locks the attempt before reading. Release the
+                // publisher's lock before a large message can fill the pipe.
+                drop(publishing);
                 let result = child.stdin.take().context("复制工作进程缺少输入。")
                     .and_then(|pipe| node::json_to(pipe, &request));
                 if let Err(error) = result {
@@ -285,6 +286,11 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
     let log_path = folder.join("transfer.log");
     let outcome = (|| -> Result<&str> {
         let mut request: Value = serde_json::from_reader(std::io::BufReader::new(input))?;
+        if request["native"].is_object() && request["native"]["attempt"] != row["attempt"] {
+            // This delayed process belongs to an earlier launch. Never use
+            // its plan to execute or finalize the current attempt.
+            return Ok("superseded");
+        }
         // Older installations supply the command list directly.
         let commands = if request.is_array() {
             request.take()
@@ -327,6 +333,7 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         run_copy(&commands, folder, &log, mkdir_if_missing, upload)
     })();
     let error = match outcome {
+        Ok("superseded") => return Ok(()),
         Ok("error") => Some(failure(&log_path)),
         Ok(phase) => {
             row["phase"] = json!(phase);
@@ -359,7 +366,13 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             .and_then(|r| r.count);
         row["cloud_bytes"] = json!(count);
     }
-    super::lifetime::persist(&path, &row)
+    super::lifetime::persist(&path, &row)?;
+    // Until completion is durable a late cancellation can still require
+    // this snapshot on resume. Cleanup must not invalidate a delivered job.
+    if row["mode"] == "native" && row["phase"] == "complete" && row["cloud_source"].is_object() {
+        let _ = std::fs::remove_dir_all(folder.join("cloud-source"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

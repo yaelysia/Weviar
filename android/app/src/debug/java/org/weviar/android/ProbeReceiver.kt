@@ -14,13 +14,24 @@ class ProbeReceiver : BroadcastReceiver() {
     companion object { private val active = ConcurrentHashMap.newKeySet<String>() }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != "org.weviar.android.PROBE") return
         val id = intent.getStringExtra("request_id") ?: return
         if (!id.matches(Regex("[A-Za-z0-9_-]{1,64}"))) return
-        val directory = File(context.filesDir, "probe-results").apply { mkdirs() }
+        val directory = File(context.filesDir, "probe-results")
         val result = File(directory, "$id.json")
         val receipt = File(directory, "$id.request.json")
-        if (result.exists() || active.contains(id)) return
+        if (intent.action == "org.weviar.android.PROBE_STATUS") {
+            // No service lookup or disk write. The live receiver is the only
+            // process that can still own a registered request without a result.
+            resultCode = when {
+                result.isFile -> 13
+                id in active -> 11
+                receipt.isFile -> 12
+                else -> 0
+            }
+            return
+        }
+        if (intent.action != "org.weviar.android.PROBE" || result.exists() || active.contains(id)) return
+        directory.mkdirs()
 
         fun save(value: JSONObject) {
             value.put("request_id", id).put("completed_at_ms", System.currentTimeMillis())

@@ -250,6 +250,13 @@ impl Transport {
         match event {
             Event::Ignore => active = false,
             Event::Activity => {}
+            Event::ItemCompleted => {
+                // Use the thread-filtered completion offset, never a stream
+                // heartbeat or a partial text delta, as progress evidence.
+                if let Ok(meta) = self.log.metadata() {
+                    let _ = super::store::save(&self.target.join("progress-offset.json"), &json!(meta.len()));
+                }
+            }
             Event::Response(value) => return Ok((Some(value), false)),
             Event::Request(value) => {
                 active = self.thread.is_some()

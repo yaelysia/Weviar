@@ -84,6 +84,22 @@ class SyncTasksCheck(fixtures.SyncCase):
         with patch.object(tasks,'alive',return_value=False):tasks.reconcile()
         self.assertEqual(tasks.status(self.project,task['id'])['status'],'error')
 
+    def test_local_patch_rejection_is_not_retried_as_network_failure(self):
+        plan = sync.prepare(self.project)
+        task = tasks.start(self.project,'apply',{'plan':plan['id'],'revision':plan['revision']})
+        def reject(*args):
+            try:
+                raise subprocess.CalledProcessError(1, ['git','apply','--check'])
+            except subprocess.CalledProcessError as error:
+                raise ValueError('补丁不适用') from error
+        operation = dict(plan, operation={'task_id':task['id']})
+        with patch.object(sync, 'apply', side_effect=reject), patch.object(sync, 'current', return_value=operation):
+            tasks.run(self.project,task['id'])
+        value = tasks.status(self.project,task['id'])
+        self.assertEqual(value['status'],'error')
+        self.assertEqual(value['error'],'补丁不适用')
+        self.assertTrue(tasks.transport_failure(ConnectionResetError()))
+
     def test_transport_failure_waits_and_can_resume_without_model_messages(self):
         plan=sync.prepare(self.project);task=tasks.start(self.project,'apply',{'plan':plan['id'],'revision':plan['revision']})
         original=self.fixture.capture

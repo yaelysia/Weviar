@@ -5,6 +5,7 @@ import org.json.JSONObject
 internal enum class StorageEvent { MESSAGE, ATTACHMENTS, SAVED, INTERRUPTED, READ, FILE, COMPLETE, FAILED }
 
 internal fun transferPhase(record: JSONObject): String {
+    if (record.optString("state") == "not_started") return "not_started"
     val latest = record.optJSONObject("latest")
     return when {
         latest?.optBoolean("found", true) == false -> "missing"
@@ -21,3 +22,7 @@ internal fun taskEvent(before: String, after: String): StorageEvent? = when {
     after in setOf("error", "failed", "interrupted") -> StorageEvent.FAILED
     else -> null
 }
+
+internal fun copyRejection(record: JSONObject): String =
+    record.optJSONObject("receipt")?.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+        ?: "请检查来源及目标的访问权限。"

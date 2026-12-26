@@ -4,7 +4,10 @@
             android:name=".ProbeReceiver"
             android:exported="true"
             android:permission="android.permission.DUMP">
-            <intent-filter><action android:name="org.weviar.android.PROBE" /></intent-filter>
+            <intent-filter>
+                <action android:name="org.weviar.android.PROBE" />
+                <action android:name="org.weviar.android.PROBE_STATUS" />
+            </intent-filter>
         </receiver>
         <activity android:name=".ComputerUseFixtureActivity" android:exported="true" android:resizeableActivity="true" />
     </application>

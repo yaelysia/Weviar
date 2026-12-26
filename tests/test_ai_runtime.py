@@ -147,7 +147,7 @@ class AiPanel(unittest.TestCase):
 
         model = Model.serve(self)
         node = AiNode(self, WEVIA_AI_URL=model + "/chat/completions", WEVIA_AI_MODEL="synthetic",
-                      WEVIA_AI_READS="1", WEVIA_AI_WINDOW="32768", NO_PROXY="127.0.0.1")
+                      WEVIA_AI_READS="1", WEVIA_AI_WINDOW="12000", NO_PROXY="127.0.0.1")
         panel = node.boot()
         self.assertTrue(panel["ai_runtime"])
 

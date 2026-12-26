@@ -188,6 +188,7 @@ impl Runtime {
 
     pub(super) fn browse(&self, host: &impl Host, req: &Value) -> Result<Value> {
         let _slot = Slot::acquire(&self.browse_cache.slots, 4, "目录查询繁忙，请稍后重试。")?;
+        let page_size = req["limit"].as_u64().unwrap_or(PAGE as u64).clamp(1, PAGE as u64) as usize;
         let v = &req["location"];
         let exe = self.program()?;
         let refresh = req
@@ -334,7 +335,7 @@ impl Runtime {
                     desc,
                     after.as_ref(),
                     consumed,
-                    PAGE + 1,
+                    page_size + 1,
                 )?)
             } else {
                 None
@@ -362,13 +363,13 @@ impl Runtime {
                 }
             };
             let n = view.len();
-            let rows = view.rows(index, after.as_ref(), consumed, PAGE + 1)?;
+            let rows = view.rows(index, after.as_ref(), consumed, page_size + 1)?;
             snapshot.views.push_back((view_key, view));
             (index.len(), n, rows)
         };
         let mut page = match rows {
-            PageRows::Borrowed(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed),
-            PageRows::Owned(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed),
+            PageRows::Borrowed(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed, page_size),
+            PageRows::Owned(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed, page_size),
         };
         drop(snap);
         native::mark_unaddressable(&loc, &env, &exe, &mut page.0, standard_local)?;
@@ -441,6 +442,7 @@ fn render(
     legacy: bool,
     after: Option<&Boundary>,
     consumed: usize,
+    page_size: usize,
 ) -> (Vec<Value>, Value) {
     let same = |a: &Entry, b: &Entry| {
         a.name == b.name
@@ -451,8 +453,8 @@ fn render(
                 col.text(a) == col.text(b)
             }
     };
-    let mut entries = Vec::with_capacity(rows.len().min(PAGE));
-    for e in rows.iter().take(PAGE).map(Borrow::borrow) {
+    let mut entries = Vec::with_capacity(rows.len().min(page_size));
+    for e in rows.iter().take(page_size).map(Borrow::borrow) {
         let mut item = json!({"name":e.name,"type":e.extension,"size":e.size,"directory":e.directory,
         "modified":e.modified,"path":locations::join(&loc.path,&e.name,loc.source=="local")});
         if e.ambiguous {
@@ -463,8 +465,8 @@ fn render(
         entries.push(item);
     }
     let mut cursor = Value::Null;
-    if rows.len() > PAGE {
-        let (last, following) = (rows[PAGE - 1].borrow(), rows[PAGE].borrow());
+    if rows.len() > page_size {
+        let (last, following) = (rows[page_size - 1].borrow(), rows[page_size].borrow());
         let dup = same(last, following);
         if legacy && !dup {
             cursor = json!([last.directory, last.name]);
@@ -481,7 +483,7 @@ fn render(
                         && a.value == v
                         && a.id.as_deref() == Some(&last.object_id)
                 });
-                let count = rows[..PAGE]
+                let count = rows[..page_size]
                     .iter()
                     .rev()
                     .map(Borrow::borrow)
@@ -517,6 +519,38 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &cache.folder(&local, false)));
         assert!(Arc::ptr_eq(&remote, &cache.folder(&peer, false)));
         Ok(())
+    }
+
+    #[test]
+    fn native_limit_keeps_the_first_unreturned_entry_for_the_next_page() {
+        let loc = Location { source:"local".into(),path:"/".into(),argument:String::new(),
+            name:String::new(),parent:String::new(),peer:None };
+        let entries: Vec<Entry> = (0..201).map(|n| Entry {
+            name:format!("{n:03}"), folded:format!("{n:03}"),directory:false,extension:String::new(),
+            size:0,modified:None,object_id:String::new(),ambiguous:false,modified_key:Default::default()
+        }).collect();
+        let rows:Vec<_> = entries.iter().collect();
+        for limit in [1,100,200] {
+            for legacy in [true,false] {
+                let mut offset=0;
+                while offset<rows.len() {
+                    let stop=rows.len().min(offset+limit+1);
+                    let (page,cursor)=render(&rows[offset..stop],Column::Name,&loc,"view",legacy,None,0,limit);
+                    assert_eq!(page.len(),limit.min(rows.len()-offset));
+                    for entry in page {
+                        assert_eq!(entry["name"],format!("{offset:03}"));
+                        offset+=1;
+                    }
+                    if offset==rows.len() {
+                        assert!(cursor.is_null());
+                    } else {
+                        let last=&rows[offset-1].name;
+                        if legacy {assert_eq!(cursor,json!([false,last]));}
+                        else {assert_eq!(cursor["name"],json!(last));}
+                    }
+                }
+            }
+        }
     }
 
     #[test]
