@@ -201,15 +201,21 @@ pub fn generate(
     match send(messages, emit) {
         Ok(out) => Ok(out),
         Err(error) if reasoning_conflict(&error) => {
-            let (adjusted, mode) = adjust_reasoning(messages);
-            match mode {
-                Some(mode) => {
-                    let mut out = send(&adjusted, emit)?;
-                    out["reasoning_adjusted"] = json!(mode);
-                    Ok(out)
-                }
-                None => Err(error),
+            let carried = messages.iter().any(|m| {
+                m["role"] == "assistant" && m.get("reasoning_content").is_some()
+            });
+            let mode = if carried { "omit" } else { "empty" };
+            let mut adjusted = messages.to_vec();
+            let mut changed = false;
+            for msg in &mut adjusted {
+                changed |= super::context::apply_reasoning(msg, true, mode);
             }
+            if !changed {
+                return Err(error);
+            }
+            let mut out = send(&adjusted, emit)?;
+            out["reasoning_adjusted"] = json!(mode);
+            Ok(out)
         }
         Err(error) => Err(error),
     }
@@ -218,49 +224,6 @@ pub fn generate(
 fn reasoning_conflict(error: &anyhow::Error) -> bool {
     let message = error.to_string().to_lowercase();
     message.starts_with("http 400") && message.contains("reasoning_content")
-}
-
-// Some compatible providers reject the replayed field and others require it on
-// tool-call turns. Change the request only when a concrete adjustment exists.
-fn adjust_reasoning(messages: &[Value]) -> (Vec<Value>, Option<&'static str>) {
-    let carried = messages.iter().any(|m| {
-        m["role"] == "assistant" && m.get("reasoning_content").is_some()
-    });
-    let mut adjusted = messages.to_vec();
-    if carried {
-        let mut changed = false;
-        for m in &mut adjusted {
-            if m["role"] == "assistant" {
-                if let Some(fields) = m.as_object_mut() {
-                    if fields.remove("reasoning_content").is_some() {
-                        changed = true
-                    }
-                }
-            }
-        }
-        if changed {
-            return (adjusted, Some("omit"));
-        }
-    } else {
-        let mut changed = false;
-        for m in &mut adjusted {
-            if m["role"] == "assistant"
-                && m["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| !calls.is_empty())
-                && !m.get("reasoning_content").is_some_and(Value::is_string)
-            {
-                if let Some(fields) = m.as_object_mut() {
-                    fields.insert("reasoning_content".into(), json!(""));
-                    changed = true
-                }
-            }
-        }
-        if changed {
-            return (adjusted, Some("empty"));
-        }
-    }
-    (adjusted, None)
 }
 
 fn read_stream(

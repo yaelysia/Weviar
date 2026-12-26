@@ -804,32 +804,11 @@ fn notice_content(wait: &Value, observation: &Value, cfg: &Value) -> String {
     let window = cfg["window"].as_u64().unwrap_or(32768) as usize;
     let cap = 10_000usize.min((window / 4).max(500));
     let rendered = observation.to_string();
-    if context::estimate(&json!(format!("{prefix}{rendered}"))) <= cap {
-        return format!("{prefix}{rendered}");
+    let overhead = context::weight(&json!(prefix));
+    if context::tokens(overhead + context::text_weight(&rendered)) <= cap {
+        return prefix + &rendered;
     }
-    let chars: Vec<char> = rendered.chars().collect();
-    let total = chars.len();
-    let build = |keep: usize| -> String {
-        let head = keep * 7 / 10;
-        let tail = keep - head;
-        let omitted = total - head - tail;
-        let mut text = String::new();
-        text.extend(chars[..head].iter());
-        text.push_str(&format!("…已省略 {omitted} 字符…"));
-        text.extend(chars[total - tail..].iter());
-        format!("{prefix}{text}")
-    };
-    let mut lo = 0usize;
-    let mut hi = total;
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        if context::estimate(&json!(build(mid))) <= cap {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    build(lo)
+    prefix + &context::preview(&rendered, rendered.chars().count(), cap, overhead)
 }
 
 // Manual continuation consumes just one ticket and never claims the

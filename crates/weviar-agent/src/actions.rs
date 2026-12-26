@@ -57,7 +57,7 @@ pub(super) fn canonical(host: &dyn Host, call: &Value) -> Result<(String, Value)
 }
 pub(super) fn label(host: &dyn Host, call: &Value) -> String {
     let f = name(call);
-    match parse(call).and_then(|args| host.canonical(f, &args)) {
+    match canonical(host, call) {
         Ok((id, _)) => id,
         Err(_) if f == "call_capability" => parse(call)
             .ok()
@@ -187,8 +187,7 @@ pub(super) fn assign_requests(
             _ => continue,
         };
         if params.is_object() && params.get("request_id").is_none() {
-            let rid: String =
-                db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            let rid = new_id(db)?;
             params["request_id"] = json!(&rid[..length]);
             if raw == "call_capability" {
                 args["arguments"] = params;
@@ -224,7 +223,7 @@ impl Runtime {
                     Access::Read
                 }
                 "wait_for_event" | "watch_session" | "remember" => Access::Write,
-                _ => match parse(call).and_then(|args| host.canonical(f, &args)) {
+                _ => match canonical(host, call) {
                     Ok((id, params)) => host.access(&id, &params),
                     // Let the preflight branch record the canonical error instead of
                     // treating a malformed generic call as an unauthorized tool.
@@ -234,7 +233,7 @@ impl Runtime {
             }
         };
         let preflight = |call: &Value| -> Result<(String, Value)> {
-            let (id, params) = host.canonical(name(call), &parse(call)?)?;
+            let (id, params) = canonical(host, call)?;
             host.preflight(&id, &params)?;
             Ok((id, params))
         };
@@ -253,10 +252,7 @@ impl Runtime {
             }
             let call = &calls[start];
             let mode = access(call);
-            let ticket = json!(g
-                .db
-                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r
-                    .get::<_, String>(0))?);
+            let ticket = new_id(&g.db)?;
             let mut token = json!({"ticket":ticket,"call":call,"operation":label(host, call),"revision":config["revision"]});
             // Submissions must pass preflight before approval or a durable receipt.
             if matches!(mode, Access::Write | Access::Ask) {
@@ -422,7 +418,7 @@ impl Runtime {
                     Err(e) => return Ok(json!({"error":e.to_string(),"status":"not_started"})),
                 }
             } else {
-                host.canonical(f, &parse(call)?)?
+                canonical(host, call)?
             };
             if f == "read_result" {
                 let key = text(&params["ref"]);
@@ -636,8 +632,7 @@ impl Runtime {
             let reference = format!("r{seq}");
             evidence::observe(&mut s, &op, &mut result, seq);
             if name(call) != "read_result" {
-                if let Some(truncated) = truncate_result(&result, cap, &reference) {
-                    let body = result.to_string();
+                if let Some((body, truncated)) = truncate_result(&result, cap, &reference) {
                     tx.execute(
                         "INSERT INTO results VALUES(?,?,?)",
                         params![id, reference, body],
@@ -684,127 +679,92 @@ pub(super) fn result_cap(budget: usize, calls: usize) -> usize {
     (batch / calls.max(1)).clamp(500, 10_000)
 }
 
-fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<Value> {
-    if context::estimate(result) <= cap {
+fn truncate_result(result: &Value, cap: usize, reference: &str) -> Option<(String, Value)> {
+    let body = result.to_string();
+    if context::tokens(context::encoded_weight(&body)) <= cap {
         return None;
     }
-    let body = result.to_string();
-    let chars: Vec<char> = body.chars().collect();
-    let total = chars.len();
-    let preserved: Vec<(&str, Value)> = ["task", "error_code", "next_action", "following", "wait_error"]
-        .iter()
-        .filter_map(|key| {
-            result
-                .get(*key)
-                .filter(|value| !value.is_null())
-                .map(|value| (*key, value.clone()))
-        })
-        .collect();
-    let error = result.get("error").filter(|value| !value.is_null()).map(|value| match value {
-        Value::String(text) if text.chars().count() > 1000 => {
-            json!(text.chars().take(1000).collect::<String>())
-        }
-        Value::String(_) => value.clone(),
-        other => {
-            let rendered = other.to_string();
-            if rendered.chars().count() > 1000 {
-                json!(rendered.chars().take(1000).collect::<String>())
-            } else {
-                other.clone()
-            }
-        }
-    });
-    let build = |keep: usize| -> Value {
-        let head = keep * 7 / 10;
-        let tail = keep - head;
-        let omitted = total - head - tail;
-        let mut preview = String::with_capacity(keep + 32);
-        preview.extend(chars[..head].iter());
-        preview.push_str(&format!("…已省略 {omitted} 字符…"));
-        preview.extend(chars[total - tail..].iter());
-        let mut out = json!({"ref":reference,"preview":preview,"chars":total});
-        for (key, value) in &preserved {
-            out[*key] = value.clone();
-        }
-        if let Some(error) = &error {
-            out["error"] = error.clone();
-        }
-        out
-    };
-    let mut lo = 0usize;
-    let mut hi = total;
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        if context::estimate(&build(mid)) <= cap {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    let total = body.chars().count();
+    let mut out = json!({"ref":reference, "chars":total, "preview":""});
+    for key in ["task", "error_code", "next_action", "following", "wait_error"] {
+        if !result[key].is_null() {
+            out[key] = result[key].clone();
         }
     }
-    Some(build(lo))
+    if let Some(error) = result.get("error").filter(|v| !v.is_null()) {
+        let serialized;
+        let text = match error.as_str() {
+            Some(text) => text,
+            None => {
+                serialized = error.to_string();
+                &serialized
+            }
+        };
+        out["error"] = if text.chars().nth(1000).is_some() {
+            Value::String(clip(text, 1000))
+        } else {
+            error.clone()
+        };
+    }
+    out["preview"] = Value::String(context::preview(&body, total, cap, context::weight(&out)));
+    Some((body, out))
 }
 
-fn find_matches(body: &str, query: &str) -> (Vec<(usize, usize)>, usize) {
-    let needle: Vec<char> = query.to_lowercase().chars().collect();
-    if needle.is_empty() {
-        return (vec![], 0);
-    }
-    let mut folded = Vec::new();
-    for (index, ch) in body.chars().enumerate() {
-        for lower in ch.to_lowercase() {
-            folded.push((lower, index));
+// Lowercasing may expand a single character. Map byte offsets in the
+// folded search text back to the original character positions.
+fn search_result(body: &str, query: &str, cap: usize) -> Value {
+    let mut folded = String::with_capacity(body.len());
+    let mut extra = Vec::new();
+    for (i, ch) in body.chars().enumerate() {
+        if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        let mut lower = ch.to_lowercase();
+        folded.push(lower.next().unwrap());
+        for additional in lower {
+            // Only an expansion changes the original character offset.
+            extra.push(i + 1 + extra.len());
+            folded.push(additional);
         }
     }
+    let original = |i| i - extra.partition_point(|&index| index <= i);
+    let needle = query.to_lowercase();
+    let len = needle.chars().count();
+    let mut hits = folded.match_indices(&needle).peekable();
+    let total_chars = body.chars().count();
     let mut matches = Vec::new();
-    let mut total = 0usize;
-    let mut i = 0;
-    while i + needle.len() <= folded.len() {
-        if (0..needle.len()).all(|j| folded[i + j].0 == needle[j]) {
-            if matches.len() < 20 {
-                matches.push((folded[i].1, folded[i + needle.len() - 1].1 + 1));
-            }
-            total += 1;
-            i += needle.len();
-        } else {
-            i += 1;
+    if hits.peek().is_some() {
+        let chars: Vec<_> = body.chars().collect();
+        let (mut byte, mut pos) = (0, 0);
+        for (offset, _) in hits.by_ref().take(20) {
+            pos += folded[byte..offset].chars().count();
+            byte = offset;
+            let start = original(pos);
+            let end = original(pos + len - 1) + 1;
+            let span = &chars[start.saturating_sub(200)..(end + 200).min(total_chars)];
+            matches.push(json!({"at":start, "text":span.iter().collect::<String>()}));
         }
     }
-    (matches, total)
+    let total = matches.len() + hits.count();
+    let mut response = json!({"query":query,"chars":total_chars,"total":total});
+    response["matches"] = Value::Array(matches);
+    while context::estimate(&response) > cap {
+        if response["matches"].as_array_mut().unwrap().pop().is_none() {
+            break;
+        }
+    }
+    response
 }
 
 impl Runtime {
     fn read_result(&self, id: &str, args: &Value, cap: usize) -> Result<Value> {
-        let g = self.lock()?;
-        let body: String = g
-            .db
-            .query_row(
-                "SELECT body FROM results WHERE session=? AND ref=?",
-                params![id, text(&args["ref"])],
-                |row| row.get(0),
-            )
+        let body = self.lock()?.result_body(id, text(&args["ref"]))
             .context("结果引用不存在，请使用本会话返回的 ref")?;
-        let all: Vec<char> = body.chars().collect();
-        let total = all.len();
-        if let Some(query) = args.get("query").and_then(Value::as_str).filter(|q| !q.is_empty()) {
-            let (found, total_matches) = find_matches(&body, query);
-            let matches = found
-                .into_iter()
-                .map(|(start, end)| {
-                    let from = start.saturating_sub(200);
-                    let to = (end + 200).min(total);
-                    let snippet: String = all[from..to].iter().collect();
-                    json!({"at":start,"text":snippet})
-                })
-                .collect::<Vec<_>>();
-            let response = |keep: usize| {
-                json!({"query":query,"chars":total,"total":total_matches,"matches":matches[..keep].to_vec()})
-            };
-            let mut keep = matches.len();
-            while keep > 0 && context::estimate(&response(keep)) > cap {
-                keep -= 1;
-            }
-            return Ok(response(keep));
+        if let Some(query) = args["query"].as_str().filter(|q| !q.is_empty()) {
+            return Ok(search_result(&body, query, cap));
         }
+        let total = body.chars().count();
         let offset = args
             .get("offset")
             .map(|x| x.as_u64().context("offset 必须是非负字符位置"))
@@ -813,35 +773,21 @@ impl Runtime {
         ensure!(offset <= i32::MAX as u64, "offset 超出范围");
         let offset = offset as usize;
         ensure!(offset <= total, "offset 超过结果字符数");
-        let remaining = &all[offset..];
-        let fits = |count: usize| -> bool {
-            if count > remaining.len() {
-                return false;
+        let requested = args.get("limit")
+            .map(|v| v.as_u64().context("limit 必须是非负字符数"))
+            .transpose()?.unwrap_or(u64::MAX);
+        ensure!(requested > 0, "limit 必须为正整数");
+        let mut cost = context::weight(&json!({"text":"","offset":offset,"chars":total}));
+        let mut limit = 0;
+        let mut text = String::new();
+        for ch in body.chars().skip(offset).take(requested as usize) {
+            cost += context::escaped_weight(ch);
+            if context::tokens(cost) > cap {
+                break;
             }
-            let text: String = remaining[..count].iter().collect();
-            context::estimate(&json!({"text":text,"offset":offset,"chars":total})) <= cap
-        };
-        let mut lo = 0usize;
-        let mut hi = remaining.len();
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2;
-            if fits(mid) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
+            limit += 1;
+            text.push(ch);
         }
-        let default_limit = lo;
-        let limit = match args.get("limit") {
-            Some(value) => {
-                let requested = value.as_u64().context("limit 必须是非负字符数")? as usize;
-                ensure!(requested > 0, "limit 必须为正整数");
-                requested.min(default_limit.max(1))
-            }
-            None => default_limit,
-        }
-        .min(remaining.len());
-        let text: String = remaining[..limit].iter().collect();
         let next = (offset + limit < total).then_some((offset + limit) as u64);
         Ok(json!({"text":text,"offset":offset,"chars":total,"next":next}))
     }

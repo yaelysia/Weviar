@@ -516,8 +516,8 @@ fn old_project_page_and_batch_schema_survive_when_window_has_room() {
         json!({"role":"assistant","content":"observed"}),
         json!({"role":"user","content":"next"}),
     ];
-    let view = context::prepare(&history, 10000).unwrap();
-    assert_eq!(view["messages"], json!(history));
+    let (messages, _) = context::prepare(history.clone(), 10000).unwrap();
+    assert_eq!(messages, history);
 }
 
 #[test]
@@ -1029,10 +1029,10 @@ fn trimmed_old_results_keep_their_ref() {
         json!({"role":"user","content":"next"}),
     ];
     let initial: usize = history.iter().map(context::estimate).sum();
-    let view = context::prepare(&history, initial - 200).unwrap();
-    assert_eq!(view["compacted"], true);
+    let (messages, usage) = context::prepare(history, initial - 200).unwrap();
+    assert!(usage.compacted);
     let replaced: Value =
-        serde_json::from_str(text(&view["messages"][1]["content"])).unwrap();
+        serde_json::from_str(text(&messages[1]["content"])).unwrap();
     assert_eq!(replaced["ref"], "r3");
     assert_eq!(replaced["excerpt"], true);
 }
@@ -1294,7 +1294,9 @@ fn query_matches_respect_result_cap_and_report_total() {
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let g = rt.lock().unwrap();
     g.save(&fixture()).unwrap();
-    let body = (0..30).map(|_| format!("needle{}", "x".repeat(100))).collect::<Vec<_>>().join("");
+    // Lowercase İ expands to two characters. Offsets must still point
+    // into the original string, not its folded form or its UTF-8 bytes.
+    let body = "🧵İ".to_owned() + &format!("needle{}", "x".repeat(100)).repeat(30);
     g.db.execute("INSERT INTO results VALUES('a','r1',?)", params![body]).unwrap();
     drop(g);
     let calls = vec![json!({"id":"q","function":{"name":"read_result","arguments":json!({"ref":"r1","query":"needle"}).to_string()}})];
@@ -1305,6 +1307,7 @@ fn query_matches_respect_result_cap_and_report_total() {
     assert_eq!(out["total"], 30);
     let matches = out["matches"].as_array().unwrap();
     assert!(!matches.is_empty() && matches.len() < 20, "returned {matches:?}");
+    assert_eq!(matches[0]["at"], 2);
     assert!(context::estimate(&out) <= 500, "estimate {}", context::estimate(&out));
 }
 
@@ -2770,19 +2773,17 @@ fn notice_messages_are_trimmed_when_user_originals_fit_small_window() {
     let budget = protected + 150;
     let initial: usize = ms.iter().map(context::estimate).sum();
     assert!(initial > budget);
-    let view = context::prepare(&ms, budget).unwrap();
-    assert_eq!(view["compacted"], true);
-    assert!(view["estimate"].as_u64().unwrap() as usize <= budget);
-    let messages = view["messages"].as_array().unwrap();
+    let (messages, usage) = context::prepare(ms, budget).unwrap();
+    assert!(usage.compacted && usage.estimate <= budget);
     for demand in ["第一句原话", "第二句原话"] {
         assert!(
             messages.iter().any(|m| m["role"] == "user" && text(&m["content"]) == demand),
-            "{demand}: {view}"
+            "{demand}: {messages:?}"
         );
     }
     assert!(
         !messages.iter().any(|m| text(&m["content"]).contains(&"N".repeat(1000))),
-        "large notice was not shortened: {view}"
+        "large notice was not shortened: {messages:?}"
     );
 }
 
@@ -4287,7 +4288,7 @@ fn minimum_input_fits_first_request_with_runtime_tools() {
     assert!(required < 4096);
     let available = history_budget(&json!({"max_tokens":4096-required}), &tools, 4096);
     assert_eq!(available, history.iter().map(context::estimate).sum::<usize>() + 256);
-    assert!(context::prepare(&history, available).is_ok());
+    assert!(context::prepare(history, available).is_ok());
     assert!(minimum_input(&json!({"window":4096,"memory":true}), vec![]) > required as u64);
 }
 
@@ -4413,7 +4414,7 @@ fn appended_requirement_preempts_a_prepared_model_attempt() -> Result<()> {
     event(&mut current, "user", "先等等");
     rt.lock()?.save(&current)?;
     let result = rt.infer("a", &json!({}), &[], &[json!({})], &AtomicBool::new(false),
-        &Dummy, Some((version, prepared, json!({}))), &mut |_| {})?;
+        &Dummy, Some((version, prepared, context::Usage::default())), &mut |_| {})?;
     assert!(result.is_none());
     assert_eq!(rt.lock()?.load("a")?, current);
     Ok(())

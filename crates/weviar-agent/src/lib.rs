@@ -53,7 +53,7 @@ pub fn minimum_input(config: &Value, tools: Vec<Value>) -> u64 {
         json!({"role":"user","content":"你好"}),
     ];
     let margin = config["window"].as_u64().unwrap_or(32768) / 20;
-    (request_overhead(&tools) + messages.iter().map(context::estimate).sum::<usize>() + 256) as u64 + margin
+    (request_overhead(&tools) + context::fit(&messages) + 256) as u64 + margin
 }
 
 pub struct Inference<'a> {
@@ -213,7 +213,15 @@ fn push(s: &mut Value, m: Value) {
 fn count(s: &Value, k: &str) -> u64 {
     s[k].as_u64().unwrap_or_default()
 }
+fn new_id(db: &Connection) -> rusqlite::Result<String> {
+    db.prepare_cached("SELECT lower(hex(randomblob(16)))")?.query_row([], |r| r.get(0))
+}
+
 impl Inner {
+    fn result_body(&self, session: &str, reference: &str) -> rusqlite::Result<String> {
+        self.db.prepare_cached("SELECT body FROM results WHERE session=? AND ref=?")?
+            .query_row([session, reference], |row| row.get(0))
+    }
     fn version(&self, id: &str) -> Result<i64> {
         self.db.query_row("SELECT version FROM session_list WHERE id=?", [id], |r| r.get(0))
             .context("未找到会话")
@@ -502,9 +510,7 @@ impl Runtime {
             );
         }
         let mut s = if id.is_empty() && op == "start" {
-            id = inner
-                .db
-                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            id = new_id(&inner.db)?;
             json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
         } else {
             inner.snapshot(&id, op == "tool-detail")?.1
@@ -766,8 +772,11 @@ impl Runtime {
         if until <= from
             || count(s, "summaries") > 0
             || !budget::can_summarize(s, config)
-            || current.iter().map(context::estimate).sum::<usize>() <= budget
         {
+            return Ok(current);
+        }
+        let current_cost = context::fit(&current);
+        if current_cost <= budget {
             return Ok(current);
         }
         // Keep each source bounded. A failed summary never replaces the source.
@@ -798,7 +807,7 @@ impl Runtime {
             }
             source.push_str(&row);
             source_cost += row_cost;
-            if raw[idx + 1]["role"] == "user" {
+            if raw.get(idx + 1).is_some_and(|next| next["role"] == "user") {
                 end = idx + 1;
                 boundary = source.len()
             }
@@ -822,8 +831,7 @@ impl Runtime {
         let candidate = view(end, summary);
         let useful = out["finish_reason"] == "stop"
             && !summary.is_empty()
-            && candidate.iter().map(context::estimate).sum::<usize>()
-                < current.iter().map(context::estimate).sum::<usize>();
+            && context::fit(&candidate) < current_cost;
         let g = self.lock()?;
         check(cancel)?;
         let mut live = g.load(id)?;
@@ -889,13 +897,10 @@ impl Runtime {
             let images = s["images"]
                 .as_array()
                 .filter(|a| !a.is_empty() && config["vision"] == true);
-            let mut prepared = context::prepare(
-                &working,
+            let (mut messages, usage) = context::prepare(
+                working,
                 budget.saturating_sub((image_count + images.map_or(0, Vec::len)) * 1024),
             )?;
-            let Value::Array(mut messages) = prepared["messages"].take() else {
-                bail!("无法构造上下文")
-            };
             if image_count > 0 {
                 pictures::attach(&mut messages, &s)?
             }
@@ -906,7 +911,7 @@ impl Runtime {
                 blocks.extend_from_slice(images);
                 messages.push(json!({"role":"user","content":blocks}));
             }
-            let response = self.infer(id, config, &messages, &tools, cancel, host, Some((version, s, prepared)), &mut |chunk| {
+            let response = self.infer(id, config, &messages, &tools, cancel, host, Some((version, s, usage)), &mut |chunk| {
                 if let Ok(mut g) = self.lock() {
                     if !cancel.load(Ordering::Acquire) {
                         if let Some(job) = g.jobs.get_mut(id) {
