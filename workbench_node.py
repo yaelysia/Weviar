@@ -1006,7 +1006,11 @@ class Node:
             if (cached and (not is_local or descriptor['instance']==slot.get('instance'))
                     and capabilities.component_ready(cached.url,capability,account)):
                 checked();return result(cached,slot['instance'])
-            if cached:cached.close()
+            if cached:
+                with self.component_lock:
+                    if slot.get('proxy') is cached:
+                        slot['proxy'] = None
+                        cached.close()
             if is_local:transport={'kind':'local'}
             else:
                 command=self.ssh_command(endpoint,account)
@@ -1048,15 +1052,23 @@ class Node:
                 target_port=descriptor.get('port')
                 if type(target_port) is not int or not 0<target_port<=65535:raise ValueError('控制台端口无效')
                 transport={'kind':'command','argv':[*command[:-2],'-o','StrictHostKeyChecking=yes','-T','-W',f'127.0.0.1:{target_port}','peer']}
-            proxy=wevia_console.Proxy(descriptor,transport=transport)
-            checked()
-            with self.component_lock:
-                if slot['closed'].is_set():
-                    proxy.close();raise ValueError('设备连接已变化，请重新探测')
-                slot.update(proxy=proxy,instance=descriptor['instance'])
-            if not capabilities.component_ready(proxy.url,capability,account):
-                proxy.close();raise ValueError('无法验证控制台健康状态，请检查组件和连接')
-            checked();return result(proxy,descriptor['instance'])
+            proxy = wevia_console.Proxy(descriptor, transport=transport)
+            # Until registration the constructor's caller is the sole owner.
+            # Closing the pairing cannot see or dispose of this proxy yet.
+            try:
+                checked()
+                if not capabilities.component_ready(proxy.url, capability, account):
+                    raise ValueError('无法验证控制台健康状态，请检查组件和连接')
+                checked()
+                value = result(proxy, descriptor['instance'])
+                with self.component_lock:
+                    if slot['closed'].is_set():
+                        raise ValueError('设备连接已变化，请重新探测')
+                    slot.update(proxy=proxy, instance=descriptor['instance'])
+                return value
+            except BaseException:
+                proxy.close()
+                raise
 
     @staticmethod
     def stop_component_tunnel(child):

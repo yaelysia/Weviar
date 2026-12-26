@@ -196,7 +196,8 @@ class NodeRoutingTest(unittest.TestCase):
                     'proxy': Mock(url=f'http://127.0.0.1:{port}')}
         generation = self.node.storage.peer_connection(endpoint, peer)
         self.node.component_tunnels[('local', 'local', capabilities.CLAUDE)] = cached(10000)
-        self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)] = cached(10001)
+        self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)] = remote = cached(10001)
+        stale = remote['proxy']
         with patch.object(self.node, 'local', return_value={'endpoint': 'b' * 64}), \
                 patch.object(wb.wevia_loopback, 'account_name', return_value='bob'), \
                 patch('wevia_console.read_descriptor', return_value={'instance': 'running'}), \
@@ -209,7 +210,22 @@ class NodeRoutingTest(unittest.TestCase):
             with patch.object(self.node, 'ssh_command', side_effect=ValueError('new connection')):
                 with self.assertRaisesRegex(ValueError, 'new connection'):
                     self.node.component_url(endpoint, capabilities.CLAUDE)
-            self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)]['proxy'].close.assert_called_once()
+            stale.close.assert_called_once()
+            self.assertIsNone(remote['proxy'])
+
+    def test_close_during_proxy_creation_releases_unregistered_handle_once(self):
+        proxy = Mock()
+        def create(*args, **kwargs):
+            self.node.close_peer_components()
+            return proxy
+        with patch.object(self.node, 'local', return_value={'endpoint': 'b'*64}), \
+                patch('wevia_console.read_descriptor', return_value={'instance': 'running'}), \
+                patch('wevia_console.Proxy', side_effect=create):
+            with self.assertRaisesRegex(ValueError, '设备连接已变化'):
+                self.node.component_url('local', capabilities.CLAUDE)
+        self.node.close_peer_components()
+        proxy.close.assert_called_once()
+        self.assertFalse(self.node.component_tunnels)
 
 
     def test_node_service_recovers_receiver_and_keeps_last_verified_capabilities(self):
