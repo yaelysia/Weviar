@@ -413,6 +413,9 @@ class CloudManagementTest(unittest.TestCase):
         ]
         self.assertEqual(cloud.measure(data), 30)
         self.assertEqual(cloud.active_stats(data), (30, 12))
+        retry = [b'{"stats":{"bytes":16,"pendingAssistanceBytes":4}}',
+                 b'{"stats":{"bytes":16,"retryBytes":4}}']
+        self.assertEqual(cloud.measure(retry), 20)
         self.assertEqual(cloud.quota_fields({'total': None, 'used': 0, 'free': -1}), {'used': 0})
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

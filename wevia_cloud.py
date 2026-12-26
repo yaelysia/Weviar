@@ -1,8 +1,9 @@
 """Node-local cloud traffic policy and durable per-transfer accounting."""
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from functools import cache
+from pathlib import Path
 import json
-import math
 import os
 import re
 import sqlite3
@@ -89,20 +90,14 @@ def quota_fields(value):
     return result
 
 
+@cache
+def _sql(name):
+    # The source node reads the same statements embedded in the packaged Rust node.
+    return (Path(__file__).resolve().parent / 'terminal-prototype/src/storage/cloud' / name).read_text(encoding='utf-8')
+
+
 def timed_uncertain(db, remote, direction, first, last, period):
-    # Only current-window jobs drive the receipt lookup, not all retained history.
-    timed = db.execute('''SELECT COALESCE(SUM(t.uncertain),0)
-        FROM (SELECT DISTINCT job FROM traffic_minutes
-              WHERE remote=?1 AND direction=?2 AND minute BETWEEN ?3 AND ?4) AS b
-        CROSS JOIN traffic AS t
-        WHERE t.job=b.job AND t.remote=?1 AND t.direction=?2 AND t.timed=1''',
-        (remote, direction, first, last)).fetchone()[0]
-    empty = db.execute('''SELECT COALESCE(SUM(t.uncertain),0) FROM traffic AS t
-        WHERE t.month=?3 AND t.remote=?1 AND t.direction=?2 AND t.timed=1 AND t.bytes=0
-        AND NOT EXISTS(SELECT 1 FROM traffic_minutes AS b
-                       WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction)''',
-        (remote, direction, period)).fetchone()[0]
-    return timed + empty
+    return db.execute(_sql('timed_uncertain.sql'), (remote, direction, first, last, period)).fetchone()[0]
 
 
 def network_bytes(event):
@@ -112,41 +107,49 @@ def network_bytes(event):
     count = stats.get('bytes')
     if type(count) is not int or not 0 <= count <= MAX_VALUE:
         return None
-    # Rclone counts server-side copy/move as bytes too, although they never
-    # crossed the local client. Exclude those from the transfer payload estimate.
-    for key in ('serverSideCopyBytes', 'serverSideMoveBytes'):
-        amount = stats.get(key, 0)
-        if type(amount) is int and amount >= 0:
-            count -= amount
-    return max(0, count)
+    # Exclude server-side traffic, but charge retries and pending assistance.
+    for key, sign in (('serverSideCopyBytes', -1), ('serverSideMoveBytes', -1),
+                      ('retryBytes', 1), ('pendingAssistanceBytes', 1)):
+        if key in stats:
+            amount = stats[key]
+            if type(amount) is int and 0 < amount <= (1 << 64) - 1:
+                count = max(0, count + sign * amount)
+    return count if count <= MAX_VALUE else None
 
 
 def measure(lines):
-    best = None
-    for line in lines:
-        try:
-            value = network_bytes(json.loads(line))
-        except (ValueError, UnicodeError):
-            continue
-        if value is not None:
-            best = max(value, best or 0)
-    return best
+    return active_stats(lines)[0]
+
+
+_decode = json.JSONDecoder().decode
+
+
+def sample(line):
+    try:
+        # Rclone emits UTF-8 JSON objects. Keep encoding detection for legacy logs.
+        if type(line) is bytes and line.startswith(b'{"'):
+            event = _decode(line.decode('utf-8', 'surrogatepass'))
+        else:
+            event = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    count = network_bytes(event)
+    return (event, count) if count is not None else None
+
+
+def sample_speed(event):
+    rate = event['stats'].get('speed')
+    return int(rate) if type(rate) in (int, float) and 0 <= rate <= MAX_VALUE else None
 
 
 def active_stats(lines):
-    count, speed = None, None
+    count = last = None
     for line in lines:
-        try:
-            event = json.loads(line)
-            value = network_bytes(event)
-        except (ValueError, UnicodeError):
-            continue
-        if value is None:
-            continue
-        count = max(value, count or 0)
-        rate = event['stats'].get('speed')
-        speed = int(rate) if type(rate) in (int, float) and math.isfinite(rate) and 0 <= rate <= MAX_VALUE else None
-    return count, speed
+        if point := sample(line):
+            last, value = point
+            if count is None or value > count:
+                count = value
+    return count, sample_speed(last) if last else None
 
 
 def measure_file(path):
@@ -213,15 +216,11 @@ class TrafficScan:
                     if not line or not line.endswith(b'\n'):
                         break
                     self.offset = stream.tell()
-                    try:
-                        event = json.loads(line)
-                        count = network_bytes(event)
-                    except (ValueError, UnicodeError):
+                    point = sample(line)
+                    if point is None:
                         continue
-                    if count is None:
-                        continue
-                    rate = event['stats'].get('speed')
-                    self.speed = int(rate) if type(rate) in (int, float) and math.isfinite(rate) and 0 <= rate <= MAX_VALUE else None
+                    event, count = point
+                    self.speed = sample_speed(event)
                     delta = max(0, count - (self.count or 0))
                     self.count = max(count, self.count or 0)
                     if delta:
@@ -241,21 +240,9 @@ class Ledger:
     def open(self):
         db = sqlite3.connect(self.path)
         try:
-            db.execute('CREATE TABLE IF NOT EXISTS policy (remote TEXT PRIMARY KEY, value TEXT NOT NULL)')
-            db.execute('''CREATE TABLE IF NOT EXISTS traffic (
-                job TEXT NOT NULL, remote TEXT NOT NULL, direction TEXT NOT NULL,
-                month TEXT NOT NULL, bytes INTEGER NOT NULL, uncertain INTEGER NOT NULL,
-                timed INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (job, remote, direction))''')
+            db.executescript(_sql('schema.sql'))
             if 'timed' not in {row[1] for row in db.execute('PRAGMA table_info(traffic)')}:
                 db.execute('ALTER TABLE traffic ADD COLUMN timed INTEGER NOT NULL DEFAULT 0')
-            db.execute('CREATE INDEX IF NOT EXISTS traffic_period ON traffic(month, remote, direction)')
-            db.execute('''CREATE TABLE IF NOT EXISTS traffic_minutes (
-                job TEXT NOT NULL, remote TEXT NOT NULL, direction TEXT NOT NULL,
-                minute INTEGER NOT NULL, bytes INTEGER NOT NULL,
-                PRIMARY KEY (job, remote, direction, minute))''')
-            db.execute('CREATE INDEX IF NOT EXISTS traffic_minutes_remote ON traffic_minutes(remote, minute, direction)')
-            db.execute('CREATE TABLE IF NOT EXISTS traffic_settlements(job TEXT PRIMARY KEY, log_stamp TEXT NOT NULL)')
         except Exception:
             db.close()
             raise
@@ -273,12 +260,14 @@ class Ledger:
     def scan(self, job, folder, now):
         identifier = job['id']
         created = job.get('created')
-        if type(created) not in (float, int) or not math.isfinite(created) or created < 0 or created > now:
-            # Compatibility for v1 receipts. A monthly-only receipt cannot
-            # be reconstructed as a real daily measurement without a start time.
+        # An earlier wall time in the same billing minute still identifies that
+        # minute. Old month-only receipts cannot supply a daily split.
+        if type(created) not in (float, int) or not 0 <= created // 60 <= now // 60:
             return None
         scanner = self.scans.setdefault(identifier, TrafficScan())
-        return scanner.read(folder / identifier / 'transfer.log', created, now)
+        scanner.read(folder / identifier / 'transfer.log', min(created, now), now)
+        scanner.uncertain |= created > now
+        return scanner
 
     def settle(self, db, jobs, folder, now):
         # Keep receipts independent of the UI's bounded transfer history.
@@ -288,36 +277,30 @@ class Ledger:
             remotes = scope(job.get('source'), job.get('destination'))
             if not remotes:
                 continue
-            stored = db.execute('SELECT bytes, timed, uncertain FROM traffic WHERE job=? LIMIT 1', (job['id'],)).fetchone()
             try:
                 metadata = (folder / job['id'] / 'transfer.log').stat()
                 stamp = f'{metadata.st_size}:{metadata.st_mtime_ns}'
             except OSError:
                 stamp = None
-            previous = db.execute('SELECT log_stamp FROM traffic_settlements WHERE job=?', (job['id'],)).fetchone()
-            repair = stamp is not None and (not previous or previous[0] != stamp) and (
-                job.get('lifetime_version') == 1 or (job.get('failure') or {}).get('code') == 'interrupted')
-            if not repair and stored and stored[1] and (stored[0] or not stored[2] or db.execute(
-                    'SELECT 1 FROM traffic_minutes WHERE job=? LIMIT 1', (job['id'],)).fetchone()):
+            resumable = job.get('lifetime_version') == 1 or (job.get('failure') or {}).get('code') == 'interrupted'
+            stored = db.execute(_sql('settlement.sql'), (job['id'], stamp if resumable else None)).fetchone()
+            if stored and stored[2]:
                 self.scans.pop(job['id'], None)
                 continue
             scanner = self.scan(job, folder, now)
-            measured = scanner.count if scanner else None
-            count = job.get('cloud_bytes')
-            if stored:
-                count = max(stored[0], count or 0)
-            if measured is not None:
-                count = max(measured, count or 0)
+            readings = (job.get('cloud_bytes'), stored and stored[0], scanner and scanner.count)
+            count = max((n for n in readings if n is not None), default=None)
             buckets = dict(scanner.buckets) if scanner else {}
             # Preserve an existing worker receipt even if a log was lost or
             # the older worker had already measured more bytes.
-            if scanner and count is not None and count > sum(buckets.values()):
+            missing = (count or 0) - sum(buckets.values())
+            if scanner and missing > 0:
                 minute = int(job['created'] // 60)
-                buckets[minute] = buckets.get(minute, 0) + count - sum(buckets.values())
+                buckets[minute] = buckets.get(minute, 0) + missing
                 scanner.uncertain = True
             timed = int(scanner is not None)
             uncertain = int(bool(count is None or not timed or (scanner and scanner.uncertain) or
-                                 job.get('phase') != 'complete' or (stored and stored[2])))
+                                 job.get('phase') != 'complete' or (stored and stored[1])))
             if timed and uncertain and not buckets:
                 # An interrupted job with no measured bytes still belongs
                 # to a logical period, which can differ from its UTC month.
@@ -347,107 +330,91 @@ class Ledger:
         logical, day_start, month_start = period_bounds(now, policy)
         last_minute = int(now // 60)
         history_start = day_start - 6 * 1440
-        today = dict.fromkeys(('upload', 'download'), 0)
-        monthly = dict(today)
-        history = [{ 'date': (logical - timedelta(days=6-i)).strftime('%m/%d'), 'upload': 0, 'download': 0}
+        period = logical.strftime('%Y-%m')
+        monthly = dict.fromkeys(('upload', 'download'), 0)
+        history = [{'date': (logical - timedelta(days=6-i)).strftime('%m/%d'), 'upload': 0, 'download': 0}
                    for i in range(7)]
-        # Aggregate in SQLite, not one Python object per recorded minute.
-        for direction, daily, month_total in db.execute(
-                '''SELECT direction,
-                   SUM(CASE WHEN minute>=? THEN bytes ELSE 0 END),
-                   SUM(CASE WHEN minute>=? THEN bytes ELSE 0 END)
-                   FROM traffic_minutes WHERE remote=? AND minute BETWEEN ? AND ? GROUP BY direction''',
-                (day_start, month_start, remote, min(day_start, month_start), last_minute)):
-            today[direction] = daily
-            monthly[direction] = month_total
-        for direction, day, count in db.execute(
-                '''SELECT direction, (minute-?)/1440 AS day, SUM(bytes) FROM traffic_minutes
-                   WHERE remote=? AND minute BETWEEN ? AND ? GROUP BY direction,day''',
-                (history_start, remote, history_start, last_minute)):
-            if 0 <= day < 7:
-                history[day][direction] += count
+        for slot, up, down in db.execute(_sql('window.sql'), (remote, month_start, history_start, last_minute)):
+            if slot >= 0:
+                history[slot].update(upload=up, download=down)
+            if slot < 0 or history_start + slot * 1440 >= month_start:
+                monthly['upload'] += up
+                monthly['download'] += down
         legacy = 0
-        uncertain = dict.fromkeys(('upload', 'download'), 0)
+        uncertain = dict.fromkeys(monthly, 0)
         # V1 month-only rows already pruned from the task history are still
         # included in their original month, but cannot supply daily history.
         for direction, count, failures in db.execute(
                 '''SELECT direction,SUM(bytes),SUM(uncertain) FROM traffic
                    WHERE remote=? AND month=? AND timed=0 GROUP BY direction''',
-                (remote, logical.strftime('%Y-%m'))):
+                (remote, period)):
             monthly[direction] += count
             legacy += count
             uncertain[direction] += failures
-        for direction in uncertain:
-            uncertain[direction] += timed_uncertain(db, remote, direction, min(day_start, month_start),
-                                                    last_minute, logical.strftime('%Y-%m'))
         usage = {}
-        for direction in ('upload', 'download'):
-            current = (active or {}).get((remote, direction))
-            running = current[1] if current else None
+        for direction in monthly:
+            uncertain[direction] += timed_uncertain(db, remote, direction, month_start, last_minute, period)
+            identifier, running = (active or {}).get((remote, direction), (None, None))
             active_count = (running.count or 0) if running else 0
             if running:
-                identifier, _ = current
-                buckets = dict(running.buckets)
+                # Minute totals already include the stored part of a recovered job.
+                extra = dict(running.buckets)
+                settled = 0
                 stored = db.execute('SELECT bytes,timed,uncertain,month FROM traffic WHERE job=? AND remote=? AND direction=?',
                                     (identifier,remote,direction)).fetchone()
                 present = in_window = False
                 for minute,count in db.execute('SELECT minute,bytes FROM traffic_minutes WHERE job=? AND remote=? AND direction=?',
                                                (identifier,remote,direction)):
                     present = True
-                    in_window |= min(day_start,month_start) <= minute <= last_minute
-                    if day_start <= minute <= last_minute:
-                        today[direction] -= count
-                    if month_start <= minute <= last_minute:
-                        monthly[direction] -= count
-                    if history_start <= minute <= last_minute:
-                        history[(minute-history_start)//1440][direction] -= count
-                    buckets[minute] = max(buckets.get(minute,0),count)
+                    in_window |= month_start <= minute <= last_minute
+                    settled += count
+                    if minute in extra:
+                        extra[minute] = max(0, extra[minute] - count)
                 estimated = running.uncertain
                 if stored:
                     count,timed,failure,stored_month = stored
                     active_count = max(active_count,count)
-                    in_month = stored_month == logical.strftime('%Y-%m')
+                    in_month = stored_month == period
                     if not timed and in_month:
                         monthly[direction] -= count
                         legacy -= count
                     if failure and ((not timed and in_month) or (timed and (in_window or (count==0 and not present and in_month)))):
                         uncertain[direction] -= 1
                     estimated |= failure
-                    missing = max(0,count-sum(buckets.values()))
+                    missing = max(0, count - settled - sum(extra.values()))
                     if missing and in_month:
-                        buckets[month_start] = buckets.get(month_start,0)+missing
+                        extra[month_start] = extra.get(month_start, 0) + missing
                         estimated = True
-                for minute, count in buckets.items():
-                    if day_start <= minute <= last_minute:
-                        today[direction] += count
+                for minute, count in extra.items():
                     if month_start <= minute <= last_minute:
                         monthly[direction] += count
                     if history_start <= minute <= last_minute:
                         history[(minute-history_start)//1440][direction] += count
                 uncertain[direction] += int(estimated)
+            today = history[-1][direction]
             daily_limit = policy[direction + '_day_limit']
             monthly_limit = policy[direction + '_limit']
-            usage[direction] = {'today': today[direction], 'bytes': monthly[direction],
-                'day_remaining': None if daily_limit is None else max(0, daily_limit-today[direction]),
+            usage[direction] = {'today': today, 'bytes': monthly[direction],
+                'day_remaining': None if daily_limit is None else max(0, daily_limit-today),
                 'remaining': None if monthly_limit is None else max(0, monthly_limit-monthly[direction]),
                 'active': active_count, 'running': running is not None,
                 'speed': running.speed if running else 0, 'uncertain': uncertain[direction]}
         return usage, history, legacy
 
     def summary(self, names, jobs, folder, now):
-        active = {}
+        active, running = {}, set()
         with closing(self.open()) as db, db:
             self.settle(db, jobs, folder, now)
             policies = self.policies(db)
             for job in jobs:
                 if job.get('phase') != 'running' or not job.get('cloud_month'):
                     continue
+                running.add(job['id'])
                 scanner = self.scan(job, folder, now)
                 if scanner is not None:
                     for key in scope(job.get('source'), job.get('destination')):
                         active[key] = (job['id'], scanner)
-            self.scans = {key: scanner for key, scanner in self.scans.items()
-                          if any(job['id'] == key and job.get('phase') == 'running' for job in jobs)}
+            self.scans = {key: scanner for key, scanner in self.scans.items() if key in running}
             rows = []
             for remote in names:
                 policy = policies.get(remote, default_policy())
