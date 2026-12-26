@@ -24,6 +24,16 @@ function Write-WeviaUpdateFile([string]$file,$value) {
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 
+# An already selected slot may be Alpha. The release discovery and install
+# paths still accept stable releases only.
+function ConvertTo-WeviaVersionKey([string]$value) {
+    if ($value -cnotmatch '^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-alpha\.([1-9][0-9]{0,5}))?\z') {
+        throw '发布版本号无效。'
+    }
+    $rank = if ($Matches[4]) { [int]$Matches[4] } else { 1000000 }
+    [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], $rank)
+}
+
 function Get-WeviaReleaseTarget([string]$root,[string]$expected='') {
     $root = [IO.Path]::GetFullPath($root)
     $legacy = Join-Path $root 'workbench-node.ps1'
@@ -39,7 +49,8 @@ function Get-WeviaReleaseTarget([string]$root,[string]$expected='') {
         $pidName = 'node.pid'
     }
     $manifest = Read-WeviaUpdateFile (Join-Path $app 'wevia-release.json')
-    if (!$manifest -or $manifest.version -cnotmatch '^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$' -or
+    $null = ConvertTo-WeviaVersionKey $manifest.version
+    if (!$manifest -or
         ($expected -and $manifest.version -cne $expected) -or
         ($runtime -eq 'rust' -and $manifest.node_runtime -cne 'rust') -or
         !(Test-Path -LiteralPath $launcher -PathType Leaf)) {
@@ -54,9 +65,9 @@ function Get-WeviaUpdateTarget([string]$state) {
         $pointer = Read-WeviaUpdateFile (Join-Path $folder 'current.json')
         $baseline = (Read-WeviaUpdateFile (Join-Path $PSScriptRoot 'wevia-release.json')).version
         if ($pointer.slot -is [string] -and $pointer.version -is [string] -and
-            $pointer.slot -cmatch '^v[0-9.]+-[0-9a-f]{32}$' -and
-            $pointer.version -cmatch '^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$' -and
-            $pointer.slot.StartsWith("v$($pointer.version)-") -and [version]$pointer.version -ge [version]$baseline) {
+            $pointer.slot -cmatch '^v[0-9.]+(?:-alpha\.[0-9]+)?-[0-9a-f]{32}\z' -and
+            $pointer.slot.StartsWith("v$($pointer.version)-") -and
+            (ConvertTo-WeviaVersionKey $pointer.version) -ge (ConvertTo-WeviaVersionKey $baseline)) {
             $candidate = Join-Path $folder "versions\$($pointer.slot)"
             return Get-WeviaReleaseTarget $candidate $pointer.version
         }
@@ -209,7 +220,7 @@ function Get-WeviaUpdateAsset($release,[string]$installed,[string]$arch,$manifes
         throw 'GitHub 未返回正式发行版。'
     }
     $version = $release.tag_name.Substring(1)
-    if ([version]$version -le [version]$installed) { return @{version=$version} }
+    if ((ConvertTo-WeviaVersionKey $version) -le (ConvertTo-WeviaVersionKey $installed)) { return @{version=$version} }
     $template = $manifest.archives.PSObject.Properties[$arch].Value
     $asset = $null
     if ($template) {
@@ -471,7 +482,7 @@ function Invoke-WeviaUpdate([string]$operation,[string]$state,[int]$nodePid,[str
         try {
             $active = ((Get-CimInstance Win32_Process).CommandLine -join "`n")
             foreach ($item in Get-ChildItem -LiteralPath $versions -Directory) {
-                if ($item.Name -cmatch '^v[0-9.]+-[0-9a-f]{32}$' -and $item.Name -notin $slot,$previous -and
+                if ($item.Name -cmatch '^v[0-9.]+(?:-alpha\.[1-9][0-9]{0,5})?-[0-9a-f]{32}\z' -and $item.Name -notin $slot,$previous -and
                     !$item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -and !$active.Contains($item.Name)) {
                     Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
                 }
