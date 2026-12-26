@@ -1,26 +1,11 @@
 const assert = require('node:assert/strict');
-const {spawnSync} = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const {pathToFileURL} = require('node:url');
 const test = require('node:test');
+const {pageTest} = require('./browser.cjs');
 
-async function exerciseNode() {
-    const $id = id => document.getElementById(id);
-    const shown = node => Boolean(node && node.offsetParent !== null);
-    const find = (root, label) => [...root.querySelectorAll('button,a')].find(item => item.textContent.trim() === label);
-    const clickText = (root, label) => {
-        const button = find(root, label);
-        if (!button || button.disabled || !shown(button)) throw Error('Missing enabled button: ' + label);
-        button.click();
-    };
-    const check = (condition, message) => { if (!condition) throw Error(message); };
-    const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
-    async function until(condition, message) {
-        for (let i = 0; i < 150; i++) { if (condition()) return; await tick(10); }
-        throw Error(message);
-    }
+async function exerciseNode({id: $id, shown, find, press: clickText, check, tick, wait}) {
+    const until = wait(150);
     const peerId = 'a'.repeat(64), sharedId = 'b'.repeat(64);
     const sessionId = '1234567890abcdef', secondId = 'abcdef1234567890';
     const caps = ['terminal.ssh', 'terminal.sessions', 'agent.codex', 'agent.codex.delegate', 'agent.claude-code', 'agent.claude-code.console'];
@@ -386,13 +371,9 @@ async function exerciseNode() {
     check(new Set([...document.querySelectorAll('[id]')].map(el=>el.id)).size === document.querySelectorAll('[id]').length, 'duplicate control IDs');
 }
 
-async function exerciseClaudeOwnership(){
-    const check=(ok,why)=>{if(!ok)throw Error(why)};
+async function exerciseClaudeOwnership({check, wait}) {
     const type=text=>{editor.value=text;editor.dispatchEvent(new Event('input'))};
-    const until=async fn=>{
-        for(let i=0;i<160;i++){if(fn())return;await new Promise(r=>setTimeout(r,10))}
-        throw Error('等待超时 '+fn);
-    };
+    const until = wait(160, 10, condition => '等待超时 ' + condition);
     let releaseOpen,releaseSend,releaseSettings,history=[],partial=false;
     const writes=[],requests=[];
     window.fetch=async (url,options={})=>{
@@ -478,7 +459,7 @@ async function exerciseClaudeOwnership(){
     check(requests.filter(([u])=>u==='/api/cc-open').every(([,b])=>!b.new),'出现隐式新建');
 }
 
-async function exerciseClaudeReload(){
+async function exerciseClaudeReload({wait}) {
     const restored=sessionStorage.getItem('reload-check');
     let sends=0;
     window.fetch=async (url,options={})=>{
@@ -504,11 +485,8 @@ async function exerciseClaudeReload(){
         return {ok:true,json:async()=>data};
     };
     await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
-    async function until(check){
-        // Virtual time runs ahead of the real reload on a busy machine.
-        for(let n=0;n<500;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
-        throw Error('刷新会话等待超时');
-    }
+    // Virtual time runs ahead of the real reload on a busy machine.
+    const until = wait(500, 10, () => '刷新会话等待超时');
     if(!restored){
         await until(()=>!$('new-session').disabled);
         $('new-session').click();
@@ -533,8 +511,7 @@ async function exerciseClaudeReload(){
         !$('pending').textContent.includes('被 Hook 拦住的消息'))throw Error('刷新丢失待确认消息、覆盖新草稿或自动重发');
 }
 
-async function exerciseClaude() {
-    const byId = id => document.getElementById(id);
+async function exerciseClaude({id: byId, wait}) {
     let registered = false, opened, holdWrite, failWrite=false, failOpen=true, reads=0;
     const writes=[], submissions=[];
     let menu=false, screenRevision=1, confirmed=false, moved=false;
@@ -603,10 +580,7 @@ async function exerciseClaude() {
         return {ok:true,json:async()=>data};
     };
     await new Promise(r=>addEventListener('load',r,{once:true}));
-    async function until(fn,msg) {
-        for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,10));}
-        throw Error(msg);
-    }
+    const until = wait();
     byId('add-project').click();
     await until(()=>byId('children').children.length,'执行端目录没有列出');
     byId('children').firstElementChild.click();
@@ -778,18 +752,9 @@ async function exerciseClaude() {
     if(ids.length!==new Set(ids).size)throw Error('重复控件');
 }
 
-async function exerciseManagement() {
+async function exerciseManagement({id: $id, check, wait, click}) {
     let releaseSlowConfig,holdStatus=false,releaseStatus,holdRoute=false,releaseRoute;
-    const $id = id => document.getElementById(id);
-    const check = (condition, message) => { if (!condition) throw Error(message); };
-    const until = async (condition, message) => {
-        for (let i=0;i<400;i++){if(condition())return;await new Promise(r=>setTimeout(r,10));}
-        throw Error(message);
-    };
-    const click = (root,name) => {
-        const b=[...root.querySelectorAll('button,a')].find(b=>b.textContent.trim()===name);
-        check(b&&!b.disabled,'Missing enabled '+name);b.click();
-    };
+    const until = wait(400);
     const endpoint='a'.repeat(64), shared='b'.repeat(64);
     const caps=['node.management.v1','terminal.ssh'];
     const toolRegistry={revision:0,tools:[]};
@@ -1088,48 +1053,12 @@ async function exerciseManagement() {
         'New batch dialog did not capture the current pairing');
 }
 
-function browserCheck(t, file, exercise, claude = false, narrow = false) {
-    const bins = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome','chromium','chromium-browser'];
-    const chrome = bins.find(bin => process.platform === 'win32' && path.isAbsolute(bin)
-        ? fs.existsSync(bin) : spawnSync(bin,['--version'],{encoding:'utf8'}).status === 0);
-    assert.ok(chrome, 'Chrome or Chromium required');
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(),'wevia-console-ui-'));
-    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-    const root = path.resolve(__dirname,'..');
-    let html = fs.readFileSync(path.join(root,file),'utf8').replace(/(href|src)="\/(?:(?:assets|vendor)\/)?([^"/]+)"/g,
-        (_,attr,name)=>attr+'="'+pathToFileURL(path.join(root,['markdown-it.min.js','xterm.js','xterm.css'].includes(name)?'vendor/'+name:name)).href+'"');
-    if (claude) html = html.replace(/<!-- standalone -->[\s\S]*?<!-- \/standalone -->/g,'').replace('<body>','<body class="wevia-node-claude" data-native-history="available" data-native-rename="available" data-native-fork="available" data-execution-device="执行设备测试">');
-    const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
-    let page = path.join(dir,'index.html');
-    fs.writeFileSync(page,html.replace('<head>','<head>'+harness));
-    if (narrow) {
-        const child = pathToFileURL(page).href;
-        page = path.join(dir,'viewport.html');
-        // Headless Chrome enforces a minimum outer window width. An iframe
-        // gives the actual application a measured 360px layout viewport.
-        fs.writeFileSync(page, '<!doctype html><body><iframe id="viewport" width="360" height="860" style="border:0" src="'+child+'"></iframe><script>addEventListener("message",e=>{if(e.source===document.getElementById("viewport").contentWindow)document.body.textContent=e.data;});</script></body>');
-    }
-    const {stdout,stderr,status,error} = spawnSync(chrome,['--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--force-prefers-reduced-motion',
-        '--window-size=1440,960','--user-data-dir='+path.join(dir,'profile'),'--virtual-time-budget='+(exercise===exerciseAiRuntime?26000:14000),'--dump-dom',pathToFileURL(page).href],
-        {encoding:'utf8',timeout:35000});
-    assert.ifError(error);assert.equal(status,0,stderr);
-    assert.match(stdout.slice(stdout.lastIndexOf('<body')), /CONSOLE_PASS<\/body>/);
-}
-test('unified node workspace keeps existing operations and selected terminal identity', t=>browserCheck(t,'nodes.html',exerciseNode));
+pageTest('unified node workspace keeps existing operations and selected terminal identity', exerciseNode);
 
-async function exerciseCodex() {
-    const get = name => document.getElementById('agents-'+name);
-    const shown = node => Boolean(node && node.offsetParent !== null);
-    const check = (ok,msg)=>{ if(!ok) throw Error(msg); };
-    const until = async (fn,why='')=>{
-        for(let i=0;i<150;i++) { if(fn()) return; await new Promise(r=>setTimeout(r,20)); }
-        throw Error('等待 Codex 界面超时 '+why+' '+get('status')?.textContent+' '+get('notice')?.textContent);
-    };
-    const press=(root,label)=>{
-        const control=[...root.querySelectorAll('button,a')].find(b=>b.textContent.trim()===label);
-        check(control&&!control.disabled&&shown(control),'找不到可用的按钮：'+label);
-        control.click();
-    };
+async function exerciseCodex({section, shown, check, wait, press}) {
+    const get = section('agents');
+    const until = wait(150, 20, why =>
+        '等待 Codex 界面超时 ' + why + ' ' + get('status')?.textContent + ' ' + get('notice')?.textContent);
     const caps=['agent.codex.owned.v1','agent.codex.delegate','agent.codex.history.v1','terminal.background.v1','agent.codex.limits.v1','project.agent.mcp.v1','agent.panel.v1'];
     const endpoint='b'.repeat(64);
     const panel={local:{name:'fixture',platform:'linux',version:'1',running:true,ssh_account:'test',capabilities:caps},csrf:'fixture',directory:[],
@@ -1444,19 +1373,10 @@ async function exerciseCodex() {
     await until(()=>get('prompt').value==='线程草稿','切换设备丢失了草稿');
 }
 
-async function exerciseAgents() {
-    const get=name=>document.getElementById('agents-'+name);
-    const shown=node=>Boolean(node&&node.offsetParent!==null);
-    const check=(ok,msg)=>{if(!ok) throw Error(msg);};
-    const until=async (fn,why='')=>{
-        for(let i=0;i<150;i++){if(fn())return;await new Promise(r=>setTimeout(r,15));}
-        throw Error('等待会话界面超时 '+why+' '+get('status').textContent+' '+get('notice').textContent);
-    };
-    const press=(root,label)=>{
-        const control=[...root.querySelectorAll('button,a')].find(b=>b.textContent.trim()===label);
-        check(control&&!control.disabled,'找不到可用的按钮：'+label);
-        control.click();
-    };
+async function exerciseAgents({section, shown, check, wait, click: press}) {
+    const get = section('agents');
+    const until = wait(150, 15, why =>
+        '等待会话界面超时 ' + why + ' ' + get('status').textContent + ' ' + get('notice').textContent);
     const cc=['agent.claude-code','agent.claude-code.console','agent.claude-code.history','agent.codex.owned.v1','agent.claude.panel.v1','agent.panel.v1','project.agent.mcp.v1'];
     const id='b'.repeat(64),self='a'.repeat(64),calls=[],now=Date.now();
     const node={name:'Remote',platform:'linux',capabilities:cc};
@@ -1742,13 +1662,10 @@ async function exerciseAgents() {
 }
 // A native log may advance without a state notification, even after the worker
 // reported idle. Only the selected, visible conversation should follow it.
-async function exerciseSessionRefresh() {
-    const get=name=>document.getElementById('agents-'+name);
-    const check=(ok,why)=>{if(!ok)throw Error(why);};
-    const until=async (fn,why)=>{
-        for(let i=0;i<220;i++){if(fn())return;await new Promise(r=>setTimeout(r,20));}
-        throw Error(why+' '+get('status').textContent+' '+get('items').textContent.slice(-120));
-    };
+async function exerciseSessionRefresh({section, check, wait}) {
+    const get = section('agents');
+    const until = wait(220, 20, why =>
+        why + ' ' + get('status').textContent + ' ' + get('items').textContent.slice(-120));
     const nav=key=>document.querySelector('#main-nav [data-key='+key+']').click();
     const item=title=>[...get('list').querySelectorAll('.item')].find(row=>row.querySelector('b').textContent===title);
     const panel={local:{name:'Desk',platform:'linux',version:'1',running:true,ssh_account:'me',
@@ -1867,30 +1784,20 @@ async function exerciseSessionRefresh() {
     check(first.isConnected&&[...get('items').querySelectorAll('.agent-answer')].map(n=>n.textContent.trim()).join()==='上轮结果,最终答复'&&!get('prompt').disabled,'旧记录串页、翻页丢失或输入未恢复');
     check(!writes.length,'只读跟随触发写入 '+writes.join());
 }
-test('会话同步在空闲后补齐正文，断线、翻页和外部任务结束后继续跟随',t=>browserCheck(t,'nodes.html',exerciseSessionRefresh));
-test('会话列表合并各台设备，Claude Code 的查看、发送、审批和分出都绑定原会话',t=>browserCheck(t,'nodes.html',exerciseAgents));
-test('Codex 原生检索、分页、续接与断线回执',t=>browserCheck(t,'nodes.html',exerciseCodex));
-test('Codex 原生对话在窄屏可操作',t=>browserCheck(t,'nodes.html',exerciseCodex,false,true));
-test('Claude terminal uses the execution device folder picker and Chinese controls', t=>browserCheck(t,'cc.html',exerciseClaude,true));
-test('Claude terminal pins writes, receipts, settings and local draft imports to their original session',t=>browserCheck(t,'cc.html',exerciseClaudeOwnership,true));
-test('Claude terminal notification recovery and controls fit a narrow viewport', t=>browserCheck(t,'cc.html',exerciseClaude,true,true));
-test('Claude refresh preserves both the unconfirmed prompt and next draft without replay', t=>browserCheck(t,'cc.html',exerciseClaudeReload,true));
-test('unified node tables and operations fit a 360px viewport with the rail open', t=>browserCheck(t,'nodes.html',exerciseNode,false,true));
+pageTest('会话同步在空闲后补齐正文，断线、翻页和外部任务结束后继续跟随', exerciseSessionRefresh);
+pageTest('会话列表合并各台设备，Claude Code 的查看、发送、审批和分出都绑定原会话', exerciseAgents);
+pageTest('Codex 原生检索、分页、续接与断线回执', exerciseCodex);
+pageTest('Codex 原生对话在窄屏可操作', exerciseCodex, {narrow: true});
+pageTest('Claude terminal uses the execution device folder picker and Chinese controls', exerciseClaude, {claude: true});
+pageTest('Claude terminal pins writes, receipts, settings and local draft imports to their original session', exerciseClaudeOwnership, {claude: true});
+pageTest('Claude terminal notification recovery and controls fit a narrow viewport', exerciseClaude, {claude: true, narrow: true});
+pageTest('Claude refresh preserves both the unconfirmed prompt and next draft without replay', exerciseClaudeReload, {claude: true});
+pageTest('unified node tables and operations fit a 360px viewport with the rail open', exerciseNode, {narrow: true});
 
-test('remote management keeps the selected device and routes batch updates independently', t=>browserCheck(t,'nodes.html',exerciseManagement));
+pageTest('remote management keeps the selected device and routes batch updates independently', exerciseManagement);
 
-async function exerciseProjects() {
-    const id = key => document.getElementById(key);
-    const click = (parent,label) => {
-        const control = [...parent.querySelectorAll('button,a')].find(b=>b.textContent.trim()===label);
-        if (!control || control.disabled) throw Error('不能点击 '+label);
-        control.click();
-    };
-    const check = (condition,message) => { if (!condition) throw Error(message); };
-    const until = async (condition,message) => {
-        for (let i=0;i<100;i++) { if (condition()) return; await new Promise(r=>setTimeout(r,10)); }
-        throw Error(message);
-    };
+async function exerciseProjects({id, click, check, wait}) {
+    const until = wait();
     const a = 'a'.repeat(64), b = 'b'.repeat(64);
     const agents=['terminal.sessions','agent.claude-code.console','project.agent.mcp.v1'];
     const members = [a,b].map((endpoint,i)=>({endpoint,member:'member'+i,incarnation:'generation'+i,local:!i,name:i?'Windows 节点':'工作站'}));
@@ -2186,12 +2093,9 @@ async function exerciseProjects() {
     check(id('project-summary').textContent.includes('目录已经全部移除') && id('project-session').disabled &&
         !id('project-detail').hidden && !id('project-add').disabled && !id('project-remove').disabled, '空项目应允许补目录或删除，并暂停新建会话');
 }
-test('项目页登记真实目录，会话按登记的设备和目录打开', t=>browserCheck(t,'nodes.html',exerciseProjects));
+pageTest('项目页登记真实目录，会话按登记的设备和目录打开', exerciseProjects);
 
-async function exerciseConsoleFeedback() {
-    const id = key => document.getElementById(key);
-    const check = (value, message) => { if (!value) throw Error(message); };
-    const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function exerciseConsoleFeedback({id, check, tick}) {
     const panel = {local:{name:'反馈测试节点',platform:'linux',version:'fixture',capabilities:[]},
         peers:[],directory:[],storage_devices:[],csrf:'fixture'};
     window.fetch = async (_, options = {}) => {
@@ -2296,13 +2200,11 @@ async function exerciseConsoleFeedback() {
     await tick(4200);
     check(!error.isConnected, '后台产生的错误通知没有在展示后正常消失');
 }
-test('公共确认、命令面板及通知在窄屏、叠层和后台恢复时保持可用', t=>browserCheck(t,'nodes.html',exerciseConsoleFeedback,false,true));
+pageTest('公共确认、命令面板及通知在窄屏、叠层和后台恢复时保持可用', exerciseConsoleFeedback, {narrow: true});
 
-async function exerciseMessages() {
+async function exerciseMessages({section, tick, check, shown}) {
     let lists=0;
-    const ui = name => document.getElementById('messages-' + name);
-    const tick = ms => new Promise(r=>setTimeout(r, ms));
-    const check = (condition, title) => { if (!condition) throw Error(title); };
+    const ui = section('messages');
     const peer = {endpoint:'a'.repeat(64),member:'fixture',incarnation:'v1'};
     const owner = {endpoint:'desk',member:'desktop',incarnation:'v1'};
     const other = {...peer,endpoint:'b'.repeat(64)};
@@ -2354,7 +2256,6 @@ async function exerciseMessages() {
     };
     for(let i=0;i<80 && document.getElementById('home-view')?.hidden!==false;i++)await tick(20);
     const open = key => document.querySelector('#main-nav [data-key='+key+']').click();
-    const shown = node => Boolean(node && node.offsetParent !== null);
     open('messages');
     await tick(100);
     check(ui('warning').textContent.includes('1 条') && ui('send').disabled,'Missing skipped record or empty-send guard');
@@ -2437,18 +2338,11 @@ async function exerciseMessages() {
     if (innerWidth<500) { document.querySelector('#messages-view .list-back').click(); check(shown(ui('nav')),'窄屏不能返回设备列表'); }
     check(document.documentElement.scrollWidth<=innerWidth+1,'Messages overflowed viewport');
 }
-test('消息页绑定设备并自动查询原文件回执，不重发',t=>browserCheck(t,'nodes.html',exerciseMessages));
-test('消息页在窄屏保留可用的会话与发送操作',t=>browserCheck(t,'nodes.html',exerciseMessages,false,true));
+pageTest('消息页绑定设备并自动查询原文件回执，不重发', exerciseMessages);
+pageTest('消息页在窄屏保留可用的会话与发送操作', exerciseMessages, {narrow: true});
 
-async function exerciseAiRuntime() {
-    const $id = id => document.getElementById(id);
-    const shown = node => Boolean(node && node.offsetParent !== null);
-    const check = (ok, why) => { if (!ok) throw Error(why); };
-    const tick = () => new Promise(resolve=>setTimeout(resolve,80));
-    const until=async (ok,why)=>{
-        for(let i=0;i<60;i++){if(ok())return;await tick()}
-        throw Error(why)
-    };
+async function exerciseAiRuntime({id: $id, shown, check, tick, wait}) {
+    const until = wait(60, 80);
     const press = (root, label) => {
         const control = [...root.querySelectorAll('button,a')].find(item => item.textContent.trim() === label && shown(item));
         check(control && !control.disabled, '找不到可用的按钮：' + label);
@@ -2538,7 +2432,7 @@ async function exerciseAiRuntime() {
     mode4('始终允许').click();
     await until(()=>$id('confirm-dialog').open,'放开整组写操作没有确认');
     $id('confirm-dialog').querySelector('[value=cancel]').click();
-    await tick();
+    await tick(80);
     check(!permission().value,'取消后仍放开了权限');
     mode4('只看').click();
     check(!permission().value&&config.querySelector('[data-cap="terminal.session.list"]').value==='allow','「只看」放开了会做改动的操作');
@@ -2600,7 +2494,7 @@ async function exerciseAiRuntime() {
     // 离开再回来，不重复提交；等确认的请求在首页和会话里都能处理。
     mode='waiting';
     $id('main-nav').querySelector('[data-key=devices]').click();
-    await tick();
+    await tick(80);
     $id('main-nav').querySelector('[data-key=home]').click();
     const card=()=>$id('home-weave').querySelector('[data-row="ai/one"]');
     await until(()=>card()?.textContent.includes('pwd')&&$id('home-lead').textContent.includes('1 件事等你确认'),'首页没有显示待确认的命令');
@@ -2680,7 +2574,7 @@ async function exerciseAiRuntime() {
     check(!input('key').value&&permission().value==='ask'&&input('events').checked,'功能权限没有保留');
 
     // 分享现有密钥需要确认，拒绝后不会发送。再次确认只提交角色，不回填密钥。
-    await tick();
+    await tick(80);
     input('shared').value='shared';
     input('shared').dispatchEvent(new Event('change'));
     const role=config.querySelector('[data-credential]');
@@ -2691,7 +2585,7 @@ async function exerciseAiRuntime() {
     await until(()=>$id('confirm-dialog').open,'共享密钥没有确认');
     check($id('confirm-dialog').textContent.includes('Server'),'没有列出持钥设备');
     $id('confirm-dialog').querySelector('[value=cancel]').click();
-    await tick();
+    await tick(80);
     check(calls.filter(c=>c.op==='save').length===1,'取消后仍发送了授权');
     press(config,'保存');
     await until(()=>$id('confirm-dialog').open,'第二次共享没有确认');
@@ -2729,8 +2623,8 @@ async function exerciseAiRuntime() {
     check(calls.filter(c=>c.op==='save').length===savesBefore,'仅使用时重复保存服务');
     check(document.documentElement.scrollWidth<=innerWidth,'共享模型区域超出页面宽度');
 }
-test('中控离开再回来不重复派单，确认、核对和停止都指向原会话', t=>browserCheck(t,'nodes.html',exerciseAiRuntime));
-test('中控在窄屏可以首次配置、交代目标和处理确认', t=>browserCheck(t,'nodes.html',exerciseAiRuntime,false,true));
+pageTest('中控离开再回来不重复派单，确认、核对和停止都指向原会话', exerciseAiRuntime, {budget: 26000});
+pageTest('中控在窄屏可以首次配置、交代目标和处理确认', exerciseAiRuntime, {narrow: true, budget: 26000});
 // 协作台在节点里也加载 wevia-ui.css，只用它开头的配色。
 test('协作台的配色齐全，主控台的样式不作用到它', () => {
     const read = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');

@@ -1,24 +1,9 @@
-const assert = require('node:assert/strict');
-const {spawnSync} = require('node:child_process');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const {pathToFileURL} = require('node:url');
-const test = require('node:test');
+const {pageTest} = require('./browser.cjs');
 
-// Run the shipped page and scripts in a browser, replacing only the network boundary.
-async function exerciseExplorer() {
-    const byId = id => document.getElementById('storage-' + id);
+async function exerciseExplorer({section, check, tick, wait}) {
+    const byId = section('storage');
     const textButton = (root, text) => [...root.querySelectorAll('button')].find(b => b.textContent.trim() === text);
-    const check = (condition, message) => { if (!condition) throw new Error(message); };
-    const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
-    async function waitFor(condition, message) {
-        for (let i = 0; i < 100; i++) {
-            if (condition()) return;
-            await tick(10);
-        }
-        throw new Error(message);
-    }
+    const waitFor = wait();
     const source = {id: 'local', kind: 'local', name: '本机', path: '/home', status: 'online', roots: ['/'],
         shortcuts: [{id: 'work', name: '工作目录', path: '/work'}]};
     const remote = {id: 'remote/drive', kind: 'remote', name: '云盘', path: '', status: 'configured'};
@@ -646,14 +631,9 @@ async function exerciseExplorer() {
 }
 
 
-async function exerciseNativeExplorer() {
-    const byId = id => document.getElementById('storage-' + id);
-    const check = (condition, message) => { if (!condition) throw new Error(message); };
-    const tick = () => new Promise(resolve => setTimeout(resolve, 10));
-    async function waitFor(condition, message) {
-        for (let i = 0; i < 150; i++) { if (condition()) return; await tick(); }
-        throw new Error(message);
-    }
+async function exerciseNativeExplorer({section, check, tick, wait}) {
+    const byId = section('storage');
+    const waitFor = wait(150);
     const local = {id:'local',kind:'local',name:'本机',path:'/work',status:'online'};
     const phone = {id:'peer/phone',kind:'native',platform:'android',name:'测试手机',path:'',connection:'generation-1',status:'online',object_storage:true};
     const owner = {endpoint:'e'.repeat(64),member:'m'.repeat(64),incarnation:'a'.repeat(32)};
@@ -705,7 +685,7 @@ async function exerciseNativeExplorer() {
     storageView.openLocation(phone.id, '/data', phone.connection);
     await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
     check(calls.some(p=>p.action==='storage-browse' && p.location.source==='local'),'Home must load while the catalog is pending');
-    finishSources();await tick();
+    finishSources();await tick(10);
     check(row('已授权目录'),'Late catalog reset the active member folder');
     check(!pane().querySelector('.note').hidden && pane().querySelector('.note').textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
     check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
@@ -728,7 +708,7 @@ async function exerciseNativeExplorer() {
     storageView.openLocation(phone.id, '/data', phone.connection);
     await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
     check(calls.some(p=>p.action==='storage-browse' && p.location.source==='local'),'Home must load while the catalog is pending');
-    finishSources();await tick();
+    finishSources();await tick(10);
     check(row('已授权目录'),'Late catalog reset the active member folder');
     check(!pane().querySelector('.note').hidden && pane().querySelector('.note').textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
     check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
@@ -736,7 +716,7 @@ async function exerciseNativeExplorer() {
     await waitFor(()=>row('已授权目录') && !refreshing(),'Native catalog did not reopen');
     check(byId('pasteBtn').disabled,'The grant catalog must not be offered as a writable directory');
     pane().dispatchEvent(new KeyboardEvent('keydown',{key:'v',ctrlKey:true,bubbles:true}));
-    await tick();
+    await tick(10);
     check(!calls.some(c=>c.action==='storage-copy'),'Keyboard paste submitted a copy without a destination ObjectRef');
     nav('本机').click();
     await waitFor(()=>!byId('pasteBtn').disabled,'Native clipboard cannot target a local directory');
@@ -752,14 +732,9 @@ async function exerciseNativeExplorer() {
 }
 
 // 多选以后逐项提交：同一个云盘一次只交一项，被拒绝的留下原因，结果不明的不重发。
-async function exerciseSelection() {
-    const byId = id => document.getElementById('storage-' + id);
-    const check = (condition, message) => { if (!condition) throw new Error(message); };
-    const tick = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms));
-    async function waitFor(condition, message) {
-        for (let i = 0; i < 150; i++) { if (condition()) return; await tick(); }
-        throw new Error(message);
-    }
+async function exerciseSelection({section, check, tick, wait}) {
+    const byId = section('storage');
+    const waitFor = wait(150);
     const local = {id: 'local', kind: 'local', name: '本机', path: '/work', status: 'online', roots: ['/'], shortcuts: []};
     const drive = {id: 'remote/drive', kind: 'remote', name: '云盘', path: '', status: 'configured'};
     let names = ['a.txt', 'b.txt', 'c.txt', 'd.txt'], refuse = '', offline = false;
@@ -802,7 +777,7 @@ async function exerciseSelection() {
     const side = document.getElementById('side'), toasts = () => document.getElementById('toast-stack').textContent;
     const job = (name, state) => [...side.querySelectorAll('.job')].find(item => item.querySelector('b').textContent === '复制 ' + name && item.querySelector('.state').textContent === state);
     const button = (root, text) => [...root.querySelectorAll('button')].find(item => item.textContent === text && !item.hidden);
-    const settle = async (phase = 'complete') => { jobs.find(item => item.phase === 'running').phase = phase; storageView.receiveStatus({jobs: jobs.map(item => ({...item}))}); await tick(); };
+    const settle = async (phase = 'complete') => { jobs.find(item => item.phase === 'running').phase = phase; storageView.receiveStatus({jobs: jobs.map(item => ({...item}))}); await tick(10); };
     await waitFor(() => row('a.txt'), 'Files did not load');
     check(rows()[0].textContent.includes('文件夹') && row('a.txt').textContent.includes('2026/12/22 23:48') && row('a.txt').textContent.includes('TXT 文档1 KiB'), 'Columns lost the date, type or size');
 
@@ -867,35 +842,8 @@ async function exerciseSelection() {
     check(copies.length === 6 && !button(side, '再试一次'), 'An unknown submission was sent again');
 }
 
-function browserCheckExplorer(t, narrow = false, exercise = exerciseExplorer) {
-    const browsers = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome', 'chromium', 'chromium-browser'];
-    const chrome = browsers.find(bin => process.platform === 'win32' && path.isAbsolute(bin)
-        ? fs.existsSync(bin) : spawnSync(bin, ['--version'], {encoding: 'utf8'}).status === 0);
-    assert.ok(chrome, 'Set CHROME_BIN to a Chrome or Chromium executable to run the storage UI regression.');
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wevia-storage-ui-'));
-    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
-    const root = path.resolve(__dirname, '..');
-    const html = fs.readFileSync(path.join(root, 'nodes.html'), 'utf8').replace(/(href|src)="\/([^"/]+)"/g,
-        (_, attr, file) => `${attr}="${pathToFileURL(path.join(root, file)).href}"`);
-    const harness = `<script>function report(message) { document.body.textContent = message; if (parent !== window) parent.postMessage(message, '*'); }
-        (${exercise.toString()})().then(() => report('EXPLORER_PASS'), error => report('EXPLORER_FAIL ' + error.stack));</script>`;
-    let page = path.join(dir, 'index.html');
-    fs.writeFileSync(page, html.replace('<head>', '<head>' + harness));
-    if (narrow) {
-        const child = pathToFileURL(page).href;
-        page = path.join(dir, 'viewport.html');
-        fs.writeFileSync(page, '<!doctype html><body><iframe id="viewport" width="360" height="860" style="border:0" src="' + child + '"></iframe>' +
-            '<script>addEventListener("message", e => { if (e.source === document.getElementById("viewport").contentWindow) document.body.textContent = e.data; });</script></body>');
-    }
-    const {stdout, stderr, status, error} = spawnSync(chrome, ['--headless', '--no-sandbox', '--disable-gpu', '--force-prefers-reduced-motion',
-        '--disable-dev-shm-usage', '--window-size=1440,960', `--user-data-dir=${path.join(dir, 'profile')}`, '--virtual-time-budget=8000',
-        '--dump-dom', pathToFileURL(page).href], {encoding: 'utf8', timeout: 30000});
-    assert.ifError(error);
-    assert.equal(status, 0, stderr);
-    assert.match(stdout.slice(stdout.lastIndexOf('<body>')), /<body>EXPLORER_PASS<\/body>/);
-}
-test('the storage explorer uses the node API and ignores stale browse and transfer responses', t => browserCheckExplorer(t));
-test('the storage panes, cloud policies and transfer controls fit a 360px viewport', t => browserCheckExplorer(t, true));
-
-test('native storage retains ObjectRef navigation, parent history and copy destinations', t => browserCheckExplorer(t, false, exerciseNativeExplorer));
-test('selected files are copied one at a time per cloud, and refused or uncertain ones are not repeated', t => browserCheckExplorer(t, false, exerciseSelection));
+const timing = {budget: 8000, timeout: 30000};
+pageTest('the storage explorer uses the node API and ignores stale browse and transfer responses', exerciseExplorer, timing);
+pageTest('the storage panes, cloud policies and transfer controls fit a 360px viewport', exerciseExplorer, {...timing, narrow: true});
+pageTest('native storage retains ObjectRef navigation, parent history and copy destinations', exerciseNativeExplorer, timing);
+pageTest('selected files are copied one at a time per cloud, and refused or uncertain ones are not repeated', exerciseSelection, timing);
