@@ -9,8 +9,9 @@ impl Runtime {
         tools: &[Value],
         cancel: &AtomicBool,
         host: &dyn Host,
+        mut checkpoint: Option<(Value, Value)>,
         emit: &mut dyn FnMut(&str),
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         let mut candidates = host.candidates();
         if config["remote_only"] == true {
             ensure!(
@@ -29,6 +30,25 @@ impl Runtime {
                 let mut inner = self.lock()?;
                 check(cancel)?;
                 let mut s = inner.load(id)?;
+                // Commit the prepared prompt and first attempt together. A
+                // concurrent append must win before dispatching this prompt.
+                if let Some((mut source, prepared)) = checkpoint.take() {
+                    if s["events"] != source["events"] {
+                        return Ok(None);
+                    }
+                    for key in ["messages", "focus", "skills", "progress", "answer_only", "repair_answer", "closing"] {
+                        s[key] = source[key].take();
+                    }
+                    s["pending"] = Value::Null;
+                    s["state"] = json!("WaitingModel");
+                    if prepared["compacted"] == true && s["compact_at"] != json!(messages.len()) {
+                        event(&mut s, "status", "上下文已精简，原始记录保留");
+                        s["compact_at"] = json!(messages.len());
+                    }
+                    s["checkpoint"] = json!({"through":s["messages"].as_array().unwrap().len(),
+                        "estimate":prepared["estimate"],"compacted":prepared["compacted"],"model":config["model"]});
+                    inner.jobs.get_mut(id).unwrap().draft.clear();
+                }
                 budget::check_turn(&s)?;
                 let summary = tools.is_empty();
                 if summary {
@@ -105,7 +125,7 @@ impl Runtime {
                         s["epoch"] == stamp["epoch"] && s["generation"] == stamp["generation"],
                         "旧代次结果已丢弃"
                     );
-                    return Ok(response);
+                    return Ok(Some(response));
                 }
                 Err(e) if !worker.is_empty() || e.to_string().starts_with("retry:") => {
                     error = Some(e)

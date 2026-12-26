@@ -191,16 +191,12 @@ impl Inner {
             ""
         };
         let mut q = self.db.prepare(&format!(
-            "SELECT version,id,title,state,uncertain,closing FROM session_list
+            "SELECT version,id,title,state,uncertain FROM session_list
              WHERE version < ? {filter} ORDER BY version DESC LIMIT 201"
         ))?;
         let mut rows = q.query_map([before], |r| {
-            let mut state: String = r.get(3)?;
-            if r.get::<_,Option<String>>(5)?.is_some_and(|s| budget::malformed(&s)) {
-                state = "Paused".to_owned();
-            }
             Ok(json!({"version":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,
-                "title":r.get::<_,String>(2)?,"state":state,"uncertain":r.get::<_,bool>(4)?}))
+                "title":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"uncertain":r.get::<_,bool>(4)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let next = (rows.len() > 200).then(|| rows[199]["version"].clone());
         rows.truncate(200);
@@ -209,27 +205,50 @@ impl Inner {
 }
 impl Runtime {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let mut db = Connection::open(path)?;
+        Self::from_connection(Connection::open(path)?)
+    }
+    fn from_connection(mut db: Connection) -> Result<Arc<Self>> {
         // Create/migrate the local store and recover interrupted operations atomically.
         let tx = db.transaction()?;
         continuity::init(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));
-        UPDATE sessions SET body=json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复') WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
+        CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));")?;
+        // A panel connected before a restart still has the old rowid. Recovery
+        // must change the version too, otherwise polling reports "same" forever.
+        tx.execute_batch("INSERT OR REPLACE INTO sessions(id,body)
+            SELECT id,json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复')
+            FROM sessions WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
         tx.execute_batch("CREATE INDEX IF NOT EXISTS waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
         // Keep only compact summaries in this connection. Existing session JSON
         // remains readable by older releases. Every save replaces its rowid.
         tx.execute_batch("CREATE TEMP TABLE session_list(
-            version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER, closing TEXT);
-            INSERT INTO session_list
-            SELECT rowid,id,coalesce(json_extract(body,'$.title'),''),json_extract(body,'$.state'),
-                json_type(body,'$.inflight') IS 'object',
-                CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL
-                     THEN json_extract(body,'$.messages[#-1].content') END
-            FROM sessions;
+            version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER);
             CREATE INDEX session_list_open ON session_list(version)
             WHERE state NOT IN ('Completed','Cancelled','Failed');
             CREATE TEMP TABLE tool_page(version INTEGER,seq INTEGER,section TEXT,body TEXT);")?;
+        // Project interrupted legacy answers before filtering open sessions.
+        // Do not retain (or repeatedly parse) final responses in the list index.
+        {
+            let mut query = tx.prepare("SELECT rowid,id,coalesce(json_extract(body,'$.title'),''),
+                json_extract(body,'$.state'),json_type(body,'$.inflight') IS 'object',
+                CASE WHEN json_extract(body,'$.state')='Completed'
+                     AND json_type(body,'$.closing')='text'
+                     AND json_extract(body,'$.messages[#-1].role')='assistant'
+                     AND json_type(body,'$.messages[#-1].tool_calls') IS NOT 'array'
+                     AND json_type(body,'$.messages[#-1].content')='text'
+                     THEN json_extract(body,'$.messages[#-1].content') END
+                FROM sessions")?;
+            let mut insert = tx.prepare("INSERT INTO session_list VALUES(?,?,?,?,?)")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut state: String = row.get(3)?;
+                if row.get::<_, Option<String>>(5)?.is_some_and(|s| budget::malformed(&s)) {
+                    state = "Paused".to_owned();
+                }
+                insert.execute(params![row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?, state, row.get::<_, bool>(4)?])?;
+            }
+        }
         tx.commit()?;
         Ok(Arc::new(Self(Mutex::new(Inner {
             db,
@@ -670,8 +689,8 @@ impl Runtime {
             json!({"role":"user","content":source}),
         ];
         let out = self
-            .infer(id, &cfg, &prompt, &[], cancel, host, &mut |_| {})
-            .unwrap_or(Value::Null);
+            .infer(id, &cfg, &prompt, &[], cancel, host, None, &mut |_| {})
+            .ok().flatten().unwrap_or(Value::Null);
         let summary = text(&out["message"]["content"]).trim();
         let candidate = view(end, summary);
         let useful = out["finish_reason"] == "stop"
@@ -768,32 +787,7 @@ impl Runtime {
                 blocks.extend_from_slice(images);
                 messages.push(json!({"role":"user","content":blocks}));
             }
-            {
-                let mut g = self.lock()?;
-                check(cancel)?;
-                let mut current = g.load(id)?;
-                if current["events"] != s["events"] {
-                    continue;
-                }
-                current["messages"] = s["messages"].clone();
-                current["focus"] = s["focus"].clone();
-                current["skills"] = s["skills"].clone();
-                current["progress"] = s["progress"].clone();
-                current["pending"] = Value::Null;
-                for key in ["answer_only", "repair_answer", "closing"] {
-                    current[key] = s[key].clone();
-                }
-                current["state"] = json!("WaitingModel");
-                budget::check_turn(&current)?;
-                if prepared["compacted"] == true && current["compact_at"] != json!(messages.len()) {
-                    event(&mut current, "status", "上下文已精简，原始记录保留");
-                    current["compact_at"] = json!(messages.len());
-                }
-                current["checkpoint"] = json!({"through":current["messages"].as_array().unwrap().len(),"estimate":prepared["estimate"],"compacted":prepared["compacted"],"model":config["model"]});
-                g.save(&current)?;
-                g.jobs.get_mut(id).unwrap().draft.clear();
-            }
-            let response = self.infer(id, config, &messages, &tools, cancel, host, &mut |chunk| {
+            let response = self.infer(id, config, &messages, &tools, cancel, host, Some((s, prepared)), &mut |chunk| {
                 if let Ok(mut g) = self.lock() {
                     if !cancel.load(Ordering::Acquire) {
                         if let Some(job) = g.jobs.get_mut(id) {
@@ -803,7 +797,8 @@ impl Runtime {
                 }
             });
             let out = match response {
-                Ok(out) => out,
+                Ok(Some(out)) => out,
+                Ok(None) => continue, // An append invalidated the prepared prompt.
                 Err(e) if e.to_string().starts_with("retry:") && retries < 2 => {
                     retries += 1;
                     for _ in 0..10 * retries {

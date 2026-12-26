@@ -685,3 +685,39 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     assert_eq!(waiting["sessions"][0]["id"], "a");
     Ok(())
 }
+
+#[test]
+fn restart_invalidates_cached_running_state_and_lists_repairable_answers() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE sessions(id TEXT UNIQUE NOT NULL, body TEXT NOT NULL);")?;
+    let mut broken = fixture();
+    broken["id"] = json!("broken");
+    broken["state"] = json!("Completed");
+    broken["closing"] = json!("attempts");
+    push(&mut broken, json!({"role":"assistant","content":"<tool_call>"}));
+    db.execute("INSERT INTO sessions VALUES('broken',?)", [broken.to_string()])?;
+    db.execute("INSERT INTO sessions VALUES('a',?)", [fixture().to_string()])?;
+    let version = db.last_insert_rowid();
+    let rt = Runtime::from_connection(db)?;
+    let get = rt.request(&json!({"op":"get","session":"a","known_version":version}), Arc::new(Dummy), Value::Null)?;
+    assert_eq!(get["state"], "Paused");
+    assert_ne!(get["version"], version);
+    let open = rt.lock()?.list(&json!({"open":true}))?;
+    assert_eq!(open["sessions"][1]["id"], "broken");
+    assert_eq!(open["sessions"][1]["state"], "Paused");
+    Ok(())
+}
+
+#[test]
+fn appended_requirement_preempts_a_prepared_model_attempt() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let prepared = fixture();
+    let mut current = prepared.clone();
+    event(&mut current, "user", "先等等");
+    rt.lock()?.save(&current)?;
+    let result = rt.infer("a", &json!({}), &[], &[json!({})], &AtomicBool::new(false),
+        &Dummy, Some((prepared, json!({}))), &mut |_| {})?;
+    assert!(result.is_none());
+    assert_eq!(rt.lock()?.load("a")?, current);
+    Ok(())
+}
