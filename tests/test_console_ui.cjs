@@ -831,7 +831,7 @@ async function exerciseManagement() {
                 if(p.action==='route-probe'&&p.path==='member')
                     return new Response(JSON.stringify({error:'没有可用中转'}),{status:503});
                 value=p.action==='route-probe'?{path:p.path,ms:42,reused:false,at:1700000000}:
-                    {mode:p.mode||'auto',last:{path:'direct',ms:19,reused:true,at:1700000000}};
+                    {mode:p.mode||'auto',last:{path:'direct',ms:5019,handshake_ms:19,reason:'首选代理超时',reused:true,at:1700000000}};
             }
             else if(p.action==='node-manage'){
                 calls.push(p);
@@ -955,7 +955,8 @@ async function exerciseManagement() {
     buttonNamed('优先代理').click();
     check(!calls.some(x=>x.action==='route-settings'&&x.save),'读取前改变线路策略');
     holdRoute=false;releaseRoute();
-    await until(()=>!body.inert&&body.textContent.includes('19 ms'),'远端端口阻塞了本机线路设置');
+    await until(()=>!body.inert&&body.textContent.includes('5019 ms'),'远端端口阻塞了本机线路设置');
+    check(body.textContent.includes('握手 19 ms')&&body.textContent.includes('首选代理超时'),'线路回退遗漏握手时间或首选失败原因');
     click(body,'优先代理');
     await until(()=>calls.some(x=>x.action==='route-settings'&&x.save&&x.mode==='proxy'),'没有保存目标线路');
     click(body,'测试四条线路');

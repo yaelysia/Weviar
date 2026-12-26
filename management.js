@@ -455,7 +455,9 @@ const nodeManagement = (() => {
         if (!result || typeof result !== 'object') return '';
         const parts = [];
         if (withPath) parts.push(routeNames[result.path] || '未知线路');
-        parts.push(Number.isFinite(result.ms) ? '耗时 ' + Math.round(result.ms) + ' ms' : '耗时未知');
+        if (Number.isFinite(result.handshake_ms) && result.handshake_ms < result.ms) {
+            parts.push('选路共用 ' + Math.round(result.ms) + ' ms，所用线路握手 ' + Math.round(result.handshake_ms) + ' ms');
+        } else parts.push(Number.isFinite(result.ms) ? '耗时 ' + Math.round(result.ms) + ' ms' : '耗时未知');
         if (result.reused === true) parts.push('复用已有连接');
         else if (result.reused === false) parts.push('未复用，新建连接');
         if (result.reason != null && String(result.reason).trim()) parts.push('回退原因：' + String(result.reason).trim());

@@ -157,10 +157,10 @@ fn observation(state:&Path, peer:&mesh::Profile) -> PathBuf {
     state.join("mesh").join(format!("route-last-{}.json",peer.endpoint))
 }
 
-pub(super) fn record(state:&Path, peer:&mesh::Profile, path:&str, ms:u64, reused:bool, reason:&str) {
+pub(super) fn record(state:&Path, peer:&mesh::Profile, path:&str, ms:u64, handshake_ms:u64, reused:bool, reason:&str) {
     let _ = write_json(&observation(state,peer), &json!({
         "member":peer.member,"incarnation":peer.incarnation,
-        "last":{"path":path,"ms":ms,"reused":reused,"reason":reason,"at":now_unix()}
+        "last":{"path":path,"ms":ms,"handshake_ms":handshake_ms,"reused":reused,"reason":reason,"at":now_unix()}
     }));
 }
 
@@ -300,11 +300,12 @@ mod tests {
         assert_eq!(policy(state,&local.endpoint)?.0,"auto");
         assert!(super::super::mesh_gateway::probe(state,&peer,"bogus","").is_err());
         assert_eq!(changed.borrow().as_slice(),[peer.endpoint.clone()]);
-        record(state,&peer,"proxy",42,true,"");
+        record(state,&peer,"proxy",5042,42,true,"首选直连超时");
         let mut next=peer.clone();
         next.incarnation="new".into();
         let settings=load(state)?;
-        assert_eq!(view(state,&settings,&peer)["last"]["ms"],42);
+        assert_eq!(view(state,&settings,&peer)["last"]["ms"],5042);
+        assert_eq!(view(state,&settings,&peer)["last"]["handshake_ms"],42);
         assert_eq!(view(state,&settings,&next),json!({"mode":"auto","configured":true,"last":null}));
         action(json!({"endpoint":"local","save":true,"proxy":""}))?;
         assert!(policy(state,&peer.endpoint).is_err());
