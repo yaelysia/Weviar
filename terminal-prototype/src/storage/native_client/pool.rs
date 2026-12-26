@@ -15,6 +15,7 @@ use std::{
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use weviar_core::android_control::AndroidOperation;
 
+#[derive(Clone)]
 pub(crate) struct Timing {
     start: Instant,
     last: Instant,

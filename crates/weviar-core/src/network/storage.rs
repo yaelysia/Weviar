@@ -72,7 +72,7 @@ impl NativeNode {
         let result = async {
             let (_connection, mut client, via) = timeout(handshake, async {
                 check_call_state(&self.inner,&target,lease.epoch)?;
-                let key = serde_json::to_string(&(&target.member, target.via_member.as_ref().map(|r|&r.member)))?;
+                let key = serde_json::to_string(&target)?;
                 let slot = self.inner.links.slot(lease.epoch, &target, true, &key)?;
                 trace.phase("waiting_data_dial");
                 let guard = slot.acquire().await?;

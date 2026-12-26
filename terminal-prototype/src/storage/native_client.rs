@@ -61,10 +61,12 @@ impl Client {
             near:false, asked:std::time::Instant::now() })
     }
 
-    fn current(&self) -> Result<()> {
+    fn current(&self) -> Result<()> { self.current_via(self.via.as_ref()) }
+
+    fn current_via(&self, via: Option<&MemberRef>) -> Result<()> {
         let mut digest = self.roster_digest.lock().map_err(|_|anyhow!("原生名册状态不可用。"))?;
         let snapshot = mesh::export_snapshot(&self.state)?;
-        if let Some(via) = &self.via {
+        if let Some(via) = via {
             ensure!(snapshot.view.active().iter().any(|p|MemberRef::from(p)==*via),"原生中转成员已失效。");
         }
         if *digest == snapshot.digest { return Ok(()); }
@@ -92,20 +94,32 @@ impl Client {
         let rotation = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/30;
         let alternatives = tunnel::relay_candidates(&mesh::active(&self.state)?,&self.local,&self.target,rotation as usize);
         trace.stage("broker");
-        let primary = node::transport::broker::open_native(&self.state, &self.target.endpoint, deadline, class);
-        let (broker, via) = tokio::time::timeout_at(deadline,tunnel::open_path(primary,&alternatives,async |peer| {
-            ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==*peer),
-                "中转成员已失效。");
-            let stream = node::transport::broker::open_native(&self.state,&peer.endpoint,deadline,class).await?;
-            ensure!(stream.is_some(),"本机常驻端点已关闭。");
-            Ok(stream)
+        let mut primary_trace = trace.clone();
+        let primary = async {
+            let path = self.open_path(deadline, &mut primary_trace, class, None).await;
+            path.map(|io|(io,primary_trace))
+        };
+        let ((io, timing), via) = tokio::time::timeout_at(deadline,tunnel::open_path(primary,&alternatives,async |peer| {
+            let mut timing = trace.clone();
+            let io = self.open_path(deadline,&mut timing,class,Some(peer)).await?;
+            Ok((io,timing))
         })).await.map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,"原生通道拨号超时。"))??;
-        // Only the connection in use counts. Shortly after a path was found
-        // the broker still opens streams on the previous, longer one.
-        self.near = via.is_none() && matches!(broker, Some((_, b'W', _)));
+        *trace = timing;
+        let (child, io, near) = io;
+        self.near = near;
         self.asked = std::time::Instant::now();
         self.via = via;
-        trace.nearby(self.near);
+        trace.nearby(near);
+        Ok((child,io))
+    }
+
+    async fn open_path(&self, deadline: tokio::time::Instant, trace: &mut Timing,
+        class: node::transport::broker::Class, via: Option<&MemberRef>)
+        -> Result<(Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>, bool)> {
+        if via.is_some() { self.current_via(via)?; }
+        let broker = node::transport::broker::open_native(&self.state, &via.unwrap_or(&self.target).endpoint, deadline, class).await?;
+        ensure!(via.is_none() || broker.is_some(),"本机常驻端点已关闭。");
+        let near = via.is_none() && matches!(broker, Some((_, b'W', _)));
         let (child, mut stream): (Child, Pipe) = if let Some((socket, route, reused)) = broker {
             trace.path(route, reused);
             (None, Box::new(socket))
@@ -124,13 +138,13 @@ impl Client {
             (Some(child), Box::new(tokio::io::join(output,input)))
         };
         let result = tokio::time::timeout_at(deadline, async {
-            if let Some(via) = self.via.as_ref() {
+            if let Some(via) = via {
                 trace.stage("member_relay");
                 tunnel::authenticate_relay(&mut stream,&self.local,via,&self.target,|data| {
-                    self.current()?;
+                    self.current_via(Some(via))?;
                     mesh::sign(&self.state,data)
                 }).await?;
-                self.current()?;
+                self.current_via(Some(via))?;
             }
             trace.stage("native_header");
             tunnel::write_native(&mut stream,&NativeTunnel {version:1,source:self.local.clone(),target:self.target.clone()}).await?;
@@ -139,7 +153,7 @@ impl Client {
         }).await.map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,
             "原生连接建立超时，尚未提交存储请求。").into()).and_then(|v|v);
         match result {
-            Ok(io)=>Ok((child,io)),
+            Ok(io)=>Ok((child,io,near)),
             Err(error)=>{ reap(child).await; Err(error) }
         }
     }
