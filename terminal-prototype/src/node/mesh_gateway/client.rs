@@ -615,8 +615,8 @@ fn record_actual(state:&Path, target:&mesh::Profile, flight:&Flight, started:Ins
     let path = route_label(flight.native_path, flight.relay.is_some());
     let ms = started.elapsed().as_millis().clamp(1, 600_000) as u64;
     let reason = match reason {
-        "direct_fallback" => "直连未能在限定时间内建立",
-        "proxy_fallback" => "代理线路未能在限定时间内建立",
+        "direct_fallback" => "首选直连未建立，已切换线路",
+        "proxy_fallback" => "首选代理未建立，已切换线路",
         _ => "",
     };
     crate::node::route_settings::record(state, target, path, ms, flight.reused, reason);
@@ -814,7 +814,7 @@ fn ssh_try_forced(
 
 fn ssh_route_race(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile,
-    profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>, reason: &str,
+    profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>, reason: &str, route_start: Instant,
 ) -> Result<()> {
     let paths = if routes.spare {
         let requested = std::env::var("WEVIAR_SPARE_HOP").context("缺少中转成员代次。")?;
@@ -858,17 +858,24 @@ fn ssh_route_race(
                 Err(error)
             }
         }
-    }, |(flight, reply, started)| bridge_verified(state, local, target, routes,
-        (flight, reply), Some((started, reason))))
+    }, |(flight, reply, _)| bridge_verified(state, local, target, routes,
+        (flight, reply), Some((route_start, reason))))
 }
 
 fn ssh_route(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile,
     profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>,
 ) -> Result<()> {
+    let route_start=Instant::now();
     let (mode, proxy) = crate::node::route_settings::policy(state, &target.endpoint)?;
+    // A spare download must actually use the selected member hop. Never
+    // count an ordinary connection to the destination as borrowed bandwidth.
+    if routes.spare {
+        ensure!(mode!="only","仅代理线路不使用成员协作下载。");
+        return ssh_route_race(state,local,target,profiles,routes,deadline,"spare",route_start);
+    }
     match mode.as_str() {
-        "auto" => ssh_route_race(state, local, target, profiles, routes, deadline, "auto"),
+        "auto" => ssh_route_race(state, local, target, profiles, routes, deadline, "auto",route_start),
         "direct" => {
             match ssh_try_forced(state, local, target, broker::Force::Direct, PREFERENCE_WINDOW, deadline) {
                 Ok((flight, reply, started)) => bridge_verified(state, local, target, routes,
@@ -877,13 +884,13 @@ fn ssh_route(
                 Err(_) => {
                     if !proxy.is_empty() {
                         match ssh_try_forced(state,local,target,broker::Force::Proxy(proxy),PREFERENCE_WINDOW,deadline) {
-                            Ok((flight,reply,started)) => return bridge_verified(state,local,target,routes,
-                                (flight,reply),Some((started,"direct_fallback"))),
+                            Ok((flight,reply,_)) => return bridge_verified(state,local,target,routes,
+                                (flight,reply),Some((route_start,"direct_fallback"))),
                             Err(failure) if failure.claimed => return Err(failure.error),
                             Err(_) => {}
                         }
                     }
-                    ssh_route_race(state,local,target,profiles,routes,deadline,"direct_fallback")
+                    ssh_route_race(state,local,target,profiles,routes,deadline,"direct_fallback",route_start)
                 }
             }
         }
@@ -892,7 +899,7 @@ fn ssh_route(
                 Ok((flight, reply, started)) => bridge_verified(state, local, target, routes,
                     (flight, reply), Some((started, "proxy"))),
                 Err(failure) if failure.claimed => Err(failure.error),
-                Err(_) => ssh_route_race(state, local, target, profiles, routes, deadline, "proxy_fallback"),
+                Err(_) => ssh_route_race(state, local, target, profiles, routes,deadline,"proxy_fallback",route_start),
             }
         }
         "only" => {

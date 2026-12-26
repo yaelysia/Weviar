@@ -288,6 +288,8 @@ function peerState(peer) {
         return {label: '受限', tone: 'warn', hint: '本机还没有启用手机接入，所以连不上这台手机。在「设置」的「织域成员」里启用。'};
     if (!phone && peer.result?.ssh_connected)
         return {label: '受限', tone: 'warn', hint: '能登录 SSH，但没有读到织域的信息。请确认织域正在那台设备上运行。'};
+    if (peer.probe_state === 'suspect')
+        return {label: '疑似离线', tone: 'warn', hint: '最近的连接检查失败，可以重试。'};
     return {label: '离线', tone: 'none', offline: true, hint: phone ? '请确认手机能上网，手机上的织域没有被系统关闭，再检查一次连接。'
         : '请确认它已开机并能上网，织域正在运行，再检查一次连接。'};
 }

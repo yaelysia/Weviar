@@ -202,7 +202,7 @@ pub(super) fn operate(state:&Path, v:&Value,
                 save(state,&settings)?;
                 drop(guard);
                 for (id,r) in &settings.routes {
-                    if matches!(r.mode.as_str(),"proxy"|"only"){changed(id);}
+                    if matches!(r.mode.as_str(),"direct"|"proxy"|"only"){changed(id);}
                 }
             }
         }
@@ -308,6 +308,10 @@ mod tests {
         assert_eq!(view(state,&settings,&next),json!({"mode":"auto","configured":true,"last":null}));
         action(json!({"endpoint":"local","save":true,"proxy":""}))?;
         assert!(policy(state,&peer.endpoint).is_err());
+        action(json!({"endpoint":peer.endpoint,"connection":"gen","mode":"direct","save":true}))?;
+        changed.borrow_mut().clear();
+        action(json!({"endpoint":"local","save":true,"proxy":"http://localhost:7888"}))?;
+        assert_eq!(changed.borrow().as_slice(),[peer.endpoint.clone()]);
         Ok(())
     }
 }

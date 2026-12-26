@@ -114,7 +114,8 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
         let unavailable = peer["result"]["unavailable"] == "local_native_disabled";
         let state = if peer["confirmed_via"].is_string() { "online" }
             else if !fresh || unavailable { "unknown" } else if current.is_object() { "online" }
-            else if peer["result"]["ssh_connected"] == true { "ssh_only" } else { "offline" };
+            else if peer["result"]["ssh_connected"] == true { "ssh_only" }
+            else if peer["probe_state"]=="suspect" { "suspect" } else { "offline" };
         let (caps, source) = if current["capabilities"].is_array() {
             (&current["capabilities"], if fresh {"verified_probe"} else {"last_probe"})
         } else if peer["last_node"]["capabilities"].is_array() {

@@ -94,6 +94,7 @@ impl Submitted {
 
 #[derive(Default)]
 struct Lane {
+    generation: Arc<()>,
     wrapper: String,
     idle: VecDeque<Channel>,
     used: Option<Instant>,
@@ -121,6 +122,7 @@ impl Spares {
         let burst = lane.used.replace(Instant::now()).is_some_and(|at| at.elapsed() < BURST);
         lane.depth = if burst { BURST_DEPTH } else { 1 };
         if lane.wrapper != wrapper {
+            lane.generation = Arc::new(());
             lane.wrapper = wrapper.to_owned();
             dead.extend(lane.idle.drain(..));
         }
@@ -135,15 +137,17 @@ impl Spares {
         found
     }
 
-    fn missing(&self, key: &Credential) -> usize {
-        lock(&self.0).lanes.get(key).map_or(0, |lane| lane.depth.saturating_sub(lane.idle.len()))
+    fn pending(&self, key: &Credential, wrapper:&str) -> Option<(Arc<()>,usize)> {
+        let table=lock(&self.0);
+        let lane=table.lanes.get(key).filter(|lane|lane.wrapper==wrapper)?;
+        Some((lane.generation.clone(), lane.depth.saturating_sub(lane.idle.len())))
     }
 
     /// A lane that was forgotten meanwhile does not accept its old channel.
-    fn offer(&self, key: &Credential, channel: Channel) {
+    fn offer(&self, key: &Credential, generation:&Arc<()>, channel: Channel) {
         let mut table = lock(&self.0);
         let refused = match table.lanes.get_mut(key) {
-            Some(lane) if lane.idle.len() < lane.depth => { lane.idle.push_back(channel); None }
+            Some(lane) if Arc::ptr_eq(&lane.generation,generation) && lane.idle.len() < lane.depth => { lane.idle.push_back(channel); None }
             _ => Some(channel),
         };
         drop(table);
@@ -209,10 +213,11 @@ impl Peers {
     /// Starting SSH is quick; its handshake proceeds in the child. A failure
     /// here only means that the next request connects by itself.
     pub(super) fn warm(&self, key: &Credential, wrapper: &str) {
-        for _ in 0..self.spares.missing(key) {
+        let Some((epoch, missing))=self.spares.pending(key,wrapper) else {return};
+        for _ in 0..missing {
             let next = self.ssh(&key.0, &key.1, &key.2).and_then(|argv| Channel::start(&argv, wrapper));
             let Ok(next) = next else { break };
-            self.spares.offer(key, next);
+            self.spares.offer(key,&epoch,next);
         }
         // Revocation changes the registry before it forgets channels. Do not
         // leave one behind that was started between those two steps.
@@ -295,6 +300,20 @@ if request.get('trouble') == 'linger': time.sleep(60)
         peers.spares.forget(Some(&id));
         assert!(lock(&peers.spares.0).lanes.is_empty());
         assert_eq!(lines(&temp, "executed", 0).len(), 3);
+    }
+
+    #[test]
+    fn late_warmup_cannot_reenter_a_rebuilt_lane() {
+        let (_temp, peers, id, token)=fixture();
+        let key=(id.clone(),"fixture".to_owned(),token);
+        let pool=&peers.spares;
+        assert!(pool.take(&key,"shell").is_none());
+        let (epoch,_)=pool.pending(&key,"shell").unwrap();
+        let channel=Channel::start(&peers.ssh(&key.0,&key.1,&key.2).unwrap(),"shell").unwrap();
+        pool.forget(Some(&id));
+        assert!(pool.take(&key,"shell").is_none());
+        pool.offer(&key,&epoch,channel);
+        assert!(lock(&pool.0).lanes[&key].idle.is_empty());
     }
 
     #[test]

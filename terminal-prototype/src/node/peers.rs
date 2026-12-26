@@ -48,6 +48,12 @@ impl Pair {
             .max_by_key(|(_, e)| e.at).map(|(lane, e)| (*lane, e))
     }
 
+    fn suspect(&self) -> bool {
+        self.entry["mesh_incarnation"].is_string() && self.entry["ssh_user"].is_string()
+            && (1..3).contains(&self.probe_failures) && !self.entry["result"]["node"].is_object()
+            && self.entry["result"]["ssh_connected"]!=true
+    }
+
     fn report(&self, row: &mut Value) {
         for key in ["confirmed_at","confirmed_via","channels","last_native_attempt","probe_state"] {
             row.as_object_mut().unwrap().remove(key);
@@ -431,7 +437,10 @@ fn write_pairs(
     if !local_retirements.is_empty() {
         rows.push(&metadata);
     }
-    write_json(&state.join("nodes.json"), &json!(rows))
+    let path=state.join("nodes.json");
+    let data=json!(rows);
+    if json_file(&path).ok().as_ref()==Some(&data) {return Ok(());}
+    write_json(&path, &data)
 }
 
 fn reported(entry: &Value) -> &Value {
@@ -755,6 +764,20 @@ impl Peers {
         }
     }
 
+    pub(super) fn native_enabled(self:&Arc<Self>) {
+        let mut reg=lock(&self.inner);
+        let mut retry=Vec::new();
+        for (id,p) in &mut reg.pairs {
+            if p.entry["result"]["unavailable"]=="local_native_disabled" {
+                p.entry["result"]=Value::Null;
+                p.entry["last_checked"]=Value::Null;
+                retry.push(id.clone());
+            }
+        }
+        for id in retry { self.enqueue(&mut reg,&id,true); }
+        self.pump(&mut reg);
+    }
+
     pub fn refresh_member(&self,id:&str) {
         let mut reg=lock(&self.inner);
         if reg.pairs.get(id).is_some_and(|p|!p.entry["mesh_incarnation"].is_null() && stale(&p.entry,120)) {
@@ -814,7 +837,7 @@ impl Peers {
                     .or_else(|| entry["name"].as_str().filter(|s| !s.is_empty()))
                     .unwrap_or(&id[..12]);
                 let status = if pair.recent().is_some() { "online" }
-                else if entry["result"]["unavailable"] == "local_native_disabled" { "unknown" }
+                else if entry["result"]["unavailable"] == "local_native_disabled" || pair.suspect() { "unknown" }
                 else { match entry["last_checked"]
                     .as_str()
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -859,7 +882,7 @@ impl Peers {
             let result=&entry["result"];
             let name=result["node"]["name"].as_str().filter(|s|!s.is_empty()).or_else(||entry["name"].as_str().filter(|s|!s.is_empty())).unwrap_or(&id[..12]);
             let online = if p.recent().is_some() { json!(true) }
-                else if result["unavailable"] == "local_native_disabled" || stale(entry,120) { Value::Null }
+                else if result["unavailable"] == "local_native_disabled" || stale(entry,120) || p.suspect() { Value::Null }
                 else { json!(result["node"].is_object()) };
             let mut row = json!({"endpoint":id,"name":name,"remark":entry["name"],"ssh_user":entry["ssh_user"],"connection":p.generation,
                 "checked":entry["last_checked"],"online":online,"unavailable":result["unavailable"],"message":result["message"],
@@ -1267,7 +1290,7 @@ pub(super) fn stale(row: &Value, seconds: i64) -> bool {
     row["last_checked"]
         .as_str()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .is_none_or(|checked| checked < now() - chrono::TimeDelta::seconds(seconds))
+        .is_none_or(|checked| !(0..seconds).contains(&now().signed_duration_since(checked).num_seconds()))
 }
 
 #[cfg(test)]
@@ -1354,6 +1377,7 @@ mod tests {
         for state in ["suspect","suspect","offline"] {
             peers.finish_probe(&id,&generation,Err(anyhow::anyhow!("offline fixture")));
             assert_eq!(peers.panel()[0]["probe_state"],state);
+            assert_eq!(peers.peer_rows()[0]["online"],if state=="suspect"{Value::Null}else{json!(false)});
         }
         peers.finish_probe(&id,&generation,Ok(json!({"ssh_connected":true})));
         assert_eq!(peers.panel()[0]["probe_state"],"ssh_only");
@@ -1706,7 +1730,7 @@ mod tests {
 fn cleanup_member_files(state: &Path, members: &[super::mesh::Profile]) -> Result<()> {
     let dir = state.join("mesh");
     if !dir.try_exists()? { return Ok(()); }
-    let local = super::mesh::current_profile(state)?.map(|p|p.incarnation);
+    let local = super::mesh::current_profile(state)?;
     let allowed: HashSet<_> = members.iter().map(|p|(p.endpoint.as_str(),p.incarnation.as_str())).collect();
     let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
     for entry in fs::read_dir(dir)? {
@@ -1717,7 +1741,10 @@ fn cleanup_member_files(state: &Path, members: &[super::mesh::Profile]) -> Resul
         let expired = match parts.as_slice() {
             ["hosts", id, remote] if !name.ends_with(".conf") && endpoint(id) && valid(remote) => !allowed.contains(&(*id,*remote)),
             ["peer", id, remote, owner] if name.ends_with(".conf") && endpoint(id) && valid(remote) && valid(owner) =>
-                !allowed.contains(&(*id,*remote)) || local.as_deref() != Some(*owner),
+                !allowed.contains(&(*id,*remote)) || local.as_ref().map(|p|p.incarnation.as_str()) != Some(*owner),
+            ["peer", id, remote, binding] if name.ends_with(".conf") && endpoint(id) && valid(remote) && endpoint(binding) =>
+                !members.iter().any(|p|p.endpoint==*id && p.incarnation==*remote &&
+                    local.as_ref().is_some_and(|me|super::transport::ssh_binding(me,p)==*binding)),
             _ => false,
         };
         if expired && entry.file_type()?.is_file() { fs::remove_file(entry.path())?; }
