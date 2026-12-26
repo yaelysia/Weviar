@@ -1,5 +1,6 @@
 //! One-request HTTP/1 data connections. Control/cancel uses its own connection;
 //! no file is collected into a JSON value or replayed after an uncertain send.
+use crate::clock::bounded_ms as now_ms;
 use super::{receipt::Claim, BoxReader, StorageContext, StorageDispatcher, ReadRequest, WriteRequest, identifier, invalid};
 use crate::{rpc::{self, ErrorCode, RpcError, RpcResponse, RPC_PROTOCOL, MAX_RESPONSE_BYTES},
     tls::{AuthenticatedIo, AuthenticatedSession, NativeTrust}};
@@ -11,7 +12,7 @@ use hyper::{body::{Body, Frame, Incoming, SizeHint}, client::conn::http1::SendRe
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{error::Error, io, pin::Pin, sync::{Arc, atomic::{AtomicU64, Ordering}},
-    task::{Context, Poll}, time::{Duration, SystemTime, UNIX_EPOCH}};
+    task::{Context, Poll}, time::Duration};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::mpsc, task::JoinHandle, time::timeout};
 
@@ -24,10 +25,6 @@ pub(crate) type HttpBody = UnsyncBoxBody<Bytes, BoxError>;
 pub(crate) fn full_body(bytes: impl Into<Bytes>) -> HttpBody {
     Full::new(bytes.into()).map_err(|never| match never {}).boxed_unsync()
 }
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DataOperation {
@@ -37,19 +34,11 @@ pub enum DataOperation {
     /// interpret a repeated Write or an unknown pending claim as an append.
     ResumeWrite { intent_id: String, previous: String, offset: u64, length: u64, prefix_sha256: String },
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DataRequest {
-    pub protocol: u8,
-    pub request_id: String,
-    pub deadline_unix_ms: u64,
-    pub operation: DataOperation,
-}
+
+/// Data uses the same v1 envelope. Only control calls have a 30-second cap.
+pub type DataRequest = rpc::RpcRequest<DataOperation>;
+
 impl DataRequest {
-    pub fn new(request_id: String, operation: DataOperation, budget: Duration) -> Self {
-        Self { protocol:RPC_PROTOCOL, request_id, deadline_unix_ms:now_ms().saturating_add(
-            budget.as_millis().min(u64::MAX as u128) as u64), operation }
-    }
     pub(crate) fn validate(&self) -> std::result::Result<Duration, RpcError> {
         if self.protocol != RPC_PROTOCOL { return Err(RpcError::before(ErrorCode::UnsupportedProtocol, "数据协议版本不受支持。")); }
         if !identifier(&self.request_id) { return Err(invalid("数据 request_id 无效。")); }
@@ -66,9 +55,7 @@ impl DataRequest {
                 if !identifier(intent_id) || *offset != 0 { return Err(invalid("文件意图无效或请求了未支持的字节续传。")); }
             }
         }
-        let remaining = self.deadline_unix_ms.saturating_sub(now_ms());
-        if remaining == 0 { return Err(RpcError::before(ErrorCode::DeadlineExceeded, "数据请求已经过期。")); }
-        Ok(Duration::from_millis(remaining))
+        self.remaining("数据请求已经过期。")
     }
 }
 

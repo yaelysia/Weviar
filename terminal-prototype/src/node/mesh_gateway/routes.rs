@@ -1,6 +1,7 @@
 //! Short-lived hints shared by independent SSH ProxyCommand processes.
 //! Iroh owns IP/public-relay selection. We can only choose between the
 //! target itself and an authenticated hop through another current member.
+use weviar_core::clock::unix_ms as now;
 use super::{mesh::Profile, RELAY_ATTEMPTS};
 use crate::node::transport::ssh_binding;
 use serde::{Deserialize, Serialize};
@@ -9,16 +10,12 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const TTL: u64 = 300_000;
 const MAX_PATHS: usize = 64;
 const NATIVE: &str = "native";
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Sample {

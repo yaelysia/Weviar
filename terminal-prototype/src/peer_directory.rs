@@ -2,7 +2,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 mod ffi;
 const LIMIT: usize = 512;
@@ -202,11 +201,7 @@ impl Directory {
                         self.rows.remove(&old);
                     }
                 }
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                own.revision = now.max(own.revision + 1);
+                own.revision = weviar_core::clock::unix_ms().max(own.revision + 1);
                 self.rows.insert(owner.into(), own);
                 changed = true;
             }

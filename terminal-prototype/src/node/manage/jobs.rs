@@ -1,3 +1,4 @@
+pub(super) use weviar_core::clock::fractional_seconds as now;
 use super::super::{
     arch,
     components::{self, bin, executable},
@@ -10,15 +11,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use std::env;
 
-pub(super) fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-}
 pub fn busy(v: &Value) -> bool {
     matches!(
         v["phase"].as_str(),

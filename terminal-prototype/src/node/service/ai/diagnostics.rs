@@ -270,9 +270,7 @@ impl PanelHost {
                 &row,
                 cap(c["provider"].as_str().context("缺少 Agent 类型")?)?,
             );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
+        let now = std::time::UNIX_EPOCH.elapsed()?.as_secs();
         if !ready && c["until"].as_u64().is_some_and(|t| t > now) {
             return Ok(None);
         }

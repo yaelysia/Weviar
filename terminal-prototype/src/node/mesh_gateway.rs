@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::{Read,Write}, net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},
     path::{Path,PathBuf}, sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering}},
-    thread, time::{Duration, SystemTime, UNIX_EPOCH}};
+    thread, time::{Duration, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
 
 mod client;
@@ -65,7 +65,7 @@ struct Application {
     reserved_domain: Option<String>,
 }
 
-fn now() -> Result<u64> { Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()) }
+fn now() -> Result<u64> { Ok(UNIX_EPOCH.elapsed()?.as_secs()) }
 
 fn ticket_path(state:&Path) -> PathBuf { state.join("mesh/join-request.json") }
 

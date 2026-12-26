@@ -1,5 +1,6 @@
 //! One authenticated Android input session. Platform observation and input stay
 //! in the service-owned SDK adapter; uncertain mutations are never replayed.
+use crate::clock::unix_ms;
 use crate::{identity::{self, MemberRef},
     request_receipt::{digest, Claim, Domain, Journal, Reply},
     rpc::{ErrorCode, RpcError}};
@@ -7,7 +8,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin,
-    sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+    sync::{Arc, Mutex}};
 use tokio::sync::Semaphore;
 
 fn nodes() -> u16 { 300 }
@@ -18,10 +19,6 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::unknown(ErrorCode::Internal, format!("控制收据不可用：{error}"))
 }
 fn id(value: &str) -> bool { crate::storage::identifier(value) }
-fn unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectOptions {

@@ -4,6 +4,7 @@
 //! bound to the peer's current member enrollment generation; a new enrollment
 //! never inherits an older preference or observation. The default fast path
 //! (no settings file) does not touch the membership roster.
+use weviar_core::clock::seconds as now_unix;
 use super::{mesh, write_json};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,6 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const SETTINGS_FILE: &str = "route-settings.json";
 const LOCK_FILE: &str = "route-settings.lock";
@@ -43,13 +43,6 @@ impl Route {
 
 fn settings_path(state: &Path) -> PathBuf {
     state.join(SETTINGS_FILE)
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
 }
 
 fn load(state: &Path) -> Result<Settings> {

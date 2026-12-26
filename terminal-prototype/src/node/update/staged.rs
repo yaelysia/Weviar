@@ -2,6 +2,7 @@
  //! The receiver allocates a private scratch slot; no request supplies a local
  //! install path. SFTP only writes scratch bytes. A separately verified sealed
  //! snapshot is the sole input of the existing installer.
+use weviar_core::clock::seconds as now;
 use super::*;
 use crate::storage::{rclone,reservation::MemberRef};
 use serde::{Deserialize,Serialize};
@@ -32,10 +33,6 @@ pub(crate) fn valid_id(id:&str)->bool{
     weviar_core::identity::hex_id(id, 32)
 }
 use crate::node::{exclusive_lock, open_lock, sync_json as record};
-fn now()->u64{
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-
 pub(crate) struct Cached {
     pub package:Package,
     pub path:PathBuf,

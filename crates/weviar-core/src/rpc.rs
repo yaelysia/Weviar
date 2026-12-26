@@ -2,6 +2,7 @@
 //! Registered storage/content operations share the same authenticated dispatcher.
 //! There is no URL proxy, account selector,
 //! shell operation, automatic reconnect, or replay of an uncertain request.
+use crate::clock::bounded_ms as unix_ms;
 use crate::{content::ContentOperation, identity::MemberRef,
     android_control::{AndroidOperation, AndroidControlContext, AndroidControlDispatcher},
     storage::{StorageContext, StorageDispatcher, StorageOperation, data::{self, HttpBody}},
@@ -14,7 +15,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{convert::Infallible, future::Future, io::{self, Write}, pin::Pin,
-    sync::{Arc, RwLock}, time::{Duration, SystemTime, UNIX_EPOCH}};
+    sync::{Arc, RwLock}, time::Duration};
 use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::{timeout, timeout_at, Instant}};
 
 pub const RPC_PROTOCOL: u8 = 1;
@@ -46,20 +47,29 @@ pub enum RpcOperation {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RpcRequest {
+pub struct RpcRequest<Op = RpcOperation> {
     pub protocol: u8,
     pub request_id: String,
     pub deadline_unix_ms: u64,
-    pub operation: RpcOperation,
+    pub operation: Op,
 }
 
-impl RpcRequest {
-    pub fn new(request_id: String, operation: RpcOperation, budget: Duration) -> Self {
+impl<Op> RpcRequest<Op> {
+    pub fn new(request_id: String, operation: Op, budget: Duration) -> Self {
         Self { protocol: RPC_PROTOCOL, request_id,
             deadline_unix_ms: unix_ms().saturating_add(budget.as_millis().min(u64::MAX as u128) as u64),
             operation }
     }
 
+    pub(crate) fn remaining(&self, expired: &str) -> Result<Duration, RpcError> {
+        match self.deadline_unix_ms.saturating_sub(unix_ms()) {
+            0 => Err(RpcError::before(ErrorCode::DeadlineExceeded, expired)),
+            ms => Ok(Duration::from_millis(ms)),
+        }
+    }
+}
+
+impl RpcRequest {
     pub(crate) fn validate(&self) -> std::result::Result<Duration, RpcError> {
         if self.protocol != RPC_PROTOCOL {
             return Err(RpcError::before(ErrorCode::UnsupportedProtocol, "原生 RPC 版本不受支持。"));
@@ -79,17 +89,8 @@ impl RpcRequest {
             }
             _ => {}
         }
-        let remaining = self.deadline_unix_ms.saturating_sub(unix_ms());
-        if remaining == 0 {
-            return Err(RpcError::before(ErrorCode::DeadlineExceeded, "请求到达时已经过期。"));
-        }
-        Ok(Duration::from_millis(remaining).min(MAX_CALL_TIME))
+        Ok(self.remaining("请求到达时已经过期。")?.min(MAX_CALL_TIME))
     }
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
-        .as_millis().min(u64::MAX as u128) as u64
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -42,7 +42,7 @@ impl Node {
         if target=="local"||target==local.endpoint {
             ensure!(args["connection"].is_null(),"本机内容操作不接受远端连接代次。");
             let context=StorageContext{member:local.clone(),owner_account:self.owner.clone(),request_id:id,
-                deadline_unix_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64+30000};
+                deadline_unix_ms:std::time::UNIX_EPOCH.elapsed()?.as_millis() as u64+30000};
             let dispatcher=self.storage_dispatcher(&local)?;
             return crate::storage::native_client::executor()?.block_on(dispatcher.content(context,operation)).map_err(Into::into)
         }
@@ -239,8 +239,7 @@ impl Node {
             }
             // The receiver journals all task IDs before launching preflights.
             // A receipt may arrive before even the first task is registered.
-            let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?
-                .as_millis().saturating_sub(row["received_at_ms"].as_u64().unwrap_or(0) as u128);
+            let age = std::time::UNIX_EPOCH.elapsed()?.as_millis().saturating_sub(row["received_at_ms"].as_u64().unwrap_or(0) as u128);
             let pending = phases.iter().any(|p| p == "unknown") && age < 60_000;
             row["attachment_state"] = json!(if pending { "pending" } else { attachment_state(&phases) });
         }
@@ -280,7 +279,7 @@ impl Node {
                 let local = mesh::current_profile(&self.state)?.context("本机成员身份不可用。")?;
                 let recipient = MemberRef::from(&local);
                 let mut row=json!({"item_id":path.file_stem().and_then(|v|v.to_str()).context("内容路径无效。")?,
-                    "request_id":context.request_id,"sender":context.member,"recipient":recipient,"item":body,"received_at_ms":(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64),
+                    "request_id":context.request_id,"sender":context.member,"recipient":recipient,"item":body,"received_at_ms":(std::time::UNIX_EPOCH.elapsed()?.as_millis() as u64),
                     "persisted":true,"read":false});
                 if let Some(files) = body["files"].as_array() {
                     let refs: Vec<ObjectRef> = serde_json::from_value(json!(files))?;

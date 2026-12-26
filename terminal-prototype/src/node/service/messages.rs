@@ -1,5 +1,6 @@
 //! Local panel adapter. Incoming messages retain their sender-scoped receipt;
 //! outgoing messages are journaled locally before the first network operation.
+use weviar_core::clock::unix_ms as now;
 use super::Node;
 use crate::node::{self, mesh};
 use anyhow::{ensure, Context, Result};
@@ -7,9 +8,6 @@ use serde_json::{json, Value};
 use std::{fs, path::Path};
 use weviar_core::{content::{ContentItem, ContentOperation}, identity::MemberRef};
 
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
 fn key(v: &Value) -> Result<&str> {
     let id = v["request_id"].as_str().context("缺少消息编号。")?;
     ensure!(weviar_core::identity::hex_id(id, 32), "消息编号无效。");

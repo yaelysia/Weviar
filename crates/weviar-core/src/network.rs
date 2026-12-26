@@ -1,6 +1,7 @@
 //! One Rust runtime and Iroh endpoint, owned by the platform's node service.
 //! The local platform owns admission UX; only verified, anchored ledger data
 //! can alter native trust. Android stores this directory under noBackupFilesDir.
+use crate::clock::unix_ms;
 use crate::{membership::PROOF_LIMIT, private_state::{persist, read}, identity::{self, MemberRef, Profile, SigningIdentity}, iroh_transport::{self, DialHint},
     ledger::{Proof, View}, rpc::{self, Dispatcher, ErrorCode, ReadOnlySnapshot, RpcClient, RpcError, RpcRequest, SnapshotHandler},
     tls::{NativeCredentials, NativeTls, NativeTrust}, tunnel::{self, NativeTunnel}};
@@ -9,7 +10,7 @@ use iroh::Endpoint;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::PathBuf,
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
 use tokio::{io::AsyncReadExt, runtime::Runtime, sync::Mutex as AsyncMutex, task::{JoinHandle, JoinSet}, time::timeout};
 
 mod diagnostics;
@@ -112,10 +113,6 @@ pub struct NativeNode {
     runtime: Runtime,
     inner: Arc<Inner>,
     lifecycle: Mutex<()>,
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {

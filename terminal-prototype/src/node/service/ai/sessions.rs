@@ -327,9 +327,7 @@ impl PanelHost {
         Ok(result)
     }
     pub(super) fn session_condition(&self, c: &Value) -> Result<Option<Value>> {
-        if std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs()
+        if std::time::UNIX_EPOCH.elapsed()?.as_secs()
             >= c["until"].as_u64().context("缺少跟踪期限")?
         {
             return Ok(Some(

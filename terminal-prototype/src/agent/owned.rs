@@ -73,10 +73,6 @@ fn recover_record(dir:&Path, v:Value, query:impl Fn(&str)->Result<bool>)->Result
     }
     Ok(v)
 }
-fn now()->String {
-    let t:chrono::DateTime<chrono::Utc>=SystemTime::now().into();
-    t.to_rfc3339()
-}
 fn running(key:&str)->Result<bool> {
     let (_,bytes)=terminal::client(&terminal::home()?,"process-status",key)?;
     running_reply(&bytes)
@@ -385,7 +381,7 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
     store::save(&receipt,&receipt_value)?;
     store::save(&dir.join("request.json"),&spec)?;
     let mut initial=json!({"id":task,"name":"Codex","status":"working","stage":"已排队",
-        "created_at":now(),"updated_at":now(),"manager":"wevia","owner_managed":true,"worker_key":worker_key,
+        "created_at":worker::timestamp(),"manager":"wevia","owner_managed":true,"worker_key":worker_key,
         "workspace":spec["workspace"],"worktree":spec["workspace"],"cwd":spec["cwd"],"project_binding":binding});
     worker::store_status(&dir, &mut initial)?;
     let sent=terminal::request(&terminal::home()?,"process-start",&worker_key,Some(payload.as_bytes()));

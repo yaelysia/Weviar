@@ -1,4 +1,5 @@
 //! State and integration boundary for the node's storage API.
+pub(super) use weviar_core::clock::fractional_seconds as now;
 use super::{cloud, dispatch_receipt::valid_id, locations, rclone};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -11,7 +12,6 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct Peer {
@@ -77,13 +77,6 @@ pub struct Runtime {
     pub(super) jobs: Mutex<()>,
     pub(super) closed: AtomicBool,
     resource_stream: Mutex<Option<super::resource_stream::Server>>,
-}
-
-pub(super) fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
 }
 
 // The worker holds its lock until it has published the terminal receipt.

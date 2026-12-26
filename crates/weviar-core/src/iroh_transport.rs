@@ -1,6 +1,7 @@
 //! Pigeons-compatible Iroh 1.5 byte transport. Member admission, NativeTunnel
 //! headers and end-to-end TLS are handled above this layer; no TCP proxy lives
 //! here. Address hints are never reported as observed connection paths.
+use crate::clock::bounded_ms as observed_at;
 use anyhow::{anyhow, ensure, Context, Result};
 use iroh::{endpoint::{presets, Connection, Incoming, LocalTransportAddr, RecvStream,
         SendStream, StoppedError, TransportAddrUsage, VarInt},
@@ -8,7 +9,7 @@ use iroh::{endpoint::{presets, Connection, Incoming, LocalTransportAddr, RecvStr
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{io, net::SocketAddr, pin::Pin, task::{Context as TaskContext, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH}};
+    time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use futures_util::StreamExt as LanStreamExt;
 
@@ -274,11 +275,6 @@ impl AsyncWrite for BiStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
     }
-}
-
-fn observed_at() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
-        .as_millis().min(u64::MAX as u128) as u64
 }
 
 /// Samples current open paths on every call. Iroh 1.5's paths() is a snapshot,

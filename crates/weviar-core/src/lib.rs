@@ -1,5 +1,6 @@
 //! Portable member identity and authenticated native capabilities.
 //! Platform permissions and OS account selection stay in their owning adapter.
+pub mod clock;
 pub mod identity;
 pub mod ledger;
 pub mod membership;

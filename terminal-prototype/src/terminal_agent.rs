@@ -4,6 +4,7 @@
 mod capture;
 pub(crate) use capture::capture_short;
 
+use weviar_core::clock::fractional_seconds as now;
 use weviar_core::identity::hex_id;
 use crate::{agent::transport::ChildGroup, node, terminal_client as terminal};
 use anyhow::{bail, ensure, Context, Result};
@@ -15,7 +16,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// 2: receipts for short commands, WSL and bash scripts, `background-wait`
@@ -28,9 +29,6 @@ const MAX_OUTPUT: u64 = 65536;
 // framing and Windows PowerShell may append a transport CRLF.
 pub(crate) const MAX_RPC_JSON: usize = 4 * 1024 * 1024;
 const MAX_REQUEST: u64 = (MAX_RPC_JSON.div_ceil(3) * 4 + 2) as u64;
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
-}
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().context(format!("无效参数 {key}"))
 }

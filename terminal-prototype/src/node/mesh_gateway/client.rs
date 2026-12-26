@@ -654,7 +654,7 @@ fn raw_ssh_deadline() -> Result<Option<Instant>> {
         Err(error) => return Err(error).context("原生 SSH 连接期限无效。"),
     };
     let until: u128 = value.parse().context("原生 SSH 连接期限无效。")?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
     // This private hint can only shorten a raw command's <=30-second window.
     let remaining = until.saturating_sub(now).min(30_000) as u64;
     Ok(Some(Instant::now() + Duration::from_millis(remaining)))

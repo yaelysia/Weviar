@@ -1,6 +1,7 @@
 //! Completion notices for background commands and copies. The access node waits
 //! for the task on its owner and hands one message to the queue that already delivers
 //! GitHub events to a Claude session. It survives restarts of either node.
+use weviar_core::clock::seconds as now;
 use super::{dispatch::terminal_record, manage::Host, mcp, Node};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -10,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Mutex, Weak},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const MAX_PENDING: usize = 64;
@@ -26,10 +27,6 @@ pub(super) struct Notices {
     directory: PathBuf,
     /// `None` until the records of an earlier process were taken over.
     pending: Mutex<Option<HashSet<String>>>,
-}
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 /// The first words of a script identify it well enough.

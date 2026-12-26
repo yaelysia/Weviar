@@ -87,7 +87,7 @@ impl Client {
         -> Result<(Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
         self.via = None;
         self.current().map_err(|e|before_submit(ErrorCode::MemberRevoked,e))?;
-        let rotation = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/30;
+        let rotation = std::time::UNIX_EPOCH.elapsed()?.as_secs()/30;
         let alternatives = tunnel::relay_candidates(&mesh::active(&self.state)?,&self.local,&self.target,rotation as usize);
         trace.stage("broker");
         let primary = node::transport::broker::open_native(&self.state, &self.target.endpoint, deadline, class);

@@ -181,8 +181,7 @@ impl ReadOnlyHandler for NodeHandler {
                 RpcOperation::DeviceStatus => node.local().map(|mut status| {
                     status["member"] = json!(local);
                     status["resources"] = node.resources(false);
-                    status["sampled_at_ms"] = json!(std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
+                    status["sampled_at_ms"] = json!(weviar_core::clock::unix_ms());
                     status["native_protocol"] = 1.into();
                     // The external Pigeons process does not expose its selected
                     // route here. Never infer it from a connected TCP stream.

@@ -7,7 +7,7 @@ use std::{
     process::Command,
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 type Probe = Box<dyn FnOnce() -> Result<Value> + Send>;
@@ -298,9 +298,7 @@ pub fn collect() -> Result<Value> {
             .cloned());
         v["gpus"] = gpus.into();
     }
-    v["sampled_at"] = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_secs_f64()
+    v["sampled_at"] = UNIX_EPOCH.elapsed()?.as_secs_f64()
         .into();
     v["sampler"] = "rust".into();
     v["gpu_classification"] = "discrete-v1".into();
