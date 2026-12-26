@@ -27,10 +27,16 @@ fn available(path:&Path)->Result<Vec<PathBuf>> {
     ensure!(files.len()<=128,"夹具最多保存128个源文件。");
     files.sort();Ok(files)
 }
+fn version(meta:&fs::Metadata)->Result<String> {
+    Ok(format!("{}-{}",meta.len(),meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos()))
+}
 fn entry(owner:&MemberRef,path:&Path)->Result<Value> {
     let name=path.file_name().and_then(|v|v.to_str()).context("夹具文件名不是UTF-8。")?;
-    Ok(json!({"object":object(owner,object_id(name)),"name":name,"directory":false,"size":fs::metadata(path)?.len(),
-        "version":Value::Null,"mime_type":"application/octet-stream","capabilities":{"read":true,"seek":true,"write":false}}))
+    let meta=fs::metadata(path)?;
+    let mut reference=object(owner,object_id(name));
+    reference.version=Some(version(&meta)?);
+    Ok(json!({"object":reference,"name":name,"directory":false,"size":meta.len(),
+        "version":reference.version,"mime_type":"application/octet-stream","capabilities":{"read":true,"seek":true,"write":false}}))
 }
 struct Provider {owner:MemberRef,directory:PathBuf}
 fn failure(error:impl std::fmt::Display)->RpcError {RpcError::before(ErrorCode::InvalidRequest,error.to_string())}
@@ -70,12 +76,18 @@ impl StorageProvider for Provider {
     fn open_read(&self,_context:StorageContext,request:ReadRequest)->StorageFuture<ReadStream> {
         let directory=self.directory.clone();
         Box::pin(async move {
-            if request.offset!=0 {return Err(failure("夹具只验证从文件开头顺序读取。"));}
+            use tokio::io::AsyncSeekExt;
             let path=available(&directory).map_err(failure)?.into_iter().find(|path|
                 path.file_name().and_then(|v|v.to_str()).is_some_and(|name|object_id(name)==request.reference.object_id))
                 .ok_or_else(||RpcError::before(ErrorCode::NotFound,"夹具源对象不存在。"))?;
-            let file=tokio::fs::File::open(path).await.map_err(failure)?;
-            let length=Some(file.metadata().await.map_err(failure)?.len());
+            let mut file=tokio::fs::File::open(path).await.map_err(failure)?;
+            let meta=file.metadata().await.map_err(failure)?;
+            if let Some(expected)=request.reference.version {
+                if version(&meta).map_err(failure)?!=expected {return Err(failure("夹具源文件版本已变化。"));}
+            }
+            let remaining=meta.len().checked_sub(request.offset).ok_or_else(||failure("读取偏移越界。"))?;
+            file.seek(std::io::SeekFrom::Start(request.offset)).await.map_err(failure)?;
+            let length=Some(remaining);
             Ok(ReadStream {reader:Box::new(file),length})
         })
     }
@@ -105,8 +117,11 @@ pub fn seed(directory:&Path,name:&str,size:u64)->Result<Value> {
 pub fn get(node:&NativeNode,directory:&Path,target:CallTarget,request:DataRequest,name:&str)->Result<Value> {
     label(name)?;let root=directory.join("storage-fixture").join("received");fs::create_dir_all(&root)?;
     let path=root.join(name);
-    let file=fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    ensure!(!path.exists(),"同名夹具文件已存在。");
+    let pending=tempfile::NamedTempFile::new_in(&root)?;
+    let file=pending.reopen()?;
     let receipt=node.data_get(target,request,Box::new(tokio::fs::File::from_std(file)))?;
+    pending.persist_noclobber(&path)?;
     let mut file=fs::File::open(&path)?;let mut digest=Sha256::new();let mut buffer=[0u8;64*1024];
     loop {let size=file.read(&mut buffer)?;if size==0 {break;}digest.update(&buffer[..size]);}
     Ok(json!({"receipt":receipt,"name":name,"size":fs::metadata(path)?.len(),"sha256":identity::hex(&digest.finalize())}))
