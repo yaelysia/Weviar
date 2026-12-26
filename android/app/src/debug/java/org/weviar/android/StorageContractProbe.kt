@@ -119,6 +119,24 @@ internal object StorageContractProbe {
                 expect("conflict") { control("storage.abort", JSONObject().put("intent_id", partial)) }
                 requireNotNull(context.contentResolver.openInputStream(uri)).use { check(it.readBytes().contentEquals(replacement)) }
                 assertions.put("interrupted_document_preserves_same_size_user_edit")
+                // An edit between closing the FD and the platform callback must not
+                // acquire a valid finish receipt merely by keeping the same size.
+                val late = testId + "-late"
+                val lateObject = control("storage.begin_write", JSONObject().put("parent", parent)
+                    .put("name", "late.bin").put("intent_id", late).put("size", payload.size))
+                val lateWriter = store.openWrite(JSONObject().put("caller", caller).put("request_id", late)
+                    .put("operation", JSONObject().put("method", "storage.open_write").put("intent_id", late)))
+                ParcelFileDescriptor.AutoCloseOutputStream(lateWriter.fd).use { it.write(payload) }
+                val latePath = JSONObject(File(context.noBackupFilesDir, "storage/state.json").readText())
+                    .getJSONObject("objects").getJSONObject(lateObject.getJSONObject("object").getString("object_id"))
+                    .getString("locator")
+                val lateUri = android.net.Uri.parse(latePath)
+                requireNotNull(context.contentResolver.openOutputStream(lateUri, "wt")).use { it.write(replacement) }
+                closeWitness(late, late, payload)
+                expect("conflict") { control("storage.finish", JSONObject().put("intent_id", late)
+                    .put("bytes_written", payload.size)) }
+                requireNotNull(context.contentResolver.openInputStream(lateUri)).use { check(it.readBytes().contentEquals(replacement)) }
+                assertions.put("write_close_callback_cannot_certify_later_edit")
             }
             return JSONObject().put("ok", true).put("provider", if (realSaf) "real_saf" else "app_managed").put("not_native_network", true)
                 .put("assertions", assertions).put("bytes", payload.size).put("cleanup", "fixture_files_removed")

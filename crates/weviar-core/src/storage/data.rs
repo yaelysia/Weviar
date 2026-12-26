@@ -17,6 +17,37 @@ use std::{error::Error, io, pin::Pin, sync::{Arc, atomic::{AtomicU64, Ordering}}
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::mpsc, task::JoinHandle, time::timeout};
 
+// Match StorageStore.fileStamp. Never re-open a path to infer what was written.
+#[cfg(unix)]
+async fn writer_stamp(file: &tokio::fs::File) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().await.ok()?;
+    meta.is_file().then(|| format!("{}:{}:{}:{}:{}", meta.dev(), meta.ino(),
+        meta.ctime(), meta.ctime_nsec(), meta.len()))
+}
+
+#[cfg(not(unix))]
+async fn writer_stamp(_: &tokio::fs::File) -> Option<String> { None }
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn writer_identity_survives_replacement_before_close() -> anyhow::Result<()> {
+    use std::os::fd::IntoRawFd;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("document");
+    let fd = std::fs::File::create(&path)?.into_raw_fd();
+    let mut stream = super::fd::NativeFd { fd, offset:0, length:None }.into_writer().unwrap();
+    stream.writer.write_all(b"first").await?;
+    stream.writer.shutdown().await?;
+    let moved = dir.path().join("old");
+    std::fs::rename(&path, &moved)?;
+    std::fs::write(&path, b"other")?;
+    let actual = writer_stamp(stream.writer.file().unwrap()).await.unwrap();
+    assert_eq!(writer_stamp(&tokio::fs::File::open(moved).await?).await.as_ref(), Some(&actual));
+    assert_ne!(writer_stamp(&tokio::fs::File::open(path).await?).await, Some(actual));
+    Ok(())
+}
+
 pub const DATA_PATH: &str = "/native/v1/data";
 const REQUEST_HEADER: &str = "x-weviar-data-request";
 const DATA_HEADER_LIMIT: usize = 12 * 1024;
@@ -205,6 +236,8 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
             // request evidence for a new write without changing wire receipts.
             let witness = if offset == 0 { provider.witness_write(context.clone(), intent_id.clone()) } else { None };
             let mut digest = witness.as_ref().map(|_| Sha256::new());
+            let mut stamp = None;
+            let written = &mut stamp;
             let observed = &mut digest;
             let transfer = async move {
                 let request_info = WriteRequest { intent_id:opened_intent,offset,length };
@@ -232,6 +265,9 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 }
                 writer.flush().await.map_err(|e| RpcError::unknown(ErrorCode::Internal,format!("文件 flush 失败：{e}")))?;
                 writer.shutdown().await.map_err(|e| RpcError::unknown(ErrorCode::Internal,format!("文件关闭失败：{e}")))?;
+                if observed.is_some() {
+                    if let Some(file) = writer.file() { *written = writer_stamp(file).await; }
+                }
                 drop(writer);
                 Ok::<_,RpcError>(())
             };
@@ -244,7 +280,7 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
             }).await.unwrap_or_else(|_| Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件数据流超时。")));
             drop(permit);
             let outcome = if let (Some(finish), Some(hash)) = (witness, digest) {
-                let closed = finish(bytes.load(Ordering::Relaxed), format!("{:x}", hash.finalize())).await;
+                let closed = finish(bytes.load(Ordering::Relaxed), format!("{:x}", hash.finalize()), stamp).await;
                 outcome.and(closed)
             } else { outcome };
             let state = match &outcome {

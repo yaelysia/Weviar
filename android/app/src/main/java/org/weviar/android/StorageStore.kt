@@ -371,16 +371,23 @@ internal class StorageStore private constructor(private val context: Context) {
 
     private fun verifyEmptyDocument(record: JSONObject, resolved: Resolved, current: JSONObject) {
         val version = record.optJSONObject("object")?.stringOr("version", "")
-        val empty = when {
-            !current.isNull("size") -> current.getLong("size") == 0L
-            else -> resolver.openInputStream(Uri.parse(resolved.locator))?.use { it.read() == -1 } == true
-        }
         val stamp = record.stringOr("created_stamp", "")
-        if (record.optString("state") != "ready" || !empty ||
-            (stamp.isNotEmpty() && fileStamp(Uri.parse(resolved.locator)) != stamp) ||
-            (!version.isNullOrBlank() && current.stringOr("version", "") != version) ||
-            current.getString("name") != record.getJSONObject("request").getString("name")) {
-            fail("conflict", "无法确认空文件仍属于本次创建，已保留原对象。")
+        val uri = Uri.parse(resolved.locator)
+        fun changed(): Nothing = fail("conflict", "无法确认空文件仍属于本次创建，已保留原对象。")
+        fun checkEntry(item: JSONObject) {
+            if (item.getBoolean("directory") || (!item.isNull("size") && item.getLong("size") != 0L) ||
+                (!version.isNullOrBlank() && item.stringOr("version", "") != version) ||
+                item.getString("name") != record.getJSONObject("request").getString("name")) changed()
+        }
+        if (record.optString("state") != "ready") changed()
+        checkEntry(current)
+        if (stamp.isNotEmpty()) {
+            if (!stamp.endsWith(":0") || fileStamp(uri) != stamp) changed()
+        } else {
+            // Virtual providers may report a stale zero size. Never use it alone
+            // as authority to truncate or delete a potentially reused document.
+            if (resolver.openInputStream(uri)?.use { it.read() == -1 } != true) changed()
+            checkEntry(entry(resolved))
         }
     }
 
@@ -392,9 +399,10 @@ internal class StorageStore private constructor(private val context: Context) {
             record.has("closed")) return JSONObject()
         val resolved = resolve(record.getJSONObject("object"), write = true, checkVersion = false)
         val current = entry(resolved)
+        val stamp = fileStamp(Uri.parse(resolved.locator))
         record.put("closed", JSONObject().put("stream", stream).put("bytes", op.getLong("bytes"))
             .put("digest", op.getString("digest")).put("version", current.opt("version"))
-            .put("stamp", fileStamp(Uri.parse(resolved.locator))))
+            .put("stamp", stamp).put("writer_matched", stamp != null && stamp == op.stringOr("writer_stamp", "")))
         save()
         return JSONObject()
     }
@@ -414,12 +422,13 @@ internal class StorageStore private constructor(private val context: Context) {
         val closed = record.optJSONObject("closed")
         val uri = Uri.parse(resolved.locator)
         fun changed(): Nothing = fail("conflict", "未完成文件已变化或无法确认归属，已保留原对象。")
-        if (closed == null || closed.getString("stream") != record.optString("saf_stream") ||
+        if (current.getBoolean("directory") || closed == null || closed.getString("stream") != record.optString("saf_stream") ||
             current.getString("name") != record.getJSONObject("request").getString("name") ||
             closed.stringOr("version", "") != current.stringOr("version", "")) changed()
         val stamp = closed.stringOr("stamp", "")
         if (stamp.isNotEmpty() && fileStamp(uri) != stamp) changed()
-        if (!deleting && stamp.isNotEmpty() && record.getString("state") == "streaming") return
+        if (!deleting && stamp.isNotEmpty() && closed.optBoolean("writer_matched") &&
+            record.getString("state") == "streaming") return
         // Recovery, deletion and providers without a stable file identity:
         // metadata alone cannot distinguish a same-size edit under a reused ID.
         val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -436,9 +445,11 @@ internal class StorageStore private constructor(private val context: Context) {
             }
         } ?: changed()
         val actual = digest.digest().joinToString("") { "%02x".format(it) }
-        if (read != expected || actual != closed.getString("digest") ||
+        val latest = entry(resolved)
+        if (read != expected || actual != closed.getString("digest") || latest.getBoolean("directory") ||
+            latest.getString("name") != current.getString("name") ||
             (stamp.isNotEmpty() && fileStamp(uri) != stamp) ||
-            entry(resolved).stringOr("version", "") != current.stringOr("version", "")) changed()
+            latest.stringOr("version", "") != current.stringOr("version", "")) changed()
     }
 
     private fun finish(op: JSONObject, caller: JSONObject, completedStreamVerified: Boolean): JSONObject {

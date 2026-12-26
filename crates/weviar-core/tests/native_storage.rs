@@ -154,10 +154,10 @@ impl StorageProvider for Provider {
         })
     }
     fn witness_write(&self, context:StorageContext, intent_id:String)
-        -> Option<Box<dyn FnOnce(u64, String) -> StorageFuture<()> + Send>> {
+        -> Option<Box<dyn FnOnce(u64, String, Option<String>) -> StorageFuture<()> + Send>> {
         if intent_id != "item" || context.request_id != "part-one" { return None; }
         let files=self.0.clone();
-        Some(Box::new(move |bytes,digest| Box::pin(async move {
+        Some(Box::new(move |bytes,digest,_stamp| Box::pin(async move {
             *files.closed.lock().unwrap()=Some((bytes,digest));
             Ok(())
         })))

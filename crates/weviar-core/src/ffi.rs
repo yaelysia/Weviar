@@ -248,12 +248,12 @@ impl StorageProvider for ForeignStorage {
         })
     }
     fn witness_write(&self, context: StorageContext, intent_id: String)
-        -> Option<Box<dyn FnOnce(u64, String) -> StorageFuture<()> + Send>> {
+        -> Option<Box<dyn FnOnce(u64, String, Option<String>) -> StorageFuture<()> + Send>> {
         let provider = self.provider.clone();
-        Some(Box::new(move |bytes, digest| {
+        Some(Box::new(move |bytes, digest, writer_stamp| {
             // Internal provider callback only, not a remotely callable operation.
             let request = envelope(&context, json!({"method":"storage.write_closed",
-                "intent_id":intent_id, "bytes":bytes, "digest":digest}));
+                "intent_id":intent_id, "bytes":bytes, "digest":digest, "writer_stamp":writer_stamp}));
             Box::pin(async move {
                 platform_result(tokio::task::spawn_blocking(move || provider.control(request))
                     .await.map_err(platform_error)?).map(|_| ())

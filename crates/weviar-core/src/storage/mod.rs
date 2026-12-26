@@ -172,7 +172,15 @@ pub struct ReadStream {
     /// None means an EOF-terminated sequential stream, not a zero length file.
     pub length: Option<u64>,
 }
-pub struct WriteStream { pub writer: BoxWriter }
+/// A regular-file writer can identify the exact descriptor it flushed.
+/// Pipe-backed documents need a content check after close instead.
+pub trait StorageWriter: AsyncWrite + Unpin + Send {
+    fn file(&self) -> Option<&tokio::fs::File> { None }
+}
+impl StorageWriter for tokio::fs::File {
+    fn file(&self) -> Option<&tokio::fs::File> { Some(self) }
+}
+pub struct WriteStream { pub writer: Box<dyn StorageWriter> }
 
 /// One registered provider owned by this node. The context is constructed from
 /// authenticated TLS, never from remote JSON. Every platform open revalidates
@@ -189,7 +197,7 @@ pub trait StorageProvider: Send + Sync + 'static {
     /// Local witness for external document providers. Only the bytes actually
     /// accepted by the stream are counted, even on disconnect or cancellation.
     fn witness_write(&self, _context: StorageContext, _intent_id: String)
-        -> Option<Box<dyn FnOnce(u64, String) -> StorageFuture<()> + Send>> { None }
+        -> Option<Box<dyn FnOnce(u64, String, Option<String>) -> StorageFuture<()> + Send>> { None }
     /// Providers opt in separately. Open the existing private object without
     /// truncation and verify the complete prefix on the same descriptor.
     fn resume_write(&self, _context: StorageContext, _request: WriteRequest, _previous: String,
