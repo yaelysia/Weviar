@@ -130,3 +130,32 @@ pub fn put(node:&NativeNode,directory:&Path,target:CallTarget,request:DataReques
     label(name)?;let file=fs::File::open(sources(directory).join(name))?;
     Ok(serde_json::to_value(node.data_put(target,request,Box::new(tokio::fs::File::from_std(file)))?)?)
 }
+
+#[tokio::test]
+async fn advertised_version_and_offset_address_the_seeded_bytes() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let tmp=tempfile::tempdir()?;
+    seed(tmp.path(),"range.bin",32)?;
+    let owner=MemberRef {endpoint:"01".repeat(32),member:"02".repeat(32),incarnation:"03".repeat(16)};
+    let context=StorageContext {member:owner.clone(),owner_account:"fixture".into(),
+        request_id:"read-range".into(),deadline_unix_ms:u64::MAX};
+    let provider=Provider {owner,directory:sources(tmp.path())};
+    let path=provider.directory.join("range.bin");
+    let advertised=entry(&provider.owner,&path)?;
+    assert_eq!(advertised["capabilities"]["seek"],true);
+    let reference:ObjectRef=serde_json::from_value(advertised["object"].clone())?;
+    assert!(reference.version.is_some());
+    let mut request=ReadRequest {reference,offset:11,length:None};
+    let mut stream=provider.open_read(context.clone(),request.clone()).await.unwrap();
+    assert_eq!(stream.length,Some(21));
+    let mut body=Vec::new();
+    stream.reader.read_to_end(&mut body).await?;
+    assert_eq!(body.as_slice(),&fs::read(&path)?[11..]);
+    drop(stream);
+    request.offset=33;
+    assert!(provider.open_read(context.clone(),request.clone()).await.is_err());
+    request.offset=11;
+    fs::write(path,b"new revision")?;
+    assert!(provider.open_read(context,request).await.is_err());
+    Ok(())
+}

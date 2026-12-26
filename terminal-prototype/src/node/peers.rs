@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
@@ -1765,7 +1765,7 @@ fn cleanup_member_files(state: &Path, members: &[super::mesh::Profile]) -> Resul
     let dir = state.join("mesh");
     if !dir.try_exists()? { return Ok(()); }
     let local = super::mesh::current_profile(state)?;
-    let allowed: HashSet<_> = members.iter().map(|p|(p.endpoint.as_str(),p.incarnation.as_str())).collect();
+    let allowed: HashMap<_,_> = members.iter().map(|p|((p.endpoint.as_str(),p.incarnation.as_str()),p)).collect();
     let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1773,12 +1773,12 @@ fn cleanup_member_files(state: &Path, members: &[super::mesh::Profile]) -> Resul
         let Some(name) = filename.to_str() else { continue; };
         let parts: Vec<_> = name.strip_suffix(".conf").unwrap_or(name).split('-').collect();
         let expired = match parts.as_slice() {
-            ["hosts", id, remote] if !name.ends_with(".conf") && endpoint(id) && valid(remote) => !allowed.contains(&(*id,*remote)),
+            ["hosts", id, remote] if !name.ends_with(".conf") && endpoint(id) && valid(remote) => !allowed.contains_key(&(*id,*remote)),
             ["peer", id, remote, owner] if name.ends_with(".conf") && endpoint(id) && valid(remote) && valid(owner) =>
-                !allowed.contains(&(*id,*remote)) || local.as_ref().map(|p|p.incarnation.as_str()) != Some(*owner),
+                !allowed.contains_key(&(*id,*remote)) || local.as_ref().map(|p|p.incarnation.as_str()) != Some(*owner),
             ["peer", id, remote, binding] if name.ends_with(".conf") && endpoint(id) && valid(remote) && endpoint(binding) =>
-                !members.iter().any(|p|p.endpoint==*id && p.incarnation==*remote &&
-                    local.as_ref().is_some_and(|me|super::transport::ssh_binding(me,p)==*binding)),
+                !allowed.get(&(*id,*remote)).zip(local.as_ref())
+                    .is_some_and(|(p,me)|super::transport::ssh_binding(me,p)==*binding),
             _ => false,
         };
         if expired && entry.file_type()?.is_file() { fs::remove_file(entry.path())?; }

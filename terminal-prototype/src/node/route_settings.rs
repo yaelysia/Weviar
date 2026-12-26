@@ -277,6 +277,33 @@ mod tests {
     }
 
     #[test]
+    fn projection_keeps_only_current_route_bindings_and_unrelated_files() -> Result<()> {
+        use crate::node::{peers::Peers, transport::ssh_binding};
+        let tmp=tempfile::tempdir()?;
+        let remote=tempfile::tempdir()?;
+        let state=tmp.path();
+        let local=mesh_member(state,1);
+        let peer=mesh_member(remote.path(),2);
+        let mut old=local.clone();
+        old.incarnation="03".repeat(16);
+        let config=|binding:&str|state.join("mesh").join(format!("peer-{}-{}-{binding}.conf", peer.endpoint,peer.incarnation));
+        let current=config(&ssh_binding(&local,&peer));
+        let legacy=config(&local.incarnation);
+        let stale=config(&ssh_binding(&old,&peer));
+        let stale_legacy=config(&old.incarnation);
+        let other=config("manual");
+        for path in [&current,&legacy,&stale,&stale_legacy,&other] {fs::write(path,b"fixture")?;}
+        let peers=Peers::open(state.into(),18769,std::sync::Arc::new(|_,_|unreachable!()))?;
+        peers.project_members(&[peer],&Default::default(),&Default::default(),false)?;
+        assert!(current.exists() && legacy.exists() && other.exists());
+        assert!(!stale.exists() && !stale_legacy.exists());
+        peers.project_members(&[],&Default::default(),&Default::default(),true)?;
+        assert!(!current.exists() && !legacy.exists() && other.exists());
+        peers.close();
+        Ok(())
+    }
+
+    #[test]
     fn bound_policy_and_last_business_path_are_independent() -> Result<()> {
         let tmp=tempfile::tempdir()?;
         let remote=tempfile::tempdir()?;
