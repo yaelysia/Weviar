@@ -2,40 +2,25 @@
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},time::Duration};
 use serde_json::json;
 use tokio::{io::{AsyncReadExt,AsyncWriteExt,DuplexStream},sync::Notify,time::timeout};
-use weviar_core::{identity::{MemberRef,Profile,SigningIdentity},ledger::{Change,Instance,Proof},
+use weviar_core::{identity::MemberRef,
     rpc::{self,Dispatcher,ErrorCode,ReadOnlySnapshot,SnapshotHandler,RpcError},
     storage::{DataClient,DataOperation,DataRequest,DataState,ObjectRef,StorageContext,StorageDispatcher,StorageOperation,
         StorageProvider,StorageFuture,ReadRequest,ReadStream,WriteRequest,WriteStream},
-    tls::{AuthenticatedIo,NativeCredentials,NativeTls,NativeTrust}};
+    tls::NativeTrust};
 
-struct Fixture {profiles:Vec<Profile>,credentials:Vec<NativeCredentials>,signer:SigningIdentity,proof:Proof}
-impl Fixture {
-    fn new()->Self {
-        let mut profiles=Vec::new();let mut credentials=Vec::new();
-        for id in 1u8..=2 {
-            let signer=SigningIdentity::from_seed(&[id;32]).unwrap();
-            let credential=NativeCredentials::generate().unwrap();
-            let member=MemberRef {endpoint:format!("{id:02x}").repeat(32),member:signer.member(),incarnation:format!("{id:02x}").repeat(16)};
-            profiles.push(Profile::native(member,"storage fixture".into(),credential.native_access().unwrap()).unwrap());
-            credentials.push(credential);
-        }
-        let signer=SigningIdentity::from_seed(&[1;32]).unwrap();
-        let proof=Proof::create(profiles[0].clone(),&signer).unwrap().changed(&MemberRef::from(&profiles[0]),
-            Change::Include(profiles[1].clone()),&signer).unwrap();
-        Self {profiles,credentials,signer,proof}
-    }
-    fn member(&self,index:usize)->MemberRef {MemberRef::from(&self.profiles[index])}
-    fn trust(&self)->NativeTrust {NativeTrust::from_verified_view(&self.proof.verify().unwrap()).unwrap()}
-    async fn pair(&self,trust:NativeTrust)->(AuthenticatedIo<tokio_rustls::client::TlsStream<DuplexStream>>,
-        AuthenticatedIo<tokio_rustls::server::TlsStream<DuplexStream>>) {
-        let client=NativeTls::new(self.member(0),&self.credentials[0],trust.clone()).unwrap();
-        let server=NativeTls::new(self.member(1),&self.credentials[1],trust).unwrap();
-        let (left,right)=tokio::io::duplex(64*1024);
-        let source=self.member(0);let target=self.member(1);
-        let (client,server)=tokio::join!(client.connect(left,&target),server.accept(right,&source));
-        (client.unwrap(),server.unwrap())
-    }
+mod support;
+type Fixture = support::Fixture<2, {64 * 1024}>;
+
+#[tokio::test]
+async fn data_client_rejects_revocation_between_tls_and_http() {
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let (client, _server) = fixture.pair(trust.clone()).await;
+    fixture.revoke_caller(&trust);
+    let error = DataClient::connect(client, trust).await.err().unwrap();
+    assert!(error.to_string().contains("撤权"));
 }
+
 #[derive(Clone)]
 struct Intent {caller:MemberRef,name:String,state:&'static str,unknown_length:bool}
 struct Files {
@@ -370,8 +355,7 @@ async fn grant_change_and_member_retirement_terminate_inflight_data_reads() {
         let receiver=tokio::spawn(async move {let mut bytes=Vec::new();client.get(request,&mut bytes).await});
         provider.0.opened.notified().await;
         if retire {
-            let proof=fixture.proof.changed(&fixture.member(0),Change::Remove(Instance::from(&fixture.profiles[0])),&fixture.signer).unwrap();
-            trust.update_verified_view(&proof.verify().unwrap()).unwrap();
+            fixture.revoke_caller(&trust);
         } else {provider.0.granted.store(false,Ordering::SeqCst);storage.changed();}
         assert!(timeout(Duration::from_secs(1),receiver).await.unwrap().unwrap().is_err());
         settle(service).await;

@@ -125,6 +125,10 @@ impl View {
     pub fn active(&self) -> Vec<Profile> {
         self.iter_active().cloned().collect()
     }
+
+    pub fn active_member(&self, member: &MemberRef) -> Option<&Profile> {
+        self.iter_active().find(|p| member.matches(p))
+    }
 }
 
 // A bitset keeps the causal frontier cheap even when a device has been away
@@ -170,7 +174,7 @@ impl Proof {
     pub fn changed(&self, actor: &MemberRef, change: Change, signer: &SigningIdentity) -> Result<Self> {
         actor.validate()?;
         let view=self.verify()?;
-        ensure!(actor.member == signer.member() && view.iter_active().any(|p| MemberRef::from(p)==*actor),
+        ensure!(actor.member == signer.member() && view.active_member(actor).is_some(),
             "本机已退出或不属于该织域。");
         let checkpoint=Checkpoint {domain:self.domain.clone(),parents:self.heads(),
             actor:Instance {member:actor.member.clone(),incarnation:actor.incarnation.clone()},change};

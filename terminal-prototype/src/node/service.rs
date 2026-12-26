@@ -1039,7 +1039,7 @@ impl runtime::Host for Node {
         let member = mesh::MemberRef { endpoint:id.into(),
             member:entry["mesh_member"].as_str().context("原生成员缺少身份。")?.into(),
             incarnation:entry["mesh_incarnation"].as_str().context("原生成员缺少入域代次。")?.into() };
-        ensure!(mesh::active(&self.state)?.iter().any(|p|mesh::MemberRef::from(p)==member),
+        ensure!(mesh::member_active(&self.state, &member)?,
             "原生成员已撤权。");
         Ok(Some(member))
     }

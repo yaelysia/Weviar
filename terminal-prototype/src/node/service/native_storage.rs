@@ -116,7 +116,7 @@ impl Node {
             }
             return Ok(location)
         }
-        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==object.owner),
+        ensure!(mesh::member_active(&self.state, &object.owner)?,
             "来源对象的成员入域代次已失效。");
         let (connection,entry)=self.peers.pairing(&object.owner.endpoint)?;
         if !entry["ssh_user"].is_null() {
@@ -135,7 +135,7 @@ impl Node {
     }
     fn native_storage_control(&self,context:&StorageContext,operation:StorageOperation)->Result<Value>{
         let (_,_,local)=self.native_context()?;
-        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==context.member),"调用成员已撤权。");
+        ensure!(mesh::member_active(&self.state, &context.member)?,"调用成员已撤权。");
         match operation {
             StorageOperation::AndroidRelease { download, alpha } => {
                 let (mut info, path) = self.native_runtime.apk.query(&self.state, download, alpha)?;

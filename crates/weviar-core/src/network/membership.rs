@@ -184,7 +184,7 @@ fn commit(inner: &Inner, incoming: Proof, first_adoption: bool, sender: Option<&
             (incoming, view)
         };
     if let Some(sender) = sender {
-        ensure!(view.iter_active().any(|p|MemberRef::from(p) == *sender), "发送此名册的成员授权已经失效。");
+        ensure!(view.active_member(sender).is_some(), "发送此名册的成员授权已经失效。");
     }
     let bytes = serde_json::to_vec(&next)?.len();
     ensure!(bytes <= STORED_PROOF_BYTES, "合并后的名册超过大小限制。");
@@ -258,7 +258,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
     if hello.action == Action::Admit {
         let incoming = as_proof(request.proof.as_ref().context("缺少织域名册。")?)?;
         let view = incoming.verify()?;
-        ensure!(view.iter_active().any(|p|MemberRef::from(p) == sender)
+        ensure!(view.active_member(&sender).is_some()
             && view.iter_active().any(|p|p == &inner.profile), "接纳操作的织域身份无效。");
         {
             let mut pending = inner.membership.pending.lock().map_err(|_|anyhow!("入域申请不可用。"))?;
@@ -277,7 +277,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
         if old.same_enrollment(&inner.profile) {
             ensure!(wire::verify_removal(&proof, &inner.profile, false)?, "缺少本机原入域身份的退役记录。");
         } else {
-            ensure!(MemberRef::from(old) == sender && wire::verify_removal(&proof, old, true)?,
+            ensure!(sender.matches(old) && wire::verify_removal(&proof, old, true)?,
                 "本次请求只能送达该身份已签署的退出记录。");
         }
         commit(&inner, proof, false, None)?;
@@ -287,9 +287,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
     let (local, before) = snapshot(&inner)?;
     let incoming = request.proof.as_ref().map(as_proof).transpose()?;
     let projected = if let Some(proof) = &incoming { combined(&local, &before, proof)?.1 } else { before.clone() };
-    let matches = |p: &Profile|MemberRef::from(p) == sender;
+    let matches = |p: &Profile|sender.matches(p);
     let present = projected.iter_active().any(matches);
-    let known = before.iter_active().find(|p|matches(p));
+    let known = before.active_member(&sender);
     if !present {
         if let Some(proof) = incoming.as_ref().filter(|p|wire::verify_removal(p, &inner.profile, false).unwrap_or(false)) {
             commit(&inner, proof.clone(), false, None)?;

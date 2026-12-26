@@ -82,9 +82,9 @@ impl Node {
         // a removal also wakes and closes existing authenticated connections.
         if let Some(context) = saved.as_mut() { context.trust.update_verified_view(&view)?; }
         let profile = mesh::current_profile(&self.state)?.context("本机没有成员身份。")?;
-        let current = view.active().into_iter().find(|p|p.same_enrollment(&profile))
+        let current = view.iter_active().find(|p|p.same_enrollment(&profile))
             .context("本机已退出织域。")?;
-        let member = MemberRef::from(&current);
+        let member = MemberRef::from(current);
         ensure!(current.native_access.is_some(), "本机尚未启用原生接入。");
         if let Some(context) = saved.as_mut().filter(|context|context.local == member
             && context.issued.elapsed() < Duration::from_secs(24 * 60 * 60)) {
@@ -104,7 +104,7 @@ impl Node {
     /// existing OS account. Pigeons still owns the desktop transport.
     pub(crate) fn probe_native_member(&self, target: &MemberRef, generation:&str) -> Result<Value> {
         target.validate()?;
-        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p) == *target
+        ensure!(mesh::active(&self.state)?.iter().any(|p|target.matches(p)
             && p.native_access.is_some()), "目标原生成员已失效。");
         if mesh::current_profile(&self.state)?.is_some_and(|p|p.native_access.is_none()) {
             // No remote bytes have been attempted. A local capability being
@@ -122,7 +122,7 @@ impl Node {
         header.validate()?;
         let (tls, trust, local) = self.native_context()?;
         ensure!(header.target == local, "原生通道目标身份已变化。");
-        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==header.source), "原生来源已退出织域。");
+        ensure!(mesh::member_active(&self.state, &header.source)?, "原生来源已退出织域。");
         let dispatcher = Arc::new(Dispatcher::new(self.owner.clone(), Arc::new(NodeHandler { node: self.this.clone() }))?);
         dispatcher.set_storage(self.storage_dispatcher(&local)?)?;
         socket.set_read_timeout(None)?;
@@ -171,8 +171,8 @@ impl ReadOnlyHandler for NodeHandler {
             let node = node.upgrade().ok_or_else(||RpcError::before(ErrorCode::ConnectionClosed, "节点已关闭。"))?;
             let (_, _, local) = node.native_context()
                 .map_err(|_|RpcError::before(ErrorCode::MemberRevoked, "原生接入身份已失效。"))?;
-            let active = mesh::active(&node.state).map_err(|_|RpcError::before(ErrorCode::MemberRevoked, "无法核验当前名册。"))?;
-            if !active.iter().any(|p|MemberRef::from(p)==context.member) {
+            let active = mesh::member_active(&node.state, &context.member).map_err(|_|RpcError::before(ErrorCode::MemberRevoked, "无法核验当前名册。"))?;
+            if !active {
                 return Err(RpcError::before(ErrorCode::MemberRevoked, "调用成员已退役。"));
             }
             match operation {

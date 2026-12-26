@@ -49,10 +49,9 @@ impl Client {
         let view = &snapshot.view;
         let profile = mesh::current_profile(state)?.context("本机尚未加入织域。")?;
         let local = MemberRef::from(&profile);
-        ensure!(view.active().iter().any(|p| MemberRef::from(p) == local)
+        ensure!(view.active_member(&local).is_some()
             && profile.native_access.is_some(), "本机原生接入未启用或已退出。");
-        ensure!(view.active().iter().any(|p| MemberRef::from(p) == target
-            && p.native_access.is_some()), "目标原生成员已失效。");
+        ensure!(view.active_member(&target).is_some_and(|p| p.native_access.is_some()), "目标原生成员已失效。");
         let credentials = credentials(state, &local)?;
         let trust = NativeTrust::from_verified_view(&view)?;
         let tls = NativeTls::new(local.clone(), &credentials, trust.clone())?;
@@ -65,13 +64,12 @@ impl Client {
         let mut digest = self.roster_digest.lock().map_err(|_|anyhow!("原生名册状态不可用。"))?;
         let snapshot = mesh::export_snapshot(&self.state)?;
         if let Some(via) = &self.via {
-            ensure!(snapshot.view.active().iter().any(|p|MemberRef::from(p)==*via),"原生中转成员已失效。");
+            ensure!(snapshot.view.active_member(via).is_some(),"原生中转成员已失效。");
         }
         if *digest == snapshot.digest { return Ok(()); }
         let view = &snapshot.view;
         self.trust.update_verified_view(&view)?;
-        ensure!(view.active().iter().any(|p|MemberRef::from(p)==self.local)
-            && view.active().iter().any(|p|MemberRef::from(p)==self.target),
+        ensure!(view.active_member(&self.local).is_some() && view.active_member(&self.target).is_some(),
             "传输所属成员或目标成员已撤权。");
         *digest = snapshot.digest;
         Ok(())
@@ -94,7 +92,7 @@ impl Client {
         trace.stage("broker");
         let primary = node::transport::broker::open_native(&self.state, &self.target.endpoint, deadline, class);
         let (broker, via) = tokio::time::timeout_at(deadline,tunnel::open_path(primary,&alternatives,async |peer| {
-            ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==*peer),
+            ensure!(mesh::member_active(&self.state, peer)?,
                 "中转成员已失效。");
             let stream = node::transport::broker::open_native(&self.state,&peer.endpoint,deadline,class).await?;
             ensure!(stream.is_some(),"本机常驻端点已关闭。");
@@ -221,48 +219,35 @@ impl Client {
         Ok((child,client.with_progress_lease()))
     }
 
-    pub async fn download<W:AsyncWrite+Unpin+Send>(&mut self, request:DataRequest,
-        writer:&mut W, cancel:Option<&Path>, mut progress:Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
-        let (child,mut client)=self.data(cancel).await?;
-        let counter=client.progress();
-        let result={
-            let call=client.get(request,writer);
-            tokio::pin!(call);
-            let mut check=tokio::time::interval(Duration::from_secs(1));
-            loop { tokio::select! {
-                value=&mut call=>break value.map_err(anyhow::Error::from),
-                _=check.tick()=>{
-                    if cancel.is_some_and(Path::exists) { break Err(anyhow!("复制已请求取消。")); }
-                    if let Err(e)=self.current() { break Err(e); }
-                    if let Some(report)=progress.as_mut() {
-                        if let Err(error)=report(counter.bytes()) {break Err(error);}
-                    }
-                }
-            }}
-        };
-        client.close().await;
-        reap(child).await;
-        result
+    pub async fn download<W: AsyncWrite + Unpin + Send>(&mut self, request: DataRequest,
+        writer: &mut W, cancel: Option<&Path>, progress: Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
+        self.transfer(cancel, progress, async |client| client.get(request, writer).await).await
     }
 
-    pub async fn upload(&mut self,request:DataRequest,reader:BoxReader,cancel:Option<&Path>,mut progress:Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
-        let (child,mut client)=self.data(cancel).await?;
-        let counter=client.progress();
-        let result={
-            let call=client.put(request,reader);
+    pub async fn upload(&mut self, request: DataRequest, reader: BoxReader,
+        cancel: Option<&Path>, progress: Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
+        self.transfer(cancel, progress, async |client| client.put(request, reader).await).await
+    }
+
+    async fn transfer(&mut self, cancel: Option<&Path>, mut progress: Option<ProgressCallback<'_>>,
+        start: impl AsyncFnOnce(&mut DataClient) -> Result<DataReceipt, RpcError>) -> Result<DataReceipt> {
+        let (child, mut client) = self.data(cancel).await?;
+        let counter = client.progress();
+        let result = async {
+            let call = start(&mut client);
             tokio::pin!(call);
-            let mut check=tokio::time::interval(Duration::from_secs(1));
-            loop { tokio::select! {
-                value=&mut call=>break value.map_err(anyhow::Error::from),
-                _=check.tick()=>{
-                    if cancel.is_some_and(Path::exists) { break Err(anyhow!("复制已请求取消。")); }
-                    if let Err(e)=self.current() { break Err(e); }
-                    if let Some(report)=progress.as_mut() {
-                        if let Err(error)=report(counter.bytes()) {break Err(error);}
+            let mut check = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    value = &mut call => return value.map_err(anyhow::Error::from),
+                    _ = check.tick() => {
+                        ensure!(!cancel.is_some_and(Path::exists), "复制已请求取消。");
+                        self.current()?;
+                        if let Some(report) = progress.as_mut() { report(counter.bytes())?; }
                     }
                 }
-            }}
-        };
+            }
+        }.await;
         client.close().await;
         reap(child).await;
         result

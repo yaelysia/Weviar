@@ -1,14 +1,13 @@
 //! One-request HTTP/1 data connections. Control/cancel uses its own connection;
 //! no file is collected into a JSON value or replayed after an uncertain send.
 use super::{receipt::Claim, BoxReader, StorageContext, StorageDispatcher, ReadRequest, WriteRequest, identifier, invalid};
-use crate::{rpc::{self, ErrorCode, RpcError, RpcResponse, RPC_PROTOCOL, MAX_HEADER_BYTES, MAX_RESPONSE_BYTES},
+use crate::{rpc::{self, ErrorCode, RpcError, RpcResponse, RPC_PROTOCOL, MAX_RESPONSE_BYTES},
     tls::{AuthenticatedIo, AuthenticatedSession, NativeTrust}};
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
 use hyper::{body::{Body, Frame, Incoming, SizeHint}, client::conn::http1::SendRequest,
     Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{error::Error, io, pin::Pin, sync::{Arc, atomic::{AtomicU64, Ordering}},
@@ -366,19 +365,7 @@ impl Drop for InFlight<'_> {fn drop(&mut self){self.0.abort();}}
 impl DataClient {
     pub async fn connect<T>(authenticated:AuthenticatedIo<T>,trust:NativeTrust)->Result<Self>
     where T:AsyncRead+AsyncWrite+Unpin+Send+'static {
-        let (io,session)=authenticated.into_parts();
-        ensure!(trust.is_current(&session),"原生数据连接成员已撤权。");
-        let mut changes=trust.changes();
-        let (sender,connection)=hyper::client::conn::http1::Builder::new().max_buf_size(MAX_HEADER_BYTES)
-            .handshake(TokioIo::new(io)).await?;
-        let check_session=session.clone();let check_trust=trust.clone();
-        let driver=tokio::spawn(async move {
-            tokio::pin!(connection);
-            loop {tokio::select!{
-                _=&mut connection=>break,
-                changed=changes.changed()=>{if changed.is_err() || !check_trust.is_current(&check_session){break;}}
-            }}
-        });
+        let (sender, session, driver) = rpc::connect_http(authenticated, &trust, "原生数据连接成员已撤权。").await?;
         Ok(Self {sender,session,trust,driver,renewable:false,used:false,bytes:Arc::new(AtomicU64::new(0))})
     }
     pub fn peer(&self)->&crate::identity::MemberRef {self.session.peer()}

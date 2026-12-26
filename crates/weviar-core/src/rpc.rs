@@ -490,6 +490,33 @@ where T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     }).await.context("native HTTP response drain timed out")?
 }
 
+/// Both HTTP clients subscribe before validating the session. A revocation
+/// during the handshake must be observable by the driver on its first poll.
+pub(crate) async fn connect_http<T, B>(authenticated: AuthenticatedIo<T>, trust: &NativeTrust, revoked: &'static str)
+    -> Result<(SendRequest<B>, AuthenticatedSession, JoinHandle<()>)>
+where T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static, B::Error: Into<data::BoxError> {
+    let (io, session) = authenticated.into_parts();
+    let mut changes = trust.changes();
+    ensure!(trust.is_current(&session), "{revoked}");
+    let (sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(MAX_HEADER_BYTES).handshake(TokioIo::new(io)).await?;
+    let driver_session = session.clone();
+    let driver_trust = trust.clone();
+    let driver = tokio::spawn(async move {
+        tokio::pin!(connection);
+        loop {
+            tokio::select! {
+                _ = &mut connection => break,
+                update = changes.changed() => {
+                    if update.is_err() || !driver_trust.is_current(&driver_session) { break; }
+                }
+            }
+        }
+    });
+    Ok((sender, session, driver))
+}
+
 /// One serialized HTTP/1 control connection. Transport setup and pools belong
 /// to the runtime. Sending a request never reconnects or retries automatically.
 pub struct RpcClient {
@@ -504,24 +531,7 @@ pub struct RpcClient {
 impl RpcClient {
     pub async fn connect<T>(authenticated: AuthenticatedIo<T>, trust: NativeTrust) -> Result<Self>
     where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
-        let (io, session) = authenticated.into_parts();
-        let mut changes = trust.changes();
-        ensure!(trust.is_current(&session), "原生连接成员已撤权。");
-        let (sender, connection) = hyper::client::conn::http1::Builder::new()
-            .max_buf_size(MAX_HEADER_BYTES).handshake(TokioIo::new(io)).await?;
-        let driver_session = session.clone();
-        let driver_trust = trust.clone();
-        let driver = tokio::spawn(async move {
-            tokio::pin!(connection);
-            loop {
-                tokio::select! {
-                    _ = &mut connection => break,
-                    update = changes.changed() => {
-                        if update.is_err() || !driver_trust.is_current(&driver_session) { break; }
-                    }
-                }
-            }
-        });
+        let (sender, session, driver) = connect_http(authenticated, &trust, "原生连接成员已撤权。").await?;
         Ok(Self { sender, session, trust, driver, closed: false, last_request_started: None })
     }
 
@@ -540,6 +550,10 @@ impl RpcClient {
     pub async fn ready(&mut self) -> std::result::Result<(), RpcError> {
         self.sender.ready().await
             .map_err(|_| RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"))?;
+        self.check_ready()
+    }
+
+    fn check_ready(&self) -> std::result::Result<(), RpcError> {
         if !self.trust.is_current(&self.session) {
             return Err(RpcError::before(ErrorCode::MemberRevoked, "目标或本机成员已撤权。"));
         }
@@ -550,12 +564,7 @@ impl RpcClient {
     }
 
     pub async fn call(&mut self, request: RpcRequest) -> std::result::Result<RpcResponse, RpcError> {
-        if !self.trust.is_current(&self.session) {
-            return Err(RpcError::before(ErrorCode::MemberRevoked, "目标或本机成员已撤权。"));
-        }
-        if !self.is_reusable() {
-            return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"));
-        }
+        self.check_ready()?;
         let budget = request.validate()?;
         let deadline = Instant::now() + budget;
         let bytes = serialize_limited(&request, MAX_REQUEST_BYTES)

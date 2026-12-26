@@ -20,6 +20,10 @@ pub struct MemberRef {
 }
 
 impl MemberRef {
+    pub fn matches(&self, profile: &Profile) -> bool {
+        self.endpoint == profile.endpoint && self.member == profile.member && self.incarnation == profile.incarnation
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(hex_id(&self.endpoint, 64) && hex_id(&self.member, 64)
             && hex_id(&self.incarnation, 32), "成员身份无效。");

@@ -396,6 +396,9 @@ pub fn domain(state:&Path) -> Result<Option<String>> {
 pub fn active(state:&Path) -> Result<Vec<Profile>> {
     Ok(load(state)?.map_or_else(Vec::new,|s|s.view.active()))
 }
+pub(crate) fn member_active(state: &Path, member: &MemberRef) -> Result<bool> {
+    Ok(load(state)?.is_some_and(|s| s.view.active_member(member).is_some()))
+}
 fn permits(view:&View,endpoint:&str,member:&str,incarnation:&str)->bool {
     let id=Instance{member:member.to_owned(),incarnation:incarnation.to_owned()};
     view.permits(&id) && view.members.get(&id).is_some_and(|p|p.endpoint==endpoint)

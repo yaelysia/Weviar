@@ -6,59 +6,16 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use serde_json::json;
-use tokio::{io::{AsyncReadExt, AsyncWriteExt, DuplexStream}, sync::Notify, time::timeout};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::Notify, time::timeout};
 use weviar_core::{identity::{MemberRef, NativeAccess, Profile, SigningIdentity},
-    ledger::{Change, Instance, Proof}, rpc::{self, Dispatcher, ErrorCode, ExecutionState,
+    ledger::{Change, Instance}, rpc::{self, Dispatcher, ErrorCode, ExecutionState,
         ReadContext, ReadFuture, ReadOnlyHandler, ReadOnlySnapshot, RpcClient, RpcOperation,
         RpcRequest, RpcResponse, SnapshotHandler},
-    tls::{AuthenticatedIo, NativeCredentials, NativeTls, NativeTrust, validate_native_access},
+    tls::{NativeCredentials, NativeTls, NativeTrust, validate_native_access},
     tunnel::{self, NativeTunnel, RelayChallenge, RelayRoute}};
 
-type ClientIo = AuthenticatedIo<tokio_rustls::client::TlsStream<DuplexStream>>;
-type ServerIo = AuthenticatedIo<tokio_rustls::server::TlsStream<DuplexStream>>;
-
-struct Fixture {
-    profiles: Vec<Profile>,
-    credentials: Vec<NativeCredentials>,
-    signer: SigningIdentity,
-    proof: Proof,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let mut profiles = Vec::new();
-        let mut credentials = Vec::new();
-        for id in 1u8..=3 {
-            let signer = SigningIdentity::from_seed(&[id; 32]).unwrap();
-            let credential = NativeCredentials::generate().unwrap();
-            let reference = MemberRef { endpoint: format!("{id:02x}").repeat(32),
-                member: signer.member(), incarnation: format!("{id:02x}").repeat(16) };
-            profiles.push(Profile::native(reference, format!("native fixture {id}"),
-                credential.native_access().unwrap()).unwrap());
-            credentials.push(credential);
-        }
-        let signer = SigningIdentity::from_seed(&[1; 32]).unwrap();
-        let mut proof = Proof::create(profiles[0].clone(), &signer).unwrap();
-        for profile in &profiles[1..] {
-            proof = proof.changed(&MemberRef::from(&profiles[0]), Change::Include(profile.clone()), &signer).unwrap();
-        }
-        Self { profiles, credentials, signer, proof }
-    }
-    fn member(&self, index: usize) -> MemberRef { MemberRef::from(&self.profiles[index]) }
-    fn trust(&self) -> NativeTrust { NativeTrust::from_verified_view(&self.proof.verify().unwrap()).unwrap() }
-    fn tls(&self, index: usize, trust: NativeTrust) -> NativeTls {
-        NativeTls::new(self.member(index), &self.credentials[index], trust).unwrap()
-    }
-    async fn pair(&self, trust: NativeTrust) -> (ClientIo, ServerIo) {
-        let client = self.tls(0, trust.clone());
-        let server = self.tls(1, trust);
-        let (left, right) = tokio::io::duplex(256 * 1024);
-        let source = self.member(0);
-        let target = self.member(1);
-        let (a, b) = tokio::join!(client.connect(left, &target), server.accept(right, &source));
-        (a.unwrap(), b.unwrap())
-    }
-}
+mod support;
+type Fixture = support::Fixture<3, {256 * 1024}>;
 
 #[tokio::test(start_paused = true)]
 async fn tls_connect_until_waits_for_delayed_stdio_within_call_deadline() {
@@ -245,9 +202,7 @@ async fn retirement_closes_existing_idle_rpc_and_rejects_the_old_identity() {
     let service = tokio::spawn(rpc::serve(server, snapshot_dispatcher(), trust.clone()));
     let mut client = RpcClient::connect(client, trust.clone()).await.unwrap();
     client.call(RpcRequest::new("before".into(), RpcOperation::DeviceStatus, Duration::from_secs(3))).await.unwrap();
-    let retired = fixture.proof.changed(&fixture.member(0),
-        Change::Remove(Instance::from(&fixture.profiles[0])), &fixture.signer).unwrap();
-    trust.update_verified_view(&retired.verify().unwrap()).unwrap();
+    fixture.revoke_caller(&trust);
     let error = client.call(RpcRequest::new("after".into(), RpcOperation::DeviceStatus, Duration::from_secs(3)))
         .await.unwrap_err();
     assert_eq!(error.code, ErrorCode::MemberRevoked);
@@ -362,9 +317,7 @@ async fn http_response_drain_waits_for_ack_and_receiver_close() {
             "peer_close" => { peer_tx.send(()).unwrap(); service.await.unwrap().unwrap(); }
             "cancel" => { service.abort(); assert!(service.await.unwrap_err().is_cancelled()); }
             "revoke_ack" | "revoke_close" => {
-                let retired = fixture.proof.changed(&fixture.member(0),
-                    Change::Remove(Instance::from(&fixture.profiles[0])), &fixture.signer).unwrap();
-                trust.update_verified_view(&retired.verify().unwrap()).unwrap();
+                fixture.revoke_caller(&trust);
                 let error = timeout(Duration::from_millis(1), &mut service).await
                     .expect("revocation did not interrupt the response drain").unwrap().unwrap_err();
                 assert!(error.to_string().contains("撤权"));
@@ -386,9 +339,7 @@ async fn failed_http_service_skips_delivery_drain() {
     let fixture = Fixture::new();
     let trust = fixture.trust();
     let (_client, server) = fixture.pair(trust.clone()).await;
-    let retired = fixture.proof.changed(&fixture.member(0),
-        Change::Remove(Instance::from(&fixture.profiles[0])), &fixture.signer).unwrap();
-    trust.update_verified_view(&retired.verify().unwrap()).unwrap();
+    fixture.revoke_caller(&trust);
     let polled = Arc::new(AtomicBool::new(false));
     let observed = polled.clone();
     let result = timeout(Duration::from_secs(1), rpc::serve_and_drain(server, snapshot_dispatcher(), trust,
@@ -621,9 +572,7 @@ async fn android_rpc_uses_authenticated_caller_and_revocation_ends_session() {
     assert_eq!(seen.len(),1);assert_eq!(seen[0].member,fixture.member(0));
     assert_eq!(seen[0].owner_account,"fixture-account");assert_eq!(seen[0].request_id,"android-open");
     assert!(control.local_status().get("session_id").is_none());
-    let proof=fixture.proof.changed(&fixture.member(0),
-        Change::Remove(Instance::from(&fixture.profiles[0])),&fixture.signer).unwrap();
-    trust.update_verified_view(&proof.verify().unwrap()).unwrap();
+    fixture.revoke_caller(&trust);
     let ended=timeout(Duration::from_secs(2),service).await.unwrap().unwrap().unwrap_err();
     assert!(ended.to_string().contains("撤权"),"{ended}");
     assert_eq!(control.local_status()["active"],false);
