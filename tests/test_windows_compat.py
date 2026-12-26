@@ -79,6 +79,12 @@ if ($target.version -cne $env:EXPECTED) { throw "Unexpected version $($target.ve
                 result = powershell(script, {'EXPECTED': expected})
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
 
+            # A stable pointer must not accept an Alpha slot with the same leading version.
+            update.write_json(app/'wevia-release.json', {'version':'1.2.3', 'node_runtime':'rust'})
+            update.write_json(root/'updates/current.json', {'slot':slot, 'version':'1.2.3'})
+            result = powershell(script, {'EXPECTED':baseline})
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+
     def test_loopback_guard_checks_real_client_tuple_and_sid(self):
         code = r'''
 $ErrorActionPreference='Stop'

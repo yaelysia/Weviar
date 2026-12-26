@@ -333,6 +333,13 @@ class WeviaUpdateTest(unittest.TestCase):
                         # A packaged rollback or restart calls from app/ itself.
                         self.assertEqual(update.node_command(root / 'app', state)[0], str(launcher))
 
+            slot = 'v1.2.3-alpha.2-' + 'a'*32
+            app = state / 'updates/versions' / slot / 'app'
+            update.write_json(app/'wevia-release.json', {'version':'1.2.3', 'node_runtime':'rust'})
+            update.write_json(state/'updates/current.json', {'version':'1.2.3', 'slot':slot})
+            with patch.object(update, 'VERSION', '1.2.2'):
+                self.assertEqual(update.active_root(state), update.ROOT)
+
     def test_trial_node_installs_shared_components_only_after_its_slot_is_committed(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

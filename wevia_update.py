@@ -91,7 +91,7 @@ def active_root(state):
             entry = node_entry(candidate)
             manifest = read_json(entry.parent / 'wevia-release.json', {})
             executable = candidate / ('Wevia.exe' if WINDOWS else 'wevia') if manifest.get('node_runtime') == 'rust' else entry
-            if (version_key(version) >= version_key(VERSION) and slot.startswith(f'v{version}-') and
+            if (version_key(version) >= version_key(VERSION) and slot.rsplit('-', 1)[0] == f'v{version}' and
                     executable.is_file() and manifest.get('version') == version):
                 return candidate
         except ValueError:

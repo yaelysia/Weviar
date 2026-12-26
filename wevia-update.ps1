@@ -66,7 +66,7 @@ function Get-WeviaUpdateTarget([string]$state) {
         $baseline = (Read-WeviaUpdateFile (Join-Path $PSScriptRoot 'wevia-release.json')).version
         if ($pointer.slot -is [string] -and $pointer.version -is [string] -and
             $pointer.slot -cmatch '^v[0-9.]+(?:-alpha\.[0-9]+)?-[0-9a-f]{32}\z' -and
-            $pointer.slot.StartsWith("v$($pointer.version)-") -and
+            $pointer.slot.Substring(0, $pointer.slot.Length - 33) -ceq "v$($pointer.version)" -and
             (ConvertTo-WeviaVersionKey $pointer.version) -ge (ConvertTo-WeviaVersionKey $baseline)) {
             $candidate = Join-Path $folder "versions\$($pointer.slot)"
             return Get-WeviaReleaseTarget $candidate $pointer.version
