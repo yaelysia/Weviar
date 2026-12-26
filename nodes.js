@@ -1027,7 +1027,7 @@ function renderMembers() {
         const local = member.local === true, peer = findPeer(member.endpoint);
         const state = local ? {label: '本机', tone: 'good'} : peer ? peerState(peer) : {label: '受限', tone: 'warn'};
         return {member, local, label: state.label, tone: state.tone, name: devices.get(member.endpoint)?.name || member.name || member.endpoint,
-            phone: !local && isPhone(peer, member), sync: local ? '' : memberProjectSync(mesh.project_sync?.[member.endpoint])};
+            phone: !local && isPhone(peer, member), sync: local ? '' : mesh.sync_errors?.[member.endpoint] || (isPhone(peer, member) ? '' : memberProjectSync(mesh.project_sync?.[member.endpoint]))};
     });
     const conflicts = new Map((mesh.conflicts || []).map(member => [member.member + '/' + member.incarnation,
         {member, conflict: true, local: member.local === true, label: '身份冲突', tone: 'warn', name: member.name || member.endpoint}]));

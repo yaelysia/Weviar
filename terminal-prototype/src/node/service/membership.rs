@@ -28,7 +28,13 @@ struct Schedule {
     project_busy: BTreeMap<String,u64>,
     project_due: BTreeMap<String,(Instant,u32)>,
     project_status: BTreeMap<String,ProjectStatus>,
-    busy: bool,
+    busy: BTreeSet<String>,
+    sync_errors: BTreeMap<String,String>,
+    // Track acknowledged retirement notices independently of normal roster
+    // progress. A re-enrollment invalidates exactly that recipient.
+    retired: BTreeMap<String,(String,String)>,
+    notified: BTreeMap<String,(String,String)>,
+    native: BTreeSet<String>,
     next: Instant,
     due: BTreeMap<String,(Instant,u32)>,
     migration_errors: BTreeMap<String,String>,
@@ -83,7 +89,7 @@ impl Drop for ProjectTransfer {
 }
 impl Schedule {
     fn candidate(&self, tasks:&BTreeSet<String>, now:Instant)->Option<String> {
-        tasks.iter().filter(|id| {
+        tasks.iter().filter(|id| !self.busy.contains(*id)).filter(|id| {
             self.due.get(*id).is_none_or(|(t,_)|*t<=now) ||
                 (self.signature.iter().any(|(endpoint,_,_,_)|endpoint==*id)
                     && self.due.get(*id).is_some_and(|(_,attempts)|*attempts==0)
@@ -95,7 +101,8 @@ impl Schedule {
         }).cloned()
     }
     fn project_ready(&self, endpoint:&str, now:Instant)->bool {
-        self.project_busy.len()<2 && !self.project_busy.contains_key(endpoint)
+        !self.signature.iter().any(|(id,_,_,ssh)|id==endpoint && ssh.is_none())
+            && self.project_busy.len()<2 && !self.project_busy.contains_key(endpoint)
             && self.project_due.get(endpoint).is_none_or(|(due,_)|*due<=now)
     }
     fn reserve_project(&mut self, endpoint:&str, now:Instant)->Option<ProjectTicket> {
@@ -143,7 +150,8 @@ impl Runtime {
             ssh_grants_seen: AtomicBool::new(false),
             inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {projects_revision:0,project_sequence:0,project_busy:Default::default(),
-                project_due:Default::default(),project_status:Default::default(),busy:false,next:Instant::now(),due:BTreeMap::new(),
+                project_due:Default::default(),project_status:Default::default(),busy:Default::default(),sync_errors:Default::default(),
+                retired:Default::default(),notified:Default::default(),native:Default::default(),next:Instant::now(),due:BTreeMap::new(),
                 migration_errors:BTreeMap::new(),signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
 }
@@ -236,7 +244,9 @@ impl Node {
         let mut pending:BTreeSet<_>=plan.signature.iter().filter(|_|view["domain"].is_string()).map(|(id,_,_,_)|id.clone())
             .filter(|id| id!=&local && !plan.confirmed.contains(id)).collect();
         let now=Instant::now();
-        view["project_sync"]=json!(plan.signature.iter().filter(|(id,_,_,_)|id!=&local && view["domain"].is_string())
+        pending.extend(plan.retired.iter().filter(|(id,key)|plan.notified.get(*id)!=Some(*key)).map(|(id,_)|id.clone()));
+        view["sync_errors"]=json!(plan.sync_errors);
+        view["project_sync"]=json!(plan.signature.iter().filter(|(id,_,_,ssh)|ssh.is_some() && id!=&local && view["domain"].is_string())
             .map(|(id,_,_,_)| {
                 let status=plan.project_status.get(id);
                 (id,json!({"phase":status.map_or(if plan.project_busy.contains_key(id) {"in_flight"} else {"pending"},|s|s.phase),"error":status.and_then(|s|s.error.as_ref()),
@@ -468,8 +478,21 @@ impl Node {
         })).collect();
         let mut signature: Vec<_> = active.iter().map(|p|(p.endpoint.clone(),p.member.clone(),p.incarnation.clone(),p.ssh_access.as_ref().map(|ssh|ssh.control_port))).collect();
         signature.sort();
+        let native=active.iter().filter(|p|p.native_access.is_some()).map(|p|p.endpoint.clone()).collect();
+        let mut retired=BTreeMap::new();
+        if enrolled {
+            for id in &known {
+                if active.iter().chain(&conflicts).any(|p| &p.endpoint==id) { continue; }
+                if let Some(p)=mesh::last_profile(&self.state,id)? {
+                    retired.insert(id.clone(),(p.member,p.incarnation));
+                }
+            }
+        }
         let mut schedule = self.fabric.schedule.lock().unwrap();
-        if schedule.signature != signature {
+        if schedule.signature != signature || schedule.native!=native || schedule.retired!=retired {
+            schedule.native=native;
+            schedule.notified.retain(|id,key|retired.get(id)==Some(key));
+            schedule.retired=retired;
             schedule.signature = signature;
             schedule.confirmed.clear();
             schedule.due.clear();
@@ -587,18 +610,14 @@ impl Node {
             if mesh::has_history(&self.state)? {let _=self.apply_mesh();}
         }
         let mut plan=self.fabric.schedule.lock().unwrap();
-        if plan.busy || plan.next>now {return Ok(());}
+        if plan.busy.len()>=4 || plan.next>now {return Ok(());}
         plan.next=now+Duration::from_secs(2);
         let mut tasks:BTreeSet<String>=self.legacy_candidates().into_iter().collect();
         plan.migration_errors.retain(|id, _| tasks.contains(id));
         if self.fabric.view.lock().unwrap()["domain"].is_string() {
             let local=self.membership_identity();
-            let active:BTreeSet<_>=plan.signature.iter().map(|(id,_,_,_)|id.as_str()).collect();
-            // Deliver a retirement to the old installation when it returns.
-            // After acknowledgement it no longer participates in regular sync.
-            tasks.extend(mesh::history(&self.state)?.into_iter()
-                .filter(|p|p.endpoint!=local && (active.contains(p.endpoint.as_str()) || !plan.confirmed.contains(&p.endpoint)))
-                .map(|p|p.endpoint));
+            tasks.extend(plan.signature.iter().filter(|(id,_,_,_)|id!=&local).map(|(id,_,_,_)|id.clone()));
+            tasks.extend(plan.retired.iter().filter(|(id,key)|plan.notified.get(*id)!=Some(*key)).map(|(id,_)|id.clone()));
         }
         let outbox=self.departures().pending;
         {
@@ -607,16 +626,24 @@ impl Node {
         }
         tasks.extend(outbox.keys().cloned());
         plan.due.retain(|id,_|tasks.contains(id));
-        let candidate=plan.candidate(&tasks,now);
-        let Some(id)=candidate else{return Ok(())};
-        let before=plan.signature.clone();
-        plan.busy=true;
-        let node=self.this.upgrade().context("节点已关闭。")?;
-        drop(plan);
-        thread::spawn(move || {
-            let migrating=!outbox.contains_key(&id) && node.legacy_candidates().contains(&id);
-            let was_sync=!outbox.contains_key(&id) && !migrating;
-            let result=if let Some((path,recipient))=outbox.get(&id) {
+        plan.sync_errors.retain(|id,_|tasks.contains(id));
+        // Reserve capacity for live members even during a backlog of notices.
+        let live:BTreeSet<_>=tasks.iter().filter(|id|!plan.retired.contains_key(*id)).cloned().collect();
+        while plan.busy.len()<4 {
+            let Some(id)=plan.candidate(&live,now).or_else(|| {
+                if plan.busy.iter().any(|id|plan.retired.contains_key(id)) {None}
+                else {plan.candidate(&tasks,now)}
+            }) else {break};
+            let before=plan.signature.clone();
+            let native=plan.native.clone();
+            let retired=plan.retired.get(&id).cloned();
+            let node=self.this.upgrade().context("节点已关闭。")?;
+            let departure=outbox.get(&id).cloned();
+            plan.busy.insert(id.clone());
+            thread::spawn(move || {
+            let migrating=departure.is_none() && node.legacy_candidates().contains(&id);
+            let was_sync=departure.is_none() && !migrating;
+            let result=if let Some((path,recipient))=departure.as_ref() {
                 node.deliver_departure(path,recipient)
             } else if !was_sync {
                 node.migrate_peer(&id)
@@ -624,8 +651,8 @@ impl Node {
             if was_sync && result.is_ok() {node.peers.refresh_member(&id);}
             let now=Instant::now();
             let mut plan=node.fabric.schedule.lock().unwrap();
-            plan.busy=false;
-            if before != plan.signature { return; }
+            plan.busy.remove(&id);
+            if before != plan.signature || native!=plan.native || retired.as_ref()!=plan.retired.get(&id) { return; }
             if migrating {
                 if let Err(error) = &result {
                     plan.migration_errors.insert(id.clone(), format!("{error:#}"));
@@ -633,11 +660,21 @@ impl Node {
                     plan.migration_errors.remove(&id);
                 }
             }
-            if was_sync && result.is_ok() {plan.confirmed.insert(id.clone());}
+            if was_sync {
+                match &result {
+                    Ok(()) => {
+                        plan.sync_errors.remove(&id);
+                        if let Some(key)=retired {plan.notified.insert(id.clone(),key);}
+                        else {plan.confirmed.insert(id.clone());}
+                    }
+                    Err(e) => {plan.sync_errors.insert(id.clone(),format!("{e:#}"));}
+                }
+            }
             let attempts=if result.is_ok(){0}else{plan.due.get(&id).map_or(1,|(_,n)|n.saturating_add(1))};
             let delay=if attempts!=0 {(4u64<<attempts.min(6)).min(240)} else {180};
             plan.due.insert(id,(now+Duration::from_secs(delay),attempts));
-        });
+            });
+        }
         Ok(())
     }
 }
@@ -668,6 +705,20 @@ mod project_schedule_tests {
         assert_eq!(schedule.project_due["offline"], (retry, 2));
         assert_eq!(schedule.project_due["old"], (retry, 1));
         assert_eq!(schedule.project_due["overdue"], (earlier, 0));
+    }
+
+    #[test]
+    fn busy_member_and_native_only_project_do_not_take_the_next_slot() {
+        let runtime=Runtime::new();
+        let mut p=runtime.schedule.lock().unwrap();
+        p.signature.push(("phone".into(),"member".into(),"instance".into(),None));
+        let now=Instant::now();
+        assert!(p.reserve_project("phone",now).is_none());
+        p.busy.insert("a".to_owned());
+        let tasks=BTreeSet::from(["phone".to_owned(),"a".to_owned()]);
+        assert_eq!(p.candidate(&tasks,now).as_deref(),Some("phone"));
+        p.due.insert("phone".into(),(now+Duration::from_secs(180),0));
+        assert_eq!(p.candidate(&tasks,now),None);
     }
 
     #[test]
