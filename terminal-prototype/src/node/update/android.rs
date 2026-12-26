@@ -54,15 +54,34 @@ fn prepare(state: &Path, previous: Option<Release>, fetch: bool, alpha: Option<&
         if path.exists() { fs::remove_file(&path)?; }
         fs::rename(partial, &path)?;
     }
-    // Never evict a file that another phone could still be downloading.
-    for old in fs::read_dir(&dir)?.flatten() {
-        if old.path() != path && old.path().extension().is_some_and(|e| e == "apk")
-            && old.metadata()?.modified()?.elapsed().unwrap_or_default() > Duration::from_secs(86400) {
-            let _ = fs::remove_file(old.path());
-        }
-    }
     package.file = Some(path);
     Ok(package)
+}
+
+// The APK's own mtime participates in its ObjectRef version. Renew a separate
+// lease on every issued reference, including a cache hit for an older release.
+// Hold the same provider mutex for lease renewal and eviction.
+fn lease(path:&Path)->Result<()> {
+    fs::write(path.with_extension("lease"), b"")?;
+    Ok(())
+}
+
+fn evict_old(current:&Path) {
+    let Some(dir)=current.parent() else {return};
+    let Ok(entries)=fs::read_dir(dir) else {return};
+    for old in entries.flatten() {
+        let path=old.path();
+        if path==current || !path.extension().is_some_and(|e|e=="apk") {continue;}
+        let lease=path.with_extension("lease");
+        let metadata=match fs::metadata(&lease) {
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>old.metadata(),
+            result=>result,
+        };
+        if metadata.and_then(|m|m.modified()).is_ok_and(|t|t.elapsed().unwrap_or_default()>Duration::from_secs(86400))
+            && fs::remove_file(path).is_ok() {
+            let _=fs::remove_file(lease);
+        }
+    }
 }
 
 impl Provider {
@@ -77,7 +96,10 @@ impl Provider {
                 Err(reason) if at.elapsed() < Duration::from_secs(12) => bail!("{reason}"),
                 Ok(package) if at.elapsed() < Duration::from_secs(300) &&
                     (!fetch || package.file.as_ref().is_some_and(|f| f.is_file())) =>
-                    return Ok((package.info.clone(), package.file.clone())),
+                    {
+                        if let Some(file)=&package.file {lease(file)?;}
+                        return Ok((package.info.clone(), package.file.clone()));
+                    }
                 _ => {}
             }
         }
@@ -89,6 +111,9 @@ impl Provider {
         thread::Builder::new().name("android-release".into()).spawn(move || {
             let value = prepare(&state, previous, fetch, alpha.as_deref()).map_err(|_| "电脑无法获取或校验 Android 发行包，请检查网络和发行版本。".to_string());
             if let Ok(mut job) = owner.lock() {
+                if let Ok(package)=&value {
+                    if let Some(path)=&package.file {evict_old(path);}
+                }
                 job.running = false;
                 if job.completed.len() >= 8 {
                     if let Some(old) = job.completed.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
@@ -106,6 +131,30 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reissued_old_apk_survives_other_downloads_without_changing_its_version()->Result<()> {
+        let temp=tempfile::tempdir()?;
+        let folder=temp.path();
+        let old=folder.join("one.apk");
+        let next=folder.join("two.apk");
+        fs::write(&old,b"one")?;
+        fs::write(&next,b"two")?;
+        let stale=std::time::SystemTime::now()-Duration::from_secs(2*86400);
+        OpenOptions::new().write(true).open(&old)?.set_modified(stale)?;
+        let prior=old.metadata()?.modified()?;
+        let provider=Provider::default();
+        let cached=Release{info:json!({}),asset:json!({}),authenticated:false,file:Some(old.clone())};
+        provider.0.lock().unwrap().completed.insert(None,(Instant::now(),Ok(cached)));
+        let (_,first)=provider.query(folder,true,None)?;
+        evict_old(&next);
+        assert_eq!(fs::read(first.unwrap())?,b"one");
+        assert_eq!(old.metadata()?.modified()?,prior);
+        OpenOptions::new().write(true).open(old.with_extension("lease"))?.set_modified(stale)?;
+        evict_old(&next);
+        assert!(!old.exists() && !old.with_extension("lease").exists());
+        Ok(())
+    }
 
     #[test]
     fn cached_apk_is_bound_to_size_and_digest() -> Result<()> {
