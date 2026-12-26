@@ -291,6 +291,19 @@ class ConsoleClientTest(unittest.TestCase):
                     if owned:self.assertEqual(run.call_args.args[0][-1], 'stop')
                     else:run.assert_not_called()
 
+    def test_component_and_codex_send_nothing_to_another_account(self):
+        import codex_owned
+        import wevia_capabilities as caps
+        base = 'http://127.0.0.1:18769'
+        for send, args in [(caps.owner_get, (base, '/health')), (caps.owner_post, (base, '/mcp', {}, {}, 2)),
+                           (codex_owned.mcp, ('list_devices', {}))]:
+            with self.subTest(send=send), patch.object(wevia_loopback, 'HTTPConnection') as connection, \
+                    patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid')):
+                with self.assertRaises(PermissionError):
+                    send(*args)
+                connection.return_value.request.assert_not_called()
+                connection.return_value.close.assert_called_once()
+
     def test_socket_owner_and_leaf_pin_precede_every_http_byte(self):
         with tempfile.TemporaryDirectory() as temporary:
             descriptor = fixture_descriptor(Path(temporary).resolve())
@@ -298,7 +311,7 @@ class ConsoleClientTest(unittest.TestCase):
                 connection = Mock()
                 tls = Mock()
                 tls.wrap_socket.return_value.getpeercert.return_value = b'wrong leaf'
-                with patch.object(console, 'HTTPConnection', return_value=connection), \
+                with patch.object(wevia_loopback, 'HTTPConnection', return_value=connection), \
                         patch.object(console.ssl, 'SSLContext', return_value=tls), \
                         patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid') if failed == 'owner' else None):
                     with self.assertRaises(PermissionError):
@@ -343,7 +356,7 @@ class ConsoleClientTest(unittest.TestCase):
             descriptor = fixture_descriptor(Path(temporary).resolve())
             with patch.object(console, 'is_wsl', return_value=True), \
                     patch.object(local_rpc, 'console_descriptor', return_value=descriptor), \
-                    patch.object(console, 'HTTPConnection') as connection, \
+                    patch.object(wevia_loopback, 'HTTPConnection') as connection, \
                     patch.object(console.sys, 'stdin') as stdin, \
                     patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid')):
                 with self.assertRaises(PermissionError):console.stdio(Path(temporary), legacy_wsl=True)

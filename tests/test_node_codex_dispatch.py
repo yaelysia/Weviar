@@ -84,13 +84,10 @@ class NodeDispatchTest(fixtures.ProjectCase):
         wb.update_state(self.route,native={},phase='stopped',cli_alive=False)
         receiver = start_server(self.addCleanup, github.receiver(wb.STATE, 0))
         base=self.node.component_url.return_value
-        from urllib.request import Request
         def owner(operation, arguments=None, credential=dashboard.GITHUB_OWNER_TOKEN):
-            body = json.dumps({'operation':operation,'arguments':arguments or {}}).encode()
-            request = Request(base+'/api/github-owner', data=body,
-                              headers={'Content-Type':'application/json','X-Wevia-Github-Owner':credential})
-            with caps.NO_PROXY.open(request) as response:
-                return json.load(response)
+            headers = {'Content-Type': 'application/json', 'X-Wevia-Github-Owner': credential}
+            return caps.owner_post(base, '/api/github-owner', headers,
+                                   {'operation': operation, 'arguments': arguments or {}}, 3)
         with self.assertRaises(HTTPError) as rejected:
             owner('list', credential=dashboard.CSRF)
         self.assertEqual(rejected.exception.code, 403)

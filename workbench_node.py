@@ -1063,7 +1063,7 @@ class Node:
             # Closing the pairing cannot see or dispose of this proxy yet.
             try:
                 checked()
-                if not capabilities.component_ready(proxy.url, capability, account):
+                if not capabilities.component_ready(proxy.url, capability, account, opening_remote=not is_local):
                     raise ValueError('无法验证控制台健康状态，请检查组件和连接')
                 checked()
                 value = result(proxy, descriptor['instance'])

@@ -8,7 +8,7 @@ import base64
 import codecs
 import copy
 from collections import OrderedDict
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPException
 import threading
 import json
 import os
@@ -39,23 +39,20 @@ def tool_schema(tool):
 
 
 def mcp(name, arguments, *, timeout=75):
-    from wevia_loopback import connect_owned
+    from wevia_loopback import owned_http
     port = int(os.environ.get('WEVIA_LOOPBACK_PORT', '18769'))
     request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                'params': {'name': name, 'arguments': arguments}}
-    conn = HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
-        connect_owned(conn)
-        conn.request('POST', '/mcp', json.dumps(request, ensure_ascii=False).encode('utf-8'),
-                     {'Content-Type': 'application/json'})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError(f'节点请求失败：HTTP {response.status}')
-        result = json.load(response)
+        with owned_http(port, timeout) as conn:
+            conn.request('POST', '/mcp', json.dumps(request, ensure_ascii=False).encode('utf-8'),
+                         {'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError(f'节点请求失败：HTTP {response.status}')
+            result = json.load(response)
     except HTTPException as error:
         raise OSError(f'未收到完整节点响应：{error}') from error
-    finally:
-        conn.close()
     if 'error' in result:
         raise ValueError(result['error'].get('message', '节点请求失败'))
     data = result['result']

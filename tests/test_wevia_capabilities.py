@@ -347,7 +347,12 @@ class WeviaDispatchTest(unittest.TestCase):
                 if os.name == 'nt':
                     # Elevated runners may default to the Administrators owner.
                     subprocess.run(['icacls.exe', locator, '/setowner', own_account], check=True, capture_output=True)
-                base = sender.operate({'action':'claude-open','endpoint':endpoint})['url'].rstrip('/')
+                with patch.object(capabilities, 'component_json', wraps=capabilities.component_json) as health:
+                    base = sender.operate({'action':'claude-open','endpoint':endpoint})['url'].rstrip('/')
+                    cold = health.call_args.kwargs['timeout']
+                    self.assertEqual(sender.component_url(endpoint, capabilities.CLAUDE), base)
+                    self.assertEqual(health.call_args.kwargs['timeout'], .5)
+                    self.assertGreater(cold, .5)
                 with urlopen(base + '/',timeout=5) as reply:
                     page = reply.read().decode()
                     self.assertIn('id="terminal-pane"', page)

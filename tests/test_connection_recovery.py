@@ -38,7 +38,8 @@ class ConnectionRecoveryCheck(fixtures.ProjectCase):
 
     def test_recovery_transport_preserves_offset_and_leaves_sync_on_normal_ssh(self):
         wb.update_state(self.project, connection_recovery={'status':'retrying','attempt':1})
-        identity = os.memfd_create('test-ssh-identity')
+        # The mocked SSH command passes ownership of an open descriptor, never a real key.
+        identity = os.memfd_create('test-ssh-identity') if hasattr(os, 'memfd_create') else os.open(os.devnull, os.O_RDONLY)
         frames = io.BytesIO(b'{"type":"status","value":{}}\n')
         process = Mock(stdout=frames, stderr=io.BytesIO())
         process.poll.return_value = 0

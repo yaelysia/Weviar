@@ -3,7 +3,6 @@ import base64
 import ctypes
 from functools import lru_cache
 import hashlib
-from http.client import HTTPConnection
 import io
 import json
 import os
@@ -233,9 +232,7 @@ def request_json(descriptor, path, payload=None, csrf=None, timeout=15):
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(base64.b64decode(descriptor['ca_der'], validate=True)))
     context.set_alpn_protocols(['http/1.1'])
-    connection = HTTPConnection('127.0.0.1', descriptor['port'], timeout=timeout)
-    try:
-        wevia_loopback.connect_owned(connection)
+    with wevia_loopback.owned_http(descriptor['port'], timeout) as connection:
         connection.sock = context.wrap_socket(connection.sock, server_hostname='localhost')
         if connection.sock.getpeercert(binary_form=True) != base64.b64decode(descriptor['leaf_der'], validate=True):
             raise PermissionError('控制台 TLS 实例证书不匹配。')
@@ -253,8 +250,6 @@ def request_json(descriptor, path, payload=None, csrf=None, timeout=15):
         if not 200 <= response.status < 300:
             raise HTTPError(path, response.status, response.reason, response.headers, io.BytesIO(body))
         return json.loads(body) if body else None
-    finally:
-        connection.close()
 
 
 def health(state, timeout=1, *, legacy_wsl=False):
@@ -323,37 +318,26 @@ def stdio(state, *, legacy_wsl=False):
         descriptor = validate_descriptor(local_rpc.console_descriptor(), state)
     else:
         descriptor = read_descriptor(state)
-    connection = HTTPConnection('127.0.0.1', descriptor['port'], timeout=10)
-    try:
-        wevia_loopback.connect_owned(connection)
+    with wevia_loopback.owned_http(descriptor['port'], 10) as connection:
         stream = connection.sock
         stream.settimeout(None)
-    except BaseException:
-        connection.close()
-        raise
-    errors = []
-    def send():
-        try:
-            while True:
-                data = sys.stdin.buffer.read1(65536)
-                if not data:
-                    break
-                stream.sendall(data)
-        except OSError as error:
-            errors.append(error)
-        finally:
-            try:stream.shutdown(socket.SHUT_WR)
-            except OSError:pass
-    sender = threading.Thread(target=send, daemon=True)
-    sender.start()
-    try:
-        while True:
-            data = stream.recv(65536)
-            if not data:
-                break
+        errors = []
+
+        def send():
+            try:
+                while data := sys.stdin.buffer.read1(65536):
+                    stream.sendall(data)
+            except OSError as error:
+                errors.append(error)
+            finally:
+                try:
+                    stream.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        threading.Thread(target=send, daemon=True).start()
+        while data := stream.recv(65536):
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
-    finally:
-        connection.close()
     if errors:
         raise errors[0]
