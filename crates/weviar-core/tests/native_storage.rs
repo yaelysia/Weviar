@@ -380,7 +380,8 @@ async fn grant_change_and_member_retirement_terminate_inflight_data_reads() {
         let (mut client,service)=data_client(&fixture,storage.clone(),trust.clone()).await;
         let request=DataRequest::new("stalled-read".into(),DataOperation::Read {object:provider.object("stall"),offset:0,length:None},Duration::from_secs(3));
         let receiver=tokio::spawn(async move {let mut bytes=Vec::new();client.get(request,&mut bytes).await});
-        provider.0.opened.notified().await;
+        timeout(Duration::from_secs(4),provider.0.opened.notified()).await
+            .expect("stalled read never opened the source before revocation");
         if retire {
             let proof=fixture.proof.changed(&fixture.member(0),Change::Remove(Instance::from(&fixture.profiles[0])),&fixture.signer).unwrap();
             trust.update_verified_view(&proof.verify().unwrap()).unwrap();
