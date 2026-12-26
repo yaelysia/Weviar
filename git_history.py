@@ -51,7 +51,7 @@ def describe(repo):
             if not record.endswith(b'(initial)'):
                 head = record[13:].decode()
         elif record.startswith(b'# branch.head '):
-            if not record.endswith(b'(detached)'):
+            if record[14:] != b'(detached)':
                 branch = record[14:].decode(errors='replace')
         elif record and not record.startswith(b'#'):
             dirty = True

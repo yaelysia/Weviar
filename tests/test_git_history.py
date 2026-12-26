@@ -81,6 +81,10 @@ class GitHistoryCheck(unittest.TestCase):
         (self.local/'stage name').write_text('new')
         history.run(self.local,'add','stage name')
         self.assertTrue(history.describe(self.local)['staged'])
+        history.run(self.local,'checkout','-b','feature(detached)')
+        self.assertEqual(history.describe(self.local)['branch'],'feature(detached)')
+        history.run(self.local,'checkout','--detach')
+        self.assertIsNone(history.describe(self.local)['branch'])
 
     def coordinator(self):
         controller=ps.Coordinator(self.project)

@@ -119,7 +119,9 @@ function renderSyncPlan(){
  $('sync-save').disabled=busy||!syncReview.detail||plan.status!=='review'||(!drafts.has(syncReview.path)&&syncReview.detail.file.resolved);
  $('sync-choice').disabled=busy||!syncReview.detail||plan.status!=='review';
  $('sync-result').readOnly=busy||!syncReview.detail||plan.status!=='review';
- $('sync-executable').disabled=busy||!syncReview.detail||plan.status!=='review'||syncReview.detail.versions.result.binary;
+ const noEdit=!syncReview.detail||syncReadOnly(syncReview.detail.versions);
+ $('sync-executable').disabled=busy||noEdit||plan.status!=='review'||$('sync-choice').value==='delete';
+ if(noEdit&&!drafts.has(syncReview.path))$('sync-save').disabled=true;
  if(!plan.files.length){$('sync-main').hidden=true;list.append(node('p','hint',syncReview.historyOnly?'文件仍由自动同步处理，这里只管理 Git 提交。':'文件内容一致，可单独处理 Git 历史。'))}else $('sync-main').hidden=false;
 }
 function renderSyncDiff(id,text){
@@ -127,6 +129,7 @@ function renderSyncDiff(id,text){
  if(!text){box.textContent='内容与共同基线相同。';return}
  for(const line of text.split('\n'))box.append(node('span',line.startsWith('+')?'diff-add':line.startsWith('-')?'diff-remove':line.startsWith('@@')?'diff-hunk':'',line));
 }
+function syncReadOnly(versions){return Object.values(versions).some(file=>file.limited||file.binary)}
 function syncFileText(version){return !version.exists?'（文件不存在）':version.limited?'（超过 512 KiB，省略预览，请选择保留的版本）':version.binary?'（二进制内容，无法按文本编辑）':version.text}
 function showSyncDraft(draft){
  $('sync-choice').value=draft.choice;if($('sync-result').value!==draft.text)$('sync-result').value=draft.text;$('sync-result').disabled=draft.binary||draft.choice==='delete'||syncReview.plan.status!=='review';
@@ -144,18 +147,20 @@ async function loadSyncFile(path){
   $('sync-'+side+'-meta').textContent=file.exists?file.size.toLocaleString()+' 字节'+(file.executable?' · 可执行':''):'文件不存在';
  }
  renderSyncDiff('sync-local-diff',value.diffs.local);renderSyncDiff('sync-cloud-diff',value.diffs.cloud);
- const limited=Object.values(value.versions).some(file=>file.limited);
+ const limited=syncReadOnly(value.versions);
  $('sync-choice').querySelector('option[value="manual"]').disabled=limited;
- const result=value.versions.result,draft=syncReview.drafts.get(path)||{choice:limited?'local':result.exists?(result.binary?'cloud':'manual'):'delete',
+ const result=value.versions.result,draft=syncReview.drafts.get(path)||{choice:limited?'':result.exists?'manual':'delete',
    text:result.text||'',binary:limited||result.binary,executable:result.executable,revision:value.plan.revision};
- showSyncDraft(draft);renderSyncPlan();
+ showSyncDraft({...draft,binary:limited||draft.binary});renderSyncPlan();
+ if(limited&&!syncReview.drafts.has(path))syncMessage('无法预览完整内容，请选择要保留的版本或删除文件。');
 }
 function editSyncDraft(choice){
  if(!syncReview.detail||syncReview.busy)return;
  const value=syncReview.detail,existing=syncReview.drafts.get(syncReview.path);
+ if(choice==='manual'&&syncReadOnly(value.versions))return;
  const draft={choice,text:$('sync-result').value,binary:false,executable:$('sync-executable').checked,revision:existing?.revision||value.plan.revision};
  if(choice==='local'||choice==='cloud'){
-  const file=value.versions[choice];draft.text=file.text||'';draft.binary=file.binary||Object.values(value.versions).some(item=>item.limited);draft.executable=file.executable;
+  const file=value.versions[choice];draft.text=file.text||'';draft.binary=syncReadOnly(value.versions);draft.executable=file.executable;
  }else if(choice==='delete'){draft.text='';draft.executable=false}
  // Typing into a chosen text version makes it an explicit edited result.
  syncReview.drafts.set(syncReview.path,draft);showSyncDraft(draft);renderSyncPlan();
@@ -202,7 +207,7 @@ $('sync-save').addEventListener('click',async()=>{
  if(!syncReview.detail||syncReview.busy)return;
  const {file,versions,plan}=syncReview.detail,path=syncReview.path;
  const draft=syncReview.drafts.get(path)||{choice:versions.result.exists?'manual':'delete',text:$('sync-result').value,executable:$('sync-executable').checked,revision:plan.revision};
- if(versions.result.binary&&!syncReview.drafts.has(path)){syncMessage('请选择保留本机或云端的二进制版本。',true);return}
+ if(syncReadOnly(versions)&&(!syncReview.drafts.has(path)||draft.choice==='manual')){syncMessage('请选择保留本机或云端的完整版本，或删除文件。',true);return}
  syncReview.busy=true;renderSyncPlan();
  try{
   const value=await request('/api/sync-resolve',{id:syncReview.project,plan:syncReview.plan.id,revision:draft.revision,path,choice:draft.choice,text:draft.text,executable:draft.executable});
@@ -235,7 +240,7 @@ $('sync-apply').addEventListener('click',async()=>{
  }catch(e){
   syncMessage(e.message,true);
   try{const latest=await request('/api/sync-plan?id='+encodeURIComponent(syncReview.project));if(latest.plan?.id===syncReview.plan.id)syncReview.plan=latest.plan}catch(ignored){}
- }finally{syncReview.busy=false;renderSyncPlan();if(syncReview.detail)showSyncDraft({choice:'manual',text:$('sync-result').value,binary:syncReview.detail.versions.result.binary,executable:$('sync-executable').checked})}
+ }finally{syncReview.busy=false;renderSyncPlan();if(syncReview.detail)showSyncDraft({choice:$('sync-choice').value,text:$('sync-result').value,binary:syncReadOnly(syncReview.detail.versions),executable:$('sync-executable').checked})}
 });
 
 async function syncGitAction(side,action,allow_unrelated=false){
