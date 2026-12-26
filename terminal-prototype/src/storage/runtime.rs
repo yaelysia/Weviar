@@ -261,6 +261,9 @@ impl Runtime {
         }
         Ok(self.prefix.get().unwrap())
     }
+    pub(crate) fn copy_slots_full(&self) -> Result<bool> {
+        Ok(records(&self.folder())?.iter().filter(|j| j["phase"]=="running").nth(1).is_some())
+    }
     pub fn copying(&self) -> Result<bool> {
         if records(&self.folder())?.iter().any(|j|j["phase"]=="running"){return Ok(true);}
         if !self.state.join("storage-reservations").is_dir(){return Ok(false);}

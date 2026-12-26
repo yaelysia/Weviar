@@ -565,6 +565,7 @@ impl Node {
             if due{*last=Some(Instant::now());}
             due
         };
+        if dispatch_due { self.pump_attachments(); }
         if dispatch_due && !self.dispatch_recovery.load(Ordering::Acquire)
             && storage::dispatch_receipt::has_receipts(&self.state.join("storage-dispatch-out"))
             && !self.dispatch_recovery.swap(true,Ordering::AcqRel){

@@ -278,6 +278,15 @@ fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
     Ok(contains_path(a, b, true)? || contains_path(b, a, true)?)
 }
 
+#[derive(Debug)]
+pub(crate) struct SlotsFull;
+impl std::fmt::Display for SlotsFull {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("最多同时进行 2 个复制任务，请等待当前任务完成。")
+    }
+}
+impl std::error::Error for SlotsFull {}
+
 pub(super) fn check_running(
     jobs: &[Value],
     remotes: &[(&str, &str)],
@@ -288,10 +297,7 @@ pub(super) fn check_running(
     let Some(job) = running.next() else {
         return Ok(());
     };
-    ensure!(
-        running.next().is_none(),
-        "最多同时进行 2 个复制任务，请等待当前任务完成。"
-    );
+    if running.next().is_some() { return Err(SlotsFull.into()); }
 
     for (remote, _) in cloud::scope(&job["source"], &job["destination"]) {
         ensure!(
