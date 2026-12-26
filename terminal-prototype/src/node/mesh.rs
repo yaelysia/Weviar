@@ -19,7 +19,7 @@ const NORMAL_PROOF_BYTES: usize = 4 << 20;
 // The gateway frame is 8 MiB. Reserve room for removals, including their
 // causal parents, without exhausting the frame used by existing peers.
 const PROOF_LIMIT: usize = 7 << 20;
-use weviar_core::identity::{hash, hex, hex_id, key_line, payload, verify_prefixed, AUTH_CONTEXT, MIGRATION_CONTEXT};
+use weviar_core::identity::{hex, hex_id, key_line, payload, verify_prefixed, AUTH_CONTEXT, MIGRATION_CONTEXT};
 pub use weviar_core::identity::{MemberRef, NativeAccess, Profile, SshAccess};
 const ENDED_CONTEXT: &[u8] = b"Weviar/admission-ended/v1\0";
 

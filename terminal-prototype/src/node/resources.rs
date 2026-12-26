@@ -289,7 +289,7 @@ impl ResourceCache {
     }
 
     pub(super) fn refresh(&self, force: bool) -> Value {
-        let mut host = self.host.refresh(force, 15, collect_host);
+        let host = self.host.refresh(force, 15, collect_host);
         let stop = self.stop.clone();
         let inventory = self.inventory.refresh(force, 60, move || {
             let os = read_os_release(&stop);
@@ -298,6 +298,14 @@ impl ResourceCache {
         });
         let stop = self.stop.clone();
         let load = self.load.refresh(force, 15, move || collect_load(&stop));
+        Self::snapshot(host, inventory, load)
+    }
+
+    pub(super) fn value(&self) -> Value {
+        Self::snapshot(self.host.value(), self.inventory.value(), self.load.value())
+    }
+
+    fn snapshot(mut host:Value, inventory:Value, load:Value) -> Value {
         if host.is_null() { return host; }
         if inventory["os"].is_string() { host["os"] = inventory["os"].clone(); }
         merge_graphics(&mut host, &inventory, &load);
