@@ -213,7 +213,7 @@ impl Peers {
     /// Starting SSH is quick; its handshake proceeds in the child. A failure
     /// here only means that the next request connects by itself.
     pub(super) fn warm(&self, key: &Credential, wrapper: &str) {
-        let Some((epoch, missing))=self.spares.pending(key,wrapper) else {return};
+        let (epoch, missing)=self.spares.pending(key,wrapper).unwrap_or_default();
         for _ in 0..missing {
             let next = self.ssh(&key.0, &key.1, &key.2).and_then(|argv| Channel::start(&argv, wrapper));
             let Ok(next) = next else { break };

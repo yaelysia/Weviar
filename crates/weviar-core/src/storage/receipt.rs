@@ -189,7 +189,13 @@ impl StorageDispatcher {
             }
         } else {
             if prior.is_some() { return Err(invalid("续写缺少原文件意图。")); }
+            // Register the request first. A conflicting request must not
+            // publish an index for a different file. If only the claim
+            // survived a crash, the same request repairs the index without
+            // re-opening the stream.
+            let claim=self.claim_locked(context,operation)?;
             persist(&path, &IntentIndex { request_id:context.request_id.clone(), fingerprint }).map_err(internal)?;
+            return Ok(claim);
         }
         self.claim_locked(context, operation)
     }
@@ -201,8 +207,14 @@ impl StorageDispatcher {
         if bytes.len() > 4096 { return Err(internal("文件意图索引超过限制。")); }
         let index: IntentIndex = serde_json::from_slice(&bytes).map_err(internal)?;
         let record = read_record(&self.record_path(member, &index.request_id).map_err(internal)?).map_err(internal)?;
+        if let Some(row)=&record {
+            if row.caller!=*member || row.request_id!=index.request_id || row.fingerprint!=index.fingerprint {
+                return Ok(Value::Null);
+            }
+        }
         Ok(match record.and_then(|record|record.response) {
-            Some(Ok(result)) => result,
+            Some(Ok(result)) if result["request_id"]==index.request_id && result["intent_id"]==intent_id => result,
+            Some(Ok(_)) => Value::Null,
             Some(Err(error)) => json!({"request_id":index.request_id,"intent_id":intent_id,"state":"unknown","error":error}),
             None => json!({"request_id":index.request_id,"intent_id":intent_id,"state":"unknown"}),
         })
@@ -234,6 +246,24 @@ mod shared_journal_tests {
         fn open_read(&self, _: StorageContext, _: ReadRequest) -> StorageFuture<ReadStream> { panic!("unused") }
         fn open_write(&self, _: StorageContext, _: WriteRequest) -> StorageFuture<WriteStream> { panic!("unused") }
     }
+    #[test]
+    fn request_conflict_does_not_bind_another_file() {
+        let temp=tempfile::tempdir().unwrap();
+        let member=MemberRef {endpoint:"11".repeat(32),member:"22".repeat(32),incarnation:"33".repeat(16)};
+        let mut ctx=StorageContext {member:member.clone(),owner_account:"fixture".into(),request_id:"r".into(),deadline_unix_ms:1};
+        let storage=StorageDispatcher::new(member.clone(),temp.path(),Arc::new(UnusedProvider)).unwrap();
+        let op=|file:&str|json!({"stream_write":{"intent_id":file}});
+        assert!(matches!(storage.claim_write(&ctx,"a",&op("a"),None),Ok(Claim::New)));
+        storage.complete(&ctx,Ok(json!({"request_id":"r","intent_id":"a","state":"completed"}))).unwrap();
+        assert!(storage.claim_write(&ctx,"b",&op("b"),None).is_err());
+        assert!(storage.stream_receipt(&member,"b").unwrap().is_null());
+        drop(storage);
+        let storage=StorageDispatcher::new(member.clone(),temp.path(),Arc::new(UnusedProvider)).unwrap();
+        ctx.request_id="second".into();
+        assert!(matches!(storage.claim_write(&ctx,"b",&op("b"),None),Ok(Claim::New)));
+        assert_eq!(storage.stream_receipt(&member,"a").unwrap()["intent_id"],"a");
+    }
+
     #[test]
     fn resume_requires_a_settled_partial_receipt_and_current_request_id() {
         let temp=tempfile::tempdir().unwrap();

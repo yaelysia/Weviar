@@ -309,7 +309,8 @@ async fn incomplete_file_does_not_reopen_or_publish_and_abort_preserves_other_fi
     let observed=provider.0.clone();
     let producer=tokio::spawn(async move {
         source.write_all(&[1;5]).await.unwrap();
-        observed.opened.notified().await;
+        timeout(Duration::from_secs(4),observed.opened.notified()).await
+            .expect("short upload never opened the destination");
         source.shutdown().await.unwrap();
     });
     let outcome=client.put(request,Box::new(reader)).await;

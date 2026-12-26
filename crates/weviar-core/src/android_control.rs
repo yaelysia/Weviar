@@ -336,6 +336,9 @@ impl AndroidControlDispatcher {
                 }
                 let mut state = self.state.lock().map_err(internal)?;
                 Self::check_caller(&state, &context.member)?;
+                if context.deadline_unix_ms <= unix_ms() {
+                    return Err(RpcError::before(ErrorCode::DeadlineExceeded,"打开控制会话已超时，未创建会话。"));
+                }
                 if state.generation != generation {
                     return Err(RpcError::before(ErrorCode::Cancelled, "控制条件已变化，请重新查询状态。"));
                 }
