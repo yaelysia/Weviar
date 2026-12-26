@@ -603,7 +603,7 @@ const keySequences={up:'\x1b[A',down:'\x1b[B',tab:'\t',mode:'\x1b[Z',esc:'\x1b',
 for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>{write(keySequences[b.dataset.key]);term.focus()};
 function commandList(){
     const q=$('command-search').value.toLowerCase();
-    $('command-list').replaceChildren(...Object.entries(nativeCommandZh).filter(([name,h])=>(name+h.description).toLowerCase().includes(q))
+    $('command-list').replaceChildren(...terminalCommandHelp.filter(([name,h])=>(name+h.description).toLowerCase().includes(q))
         .map(([name,h])=>button('/'+name+'　'+h.description,()=>{$('commands').close();insertDraft('/'+name+' ')})));
 }
 $('commands-open').onclick=()=>{commandList();$('commands').showModal();$('command-search').focus()};$('command-search').oninput=commandList;

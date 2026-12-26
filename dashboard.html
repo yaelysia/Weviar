@@ -484,7 +484,22 @@ function connectRealtime(id){
  for(const kind of ['snapshot','update','heartbeat'])source.addEventListener(kind,event=>{if(source!==liveSource)return;try{acceptRealtime(kind,JSON.parse(event.data),id)}catch(e){liveReady=false;toast(e.message)}});
  source.onerror=()=>{if(source!==liveSource)return;liveReady=false;$('connection-text').textContent='实时推送重连中，临时轮询';$('connection-dot').style.background='#e59f25'};
 }
-async function choose(id){if(projectId)messageDrafts.set(projectId,$('message-input').value);if(typeof switchSessionProject==='function')switchSessionProject(projectId,id);stopRealtime();projectId=id;current=null;chatStamp='';settingsLoaded='';$('message-input').value=messageDrafts.get(id)||'';const url=new URL(location.href);url.searchParams.set('project',id);url.searchParams.delete('session');window.history.replaceState(null,'',url);await poll();await loadSettings()}
+async function choose(id){
+ const scoped=typeof switchSessionProject==='function';
+ if(scoped)switchSessionProject(projectId,id);
+ else if(projectId)messageDrafts.set(projectId,$('message-input').value);
+ stopRealtime();projectId=id;current=null;chatStamp='';settingsLoaded='';
+ const draft=scoped?restoreSessionDraft():null;
+ if(!scoped)$('message-input').value=messageDrafts.get(id)||'';
+ const url=new URL(location.href);url.searchParams.set('project',id);
+ if(scoped&&selectedSessionId)url.searchParams.set('session',selectedSessionId);else url.searchParams.delete('session');
+ window.history.replaceState(null,'',url);
+ const key=scoped?sessionKey():id;
+ await poll();
+ if(projectId!==id||scoped&&key!==sessionKey(selectedSessionId))return;
+ if(draft&&!draft.follow)$('chat').scrollTop=draft.scroll;
+ await loadSettings();
+}
 async function poll(){
  if(busy)return;busy=true;
  const pageVersion=typeof sessionViewVersion==='number'?sessionViewVersion:0;

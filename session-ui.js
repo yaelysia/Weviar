@@ -4,7 +4,7 @@ const nodeClaudeConsole=document.body.classList.contains('wevia-node-claude');
 const nativeHistoryAvailable=!nodeClaudeConsole||document.body.dataset.nativeHistory==='available';
 const nativeRenameAvailable=!nodeClaudeConsole||document.body.dataset.nativeRename==='available';
 const nativeForkAvailable=!nodeClaudeConsole||document.body.dataset.nativeFork==='available';
-const sessionDrafts=new Map(),sessionHistory=new Map();
+const sessionDrafts=new Map(),sessionHistory=new Map(),lastSessions=new Map();
 let sessionRows=[],sessionRowsProject='',sessionForm=null,nativeEvidenceStamp='',executionVersion=0,newSessionBusy=false;
 const sessionPaths=new Set(['/api/project','/api/events','/api/artifact','/api/test-output','/api/rules','/api/message','/api/connect','/api/stop','/api/native-control','/api/native-response','/api/codex-answer','/api/quota-cancel','/api/cancel-test','/api/context-usage','/api/native-task','/api/github-watch-cancel','/api/runtime-settings','/api/runtime-apply','/api/extensions','/api/extension-action','/api/attachment','/api/file-suggestions']);
 function sessionRequest(path,payload){
@@ -13,13 +13,25 @@ function sessionRequest(path,payload){
  const url=new URL(path,location.origin);if(!url.searchParams.has('session'))url.searchParams.set('session',selectedSessionId);return {path:url.pathname+url.search,payload};
 }
 function sessionKey(id=selectedSessionId||current?.state.session_id||''){return projectId+':'+id}
-function saveSessionDraft(){sessionDrafts.set(sessionKey(),{text:$('message-input').value,mode:messageModes.get(projectId),scroll:$('chat').scrollTop,follow:$('follow').checked})}
+function saveSessionDraft(){
+ if(!projectId)return;
+ const sid=selectedSessionId||current?.state.session_id||'';
+ lastSessions.set(projectId,sid);
+ sessionDrafts.set(sessionKey(sid),{text:$('message-input').value,mode:messageModes.get(projectId),
+  scroll:$('chat').scrollTop,follow:$('follow').checked,sync:$('sync-before-send')?.checked});
+}
 function clearSentSessionDraft(key,text){if(sessionDrafts.get(key)?.text===text)sessionDrafts.delete(key)}
-function switchSessionProject(old,next){saveSessionDraft();selectedSessionId='';sessionViewVersion++;sessionRows=[];sessionRowsProject='';nativeEvidenceStamp=''}
-async function selectSession(identifier){
- saveSessionDraft();selectedSessionId=identifier;sessionViewVersion++;stopRealtime();chatStamp='';current=null;nativeEvidenceStamp='';
+function switchSessionProject(old,next){saveSessionDraft();selectedSessionId=lastSessions.get(next)||'';sessionViewVersion++;sessionRows=[];sessionRowsProject='';nativeEvidenceStamp=''}
+function restoreSessionDraft(identifier=selectedSessionId){
  const draft=sessionDrafts.get(sessionKey(identifier));$('message-input').value=draft?.text||'';$('follow').checked=draft?.follow??true;
  if(draft?.mode)messageModes.set(projectId,draft.mode);else messageModes.delete(projectId);
+ if($('sync-before-send'))$('sync-before-send').checked=!!draft?.sync;
+ if(typeof renderInputFiles==='function')renderInputFiles();
+ return draft;
+}
+async function selectSession(identifier){
+ saveSessionDraft();selectedSessionId=identifier;sessionViewVersion++;stopRealtime();chatStamp='';current=null;nativeEvidenceStamp='';
+ const draft=restoreSessionDraft(identifier);
  const url=new URL(location.href);url.searchParams.set('session',identifier);window.history.replaceState(null,'',url);
  $('session-dialog').close();$('session-name').textContent='正在读取会话…';
  while(busy)await new Promise(resolve=>setTimeout(resolve,25));
