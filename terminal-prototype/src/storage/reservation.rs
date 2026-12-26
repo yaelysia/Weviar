@@ -69,6 +69,8 @@ pub(crate) struct Grant {
     pub executor: MemberRef,
     pub owner: MemberRef,
     pub claims: Vec<Claim>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub read_versions: Vec<(usize,String)>,
     #[serde(default,skip_serializing_if="is_false")]
     pub proof_only: bool,
     #[serde(default)]
@@ -85,6 +87,27 @@ pub(crate) struct Grant {
     helper_proofs: Vec<Claim>,
     pub created: f64,
     pub phase: String,
+}
+
+// The ordinary SFTP metadata may not expose an object ID. Keep the
+// owner's native file identity throughout all range opens and final stat.
+fn read_versions(claims:&[Claim]) -> Result<Vec<(usize,String)>> {
+    let mut versions=Vec::new();
+    for (i,claim) in claims.iter().enumerate().filter(|(_,c)| !c.write) {
+        let metadata=fs::metadata(&claim.path)?;
+        if metadata.is_file() && metadata.len()>=super::segmented::MIN_SIZE {
+            versions.push((i,rclone::stamp(&claim.path)?));
+        }
+    }
+    Ok(versions)
+}
+
+fn check_versions(claims:&[Claim], versions:&[(usize,String)]) -> Result<()> {
+    for (i,version) in versions {
+        let path=&claims.get(*i).context("缺少原文件路径。")?.path;
+        ensure!(rclone::stamp(path)?==*version,"分片复制期间来源版本变化。");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -401,7 +424,8 @@ impl Table {
         let id=rclone::token()?;
         let folder=self.dir(&id)?;
         node::private_directory(&folder)?;
-        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proof_only,proofs,confirmed:false,used:false,idle_since:None,helper_nonce:None,helper_proofs:vec![],created:runtime::now(),phase:"reserved".into()};
+        let read_versions=if proof_only {vec![]} else {read_versions(&claims)?};
+        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,read_versions,proof_only,proofs,confirmed:false,used:false,idle_since:None,helper_nonce:None,helper_proofs:vec![],created:runtime::now(),phase:"reserved".into()};
         save(&folder.join("grant.json"),&grant)?;
         for proof in &grant.proofs {
             let mut file=OpenOptions::new().write(true).create_new(true).open(&proof.native)?;
@@ -505,6 +529,7 @@ impl Table {
     /// process also holds a writer lease and a recoverable identity.
     fn session(&self, state: &Path, id: &str) -> Result<(PathBuf,File,bool)> {
         let mut grant=self.active_grant(state,id)?;
+        check_versions(&grant.claims, &grant.read_versions)?;
         let parent=self.dir(id)?;
         let folder=parent.join("sessions").join(rclone::token()?);
         node::private_directory(&folder)?;
@@ -712,6 +737,30 @@ pub fn serve(state: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn range_grant_rejects_same_length_same_time_replacement() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let path=tmp.path().join("source");
+        let replacement=tmp.path().join("other");
+        for (name,value) in [(&path,b'a'),(&replacement,b'b')] {
+            let mut f=File::create(name)?;
+            f.write_all(&[value])?;
+            f.set_len(super::super::segmented::MIN_SIZE)?;
+        }
+        let modified=path.metadata()?.modified()?;
+        File::options().write(true).open(&replacement)?
+            .set_times(fs::FileTimes::new().set_modified(modified))?;
+        let claims=[Claim::new(&path,false)?];
+        let versions=read_versions(&claims)?;
+        assert_eq!(versions.len(),1);
+        check_versions(&claims,&versions)?;
+        fs::remove_file(&path)?;
+        fs::rename(&replacement,&path)?;
+        assert_eq!(path.metadata()?.modified()?,modified);
+        assert!(check_versions(&claims,&versions).is_err());
+        Ok(())
+    }
+
     #[test]
     fn forwarded_ticket_identity_is_independent_of_the_receivers_os()->Result<()>{
         let id="a".repeat(32);

@@ -821,6 +821,9 @@ impl Runtime {
                 return Err(error);
             }
         };
+        // Older peers do not pin a native version across separate opens.
+        // Keep their single-stream copy path even if ModTime is available.
+        if !grants.versioned_read { segments=None; }
         let source_arg=grants.argument(&source);
         let target_arg=grants.argument(&target);
         if grants.managed() {
