@@ -327,6 +327,34 @@ class StorageTest(unittest.TestCase):
                 self.assertIsNone(second['next'])
                 self.assertEqual([row['name'] for row in second['entries']], [f'item-{i:03}.txt' for i in range(200, 204)])
 
+    def test_source_copy_preserves_resume_data_and_native_request_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            api = storage.Storage(SimpleNamespace(state=state))
+            self.addCleanup(api.close)
+            folder = state / 'storage-transfers'
+            def create(index, **fields):
+                task = folder / f'{index:032x}'
+                task.mkdir(parents=True)
+                row = dict(id=task.name, phase='complete', created=index)
+                row.update(fields)
+                (task / 'job.json').write_text(json.dumps(row))
+                (task / 'checkpoint').touch()
+                return task
+            cancelled = create(0, mode='native', phase='cancelled')
+            done = create(1, mode='native', native_request={'source': 'existing'})
+            other = create(2, mode='future-worker')
+            for i in range(3, 14):
+                create(i)
+            with patch.object(storage.subprocess, 'Popen', side_effect=OSError('test')), self.assertRaises(OSError):
+                api.start_copy(['rclone'], {}, 'test', '/test', None)
+            for task in (cancelled, other):
+                self.assertTrue((task / 'checkpoint').exists())
+            self.assertFalse(done.exists())
+            receipt = json.loads((state / 'storage-transfer-receipts' / (done.name + '.json')).read_text())
+            self.assertTrue(receipt['history_pruned'])
+            self.assertEqual(receipt['native_request']['source'], 'existing')
+
     def test_worker_survives_node_restart_and_can_be_cancelled_from_new_instance(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

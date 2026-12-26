@@ -1146,16 +1146,28 @@ class Storage:
             folder = self.node.state / 'storage-transfers'
             folder.mkdir(mode=0o700, exist_ok=True)
             records = self.records()
-            # Persist receipts before pruning the existing limited UI history.
-            self.cloud.retain(records[11:], folder)
+            # Match the native history policy. Rust owns dispatch receipts, read
+            # leases and restartable private staging, even in a shared state dir.
+            running = sum(row['phase'] == 'running' and row.get('purpose') != 'read'
+                          for row in records)
+            terminal = [row for row in records if row['phase'] != 'running'
+                        and row.get('purpose') != 'read' and not row.get('dispatch_request_id')
+                        and (row.get('mode') in (None, 'segmented')
+                             or row.get('mode') == 'native' and row['phase'] == 'complete')]
+            expired = terminal[max(0, 11 - running):]
+            self.cloud.retain(expired, folder)
             now = time.time()
             remotes = wevia_cloud.scope(source, destination)
             period = wevia_cloud.month(now)
             command = self.cloud.prepare(remotes, records, folder, now, command, env, expected_bytes)
-            for old in records[11:]:
-                if old['phase'] != 'running':
-                    shutil.rmtree(folder / old['id'])
-                    self.finished_transfers.discard(old['id'])
+            for old in expired:
+                if old.get('mode') == 'native' or isinstance(old.get('original_request'), dict):
+                    receipts = self.node.state / 'storage-transfer-receipts'
+                    receipts.mkdir(mode=0o700, exist_ok=True)
+                    wevia_storage_lifetime.write_json(receipts / (old['id'] + '.json'),
+                                                      dict(old, history_pruned=True))
+                shutil.rmtree(folder / old['id'])
+                self.finished_transfers.discard(old['id'])
             self.jobs = {key: job for key, job in self.jobs.items() if job['process'].poll() is None}
             identifier = uuid.uuid4().hex
             job = folder / identifier
