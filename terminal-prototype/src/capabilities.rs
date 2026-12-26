@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 mod ffi;
 mod local_http;
 mod catalog;
-pub(crate) use catalog::{ai_catalog,ai_discover,ai_discovery_schema,ai_schema,ai_validate};
+pub(crate) use catalog::{
+    ai_discover, ai_discovery_schema, ai_validate, direct as ai_direct, find as ai_find,
+    operations as ai_catalog, Operation,
+};
 mod media;
 pub(crate) use media::{validate_delegated_image,validate_image_url};
 pub(crate) use catalog::component_action;

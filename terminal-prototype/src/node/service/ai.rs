@@ -10,13 +10,11 @@ mod sharing;
 mod vault;
 pub(super) use delegate::Worker;
 
-fn directory() -> &'static [Value] {
-    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
-    ROWS.get_or_init(||{
-        let mut rows=capabilities::ai_catalog();
-        // These are local panel intents, never public MCP methods. Membership
-        // changes always come back to the panel for a specific user decision.
-        for (op,description,keys) in [
+// Panel intents stay local. They only join the public catalog after entering
+// the assistant's authorization path, never the public MCP dispatcher.
+fn panel() -> &'static [capabilities::Operation] {
+    static OPS: std::sync::LazyLock<Vec<capabilities::Operation>> = std::sync::LazyLock::new(|| {
+        [
             ("refresh-resources","刷新本机与成员资源状态",""),
             ("detect-claude","重新检测本机 Claude Code 控制台，未完成前不能视为已恢复",""),
             ("set-autostart","Windows 登录时自动启动本机节点","enabled"),
@@ -27,27 +25,25 @@ fn directory() -> &'static [Value] {
             ("mesh-retire","退役指定代次的织域成员","endpoint member incarnation"),
             ("mesh-native-enable","启用手机原生接入",""),
             ("mesh-enable-shared-admin","请求安装 Windows SSH 授权助手",""),
-        ]{
-            if !cfg!(windows) && matches!(op,"set-autostart"|"mesh-enable-shared-admin"){continue}
-            let id=format!("panel.local.{op}");
-            let required=keys.split_whitespace().collect::<Vec<_>>();
-            let mut props=json!({});
-            for k in &required{props[*k]=json!({"type":if *k=="enabled"{"boolean"}else{"string"}})}
-            rows.push(json!({"id":id,"description":description,"confirm":op.starts_with("mesh-"),
-                "annotations":{"readOnlyHint":false,"destructiveHint":op.starts_with("mesh-")},
-                "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}}));
-        }
-        rows
-    })
+        ].into_iter()
+            .filter(|(name, ..)| cfg!(windows) || !matches!(*name, "set-autostart" | "mesh-enable-shared-admin"))
+            .map(|(name, description, keys)| capabilities::Operation::panel(name, description, keys))
+            .collect()
+    });
+    &OPS
 }
-fn lookup(id: &str) -> Option<&'static Value> {
-    directory().iter().find(|row| row["id"] == id)
+
+fn directory() -> &'static [Value] {
+    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| capabilities::ai_catalog().iter().chain(panel())
+        .map(capabilities::Operation::grant_row).collect())
 }
-fn schema(id: &str) -> Option<&'static Value> {
+
+fn lookup(id: &str) -> Option<&'static capabilities::Operation> {
     if id.starts_with("panel.") {
-        lookup(id)?.get("inputSchema")
+        panel().iter().find(|op| op.id == id)
     } else {
-        capabilities::ai_schema(id)
+        capabilities::ai_find(id).ok()
     }
 }
 
@@ -67,24 +63,12 @@ impl Default for Policy {
     }
 }
 
-fn tool_category(id: &str) -> u8 {
-    if id.starts_with("device.") || id.starts_with("system.") {
-        0
-    } else if id.starts_with("terminal.") {
-        1
-    } else if id.starts_with("storage.") {
-        2
-    } else if id.starts_with("task.") {
-        3
-    } else if id.starts_with("project.") {
-        4
-    } else if id.starts_with("agent.claude.") {
-        5
-    } else if id.starts_with("agent.codex.") {
-        6
-    } else {
-        7
+fn tool_category(id: &str) -> usize {
+    const ORDER: [&str; 7] = ["device.", "terminal.", "storage.", "task.", "project.", "agent.claude.", "agent.codex."];
+    if id.starts_with("system.") {
+        return 0;
     }
+    ORDER.iter().position(|prefix| id.starts_with(prefix)).unwrap_or(ORDER.len())
 }
 
 impl Policy {
@@ -104,15 +88,11 @@ impl Policy {
             window: p.window as usize,
         }
     }
-    fn mode(&self, row: &Value) -> Access {
-        match self
-            .grants
-            .get(row["id"].as_str().unwrap())
-            .map(String::as_str)
-        {
+    fn mode(&self, op: &capabilities::Operation) -> Access {
+        match self.grants.get(&op.id).map(String::as_str) {
             Some("ask") => Access::Ask,
-            Some("allow") if row["confirm"] == true => Access::Ask,
-            Some("allow") if row["annotations"]["readOnlyHint"] == true => Access::Read,
+            Some("allow") if op.confirm() => Access::Ask,
+            Some("allow") if op.read_only => Access::Read,
             Some("allow") => Access::Write,
             _ => Access::Deny,
         }
@@ -121,25 +101,15 @@ impl Policy {
         let mut tools = Vec::new();
         let limit = self.window / 8;
         let mut used = 0usize;
-        let mut granted: Vec<&Value> = directory()
-            .iter()
-            .filter(|row| {
-                row["direct_tool"].is_string()
-                    && row["id"]
-                        .as_str()
-                        .is_some_and(|id| self.grants.contains_key(id))
-            })
+        let mut granted: Vec<_> = capabilities::ai_catalog().iter()
+            .filter(|op| op.direct_tool.is_some() && self.grants.contains_key(&op.id))
             .collect();
-        granted.sort_by_key(|row| {
-            let id = row["id"].as_str().unwrap_or_default();
-            (tool_category(id), id)
-        });
-        for row in granted {
-            let id = row["id"].as_str().unwrap_or_default();
-            let Some(t) = schema(id) else { continue };
-            let tool = json!({"type":"function","function":{
-                "name":row["direct_tool"],"description":row["description"],"parameters":t
+        granted.sort_by_key(|op| (tool_category(&op.id), &op.id));
+        for op in granted {
+            let mut tool = json!({"type":"function","function":{
+                "name":op.direct_tool,"description":op.summary()
             }});
+            tool["function"]["parameters"] = op.schema.clone();
             let cost = weviar_agent::estimate(&tool);
             if used + cost > limit {
                 break;
@@ -231,7 +201,7 @@ impl PanelHost {
     fn execute(&self, id: &str, args: &Value) -> Result<Value> {
         if let Some(action) = id.strip_prefix("panel.local.") {
             let entry = lookup(id).context("未知面板操作")?;
-            let props = entry["inputSchema"]["properties"].as_object().unwrap();
+            let props = entry.schema["properties"].as_object().unwrap();
             ensure!(
                 args.as_object().is_some_and(|a| a.len() == props.len())
                     && props.iter().all(|(k, p)| if p["type"] == "boolean" {
@@ -303,10 +273,9 @@ fn canonical_call(name: &str, args: &Value) -> Result<(String, Value)> {
         ensure!(params.is_object(), "工具参数必须为对象");
         return Ok((id.to_owned(), params));
     }
-    if let Some(row) = directory().iter().find(|row| row["direct_tool"] == name) {
-        let id = row["id"].as_str().context("能力 ID 无效")?.to_owned();
+    if let Some(op) = capabilities::ai_direct(name) {
         ensure!(args.is_object(), "工具参数必须为对象");
-        return Ok((id, args.clone()));
+        return Ok((op.id.clone(), args.clone()));
     }
     Ok((name.to_owned(), args.clone()))
 }
@@ -707,8 +676,8 @@ impl Host for PanelHost {
         if self.mode(row) == Access::Deny {
             return false;
         }
-        let Some(schema) = schema(id) else { return false };
-        let top = write_connection(schema, row["annotations"]["readOnlyHint"] == true)
+        let schema = &row.schema;
+        let top = write_connection(schema, row.read_only)
             && params["connection"].is_null();
         if !top && !location_fields(schema).any(|field| {
             let location = &params[field];
@@ -760,8 +729,7 @@ impl Host for PanelHost {
         }
         let row = lookup(id).context("未知操作")?;
         let params = &*mcp::resolve(&self.node, params)?;
-        let definition = schema(id).context("未知操作")?;
-        capabilities::ai_validate(params, definition)
+        capabilities::ai_validate(params, &row.schema)
             .map_err(anyhow::Error::msg)?;
         // Only a new local request can be ruled out before submission.
         // Existing receipts remain readable after a worker is removed.
@@ -775,8 +743,7 @@ impl Host for PanelHost {
                 "当前执行账户缺少 Workbench 工作进程组件，命令未提交"
             );
         }
-        let read_only = row["annotations"]["readOnlyHint"] == true;
-        check_connection(definition, read_only, || mcp::snapshot(&self.node), params)
+        check_connection(&row.schema, row.read_only, || mcp::snapshot(&self.node), params)
     }
     fn recover(&self, id: &str, params: &Value) -> Option<Value> {
         if self.validate().is_err() || self.mode(lookup("task.record.get")?) != Access::Read {
@@ -844,7 +811,7 @@ impl Host for PanelHost {
                 &mut self.node.as_ref(),
                 id,
                 &params,
-                directory(),
+                panel(),
                 |id| self.grants.contains_key(id),
             )
             .map_err(anyhow::Error::msg);
@@ -859,8 +826,8 @@ impl Host for PanelHost {
             .filter(|r| self.mode(r) != Access::Deny)
             .context("未授权的工具")?;
         ensure!(params.is_object(), "工具参数无效");
-        let result = self.execute(row["id"].as_str().unwrap(), &params);
-        if row["annotations"]["readOnlyHint"] == true {
+        let result = self.execute(&row.id, &params);
+        if row.read_only {
             return Ok(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
         }
         result
@@ -877,16 +844,16 @@ impl Host for PanelHost {
         } else {
             ("device.directory.get", args["device"].as_str())
         };
+        let required = lookup(op).context("缺少查询定义")?;
         ensure!(
-            self.mode(lookup(op).unwrap()) == Access::Read,
+            self.mode(required) == Access::Read,
             "等待事件需要持续的对应查询权限"
         );
         let mut condition = args.clone();
         condition["identity"] = self.bound(device.context("缺少目标设备")?)?;
         if args["kind"] == "task" {
             let task = &args["task"];
-            let spec = schema(op).context("缺少任务查询定义")?;
-            capabilities::ai_validate(&json!({"task":task}), spec)
+            capabilities::ai_validate(&json!({"task":task}), &required.schema)
                 .map_err(anyhow::Error::msg)?;
             ensure!(
                 task["owner_account"] == condition["identity"][3],
@@ -952,7 +919,7 @@ impl Node {
         Ok(slot.clone().unwrap())
     }
     fn assistant_settings(&self, mut data: Value) -> Value {
-        data["catalog"] = json!(directory());
+        data["catalog"] = Value::Array(directory().to_vec());
         data["members"] = delegate::choices(self);
         data
     }
@@ -1119,78 +1086,31 @@ mod tests {
 
     #[test]
     fn direct_tools_follow_stable_category_order_and_window_budget() {
-        let direct_ids: Vec<String> = directory()
-            .iter()
-            .filter_map(|row| {
-                row["direct_tool"]
-                    .as_str()
-                    .map(|_| row["id"].as_str().unwrap().to_owned())
-            })
-            .collect();
-        assert!(direct_ids.len() >= 30, "{}", direct_ids.len());
-        let make = |window: usize| {
-            let mut policy = Policy::default();
-            policy.window = window;
-            for id in &direct_ids {
-                policy.grants.insert(id.clone(), "allow".into());
-            }
-            policy
+        // Build expectations from the settings projection, independently of
+        // the typed operation iterator used by the policy.
+        let direct: HashMap<_, _> = directory().iter().filter_map(|row| {
+            Some((row["direct_tool"].as_str()?, row["id"].as_str()?))
+        }).collect();
+        assert!(direct.len() >= 30);
+        let make = |window| Policy {
+            window,
+            grants: direct.values().map(|id| (id.to_string(), "allow".into())).collect(),
+            ..Policy::default()
         };
         let full = make(1_000_000);
         let tools = full.tools();
         assert_eq!(full.tools(), tools);
-        let direct: Vec<Value> = tools
-            .iter()
-            .filter(|tool| {
-                tool["function"]["name"]
-                    .as_str()
-                    .is_some_and(|name| directory().iter().any(|row| row["direct_tool"] == name))
-            })
-            .cloned()
-            .collect();
-        assert_eq!(direct.len(), direct_ids.len());
-        let category = |tool: &Value| {
-            let name = tool["function"]["name"].as_str().unwrap();
-            let id = directory()
-                .iter()
-                .find(|row| row["direct_tool"] == name)
-                .unwrap()["id"]
-                .as_str()
-                .unwrap();
-            tool_category(id)
-        };
-        assert!(direct.windows(2).all(|pair| category(&pair[0]) <= category(&pair[1])));
-        let mut expected: Vec<&Value> = directory()
-            .iter()
-            .filter(|row| row["direct_tool"].is_string())
-            .collect();
-        expected.sort_by_key(|row| {
-            let id = row["id"].as_str().unwrap();
-            (tool_category(id), id.to_owned())
-        });
-        let names: Vec<&str> = direct
-            .iter()
-            .map(|tool| tool["function"]["name"].as_str().unwrap())
-            .collect();
-        let expected_names: Vec<&str> = expected
-            .iter()
-            .map(|row| row["direct_tool"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, expected_names);
-        let costs: Vec<usize> = direct.iter().map(weviar_agent::estimate).collect();
-        let limit = costs[0] + costs[1];
-        let limited = make(limit * 8);
-        let limited_tools = limited.tools();
-        let limited_names: Vec<String> = limited_tools
-            .iter()
-            .filter_map(|tool| tool["function"]["name"].as_str())
-            .filter(|name| directory().iter().any(|row| row["direct_tool"] == *name))
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(limited_names, names[..2].iter().map(|n| n.to_string()).collect::<Vec<_>>());
-        assert!(limited_tools
-            .iter()
-            .any(|tool| tool["function"]["name"] == "call_capability"));
+        let name = |tool: &Value| tool["function"]["name"].as_str().unwrap().to_owned();
+        let names = |tools: &[Value]| tools.iter().map(name)
+            .filter(|n| direct.contains_key(n.as_str())).collect::<Vec<_>>();
+        let mut expected: Vec<_> = direct.keys().copied().collect();
+        expected.sort_by_key(|name| (tool_category(direct[name]), direct[name]));
+        assert_eq!(names(&tools), expected);
+        let cost: usize = tools.iter().filter(|t| direct.contains_key(name(t).as_str()))
+            .take(2).map(weviar_agent::estimate).sum();
+        let limited = make(cost * 8).tools();
+        assert_eq!(names(&limited), expected[..2]);
+        assert!(limited.iter().any(|t| t["function"]["name"] == "call_capability"));
 
         let mut one = Policy::default();
         one.grants.insert("terminal.command.run".into(), "allow".into());
@@ -1227,7 +1147,7 @@ mod tests {
         ] {
             assert_eq!(default_connection(&rows, &skipped), None, "{skipped}");
         }
-        let definition = schema("terminal.command.run").unwrap();
+        let definition = &lookup("terminal.command.run").unwrap().schema;
         let fresh = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-1"});
         assert!(check_connection(definition, false, || Ok(rows.clone()), &fresh).is_ok());
         let stale = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-old"});
@@ -1242,7 +1162,7 @@ mod tests {
             .to_string();
         assert!(error.contains("设备名称不唯一"), "{error}");
         let task = json!({"task":{"owner_device":"b".repeat(64)},"connection":"gen-1"});
-        assert!(check_connection(schema("task.record.cancel").unwrap(), false, || Ok(rows.clone()), &task).is_ok());
+        assert!(check_connection(&lookup("task.record.cancel").unwrap().schema, false, || Ok(rows.clone()), &task).is_ok());
     }
 
     #[test]
@@ -1308,7 +1228,7 @@ mod tests {
                 None
             }
         };
-        let transfer = schema("storage.transfer.start").unwrap();
+        let transfer = &lookup("storage.transfer.start").unwrap().schema;
         let mut params = json!({
             "source": {"source": format!("peer/{id}"), "path": "/a"},
             "destination": {"source": "peer/Desk", "path": "/b"},
@@ -1328,7 +1248,7 @@ mod tests {
         assert!(fixed["destination"].get("connection").is_none());
 
         let mut local = json!({"location": {"source": "local", "path": "/x"}});
-        let browse = schema("storage.directory.browse").unwrap();
+        let browse = &lookup("storage.directory.browse").unwrap().schema;
         fill_location_connections(browse, &mut local, resolve);
         assert!(local["location"].get("connection").is_none());
 

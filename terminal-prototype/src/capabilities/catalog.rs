@@ -5,9 +5,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, sync::{LazyLock, OnceLock}};
 
-#[derive(Deserialize)]
-struct Operation {
-    id: String,
+#[derive(Deserialize, Default)]
+pub(crate) struct Operation {
+    pub(crate) id: String,
     description: String,
     #[serde(default)]
     summary: Option<String>,
@@ -20,18 +20,20 @@ struct Operation {
     required_capabilities: Vec<String>,
     #[serde(default)]
     requires_rclone: bool,
-    direct_tool: Option<String>,
-    read_only: bool,
+    pub(crate) direct_tool: Option<String>,
+    pub(crate) read_only: bool,
     #[serde(default)]
     destructive: bool,
-    schema: Value,
+    pub(crate) schema: Value,
     #[serde(default)]
     component: Option<Value>,
     #[serde(default)]
     result_format: Option<String>,
+    #[serde(skip)]
+    search: OnceLock<(String, String)>,
 }
 impl Operation {
-    fn summary(&self) -> &str {
+    pub(crate) fn summary(&self) -> &str {
         self.summary.as_deref().unwrap_or(&self.description)
     }
     fn domain(&self) -> &str {
@@ -39,6 +41,33 @@ impl Operation {
     }
     fn group(&self) -> &str {
         self.id.rsplit_once('.').unwrap().0
+    }
+    pub(crate) fn panel(name: &str, description: &str, fields: &str) -> Self {
+        let required = fields.split_whitespace().collect::<Vec<_>>();
+        let mut properties = json!({});
+        for key in &required {
+            properties[*key] = json!({"type": if *key == "enabled" { "boolean" } else { "string" }});
+        }
+        Self {
+            id: format!("panel.local.{name}"),
+            description: description.into(),
+            tags: vec!["panel".into()],
+            scope: "access_node".into(),
+            destructive: name.starts_with("mesh-"),
+            schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn confirm(&self) -> bool {
+        self.destructive && self.id.starts_with("panel.local.")
+    }
+    pub(crate) fn grant_row(&self) -> Value {
+        if self.id.starts_with("panel.local.") {
+            json!({"id":self.id,"description":self.description,"confirm":self.confirm(),
+                "annotations":self.annotations(),"inputSchema":self.schema})
+        } else {
+            self.brief()
+        }
     }
     fn annotations(&self) -> Value {
         json!({"readOnlyHint":self.read_only,"destructiveHint":self.destructive})
@@ -79,9 +108,11 @@ impl Operation {
         if self.group() == query || self.domain() == query {
             return Some(90);
         }
-        let desc = self.description.to_lowercase();
+        let (desc, direct) = self.search.get_or_init(|| (
+            self.description.to_lowercase(),
+            self.direct_tool.as_deref().map(search_words).unwrap_or_default(),
+        ));
         let keywords = &self.keywords;
-        let direct=self.direct_tool.as_deref().map(search_words).unwrap_or_default();
         if !normalized.is_empty() && direct==normalized {
             return Some(95);
         }
@@ -96,7 +127,7 @@ impl Operation {
         }
         // Chinese queries need not be separated by spaces. A meaningful
         // contained keyword is a lower-ranked match, not a promise of support.
-        if keywords.iter().any(|s| s.chars().count() >= 2 && query.contains(s.as_str())) {
+        if keywords.iter().any(|s| s.chars().nth(1).is_some() && query.contains(s.as_str())) {
             return Some(40);
         }
         if !normalized.is_empty() && normalized.split_whitespace().all(|word|
@@ -115,7 +146,7 @@ fn search_words(value:&str)->String {
 static OPERATIONS: OnceLock<Vec<Operation>> = OnceLock::new();
 static TOOLS: OnceLock<Value> = OnceLock::new();
 
-fn operations() -> &'static [Operation] {
+pub(crate) fn operations() -> &'static [Operation] {
     OPERATIONS.get_or_init(|| {
         let mut ops: Vec<Operation> = serde_json::from_str(
             include_str!(concat!(env!("OUT_DIR"), "/catalog.json")),
@@ -150,13 +181,14 @@ fn operations() -> &'static [Operation] {
             }
             ops.push(Operation {
                 id: format!("agent.claude.{name}"),
-                description: a["description"].as_str().unwrap().into(), summary: None,
+                description: a["description"].as_str().unwrap().into(),
                 keywords: keywords.split(',').map(str::to_owned).collect(),
                 tags: vec!["development".into(), "agent".into()],
                 scope: "device".into(), required_capabilities: caps,
-                requires_rclone: false, direct_tool: direct.map(str::to_owned),
-                read_only: a["method"] == "GET", destructive: a["method"] != "GET", component: Some(a.clone()), result_format: None,
+                direct_tool: direct.map(str::to_owned),
+                read_only: a["method"] == "GET", destructive: a["method"] != "GET", component: Some(a.clone()),
                 schema: json!({"type":"object","properties":props,"required":req,"additionalProperties":false}),
+                ..Operation::default()
             });
         }
         for op in ops.iter_mut().filter(|op| op.component.is_some()) {
@@ -276,7 +308,7 @@ fn validate(v: &Value, s: &Value, path: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn find(id: &str) -> Result<&'static Operation,String> {
+pub(crate) fn find(id: &str) -> Result<&'static Operation,String> {
     let ops = operations();
     ops.binary_search_by(|op| op.id.as_str().cmp(id))
         .map(|i| &ops[i]).map_err(|_| format!("未知能力操作：{id}"))
@@ -317,9 +349,9 @@ fn availability(op: &Operation, row: &Value) -> Value {
         "note":if raw_ssh {"Raw SSH is a candidate; structured execution requires the target account's helper. Actual conditions are checked when called."}else{"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."}})
 }
 fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
-    list_scoped(host,args,operations().iter(),true,false)
+    list_scoped(host, args, operations().iter(), true)
 }
-fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Operation>,public:bool,auto_schema:bool)->Result<Value,String>{
+fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Operation>, public:bool)->Result<Value,String>{
     validate(args, &SCHEMA_LIST, "arguments")?;
     let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
     let normalized = search_words(&q);
@@ -358,8 +390,8 @@ fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Op
     if !q.is_empty() {
         items.sort_by_key(|(score,primary,..)| std::cmp::Reverse((*score,*primary)));
     }
-    let detail = filter("detail");
-    let with_schema = detail == Some("schema") || (auto_schema && items.len() <= 5);
+    let detail = filter("detail").or_else(|| (!public).then_some("brief"));
+    let with_schema = detail == Some("schema") || (!public && items.len() <= 5);
     let (mut result, page) = crate::node::offset_page(items, args["cursor"].as_u64().unwrap_or(0),
         args["limit"].as_u64().unwrap_or(20) as usize);
     // Sort references and materialize only the requested page. A one-row
@@ -379,8 +411,8 @@ fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Op
         result["availability_note"] = "Cached support only. raw_ssh does not imply helper access.".into();
     }
     if overview {
-        result["groups"]=json!(groups.into_iter().map(|(group,(domain,total,direct_tools))|
-            json!({"domain":domain,"group":group,"total":total,"direct_tools":direct_tools})).collect::<Vec<_>>());
+        result["groups"] = Value::Array(groups.into_iter().map(|(group,(domain,total,direct_tools))|
+            json!({"domain":domain,"group":group,"total":total,"direct_tools":direct_tools})).collect());
     }
     if public && args.as_object().is_some_and(Map::is_empty) {
         // Preserve the exact legacy directory field and component IDs.
@@ -395,16 +427,21 @@ fn describe(args: &Value) -> Result<Value,String> {
 fn describe_scoped<'a>(args:&Value,ops:impl Iterator<Item=&'a Operation>,public:bool)->Result<Value,String>{
     validate(args, &SCHEMA_DESCRIBE, "arguments")?;
     if !args.as_object().is_some_and(|obj| obj.len() == 1) { return Err("请指定 id、group 或 ids 中的一项".into()); }
-    let visible:Vec<_>=ops.collect();
-    let resolve=|id:&str| {
+    // Check grants once per operation even for a request with 20 IDs.
+    let visible: Vec<_> = if public && !args["group"].is_string() { Vec::new() } else { ops.collect() };
+    let resolve = |id: &str| {
         if public {return find(id)}
         visible.iter().copied().find(|op|op.id==id || op.direct_tool.as_deref()==Some(id))
             .ok_or_else(||"操作不存在或未授权，请按关键词查找可用操作".to_owned())
     };
     let ops: Vec<&Operation> = if let Some(id) = args.get("id").and_then(Value::as_str) {
-        vec![resolve(id)?]
+        let op = resolve(id)?;
+        if !public {
+            return Ok(op.entry(true));
+        }
+        vec![op]
     } else if let Some(group) = args.get("group").and_then(Value::as_str) {
-        let ops: Vec<_> = visible.iter().copied().filter(|op| op.group() == group).collect();
+        let ops: Vec<_> = visible.into_iter().filter(|op| op.group() == group).collect();
         if ops.is_empty() { return Err("未知能力组".into()); }
         ops
     } else if let Some(ids) = args.get("ids").and_then(Value::as_array) {
@@ -419,42 +456,30 @@ fn execute(host: &mut impl Host, op: &Operation, args: &Value) -> Result<Value,S
 }
 
 // Assistant-only overlay. Authorization is applied BEFORE scoring, counting,
- // grouping and paging. Never pass legacy component IDs through this view.
+// grouping and paging. Never pass legacy component IDs through this view.
 pub(crate) fn ai_discovery_schema(name:&str)->Value{
     if name=="list_capabilities" {return SCHEMA_LIST.clone()}
     let mut s=SCHEMA_DESCRIBE.clone();
     s["properties"].as_object_mut().unwrap().remove("capability");
     s
 }
-pub(crate) fn ai_discover(host:&mut impl Host,name:&str,args:&Value,panel:&[Value],allow:impl Fn(&str)->bool)->Result<Value,String>{
-    let private:Vec<_>=panel.iter().filter(|r|r["id"].as_str().is_some_and(|id|id.starts_with("panel."))).map(|r|
-        Operation{
-            id:r["id"].as_str().unwrap().into(),description:r["description"].as_str().unwrap().into(),
-            summary:None,keywords:vec![],tags:vec!["panel".into()],scope:"access_node".into(),
-            required_capabilities:vec![],requires_rclone:false,direct_tool:None,
-            read_only:r["annotations"]["readOnlyHint"]==true,destructive:r["annotations"]["destructiveHint"]==true,
-            schema:r["inputSchema"].clone(),component:None,result_format:None
-        }).collect();
-    let ops=operations().iter().chain(private.iter()).filter(|op|allow(&op.id));
-    if name=="list_capabilities" {
-        let mut args=args.clone();
-        if let Some(map)=args.as_object_mut(){map.entry("detail").or_insert(json!("brief"));}
-        list_scoped(host,&args,ops,false,true)
-    }else{
-        if args.get("capability").is_some(){return Err("请选择规范操作 ID".into())}
-        let mut value=describe_scoped(args,ops,false)?;
-        if args["id"].is_string(){return Ok(value["operations"][0].take())}
-        Ok(value)
+pub(crate) fn ai_discover(
+    host: &mut impl Host,
+    name: &str,
+    args: &Value,
+    panel: &[Operation],
+    allow: impl Fn(&str) -> bool,
+) -> Result<Value, String> {
+    let ops = operations().iter().chain(panel).filter(|op| allow(&op.id));
+    if name == "list_capabilities" {
+        list_scoped(host, args, ops, false)
+    } else if args.get("capability").is_some() {
+        Err("请选择规范操作 ID".into())
+    } else {
+        describe_scoped(args, ops, false)
     }
 }
 
-// One canonical operation ID per grant. Never expose the legacy component or a nested RPC.
-pub(crate) fn ai_catalog() -> Vec<Value> {
-    operations().iter().map(Operation::brief).collect()
-}
-pub(crate) fn ai_schema(id: &str) -> Option<&'static Value> {
-    find(id).ok().map(|op| &op.schema)
-}
 pub(crate) fn ai_validate(args:&Value, schema:&Value)->Result<(),String>{
     validate(args,schema,"arguments")
 }
@@ -545,7 +570,7 @@ pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
     let op = find(id).ok()?;
     Some((op.component.as_ref()?, !op.read_only))
 }
-fn direct(name: &str) -> Option<&'static Operation> {
+pub(crate) fn direct(name: &str) -> Option<&'static Operation> {
     operations().iter().find(|op| op.direct_tool.as_deref() == Some(name))
 }
 fn requested(name: &str, args: &Value) -> Option<&'static Operation> {
@@ -891,40 +916,17 @@ mod tests {
     #[test]
     fn hub_discovery_includes_schema_for_five_or_fewer_matches() {
         let allow = |id: &str| !id.starts_with("panel.");
-        let small = ai_discover(
-            &mut Fake,
-            "list_capabilities",
-            &json!({"query":"device.directory.list"}),
-            &[],
-            allow,
-        )
-        .unwrap();
-        assert!(small["total"].as_u64().unwrap() <= 5);
-        let row = small["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == "device.directory.list")
-            .unwrap();
-        assert_eq!(
-            row["inputSchema"],
-            find("device.directory.list").unwrap().schema
-        );
-        let brief = ai_discover(
-            &mut Fake,
-            "list_capabilities",
-            &json!({"query":"device.directory.list","detail":"brief"}),
-            &[],
-            allow,
-        )
-        .unwrap();
-        let row = brief["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == "device.directory.list")
-            .unwrap();
-        assert!(row["inputSchema"].is_object());
+        for detail in [None, Some("brief")] {
+            let mut args = json!({"query":"device.directory.list"});
+            if let Some(detail) = detail {
+                args["detail"] = json!(detail);
+            }
+            let small = ai_discover(&mut Fake, "list_capabilities", &args, &[], allow).unwrap();
+            assert!(small["total"].as_u64().unwrap() <= 5);
+            let row = small["matches"].as_array().unwrap().iter()
+                .find(|row| row["id"] == "device.directory.list").unwrap();
+            assert_eq!(row["inputSchema"], find("device.directory.list").unwrap().schema);
+        }
         let many = ai_discover(
             &mut Fake,
             "list_capabilities",
@@ -938,6 +940,21 @@ mod tests {
         let public = call("list_capabilities", json!({"query":"device.directory.list"})).unwrap();
         assert!(public["matches"][0].get("inputSchema").is_none());
     }
+    #[test]
+    fn panel_intents_require_a_grant_and_stay_out_of_public_discovery() {
+        let panel = [Operation::panel("mesh-fixture", "测试", "code")];
+        let id = panel[0].id.as_str();
+        assert!(panel[0].confirm());
+        let args = json!({"group":"panel.local"});
+        let list = |permit| ai_discover(&mut Fake, "list_capabilities", &args, &panel,
+            |op| permit && op == id).unwrap();
+        assert_eq!(list(true)["matches"][0]["id"], id);
+        assert_eq!(list(false)["total"], 0);
+        assert!(ai_discover(&mut Fake, "describe_capability", &json!({"id":id}), &panel, |_| false).is_err());
+        assert_eq!(call("list_capabilities", args).unwrap()["total"], 0);
+        assert!(call("describe_capability", json!({"id":id})).is_err());
+    }
+
     #[test]
     fn brief_discovery_keeps_ranking_pagination_and_availability() {
         for query in ["", "copy_files", "android"] {

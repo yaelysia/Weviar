@@ -126,7 +126,7 @@
 
 ### 中控如何判断下一步
 
-[工具发现](../terminal-prototype/src/capabilities/catalog.rs)沿用 MCP 的评分、分组、设备可用性和参数定义。先按授权缩小范围，再排序、计数、分页。已知操作可直接调用。用 `detail=schema` 一次查清操作和参数，或让 `describe_capability` 按 `ids` 批量查询。设备过滤需要持续的状态查询权限。中控增加自己的面板操作，公共 MCP 不提供这些入口，成员变更仍在原面板逐次确认。
+[工具发现](../terminal-prototype/src/capabilities/catalog.rs)沿用 MCP 的评分、分组、设备可用性和参数定义。检索只缓存静态描述和工具名的标准化文本。每次先按授权缩小范围，再排序、计数、分页。已知操作可直接调用。用 `detail=schema` 一次查清操作和参数，或让 `describe_capability` 按 `ids` 批量查询。设备过滤需要持续的状态查询权限。中控增加自己的面板操作，公共 MCP 不提供这些入口，成员变更仍在原面板逐次确认。
 
 [进展记录](../crates/weviar-agent/src/progress.rs)只保留失败分类和重复判断。工具的空错误字段不算失败；对超时、能力未公布、身份变更和权限问题给出错误类别与下一步提示。长结果返回 `ref`、`chars` 和 `next`，下一页按字符位置读取；`read_result` 可用 `query` 查找关键字。
 
