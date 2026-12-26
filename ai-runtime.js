@@ -786,7 +786,8 @@ const weviarHome = (() => {
             if (!host || !current) return;
             retitle();
             const listed = sessions.find(row => row.id === current);
-            if (!busy && data && (!listed || listed.version && listed.version !== data.version)) {
+            // 旧版列表没有版本号。同一状态下票据也可能发生变化，需按原频率读取详情。
+            if (!busy && data && (!listed?.version || listed.version !== data.version || listed.state !== data.state)) {
                 if (!active(data.state)) read(false, true);
                 return;
             }

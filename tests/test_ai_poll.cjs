@@ -29,6 +29,21 @@ run(part('    let pastLimit','    function sync()')+part('    async function beg
     assert.equal(next.events.length,2);
     replies.push({id:'s',same:true,version:2});
     assert.equal(await ctx.readDetail('s'),next);
+    const observed=[];
+    ctx.details.clear();
+    Object.assign(ctx,{host:'run',current:'s',busy:false,retitle(){},data:{state:'WaitingUser',events:[]},
+        sessions:[{id:'s',state:'Paused'}],active:()=>false,read:(_reset,observing)=>observed.push(observing)});
+    run(part('        function observe()','        function mark()'));
+    ctx.observe();
+    ctx.data.state='Paused';
+    ctx.observe();
+    ctx.data.version=ctx.sessions[0].version=3;
+    ctx.observe();
+    assert.deepEqual(observed,[true,true]);
+    ctx.sessions[0].version=4;
+    ctx.observe();
+    assert.deepEqual(observed,[true,true,true]);
+
     replies.push({id:'q'});
     assert.equal(await ctx.begin('乙任务'),true);
     assert.equal(request.at(-1).args.inline_images,undefined);
