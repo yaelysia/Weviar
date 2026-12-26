@@ -15,6 +15,8 @@ pub mod content;
 #[cfg(feature = "rpc")]
 pub mod android_control;
 #[cfg(feature = "rpc")]
+mod private_state;
+#[cfg(feature = "rpc")]
 mod request_receipt;
 #[cfg(feature = "network")]
 pub mod network;

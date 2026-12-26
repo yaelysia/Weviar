@@ -1,12 +1,12 @@
 //! One authenticated Android input session. Platform observation and input stay
 //! in the service-owned SDK adapter; uncertain mutations are never replayed.
 use crate::{identity::{self, MemberRef},
-    request_receipt::{digest, persist, read_record, Record},
-    rpc::{ErrorCode, RpcError, MAX_RESPONSE_BYTES}};
+    request_receipt::{digest, Claim, Domain, Journal, Reply},
+    rpc::{ErrorCode, RpcError}};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs, future::Future, path::{Path, PathBuf}, pin::Pin,
+use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin,
     sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 use tokio::sync::Semaphore;
 
@@ -176,22 +176,29 @@ struct ControlState {
     members: Option<(BTreeSet<MemberRef>, bool)>, revoked: BTreeSet<MemberRef>,
 }
 
+// Only the live reply may include the screenshot. Replaying a receipt
+// reports its original metadata and instructs the caller to inspect again.
+fn redact_screenshot(result: &mut Value) {
+    let Some(observation) = result.get_mut("observation").and_then(Value::as_object_mut) else { return };
+    let Some(image) = observation.get_mut("image").and_then(Value::as_object_mut) else { return };
+    if image.remove("data").is_some() {
+        image.insert("available".into(), false.into());
+        image.insert("reason".into(), "not_retained".into());
+        observation.insert("partial".into(), true.into());
+        observation.insert("image_error".into(), "screenshot_not_retained".into());
+    }
+}
+
 pub struct AndroidControlDispatcher {
     provider: Arc<dyn AndroidControlProvider>,
-    directory: PathBuf,
-    journal: Mutex<()>,
+    journal: Mutex<Journal>,
     state: Mutex<ControlState>,
     input: Arc<Semaphore>,
 }
 impl AndroidControlDispatcher {
     pub fn new(state_dir: impl AsRef<Path>, provider: Arc<dyn AndroidControlProvider>) -> Result<Self> {
-        let directory = state_dir.as_ref().join("native-android-control-receipts");
-        fs::create_dir_all(&directory)?;
-        #[cfg(unix)] {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(Self { provider, directory, journal:Mutex::new(()), state:Mutex::new(ControlState::default()),
+        let journal = Journal::open(state_dir.as_ref(), Domain::Input)?;
+        Ok(Self { provider, journal, state:Mutex::new(ControlState::default()),
             input:Arc::new(Semaphore::new(1)) })
     }
     fn end_locked(&self, state: &mut ControlState) {
@@ -225,64 +232,12 @@ impl AndroidControlDispatcher {
             "owner":state.session.as_ref().map(|s|&s.caller),
             "opened_at_ms":state.session.as_ref().map(|s|s.opened_at_ms)})
     }
-    fn record_path(&self, member: &MemberRef, request_id: &str) -> Result<PathBuf> {
-        Ok(self.directory.join(format!("request-{}.json", digest(&(member, request_id))?)))
-    }
-    fn claim(&self, context: &AndroidControlContext, operation: &AndroidOperation)
-        -> std::result::Result<Option<std::result::Result<Value, RpcError>>, RpcError> {
-        let _guard = self.journal.lock().map_err(internal)?;
-        let path = self.record_path(&context.member, &context.request_id).map_err(internal)?;
+    fn claim(&self, context: &AndroidControlContext, operation: &AndroidOperation) -> Result<Claim, RpcError> {
         let fingerprint = digest(&json!({"android":operation})).map_err(internal)?;
-        if let Some(record) = read_record(&path).map_err(internal)? {
-            if record.caller != context.member || record.request_id != context.request_id || record.fingerprint != fingerprint {
-                return Err(RpcError::before(ErrorCode::RequestConflict, "同一 request_id 已用于不同参数。"));
-            }
-            return Ok(Some(record.response.unwrap_or_else(|| Err(RpcError::unknown(
-                ErrorCode::ResultUnknown, "原输入请求结果未知；请查询原回执，不自动重放。")))));
-        }
-        persist(&path, &Record {version:1,caller:context.member.clone(),request_id:context.request_id.clone(),
-            fingerprint,response:None}).map_err(internal)?;
-        Ok(None)
+        self.journal.lock().map_err(internal)?.claim(&context.member, &context.request_id, &fingerprint)
     }
-    fn complete(&self, context: &AndroidControlContext, response: std::result::Result<Value, RpcError>)
-        -> std::result::Result<Value, RpcError> {
-        let _guard = self.journal.lock().map_err(internal)?;
-        let path = self.record_path(&context.member, &context.request_id).map_err(internal)?;
-        let mut record = read_record(&path).map_err(internal)?.ok_or_else(||internal("缺少已受理请求。"))?;
-        let response = if serde_json::to_vec(&response).map_err(internal)?.len() > MAX_RESPONSE_BYTES - 4096 {
-            Err(RpcError::unknown(ErrorCode::PayloadTooLarge, "输入回执超过控制面大小限制。"))
-        } else { response };
-        let mut saved = response.clone();
-        if let Ok(result) = &mut saved {
-            if let Some(observation) = result.get_mut("observation").and_then(Value::as_object_mut) {
-                if let Some(image) = observation.get_mut("image").and_then(Value::as_object_mut) {
-                    if image.remove("data").is_some() {
-                        image.insert("available".into(), false.into());
-                        image.insert("reason".into(), "not_retained".into());
-                        observation.insert("partial".into(), true.into());
-                        observation.insert("image_error".into(), "screenshot_not_retained".into());
-                    }
-                }
-            }
-        }
-        // The live reply still includes its requested screenshot. The durable
-        // execution receipt keeps metadata without growing by an image on each
-        // click; callers obtain current pixels with a fresh inspect request.
-        record.response = Some(saved);
-        persist(&path, &record).map_err(internal)?;
-        response
-    }
-    fn receipt(&self, caller: &MemberRef, request_id: &str) -> std::result::Result<Value, RpcError> {
-        let _guard = self.journal.lock().map_err(internal)?;
-        let path = self.record_path(caller, request_id).map_err(internal)?;
-        Ok(match read_record(&path).map_err(internal)? {
-            None => json!({"original_request_id":request_id,"state":"not_found"}),
-            Some(record) => match record.response {
-                Some(Ok(result)) => json!({"original_request_id":request_id,"state":"completed","result":result}),
-                Some(Err(error)) => json!({"original_request_id":request_id,"state":"completed","error":error}),
-                None => json!({"original_request_id":request_id,"state":"unknown"}),
-            },
-        })
+    fn receipt(&self, caller: &MemberRef, request_id: &str) -> Reply {
+        self.journal.lock().map_err(internal)?.receipt(caller, request_id)
     }
     fn available(status: &Value) -> bool {
         ["supported","granted","enabled","available"].iter().all(|key| status[*key] == true) && status["locked"] == false
@@ -295,13 +250,14 @@ impl AndroidControlDispatcher {
             return self.receipt(&context.member, original_request_id);
         }
         if operation.is_mutation() {
-            if let Some(response) = self.claim(&context, &operation)? { return response; }
+            if let Claim::Existing(response) = self.claim(&context, &operation)? { return response; }
             // Dropping an RPC waiter does not drop the actual input, its permit,
             // or its receipt writer. It never creates an automatic retry.
             let this = self.clone();
             return tokio::spawn(async move {
                 let response = this.mutate(context.clone(), operation).await;
-                this.complete(&context, response)
+                let journal = this.journal.lock().map_err(internal)?;
+                journal.complete(&context.member, &context.request_id, response, redact_screenshot)
             }).await.map_err(internal)?;
         }
         match operation {
@@ -546,7 +502,8 @@ mod tests {
         assert!(receipt["result"]["observation"]["image"].get("data").is_none());
         assert_eq!(receipt["result"]["observation"]["image"]["width"],100);
         assert_eq!(receipt["result"]["observation"]["image_error"],"screenshot_not_retained");
-        assert!(fs::metadata(control.record_path(&caller(1),"pictured-input").unwrap()).unwrap().len()<4096);
+        let path = control.journal.lock().unwrap().path(&caller(1), "pictured-input").unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() < 4096);
         assert_eq!(control.control(context(1,"pictured-input"),execute(&session)).await.unwrap(),receipt["result"]);
         assert_eq!(platform.calls.load(Ordering::SeqCst),1);
         drop(control);
@@ -594,7 +551,7 @@ mod tests {
         platform.release.notify_one();
         assert_eq!(waiter.await.unwrap().unwrap()["state"],"cancelled");
         let pending=execute(&session);
-        assert!(control.claim(&context(1,"crash-pending"),&pending).unwrap().is_none());
+        assert!(matches!(control.claim(&context(1,"crash-pending"),&pending), Ok(Claim::New)));
         drop(control);
         let restored=dispatcher(temp.path(),&Arc::new(Platform::default()));
         assert_eq!(restored.control(context(1,"crash-pending"),pending).await.unwrap_err().code,ErrorCode::ResultUnknown);

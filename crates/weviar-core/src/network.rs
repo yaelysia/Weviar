@@ -1,14 +1,14 @@
 //! One Rust runtime and Iroh endpoint, owned by the platform's node service.
 //! The local platform owns admission UX; only verified, anchored ledger data
 //! can alter native trust. Android stores this directory under noBackupFilesDir.
-use crate::{identity::{self, MemberRef, Profile, SigningIdentity}, iroh_transport::{self, DialHint},
+use crate::{membership::PROOF_LIMIT, private_state::{persist, read}, identity::{self, MemberRef, Profile, SigningIdentity}, iroh_transport::{self, DialHint},
     ledger::{Proof, View}, rpc::{self, Dispatcher, ErrorCode, ReadOnlySnapshot, RpcClient, RpcError, RpcRequest, SnapshotHandler},
     tls::{NativeCredentials, NativeTls, NativeTrust}, tunnel::{self, NativeTunnel}};
 use anyhow::{anyhow, ensure, Context, Result};
 use iroh::Endpoint;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::{Path, PathBuf},
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::PathBuf,
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{io::AsyncReadExt, runtime::Runtime, sync::Mutex as AsyncMutex, task::{JoinHandle, JoinSet}, time::timeout};
 
@@ -18,7 +18,7 @@ mod membership;
 mod storage;
 mod android_control;
 
-const PROOF_LIMIT: usize = 8 * 1024 * 1024;
+const OVERSIZE: &str = "本地原生状态超过大小限制。";
 const CONTROL_CONNECTIONS: usize = 8;
 
 #[derive(Serialize, Deserialize)]
@@ -124,30 +124,6 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    ensure!(fs::metadata(path)?.len() <= limit as u64, "本地原生状态超过大小限制。");
-    let bytes = fs::read(path)?;
-    ensure!(bytes.len() <= limit, "本地原生状态超过大小限制。");
-    Ok(bytes)
-}
-
-fn persist(path: &Path, value: &impl Serialize, create: bool) -> Result<()> {
-    let parent = path.parent().context("状态目录无效。")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)] {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    serde_json::to_writer(&mut file, value)?;
-    file.flush()?;
-    file.as_file().sync_all()?;
-    if create { file.persist_noclobber(path)?; } else { file.persist(path)?; }
-    // Android/Linux must persist the rename too before acknowledging an
-    // identity or signed roster update.
-    #[cfg(unix)] fs::File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
 pub fn basic_capabilities() -> Vec<Value> {
     vec![
         json!({"id":"device.status","description":"读取节点基础状态","read_only":true}),
@@ -177,7 +153,7 @@ impl NativeNode {
                 credentials: NativeCredentials::generate()? };
             persist(&file, &stored, true)?;
         }
-        let stored: StoredIdentity = serde_json::from_slice(&read_limited(&file, 64 * 1024)?)?;
+        let stored: StoredIdentity = read(&file, 64 * 1024, OVERSIZE)?.context("缺少本机私有身份。")?;
         ensure!(stored.version == 1, "原生身份文件版本不受支持。");
         let seed: [u8; 32] = stored.signing_seed.as_slice().try_into().context("成员签名种子无效。")?;
         let identity = SigningIdentity::from_seed(&seed)?;
@@ -185,9 +161,7 @@ impl NativeNode {
         let member = MemberRef { endpoint: identity::hex(secret.public().as_bytes()),
             member: identity.member(), incarnation: stored.incarnation };
         let profile = Profile::native(member, name.to_owned(), stored.credentials.native_access()?)?;
-        let proof: Option<Proof> = if proof_file.exists() {
-            Some(serde_json::from_slice(&read_limited(&proof_file, PROOF_LIMIT)?)?)
-        } else { None };
+        let proof: Option<Proof> = read(&proof_file, PROOF_LIMIT, OVERSIZE)?;
         let view = proof.as_ref().map(Proof::verify).transpose()?.unwrap_or_else(View::default);
         let trust = NativeTrust::from_verified_view(&view)?;
         let active = view.active().iter().map(MemberRef::from).collect();

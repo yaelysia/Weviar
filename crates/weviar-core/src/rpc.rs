@@ -64,8 +64,7 @@ impl RpcRequest {
         if self.protocol != RPC_PROTOCOL {
             return Err(RpcError::before(ErrorCode::UnsupportedProtocol, "原生 RPC 版本不受支持。"));
         }
-        if self.request_id.is_empty() || self.request_id.len() > 128
-            || !self.request_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        if !crate::storage::identifier(&self.request_id) {
             return Err(RpcError::before(ErrorCode::InvalidRequest, "request_id 无效。"));
         }
         match &self.operation {
@@ -384,7 +383,7 @@ impl Dispatcher {
     }
 }
 
-fn serialize_limited(value: &impl Serialize, limit: usize) -> std::result::Result<Vec<u8>, serde_json::Error> {
+pub(crate) fn serialize_limited(value: &impl Serialize, limit: usize) -> std::result::Result<Vec<u8>, serde_json::Error> {
     struct Bounded { bytes: Vec<u8>, limit: usize }
     impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

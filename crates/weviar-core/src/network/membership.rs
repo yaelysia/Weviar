@@ -1,6 +1,6 @@
 //! Native endpoint adapter for the existing signed WVM1 admission and sync.
 //! This runs before native mTLS is available; it never serves business RPC.
-use super::{persist, read_limited, unix_ms, Inner, RosterState};
+use super::{persist, read, unix_ms, Inner, RosterState, OVERSIZE};
 use crate::{identity::{self, MemberRef, Profile}, iroh_transport::{self, DialHint},
     ledger::{Instance, Proof, View}, membership::{self as wire, *}, tls::NativeTrust, tunnel};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -75,9 +75,7 @@ pub(super) struct Membership {
 impl Membership {
     pub(super) fn open(directory: &Path) -> Result<Self> {
         let path = directory.join("join-request.json");
-        let pending = if path.try_exists()? {
-            Some(serde_json::from_slice(&read_limited(&path, HEADER_LIMIT)?)?)
-        } else { None };
+        let pending = read(&path, HEADER_LIMIT, OVERSIZE)?;
         Ok(Self { path, pending: Mutex::new(pending), syncing: AsyncMutex::new(()),
             schedule: Mutex::new(BTreeMap::new()), last_sync: Mutex::new(Value::Null), notify: Notify::new(),
             standby: AtomicBool::new(false), unavailable: AtomicBool::new(false),
