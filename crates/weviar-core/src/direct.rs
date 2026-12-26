@@ -1408,7 +1408,12 @@ pub(crate) mod tests {
             local: Some(vec![std::env::var("WEVIAR_LAB_IP").unwrap().parse().unwrap()]) };
         let (_, direct) = node(&[], discovery).await;
         let offer = direct.gather().await.unwrap();
+        let carrier = std::env::var("WEVIAR_LAB_CARRIER").unwrap();
+        assert!(matches!(role.as_str(), "a" | "b"));
+        assert!(matches!(carrier.as_str(), "none" | "a" | "b"));
         println!("port per destination: {}", offer.shifting.is_some());
+        assert_eq!(offer.shifting.is_some(), role == carrier,
+            "unexpected port mapping for role {role}, carrier {carrier}");
         let mut link = TcpStream::connect((hub, 4000)).await.unwrap();
         let message = [direct.net.key.public().as_bytes().as_slice(), &encode(&offer.addresses)].concat();
         link.write_u16(message.len() as u16).await.unwrap();
