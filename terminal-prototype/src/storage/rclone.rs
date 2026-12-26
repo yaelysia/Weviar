@@ -312,7 +312,25 @@ pub(super) fn proof_params(argument: &str, windows: bool) -> Option<Value> {
     Some(json!({"fs":fs,"remote":remote,"count":PROOF_READ_LIMIT,"maxSize":PROOF_READ_LIMIT}))
 }
 
+// An RC reader belongs to exactly one source and connection identity. Its
+// negative cache goes away when the worker is retired or the identity changes.
+#[derive(Default)]
+struct LargeListings(std::collections::VecDeque<(Value,Instant)>);
+
+impl LargeListings {
+    fn remember(&mut self,params:&Value,now:Instant){
+        if self.0.len()>=64 {self.0.pop_front();}
+        self.0.push_back((params.clone(),now+Duration::from_secs(90)));
+    }
+
+    fn contains(&mut self,params:&Value,now:Instant)->bool{
+        self.0.retain(|(_,expires)| *expires>now);
+        self.0.iter().any(|(key,_)|key==params)
+    }
+}
+
 struct Reader {
+    large_listings: Mutex<LargeListings>,
     child: Mutex<Option<ChildGroup>>,
     ready: Mutex<mpsc::Receiver<u16>>,
     port: OnceLock<Option<u16>>,
@@ -370,6 +388,7 @@ impl Reader {
             .timeout(query_timeout(env))
             .build();
         Ok(Self {
+            large_listings: Mutex::default(),
             child: Mutex::new(Some(child)),
             ready: Mutex::new(recv),
             port: OnceLock::new(),
@@ -504,6 +523,9 @@ impl Pool {
                 r
             }
         };
+        if operation=="list" && reader.large_listings.lock().unwrap().contains(params,Instant::now()) {
+            return Ok(None);
+        }
         let Some(port) = reader.port.get_or_init(|| {
             reader
                 .ready
@@ -534,6 +556,9 @@ impl Pool {
                     return Ok(None);
                 }
                 if bytes.len() as u64 > REPLY {
+                    if operation=="list" {
+                        reader.large_listings.lock().unwrap().remember(params,Instant::now());
+                    }
                     return Ok(None);
                 }
                 let value = serde_json::from_slice::<Value>(&bytes)
@@ -700,6 +725,19 @@ mod tests {
         assert_eq!(exe.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     }
 
+    #[test]
+    fn oversize_listings_only_skip_the_same_directory_on_the_same_reader_temporarily(){
+        let big=json!({"fs":"demo:","remote":"large"});
+        let small=json!({"fs":"demo:","remote":"small"});
+        let now=Instant::now();
+        let mut cache=LargeListings::default();
+        cache.remember(&big,now);
+        assert!(cache.contains(&big,now));
+        assert!(!cache.contains(&small,now));
+        assert!(!LargeListings::default().contains(&big,now));
+        assert!(!cache.contains(&big,now+Duration::from_secs(91)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn disconnected_read_retires_only_its_reader_and_allows_cli_fallback() {
@@ -730,6 +768,7 @@ mod tests {
             Command::new("sh").args(["-c", "read item"]).stdin(Stdio::piped()),
         ).unwrap();
         let reader = Arc::new(Reader {
+            large_listings: Mutex::default(),
             child: Mutex::new(Some(child)),
             ready: Mutex::new(recv),
             port: OnceLock::new(),

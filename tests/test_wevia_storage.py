@@ -202,6 +202,26 @@ class StorageTest(unittest.TestCase):
             finally:
                 api.close()
 
+    def test_large_directory_only_pays_for_one_oversize_rc_reply(self):
+        import wevia_browse_pool as pool
+        with patch.object(pool.subprocess, 'Popen'), patch.object(pool.threading, 'Thread'), \
+                patch.object(pool, 'HTTPConnection') as http, patch.object(pool.time, 'monotonic', return_value=1) as clock:
+            reader = pool.Reader('fixture', {})
+            reader.ready.set()
+            reader.port = 1
+            reader.process.poll.return_value = None
+            response = http.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [b'x' * (pool.MAX_REPLY + 1), b'{"list":[]}', b'{"list":[]}']
+            for _ in range(2):
+                with self.assertRaises(pool.Fallback):
+                    reader.listing('remote:', 'large')
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual(reader.listing('remote:', 'small'), [])
+            clock.return_value = 92
+            self.assertEqual(reader.listing('remote:', 'large'), [])
+            self.assertEqual(http.call_count, 3)
+
     def test_browse_pool_path_preserves_absolute_relative_and_windows_roots(self):
         from wevia_browse_pool import listing_path
         cases = [
