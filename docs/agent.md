@@ -100,6 +100,7 @@ Claude Code 检测会同时检查控制台 Python 能否读取原生历史。缺
 
 ## 开发参考
 
-- [原生能力定义](../terminal-prototype/src/capabilities/)按操作声明 ID、直接工具、读写和破坏性标记。[共享声明](../terminal-prototype/src/capabilities/shared.json)中的 `profile` 只复用范围、标签和依赖能力，不能授予访问权限。`schema.required` 按原顺序列出必填字段，`schema.optional` 引入可选的共享字段；类型从 `parameters` 取，语义不同或操作专有的字段在本条 `properties` 定义（未列为必填即为可选）。[构建入口](../terminal-prototype/build.rs)将顶层对象封闭并展开字段，不改嵌套约束。运行时只读展开结果，继续注入组件账户和连接字段。[节点执行适配](../terminal-prototype/src/node/service/mcp/)仍负责实际管理、存储和项目的验证。
+- [原生能力目录](../terminal-prototype/src/capabilities/)中，每个操作独立声明 ID、读写和破坏性标记。范围、标签、依赖能力、共用检索词和结果类型可从 [共享声明](../terminal-prototype/src/capabilities/shared.json)的 `profiles` 取。Claude 组件操作未列 `keywords` 时，索引动作名（下划线换空格）与描述的首句。特殊别名直接列全。
+- `schema.base` 引入一个 `inputs` 参数组。共享必填项在前，随后是本操作的 `required`。顶层的 `required` 和 `optional` 按名称引用 `parameters`，专有字段写在 `properties`。一级对象参数也能复用组，例如文件位置共用路径、ObjectRef 和二选一约束，`object_id` 只在接受该字段的入口声明。[构建脚本](../terminal-prototype/build.rs)拒绝覆盖共享属性，展开后生成封闭对象，运行时不解析引用。调用方账户与连接字段仍由目录注入，[节点执行适配](../terminal-prototype/src/node/service/mcp/)负责实际权限校验。
 - [共用 MCP 工具定义](../wevia-mcp-tools.json)提供检索、描述和通用调用的 Schema。[Claude 兼容能力定义](../wevia-capabilities.json)保留现有专项入口。
 - [项目 Agent 回归](../tests/test_project_agents_mcp.py)、[原生 HTTP 回归](../tests/test_native_http.py)和 [Skill 安装回归](../tests/test_skill_references.py)覆盖接口和兼容性。[工程指引](../AGENTS.md)记录构建与发行方式。

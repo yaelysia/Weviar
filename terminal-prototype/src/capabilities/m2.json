@@ -176,14 +176,7 @@
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "session_id"
-      ],
-      "optional": [
-        "connection",
-        "owner_account"
-      ]
+      "base": "terminal_session"
     }
   },
   {
@@ -200,6 +193,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "terminal_session",
       "properties": {
         "input": {
           "type": "string",
@@ -207,13 +201,7 @@
         }
       },
       "required": [
-        "device",
-        "session_id",
         "input"
-      ],
-      "optional": [
-        "connection",
-        "owner_account"
       ]
     }
   },
@@ -228,6 +216,7 @@
     "read_only": false,
     "destructive": false,
     "schema": {
+      "base": "terminal_session",
       "properties": {
         "rows": {
           "type": "integer",
@@ -243,14 +232,8 @@
         }
       },
       "required": [
-        "device",
-        "session_id",
         "rows",
         "cols"
-      ],
-      "optional": [
-        "connection",
-        "owner_account"
       ]
     }
   },
@@ -274,14 +257,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
-      "required": [
-        "device",
-        "session_id"
-      ],
-      "optional": [
-        "connection",
-        "owner_account"
-      ]
+      "base": "terminal_session"
     }
   },
   {

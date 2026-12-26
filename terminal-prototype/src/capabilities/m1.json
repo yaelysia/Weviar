@@ -115,11 +115,8 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "managed_write",
       "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
         "port": {
           "type": "integer",
           "minimum": 1,
@@ -128,7 +125,6 @@
         }
       },
       "required": [
-        "device",
         "port"
       ]
     }
@@ -183,18 +179,14 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "managed_write",
       "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
         "name": {
           "type": "string",
           "description": "节点名称；空字符串恢复系统名称。"
         }
       },
       "required": [
-        "device",
         "name"
       ]
     }
@@ -258,11 +250,8 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "managed_write",
       "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
         "version": {
           "type": "string",
           "description": "发行查询或更新状态返回的精确版本号。"
@@ -274,7 +263,6 @@
         }
       },
       "required": [
-        "device",
         "version"
       ],
       "optional": [
@@ -294,15 +282,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
-      "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        }
-      },
-      "required": [
-        "device"
-      ]
+      "base": "managed_write"
     }
   },
   {
@@ -353,14 +333,8 @@
     "read_only": false,
     "destructive": false,
     "schema": {
-      "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        }
-      },
+      "base": "managed_write",
       "required": [
-        "device",
         "agent"
       ]
     }
@@ -378,11 +352,8 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "managed_write",
       "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
         "mode": {
           "type": "string",
           "enum": [
@@ -394,7 +365,6 @@
         }
       },
       "required": [
-        "device",
         "agent",
         "mode"
       ]
@@ -587,11 +557,8 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "managed_write",
       "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
         "pid": {
           "type": "integer",
           "minimum": 2,
@@ -604,7 +571,6 @@
         }
       },
       "required": [
-        "device",
         "pid",
         "identity"
       ]
@@ -636,15 +602,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
-      "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        }
-      },
-      "required": [
-        "device"
-      ]
+      "base": "managed_write"
     }
   },
   {
@@ -658,15 +616,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
-      "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        }
-      },
-      "required": [
-        "device"
-      ]
+      "base": "managed_write"
     }
   },
   {
@@ -680,15 +630,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
-      "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        }
-      },
-      "required": [
-        "device"
-      ]
+      "base": "managed_write"
     }
   },
   {
@@ -703,11 +645,8 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "managed_write",
       "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
         "mac": {
           "type": "string",
           "description": "被唤醒设备的 MAC 地址。"
@@ -718,7 +657,6 @@
         }
       },
       "required": [
-        "device",
         "mac",
         "broadcast"
       ]
@@ -746,15 +684,11 @@
     "schema": {
       "properties": {
         "source": {
-          "type": "object",
+          "base": "storage_location",
           "properties": {
             "source": {
               "type": "string",
               "description": "list_storage_sources 的原始 id，勿拼接"
-            },
-            "path": {
-              "type": "string",
-              "description": "文件路径。原生根用空串，子项用 object"
             },
             "native_path": {
               "type": "boolean",
@@ -764,96 +698,19 @@
               "type": "string",
               "description": "远端来源的原连接代次"
             },
-            "path_error": {
-              "type": [
-                "string",
-                "boolean",
-                "null"
-              ],
-              "description": "原样保留路径歧义标记"
-            },
             "object_id": {
               "type": "string",
               "description": "原样保留对象 ID"
-            },
-            "object": {
-              "type": "object",
-              "properties": {
-                "owner": {
-                  "type": "object",
-                  "properties": {
-                    "endpoint": {
-                      "type": "string"
-                    },
-                    "member": {
-                      "type": "string"
-                    },
-                    "incarnation": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "endpoint",
-                    "member",
-                    "incarnation"
-                  ],
-                  "additionalProperties": false
-                },
-                "root": {
-                  "type": "string"
-                },
-                "grant_version": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "object_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "owner",
-                "root",
-                "grant_version",
-                "object_id"
-              ],
-              "additionalProperties": false,
-              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
-          "required": [
-            "source"
-          ],
-          "additionalProperties": false,
-          "description": "来源位置，保留连接代次和对象 ID",
-          "anyOf": [
-            {
-              "required": [
-                "path"
-              ]
-            },
-            {
-              "required": [
-                "object"
-              ]
-            }
-          ]
+          "description": "来源位置，保留连接代次和对象 ID"
         },
         "destination": {
-          "type": "object",
+          "base": "storage_location",
           "properties": {
             "source": {
               "type": "string",
               "description": "list_storage_sources 的原始 id，勿拼接"
-            },
-            "path": {
-              "type": "string",
-              "description": "文件路径。原生根用空串，子项用 object"
             },
             "native_path": {
               "type": "boolean",
@@ -863,85 +720,12 @@
               "type": "string",
               "description": "远端来源的原连接代次"
             },
-            "path_error": {
-              "type": [
-                "string",
-                "boolean",
-                "null"
-              ],
-              "description": "原样保留路径歧义标记"
-            },
             "object_id": {
               "type": "string",
               "description": "原样保留对象 ID"
-            },
-            "object": {
-              "type": "object",
-              "properties": {
-                "owner": {
-                  "type": "object",
-                  "properties": {
-                    "endpoint": {
-                      "type": "string"
-                    },
-                    "member": {
-                      "type": "string"
-                    },
-                    "incarnation": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "endpoint",
-                    "member",
-                    "incarnation"
-                  ],
-                  "additionalProperties": false
-                },
-                "root": {
-                  "type": "string"
-                },
-                "grant_version": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "object_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "owner",
-                "root",
-                "grant_version",
-                "object_id"
-              ],
-              "additionalProperties": false,
-              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
-          "required": [
-            "source"
-          ],
-          "additionalProperties": false,
-          "description": "已有目标目录，保留连接代次",
-          "anyOf": [
-            {
-              "required": [
-                "path"
-              ]
-            },
-            {
-              "required": [
-                "object"
-              ]
-            }
-          ]
+          "description": "已有目标目录，保留连接代次"
         },
         "directory": {
           "type": "boolean",
@@ -1152,11 +936,8 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "managed_write",
       "properties": {
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
         "remote": {
           "type": "string",
           "description": "所选节点账户的 Rclone 远端名称，不带 remote/ 或冒号；也可传完整 cloud/... 来源 ID，绑定其配置代次及所属 device、connection。"
@@ -1242,7 +1023,6 @@
         }
       },
       "required": [
-        "device",
         "remote",
         "policy"
       ]
@@ -1414,15 +1194,11 @@
     "schema": {
       "properties": {
         "location": {
-          "type": "object",
+          "base": "storage_location",
           "properties": {
             "source": {
               "type": "string",
               "description": "list_storage_sources 返回的 local 或 peer/<设备 ID>。"
-            },
-            "path": {
-              "type": "string",
-              "description": "文件路径。原生根用空串，子项用 object"
             },
             "connection": {
               "type": "string",
@@ -1431,81 +1207,8 @@
             "native_path": {
               "type": "boolean",
               "description": "系统原生绝对路径设 true"
-            },
-            "path_error": {
-              "type": [
-                "string",
-                "boolean",
-                "null"
-              ],
-              "description": "原样保留路径歧义标记"
-            },
-            "object": {
-              "type": "object",
-              "properties": {
-                "owner": {
-                  "type": "object",
-                  "properties": {
-                    "endpoint": {
-                      "type": "string"
-                    },
-                    "member": {
-                      "type": "string"
-                    },
-                    "incarnation": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "endpoint",
-                    "member",
-                    "incarnation"
-                  ],
-                  "additionalProperties": false
-                },
-                "root": {
-                  "type": "string"
-                },
-                "grant_version": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "object_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "owner",
-                "root",
-                "grant_version",
-                "object_id"
-              ],
-              "additionalProperties": false,
-              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
-          },
-          "required": [
-            "source"
-          ],
-          "additionalProperties": false,
-          "anyOf": [
-            {
-              "required": [
-                "path"
-              ]
-            },
-            {
-              "required": [
-                "object"
-              ]
-            }
-          ]
+          }
         },
         "name": {
           "type": "string",
@@ -1533,15 +1236,8 @@
     "profile": "device_content",
     "read_only": false,
     "schema": {
+      "base": "content_device",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "目标完整设备ID；本机为 local。"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端必须保留当前连接代次。"
-        },
         "request_id": {
           "type": "string",
           "description": "保存后提交的持久请求ID；同ID异参拒绝。"
@@ -1628,7 +1324,6 @@
         }
       },
       "required": [
-        "device",
         "item",
         "request_id"
       ]
@@ -1645,24 +1340,14 @@
     "profile": "device_content",
     "read_only": true,
     "schema": {
+      "base": "content_device",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "目标完整设备ID；本机为 local。"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端必须保留当前连接代次。"
-        },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 200
         }
-      },
-      "required": [
-        "device"
-      ]
+      }
     }
   },
   {
@@ -1676,15 +1361,8 @@
     "profile": "device_content",
     "read_only": false,
     "schema": {
+      "base": "content_device",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "目标完整设备ID；本机为 local。"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端必须保留当前连接代次。"
-        },
         "request_id": {
           "type": "string",
           "description": "保存后提交的持久请求ID；同ID异参拒绝。"
@@ -1694,7 +1372,6 @@
         }
       },
       "required": [
-        "device",
         "item_id",
         "request_id"
       ]
@@ -1711,21 +1388,13 @@
     "profile": "device_content",
     "read_only": true,
     "schema": {
+      "base": "content_device",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "目标完整设备ID；本机为 local。"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端必须保留当前连接代次。"
-        },
         "original_request_id": {
           "type": "string"
         }
       },
       "required": [
-        "device",
         "original_request_id"
       ]
     }

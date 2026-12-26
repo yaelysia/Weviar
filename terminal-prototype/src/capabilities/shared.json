@@ -100,6 +100,22 @@
       "required_capabilities": [
         "event.github.watch.v1"
       ]
+    },
+    "android_control": {
+      "keywords": [
+        "Android",
+        "手机",
+        "Computer Use",
+        "屏幕",
+        "控制",
+        "截图"
+      ],
+      "tags": [
+        "android",
+        "computer_use"
+      ],
+      "scope": "device",
+      "result_format": "android"
     }
   },
   "parameters": {
@@ -197,15 +213,11 @@
       "description": "保留原成员及 owner_incarnation"
     },
     "location": {
-      "type": "object",
+      "base": "storage_location",
       "properties": {
         "source": {
           "type": "string",
           "description": "list_storage_sources 的原始 id"
-        },
-        "path": {
-          "type": "string",
-          "description": "文件路径。原生根用空串，子项用 object"
         },
         "connection": {
           "type": "string",
@@ -214,6 +226,89 @@
         "object_id": {
           "type": "string",
           "description": "原样保留对象 ID"
+        }
+      }
+    },
+    "project_id": {
+      "type": "string",
+      "description": "list_projects 返回的项目 ID。"
+    },
+    "directory_id": {
+      "type": "string",
+      "description": "list_projects 返回的目录登记 ID。"
+    },
+    "device_id": {
+      "type": "string",
+      "description": "list_projects 的 device_id，64 位小写十六进制，禁用 local"
+    },
+    "member": {
+      "type": "string",
+      "description": "同设备 member，64 位小写十六进制"
+    },
+    "incarnation": {
+      "type": "string",
+      "description": "同设备 incarnation，32 位小写十六进制"
+    },
+    "path": {
+      "type": "string",
+      "description": "所属设备原生绝对路径，可用 browse_files 的 native_path 或离线登记"
+    },
+    "local_incarnation": {
+      "type": "string",
+      "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
+    },
+    "provider_device": {
+      "type": "string",
+      "description": "指定代下载提供节点 ID 或 local（当前接入节点）。省略时使用原自行下载方式。"
+    },
+    "provider_connection": {
+      "type": "string",
+      "description": "远端提供节点当前连接代次，本机提供端省略。"
+    },
+    "agent": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude-code"
+      ],
+      "description": "Agent 类型。"
+    },
+    "id": {
+      "type": "string",
+      "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+    },
+    "session": {
+      "type": "string",
+      "description": "实际 Claude 原生会话 ID。"
+    },
+    "attachment": {
+      "type": "string",
+      "description": "附件 ID。"
+    }
+  },
+  "inputs": {
+    "storage_location": {
+      "type": "object",
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "path"
+          ]
+        },
+        {
+          "required": [
+            "object"
+          ]
+        }
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "文件路径。原生根用空串，子项用 object"
         },
         "path_error": {
           "type": [
@@ -272,79 +367,103 @@
           "additionalProperties": false,
           "description": "原生 ObjectRef，含授权和版本，原样传回"
         }
-      },
+      }
+    },
+    "managed_write": {
       "required": [
-        "source"
+        "device"
       ],
-      "additionalProperties": false,
-      "anyOf": [
-        {
-          "required": [
-            "path"
-          ]
-        },
-        {
-          "required": [
-            "object"
-          ]
+      "properties": {
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         }
+      }
+    },
+    "content_device": {
+      "required": [
+        "device"
+      ],
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标完整设备ID；本机为 local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必须保留当前连接代次。"
+        }
+      }
+    },
+    "terminal_session": {
+      "required": [
+        "device",
+        "session_id"
+      ],
+      "optional": [
+        "connection",
+        "owner_account"
       ]
     },
-    "project_id": {
-      "type": "string",
-      "description": "list_projects 返回的项目 ID。"
-    },
-    "directory_id": {
-      "type": "string",
-      "description": "list_projects 返回的目录登记 ID。"
-    },
-    "device_id": {
-      "type": "string",
-      "description": "list_projects 的 device_id，64 位小写十六进制，禁用 local"
-    },
-    "member": {
-      "type": "string",
-      "description": "同设备 member，64 位小写十六进制"
-    },
-    "incarnation": {
-      "type": "string",
-      "description": "同设备 incarnation，32 位小写十六进制"
-    },
-    "path": {
-      "type": "string",
-      "description": "所属设备原生绝对路径，可用 browse_files 的 native_path 或离线登记"
-    },
-    "local_incarnation": {
-      "type": "string",
-      "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
-    },
-    "provider_device": {
-      "type": "string",
-      "description": "指定代下载提供节点 ID 或 local（当前接入节点）。省略时使用原自行下载方式。"
-    },
-    "provider_connection": {
-      "type": "string",
-      "description": "远端提供节点当前连接代次，本机提供端省略。"
-    },
-    "agent": {
-      "type": "string",
-      "enum": [
-        "codex",
-        "claude-code"
+    "codex_device": {
+      "required": [
+        "device"
       ],
-      "description": "Agent 类型。"
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "connection": {
+          "type": "string"
+        },
+        "owner_account": {
+          "type": "string"
+        }
+      }
     },
-    "id": {
-      "type": "string",
-      "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+    "claude_session": {
+      "required": [
+        "device",
+        "id",
+        "session"
+      ]
     },
-    "session": {
-      "type": "string",
-      "description": "实际 Claude 原生会话 ID。"
+    "claude_project": {
+      "required": [
+        "device",
+        "id"
+      ]
     },
-    "attachment": {
-      "type": "string",
-      "description": "附件 ID。"
+    "github_receiver": {
+      "required": [
+        "device"
+      ],
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必传当前 connection，本机省略"
+        }
+      }
+    },
+    "android_device": {
+      "required": [
+        "device",
+        "connection"
+      ],
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        }
+      }
     }
   }
 }

@@ -7,6 +7,39 @@ fn catalog_file(name: &str) -> Value {
     serde_json::from_slice(&fs::read(&path).unwrap()).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
+// An input group owns a set of fields and a required prefix. Never let
+// a local definition silently replace a shared constraint (or vice versa).
+fn include_inputs(schema: &mut Value, shared: &Value, id: &str) {
+    let Some(name) = schema.as_object_mut().expect("schema object").remove("base") else {
+        return;
+    };
+    let name = name.as_str().expect("input group name");
+    let group = shared["inputs"][name].as_object()
+        .unwrap_or_else(|| panic!("{id}: unknown input group {name}"));
+    for (key, value) in group {
+        match key.as_str() {
+            "required" | "optional" => {
+                let mut fields = value.clone();
+                if let Some(extra) = schema.get_mut(key) {
+                    fields.as_array_mut().unwrap().append(extra.as_array_mut().unwrap());
+                }
+                schema[key] = fields;
+            }
+            "properties" => {
+                for (field, spec) in value.as_object().unwrap() {
+                    assert!(schema["properties"].get(field).is_none(), "{id}: conflicting {field}");
+                    schema["properties"][field] = spec.clone();
+                }
+            }
+            "type" | "additionalProperties" | "anyOf" => {
+                assert!(schema.get(key).is_none(), "{id}: conflicting {key}");
+                schema[key] = value.clone();
+            }
+            _ => panic!("{id}: unsupported input group field {key}"),
+        }
+    }
+}
+
 // Only the input declarations are shared. The node still receives ordinary,
 // closed JSON schemas and no reference resolver runs on a request path.
 fn build_catalog() {
@@ -24,12 +57,20 @@ fn build_catalog() {
                 for (key, value) in profile {
                     assert!(matches!(
                         key.as_str(),
-                        "scope" | "tags" | "required_capabilities"
+                        "scope" | "tags" | "required_capabilities" | "keywords" | "result_format"
                     ));
                     assert!(op.get(key).is_none(), "{id}: conflicting {key}");
                     op[key] = value.clone();
                 }
             }
+            // The console's standard search aliases are its action name and
+            // the first Chinese sentence. Custom keywords remain authoritative.
+            if op.get("component").is_some() && op.get("keywords").is_none() {
+                let action = id.strip_prefix("agent.claude.").expect("Claude operation");
+                let description = op["description"].as_str().unwrap();
+                op["keywords"] = json!([action.replace('_', " "), description.split('。').next().unwrap()]);
+            }
+            include_inputs(&mut op["schema"], &shared, &id);
             let schema = op["schema"].as_object_mut().expect("input schema");
             let optional = schema.remove("optional").unwrap_or_else(|| json!([]));
             let mut fields = schema.remove("properties").unwrap_or_else(|| json!({}));
@@ -45,11 +86,12 @@ fn build_catalog() {
                     fields[key] = parameter.clone();
                 }
             }
+            let definitions = fields.as_object_mut().expect("parameter definitions");
+            for field in definitions.values_mut() {
+                include_inputs(field, &shared, &id);
+            }
             assert!(
-                fields.is_object()
-                    && schema
-                        .keys()
-                        .all(|k| matches!(k.as_str(), "required" | "anyOf")),
+                schema.keys().all(|k| matches!(k.as_str(), "required" | "anyOf")),
                 "{id}: unexpected schema"
             );
             schema.insert("properties".into(), fields);

@@ -24,37 +24,39 @@
     "id": "agent.codex.sessions",
     "description": "在执行账户分页发现 Codex 原生会话，query 使用原生正文检索，archived=true 只查归档。返回 thread_id、workspace、owner_account 和 next_cursor，不恢复会话。",
     "keywords": ["会话搜索", "Codex threads", "history", "search"],
-    "tags": ["agent"], "scope": "device", "required_capabilities": ["agent.codex.history.v1"],
+    "tags": ["agent"],
+    "scope": "device",
+    "required_capabilities": ["agent.codex.history.v1"],
     "read_only": true,
     "schema": {
+      "base": "codex_device",
       "properties": {
-        "device": {"type":"string"},
-        "connection": {"type":"string"},
-        "owner_account": {"type":"string"},
         "query": {"type":"string"},
         "archived": {"type":"boolean"},
         "cursor": {"type":"string"},
         "limit": {"type":"integer","minimum":1,"maximum":50}
-      },
-      "required": ["device"]
+      }
     }
   },
   {
     "id": "agent.codex.history",
     "description": "只读 Codex 原生对话。最新一页内按时间正序返回用户和助手文本，用 next_cursor 向前翻页。沿用列表的 owner_account。",
     "keywords": ["会话历史", "Codex turns", "history"],
-    "tags": ["agent"], "scope": "device", "required_capabilities": ["agent.codex.history.v1"],
+    "tags": ["agent"],
+    "scope": "device",
+    "required_capabilities": ["agent.codex.history.v1"],
     "read_only": true,
     "schema": {
+      "base": "codex_device",
       "properties": {
-        "device": {"type":"string"},
-        "connection": {"type":"string"},
-        "owner_account": {"type":"string"},
         "thread_id": {"type":"string"},
         "cursor": {"type":"string"},
         "limit": {"type":"integer","minimum":1,"maximum":20}
       },
-      "required": ["device","thread_id","owner_account"]
+      "required": [
+        "thread_id",
+        "owner_account"
+      ]
     }
   },
   {
@@ -67,12 +69,7 @@
     "read_only": true,
     "destructive": false,
     "schema": {
-      "properties": {
-        "device": {"type":"string"},
-        "connection": {"type":"string"},
-        "owner_account": {"type":"string"}
-      },
-      "required": ["device"]
+      "base": "codex_device"
     }
   },
   {
@@ -407,10 +404,6 @@
   {
     "id": "agent.claude.rename",
     "description": "修改 Claude 原生会话标题；依赖目标节点 native_rename 支持。Rename Claude session.",
-    "keywords": [
-      "rename",
-      "修改 Claude 原生会话标题；依赖目标节点 native_rename 支持"
-    ],
     "tags": [
       "development",
       "agent",
@@ -424,6 +417,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "title": {
           "type": "string",
@@ -431,9 +425,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "title"
       ]
     },
@@ -445,10 +436,6 @@
   {
     "id": "agent.claude.fork",
     "description": "分叉 Claude 原生会话，可指定原生消息 ID 与新标题；不自动发送新消息。Fork Claude session.",
-    "keywords": [
-      "fork",
-      "分叉 Claude 原生会话，可指定原生消息 ID 与新标题；不自动发送新消息"
-    ],
     "tags": [
       "development",
       "agent",
@@ -462,6 +449,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "message_id": {
           "type": "string",
@@ -471,12 +459,7 @@
           "type": "string",
           "description": "可选新标题。"
         }
-      },
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      }
     },
     "component": {
       "method": "POST",
@@ -486,19 +469,11 @@
   {
     "id": "agent.claude.connect",
     "description": "连接已有 Claude 会话，不发送新指令。Connect to managed session.",
-    "keywords": [
-      "connect",
-      "连接已有 Claude 会话，不发送新指令"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -508,19 +483,11 @@
   {
     "id": "agent.claude.stop",
     "description": "请求停止原生会话进程，保留历史及会话标识。Stop managed Claude session.",
-    "keywords": [
-      "stop",
-      "请求停止原生会话进程，保留历史及会话标识"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -530,14 +497,11 @@
   {
     "id": "agent.claude.tool_detail",
     "description": "读取指定会话原生工具调用和分页结果。Read Claude tool details.",
-    "keywords": [
-      "tool detail",
-      "读取指定会话原生工具调用和分页结果"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "tool": {
           "type": "string",
@@ -551,9 +515,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "tool"
       ]
     },
@@ -573,6 +534,7 @@
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "tool": {
           "type": "string",
@@ -586,9 +548,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "tool"
       ]
     },
@@ -605,14 +564,11 @@
   {
     "id": "agent.claude.task_output",
     "description": "分页读取 Claude 原生后台任务输出。Read native task output.",
-    "keywords": [
-      "task output",
-      "分页读取 Claude 原生后台任务输出"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "task": {
           "type": "string",
@@ -626,9 +582,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "task"
       ]
     },
@@ -640,14 +593,11 @@
   {
     "id": "agent.claude.task_stop",
     "description": "请求停止指定原生后台任务。Stop Claude native task.",
-    "keywords": [
-      "task stop",
-      "请求停止指定原生后台任务"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "task_id": {
           "type": "string",
@@ -655,9 +605,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "task_id"
       ]
     },
@@ -672,25 +619,17 @@
   {
     "id": "agent.claude.task_background",
     "description": "将当前原生工具操作转入后台；使用原生工具 ID。Background native task.",
-    "keywords": [
-      "task background",
-      "将当前原生工具操作转入后台；使用原生工具 ID"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "tool_id": {
           "type": "string",
           "description": "可选实际工具调用 ID。"
         }
-      },
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      }
     },
     "component": {
       "method": "POST",
@@ -703,14 +642,11 @@
   {
     "id": "agent.claude.attachment_upload",
     "description": "将 Base64 附件上传至指定 Claude 会话草稿；返回附件 ID，不发送消息。Upload session attachment.",
-    "keywords": [
-      "attachment upload",
-      "将 Base64 附件上传至指定 Claude 会话草稿；返回附件 ID，不发送消息"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "name": {
           "type": "string",
@@ -722,9 +658,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "name",
         "data"
       ]
@@ -737,18 +670,12 @@
   {
     "id": "agent.claude.attachment_preview",
     "description": "读取会话附件的 UTF-8 文本预览及截断标记。Preview attachment.",
-    "keywords": [
-      "attachment preview",
-      "读取会话附件的 UTF-8 文本预览及截断标记"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "required": [
-        "device",
-        "id",
-        "session",
         "attachment"
       ]
     },
@@ -760,10 +687,6 @@
   {
     "id": "agent.claude.attachment_read",
     "description": "分页读取会话附件的真实字节、文件元数据及下一字节游标。Read attachment bytes.",
-    "keywords": [
-      "attachment read",
-      "分页读取会话附件的真实字节、文件元数据及下一字节游标"
-    ],
     "tags": [
       "development",
       "agent",
@@ -777,6 +700,7 @@
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "offset": {
           "type": "integer",
@@ -792,9 +716,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "attachment"
       ]
     },
@@ -806,18 +727,12 @@
   {
     "id": "agent.claude.attachment_discard",
     "description": "移除尚未用于消息的会话草稿附件，沿用原有所有权检查。Discard draft attachment.",
-    "keywords": [
-      "attachment discard",
-      "移除尚未用于消息的会话草稿附件，沿用原有所有权检查"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "required": [
-        "device",
-        "id",
-        "session",
         "attachment"
       ]
     },
@@ -829,14 +744,11 @@
   {
     "id": "agent.claude.send_with_attachments",
     "description": "向指定原生 Claude 会话发送消息及已上传附件 ID；后续读取 session_state。Send with attachments.",
-    "keywords": [
-      "send with attachments",
-      "向指定原生 Claude 会话发送消息及已上传附件 ID；后续读取 session_state"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "text": {
           "type": "string",
@@ -861,9 +773,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "attachments"
       ]
     },
@@ -875,14 +784,11 @@
   {
     "id": "agent.claude.file_suggestions",
     "description": "查询指定 Claude 项目会话内的文件名建议。Search project file suggestions.",
-    "keywords": [
-      "file suggestions",
-      "查询指定 Claude 项目会话内的文件名建议"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "query": {
           "type": "string",
@@ -890,9 +796,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "query"
       ]
     },
@@ -904,18 +807,11 @@
   {
     "id": "agent.claude.project_settings",
     "description": "读取 Claude 控制台现有项目配置及 revision；项目空间迁移留给 P 系列。Read project settings.",
-    "keywords": [
-      "project settings",
-      "读取 Claude 控制台现有项目配置及 revision；项目空间迁移留给 P 系列"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "id"
-      ]
+      "base": "claude_project"
     },
     "component": {
       "method": "GET",
@@ -925,14 +821,11 @@
   {
     "id": "agent.claude.set_project_settings",
     "description": "按读取的 revision 完整提交现有 Claude 项目配置；执行端保留原校验。Update existing project settings.",
-    "keywords": [
-      "set project settings",
-      "按读取的 revision 完整提交现有 Claude 项目配置；执行端保留原校验"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_project",
       "properties": {
         "revision": {
           "type": "string",
@@ -944,8 +837,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
         "revision",
         "config"
       ]
@@ -958,18 +849,11 @@
   {
     "id": "agent.claude.rules",
     "description": "读取项目及当前会话生效的规则、系统提示。Read Claude project instructions.",
-    "keywords": [
-      "rules",
-      "读取项目及当前会话生效的规则、系统提示"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "id"
-      ],
+      "base": "claude_project",
       "optional": [
         "session"
       ]
@@ -982,10 +866,6 @@
   {
     "id": "agent.claude.models",
     "description": "读取已有 Claude 原生模型目录、版本及采样状态；不启动模型轮次。Read Claude model catalog.",
-    "keywords": [
-      "models",
-      "读取已有 Claude 原生模型目录、版本及采样状态；不启动模型轮次"
-    ],
     "tags": [
       "development",
       "agent",
@@ -999,10 +879,7 @@
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "id"
-      ]
+      "base": "claude_project"
     },
     "component": {
       "method": "GET",
@@ -1012,24 +889,17 @@
   {
     "id": "agent.claude.refresh_models",
     "description": "请求刷新 Claude 原生模型目录；使用 models 查询实际结果。Refresh Claude model catalog.",
-    "keywords": [
-      "refresh models",
-      "请求刷新 Claude 原生模型目录；使用 models 查询实际结果"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_project",
       "properties": {
         "force": {
           "type": "boolean",
           "description": "强制刷新，默认 false。"
         }
-      },
-      "required": [
-        "device",
-        "id"
-      ]
+      }
     },
     "component": {
       "method": "POST",
@@ -1039,19 +909,11 @@
   {
     "id": "agent.claude.runtime_settings",
     "description": "查询指定会话实际模型及思考强度设置。Read native runtime settings.",
-    "keywords": [
-      "runtime settings",
-      "查询指定会话实际模型及思考强度设置"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -1061,14 +923,11 @@
   {
     "id": "agent.claude.runtime_apply",
     "description": "设置指定会话模型及思考档位，返回实际确认结果。Apply native runtime settings.",
-    "keywords": [
-      "runtime apply",
-      "设置指定会话模型及思考档位，返回实际确认结果"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "settings": {
           "type": "object",
@@ -1100,9 +959,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "settings"
       ]
     },
@@ -1114,14 +970,11 @@
   {
     "id": "agent.claude.permission_mode",
     "description": "切换指定会话的原生权限模式，仅允许已有界面模式；按用户授权操作。Change native permission mode.",
-    "keywords": [
-      "permission mode",
-      "切换指定会话的原生权限模式，仅允许已有界面模式；按用户授权操作"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "request": {
           "type": "object",
@@ -1152,9 +1005,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "request"
       ]
     },
@@ -1166,19 +1016,11 @@
   {
     "id": "agent.claude.context_usage",
     "description": "读取指定会话的实际原生上下文使用摘要。Read context usage.",
-    "keywords": [
-      "context usage",
-      "读取指定会话的实际原生上下文使用摘要"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -1188,10 +1030,6 @@
   {
     "id": "agent.claude.token_usage",
     "description": "读取 Claude 控制台已有 Token 使用统计。Read usage ledger.",
-    "keywords": [
-      "token usage",
-      "读取 Claude 控制台已有 Token 使用统计"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
@@ -1208,10 +1046,6 @@
   {
     "id": "agent.claude.refresh_token_usage",
     "description": "请求刷新已有 Token 使用统计，不启动模型。Refresh usage ledger.",
-    "keywords": [
-      "refresh token usage",
-      "请求刷新已有 Token 使用统计，不启动模型"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
@@ -1228,19 +1062,11 @@
   {
     "id": "agent.claude.extensions",
     "description": "查询指定会话的 MCP 连接、工具和 Skills 状态，不返回授权 Header。Read extensions.",
-    "keywords": [
-      "extensions",
-      "查询指定会话的 MCP 连接、工具和 Skills 状态，不返回授权 Header"
-    ],
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -1250,14 +1076,11 @@
   {
     "id": "agent.claude.mcp_reconnect",
     "description": "手动重连指定 Claude 会话内的 MCP Server。Reconnect MCP server.",
-    "keywords": [
-      "mcp reconnect",
-      "手动重连指定 Claude 会话内的 MCP Server"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "server": {
           "type": "string",
@@ -1265,9 +1088,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "server"
       ]
     },
@@ -1282,19 +1102,11 @@
   {
     "id": "agent.claude.reload_skills",
     "description": "重新加载指定原生会话的 Skills。Reload Skills.",
-    "keywords": [
-      "reload skills",
-      "重新加载指定原生会话的 Skills"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -1307,19 +1119,11 @@
   {
     "id": "agent.claude.reload_plugins",
     "description": "重新加载指定原生会话的 Plugins。Reload Plugins.",
-    "keywords": [
-      "reload plugins",
-      "重新加载指定原生会话的 Plugins"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -1332,19 +1136,11 @@
   {
     "id": "agent.claude.quota_cancel",
     "description": "取消指定会话额度恢复后的本次自动续接，不删除现有任务。Cancel quota continuation.",
-    "keywords": [
-      "quota cancel",
-      "取消指定会话额度恢复后的本次自动续接，不删除现有任务"
-    ],
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "required": [
-        "device",
-        "id",
-        "session"
-      ]
+      "base": "claude_session"
     },
     "component": {
       "method": "POST",
@@ -1488,6 +1284,7 @@
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "properties": {
         "tool": {
           "type": "string",
@@ -1517,9 +1314,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
-        "session",
         "tool"
       ]
     },
@@ -1539,10 +1333,8 @@
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "claude_session",
       "required": [
-        "device",
-        "id",
-        "session",
         "attachment"
       ]
     },
@@ -1564,10 +1356,7 @@
     "read_only": false,
     "destructive": false,
     "schema": {
-      "required": [
-        "device",
-        "id"
-      ]
+      "base": "claude_project"
     },
     "component": {
       "method": "POST",
@@ -1585,6 +1374,7 @@
     "read_only": false,
     "destructive": false,
     "schema": {
+      "base": "claude_project",
       "properties": {
         "settings": {
           "type": "object",
@@ -1606,8 +1396,6 @@
         }
       },
       "required": [
-        "device",
-        "id",
         "settings"
       ]
     },

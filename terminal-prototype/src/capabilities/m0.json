@@ -188,15 +188,11 @@
           "description": "brief 省略大小、类型和时间，默认 full"
         },
         "location": {
-          "type": "object",
+          "base": "storage_location",
           "properties": {
             "source": {
               "type": "string",
               "description": "list_storage_sources 的原始 id，勿拼接"
-            },
-            "path": {
-              "type": "string",
-              "description": "文件路径。原生根用空串，子项用 object"
             },
             "connection": {
               "type": "string",
@@ -206,85 +202,12 @@
               "type": "boolean",
               "description": "项目上下文中的系统原生路径带此标记。翻页与打开子目录时使用浏览响应中的存储路径。"
             },
-            "path_error": {
-              "type": [
-                "string",
-                "boolean",
-                "null"
-              ],
-              "description": "原样保留路径歧义标记"
-            },
             "object_id": {
               "type": "string",
               "description": "原样保留对象 ID"
-            },
-            "object": {
-              "type": "object",
-              "properties": {
-                "owner": {
-                  "type": "object",
-                  "properties": {
-                    "endpoint": {
-                      "type": "string"
-                    },
-                    "member": {
-                      "type": "string"
-                    },
-                    "incarnation": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "endpoint",
-                    "member",
-                    "incarnation"
-                  ],
-                  "additionalProperties": false
-                },
-                "root": {
-                  "type": "string"
-                },
-                "grant_version": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "object_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "owner",
-                "root",
-                "grant_version",
-                "object_id"
-              ],
-              "additionalProperties": false,
-              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
-          "required": [
-            "source"
-          ],
-          "additionalProperties": false,
-          "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。",
-          "anyOf": [
-            {
-              "required": [
-                "path"
-              ]
-            },
-            {
-              "required": [
-                "object"
-              ]
-            }
-          ]
+          "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。"
         },
         "project_directory": {
           "type": "boolean",
