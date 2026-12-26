@@ -625,9 +625,9 @@ fn classify_stream_error(error: &Value) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::thread;
+    use crate::http_fixture::{answer, server, Reply::*};
+
+    const PATH: &str = "/v1/chat/completions";
 
     fn config(url: &str) -> Value {
         json!({
@@ -639,171 +639,54 @@ mod tests {
         })
     }
 
-    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack
-            .windows(needle.len())
-            .position(|window| window == needle)
-    }
-
-    fn mock_server(body: String) -> (String, thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            let mut header_end = None;
-            let mut content_length = 0usize;
-            loop {
-                let read = stream.read(&mut buffer).unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if header_end.is_none() {
-                    if let Some(position) = find_bytes(&request, b"\r\n\r\n") {
-                        header_end = Some(position + 4);
-                        let head = String::from_utf8_lossy(&request[..position]).to_lowercase();
-                        for line in head.split("\r\n") {
-                            if let Some(value) = line.strip_prefix("content-length:") {
-                                content_length = value.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                }
-                if let Some(end) = header_end {
-                    if request.len() >= end + content_length {
-                        break;
-                    }
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-            String::from_utf8_lossy(&request).into_owned()
-        });
-        (format!("http://{address}/v1/chat/completions"), handle)
-    }
-
-    fn mock_exchange(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<Vec<Value>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let mut requests = Vec::new();
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 1024];
-                let mut header_end = None;
-                let mut content_length = 0usize;
-                loop {
-                    let read = stream.read(&mut buffer).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                    if header_end.is_none() {
-                        if let Some(position) = find_bytes(&request, b"\r\n\r\n") {
-                            header_end = Some(position + 4);
-                            let head =
-                                String::from_utf8_lossy(&request[..position]).to_lowercase();
-                            for line in head.split("\r\n") {
-                                if let Some(value) = line.strip_prefix("content-length:") {
-                                    content_length = value.trim().parse().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(end) = header_end {
-                        if request.len() >= end + content_length {
-                            break;
-                        }
-                    }
-                }
-                let end = header_end.expect("headers");
-                requests.push(serde_json::from_slice(&request[end..]).unwrap());
-                let (reason, content_type) = if status == 200 {
-                    ("OK", "text/event-stream")
-                } else {
-                    ("Bad Request", "application/json")
-                };
-                let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-            }
-            requests
-        });
-        (format!("http://{address}/v1/chat/completions"), handle)
-    }
-
-    fn stop_sse(content: &str) -> String {
-        format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":content},"finish_reason":"stop"}]})
-        )
-    }
-
     #[test]
     fn reasoning_conflict_retries_once_with_real_http() {
-        let assistant_with = json!({"role":"assistant","content":null,"reasoning_content":"think","tool_calls":[
-            {"id":"c","type":"function","function":{"name":"step","arguments":"{}"}}
-        ]});
-        let assistant_without = json!({"role":"assistant","content":null,"tool_calls":[
-            {"id":"c","type":"function","function":{"name":"step","arguments":"{}"}}
-        ]});
+        let user = json!({"role":"user","content":"hi"});
         let tool = json!({"role":"tool","tool_call_id":"c","content":"{}"});
-
-        let (url, server) = mock_exchange(vec![
-            (400, r#"{"error":{"message":"reasoning_content is not allowed"}}"#.into()),
-            (200, stop_sse("ok")),
-        ]);
-        let messages = vec![json!({"role":"user","content":"hi"}), assistant_with.clone(), tool.clone()];
-        let out = generate(&config(&url), &messages, &[], &AtomicBool::new(false), &mut |_| {})
+        let denied = "reasoning_content is not allowed";
+        for (before, error, after, adjustment) in [
+            (Some("think"), denied, None, "omit"),
+            (None, "reasoning_content is required", Some(""), "empty"),
+        ] {
+            let mut assistant = json!({"role":"assistant","content":null,"tool_calls":[
+                {"id":"c","type":"function","function":{"name":"step","arguments":"{}"}}
+            ]});
+            if let Some(reasoning) = before {
+                assistant["reasoning_content"] = json!(reasoning);
+            }
+            let (url, handle) = server(PATH, [Reject(error), Framed(answer("ok"))]);
+            let messages = [user.clone(), assistant, tool.clone()];
+            let out = generate(
+                &config(&url),
+                &messages,
+                &[],
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
             .unwrap();
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["messages"][1]["reasoning_content"], "think");
-        assert!(requests[1]["messages"][1].get("reasoning_content").is_none());
-        assert_eq!(out["reasoning_adjusted"], "omit");
-        assert_eq!(out["message"]["content"], "ok");
-
-        let (url, server) = mock_exchange(vec![
-            (400, r#"{"error":{"message":"reasoning_content is required"}}"#.into()),
-            (200, stop_sse("ok")),
-        ]);
-        let messages = vec![json!({"role":"user","content":"hi"}), assistant_without.clone(), tool.clone()];
-        let out = generate(&config(&url), &messages, &[], &AtomicBool::new(false), &mut |_| {})
-            .unwrap();
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0]["messages"][1].get("reasoning_content").is_none());
-        assert_eq!(requests[1]["messages"][1]["reasoning_content"], "");
-        assert_eq!(out["reasoning_adjusted"], "empty");
+            assert_eq!(out["reasoning_adjusted"], adjustment);
+            assert_eq!(out["message"]["content"], "ok");
+            let [first, retry] = handle.join().unwrap();
+            assert_eq!(first.body["messages"], json!(messages));
+            assert_eq!(
+                retry.tool_message().get("reasoning_content").cloned(),
+                after.map(Value::from)
+            );
+            assert_eq!(retry.body["messages"][2], tool);
+        }
 
         // Nothing to adjust: return the original 400 without an extra request.
-        let (url, server) = mock_exchange(vec![(
-            400,
-            r#"{"error":{"message":"reasoning_content is not allowed"}}"#.into(),
-        )]);
+        let (url, handle) = server(PATH, [Reject(denied)]);
         let error = generate(
             &config(&url),
-            &[json!({"role":"user","content":"hi"})],
+            &[user],
             &[],
             &AtomicBool::new(false),
             &mut |_| {},
         )
         .unwrap_err()
         .to_string();
-        let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 1);
+        handle.join().unwrap();
         assert!(error.contains("400") && error.contains("reasoning_content"), "{error}");
     }
 
@@ -908,7 +791,7 @@ mod tests {
         }
         body.push_str("data: [DONE]\r\n\r\n");
 
-        let (url, server) = mock_server(body);
+        let (url, handle) = server(PATH, [Framed(body)]);
         let cancel = AtomicBool::new(false);
         let tools = vec![json!({
             "type": "function",
@@ -924,15 +807,15 @@ mod tests {
             emitted.push(text.to_owned())
         })
         .unwrap();
-        let request = server.join().unwrap();
+        let [request] = handle.join().unwrap();
 
-        assert!(request.contains("Bearer sk-test"));
-        let lower = request.to_lowercase();
-        assert!(lower.contains("\"stream\":true"), "{request}");
-        assert!(lower.contains("\"include_usage\":true"), "{request}");
-        assert!(lower.contains("\"max_tokens\":128"), "{request}");
-        assert!(lower.contains("\"model\":\"test-model\""), "{request}");
-        assert!(lower.contains("\"tools\":"), "{request}");
+        assert_eq!(request.auth, "Bearer sk-test");
+        let body = request.body;
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["max_tokens"], 128);
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["tools"], json!(tools));
 
         assert_eq!(emitted, vec!["你".to_owned(), "好".to_owned()]);
         assert_eq!(output["message"]["role"], "assistant");
@@ -962,7 +845,7 @@ mod tests {
             body.push_str(&format!("data: {chunk}\n\n"));
         }
         body.push_str("data: [DONE]\n\n");
-        let (url, server) = mock_server(body);
+        let (url, handle) = server(PATH, [Framed(body)]);
         let cancel = AtomicBool::new(false);
         let mut emitted = Vec::new();
         let output = generate(
@@ -973,7 +856,7 @@ mod tests {
             &mut |text| emitted.push(text.to_owned()),
         )
         .unwrap();
-        let _ = server.join();
+        handle.join().unwrap();
         assert_eq!(emitted, vec!["答".to_owned()]);
         assert_eq!(output["message"]["reasoning_content"], "先想再想");
         assert_eq!(output["message"]["content"], "答");
@@ -992,7 +875,7 @@ mod tests {
         );
         body.push_str("data: [DONE]\n\n");
 
-        let (url, server) = mock_server(body);
+        let (url, handle) = server(PATH, [Framed(body)]);
         let cancel = AtomicBool::new(false);
         let mut emitted = Vec::new();
         let result = generate(
@@ -1005,7 +888,7 @@ mod tests {
                 cancel.store(true, Ordering::Release);
             },
         );
-        let _ = server.join();
+        handle.join().unwrap();
 
         let error = result.unwrap_err().to_string();
         assert!(error.contains("cancel"), "{error}");

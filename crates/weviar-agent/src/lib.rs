@@ -14,6 +14,9 @@ pub use context::estimate;
 mod provider;
 pub use provider::{probe, probe_with};
 #[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod http_fixture;
+#[cfg(test)]
 mod tests;
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection};

@@ -1100,68 +1100,18 @@ fn reasoning_conflict_retries_without_or_with_empty_reasoning_once() {
             Ok(json!({"ok":true}))
         }
     }
-    for include_reasoning in [false, true] {
+    use http_fixture::{answer, server, tool_call, Reply::*};
+    for (before, after, adjustment) in [(Some("think"), None, "omit"), (None, Some(""), "empty")] {
         let rt = Runtime::open(Path::new(":memory:")).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let cfg = json!({"url":format!("http://{}/chat/completions",listener.local_addr().unwrap()),"model":"fixture","key":"fixture","max_tokens":512,"timeout":5,"window":8192});
-        let server = thread::spawn(move || {
-            use std::io::{BufRead, BufReader, Read, Write};
-            for round in 0..3 {
-                let (mut sock, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(&mut sock);
-                let mut len = 0;
-                loop {
-                    let mut line = String::new();
-                    assert!(reader.read_line(&mut line).unwrap() > 0);
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse::<usize>().unwrap()
-                    }
-                }
-                let mut bytes = vec![0; len];
-                reader.read_exact(&mut bytes).unwrap();
-                let req: Value = serde_json::from_slice(&bytes).unwrap();
-                let assistant = |req: &Value| {
-                    req["messages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
-                        .cloned()
-                        .unwrap()
-                };
-                match round {
-                    0 => {
-                        let mut delta = json!({"role":"assistant","tool_calls":[{"index":0,"type":"function","id":"t1","function":{"name":"step","arguments":"{}"}}]});
-                        if include_reasoning {
-                            delta["reasoning_content"] = json!("think");
-                        }
-                        let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]});
-                        write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {data}\n\ndata: [DONE]\n\n").unwrap();
-                    }
-                    1 => {
-                        if include_reasoning {
-                            assert_eq!(assistant(&req)["reasoning_content"], "think");
-                        } else {
-                            assert!(assistant(&req).get("reasoning_content").is_none());
-                        }
-                        let body = r#"{"error":{"message":"reasoning_content is not allowed or required"}}"#;
-                        write!(sock,"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
-                    }
-                    _ => {
-                        if include_reasoning {
-                            assert!(assistant(&req).get("reasoning_content").is_none());
-                        } else {
-                            assert_eq!(assistant(&req)["reasoning_content"], "");
-                        }
-                        let data = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]});
-                        write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {data}\n\ndata: [DONE]\n\n").unwrap();
-                    }
-                }
-            }
-        });
+        let (url, handle) = server(
+            "/chat/completions",
+            [
+                tool_call("step", before),
+                Reject("reasoning_content is not allowed or required"),
+                Stream(answer("done")),
+            ],
+        );
+        let cfg = json!({"url":url,"model":"fixture","key":"fixture","max_tokens":512,"timeout":5,"window":8192});
         let id = rt
             .request(&json!({"op":"start","text":"task"}), Arc::new(StepHost), cfg)
             .unwrap()["id"]
@@ -1169,14 +1119,18 @@ fn reasoning_conflict_retries_without_or_with_empty_reasoning_once() {
             .unwrap()
             .to_owned();
         let state = wait_done(&rt, &id);
-        server.join().unwrap();
         assert_eq!(state["state"], "Completed", "{state}");
-        if include_reasoning {
-            assert_eq!(state["reasoning"], "omit");
-        } else {
-            assert_eq!(state["reasoning"], "empty");
-        }
+        assert_eq!(state["reasoning"], adjustment);
         assert_eq!(state["attempts"], 3);
+        let [_, original, retry] = handle.join().unwrap();
+        assert_eq!(
+            original.tool_message().get("reasoning_content").cloned(),
+            before.map(Value::from)
+        );
+        assert_eq!(
+            retry.tool_message().get("reasoning_content").cloned(),
+            after.map(Value::from)
+        );
     }
 }
 
