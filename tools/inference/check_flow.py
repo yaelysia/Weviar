@@ -226,6 +226,57 @@ def check_cancel_pending():
             raise AssertionError("lost the local cancellation")
 
 
+def check_pair_delivery():
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import paired
+    from channel import serve_frames
+
+    def event(tag, value):
+        body = json.dumps(value).encode()
+        return tag + struct.pack("!I", len(body)) + body
+
+    def process(data):
+        return SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(data), wait=lambda timeout: 0)
+
+    def serve_control(stage, reader, writer, control):
+        serve_frames(stage, reader, writer, control=control)
+
+    stage = SimpleNamespace(pair=bytes(16), width=1, context=1024)
+    ask = event(b"ASK1", {})
+    first = ask + event(b"TOK1", [7])
+    end = event(b"END1", {}) + ask
+    with patch.object(paired, "serve", serve_control):
+        for callback, error in [("publish", BrokenPipeError("local output")), ("finished", EOFError("local finish"))]:
+            request = dict(prompt=[6], count=1)
+            publish = Mock(side_effect=error if callback == "publish" else None)
+            finished = Mock(side_effect=error if callback == "finished" else None)
+            with patch.object(paired.subprocess, "Popen", return_value=process(first + end)) as start:
+                try:
+                    paired.Conversation([], stage).run(iter([request]), publish, finished)
+                except Exception as caught:
+                    assert caught is error
+                else:
+                    raise AssertionError("callback failure was reported as successful delivery")
+            start.assert_called_once()
+            publish.assert_called_once_with([7])
+            if callback == "publish":
+                finished.assert_not_called()
+                assert request == dict(prompt=[6], count=1)
+            else:
+                finished.assert_called_once()
+
+        finished = Mock()
+        received = []
+        replies = [process(first), process(ask + event(b"TOK1", [8]) + end)]
+        with patch.object(paired.subprocess, "Popen", side_effect=replies) as start:
+            paired.Conversation([], stage).run(iter([dict(prompt=[6], count=2)]), received.extend, finished)
+        assert start.call_count == 2 and received == [7, 8]
+        finished.assert_called_once()
+        assert finished.call_args.args[1] is True
+
+
 def check_comparable_prefix():
     import json
     from contextlib import contextmanager, redirect_stdout
@@ -322,6 +373,7 @@ if __name__ == "__main__":
         check_tail()
         check_merge()
         check_cancel_pending()
+        check_pair_delivery()
         check_comparable_prefix()
         check_forks()
         check_invalid_fork()

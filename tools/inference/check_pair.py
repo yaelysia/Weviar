@@ -8,7 +8,8 @@ import time
 import torch
 from transformers import AutoTokenizer
 
-from paired import Conversation, Stage, ssh_command
+from paired import Conversation, ssh_command
+from shards import Stage
 
 
 def main():
