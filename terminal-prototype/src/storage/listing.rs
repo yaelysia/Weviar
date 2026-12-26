@@ -298,20 +298,14 @@ impl MemoryView {
         limit: usize,
     ) -> Vec<&'a Entry> {
         let start = after.map_or(0, |key| {
-            let compare = |&i: &usize| {
-                self.column
-                    .compare_boundary(&index.entries[i], key, self.descending)
-            };
-            let end = self
-                .rows
-                .partition_point(|i| compare(i) != Ordering::Greater);
-            if consumed == 0 {
-                return end;
+            let compare = |&i: &usize| self.column.compare_boundary(&index.entries[i], key, self.descending);
+            let mut rows = self.rows.as_slice();
+            let mut start = 0;
+            if consumed != 0 {
+                start = rows.partition_point(|i| compare(i) == Ordering::Less);
+                rows = &rows[start..rows.len().min(start.saturating_add(consumed))];
             }
-            self.rows
-                .partition_point(|i| compare(i) == Ordering::Less)
-                .saturating_add(consumed)
-                .min(end)
+            start + rows.partition_point(|i| compare(i) != Ordering::Greater)
         });
         self.rows[start..]
             .iter()
@@ -402,22 +396,14 @@ pub(super) fn stream_entries(
 /// The opaque C handle retains its ABI while either backend owns its storage.
 pub enum Index { Memory(MemoryIndex), Disk(super::disk_listing::Index) }
 pub enum View { Memory(MemoryView), Disk(super::disk_listing::View) }
-/// HTTP and FFI serialize while the index is live. Only disk pages own rows.
+/// HTTP and FFI borrow memory entries. Disk and streaming pages own their rows.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(super) enum PageRows<'a> {
-    Memory(Vec<&'a Entry>),
-    Disk(Vec<Entry>),
+    Borrowed(Vec<&'a Entry>),
+    Owned(Vec<Entry>),
 }
 
-impl PageRows<'_> {
-    pub(super) fn references(&self) -> std::borrow::Cow<'_, [&Entry]> {
-        match self {
-            Self::Memory(rows) => std::borrow::Cow::Borrowed(rows),
-            Self::Disk(rows) => std::borrow::Cow::Owned(rows.iter().collect()),
-        }
-    }
-}
 impl Index {
     pub fn load(reader: impl BufRead,budget:usize,reserve:impl FnMut(usize)->bool)->io::Result<Option<Self>> {
         Ok(MemoryIndex::load(reader,budget,reserve)?.map(Self::Memory))
@@ -437,15 +423,15 @@ impl View {
     pub fn is_empty(&self)->bool{self.len()==0}
     pub(super) fn rows<'a>(&self, index: &'a Index, after: Option<&Boundary>, consumed: usize, limit: usize) -> io::Result<PageRows<'a>> {
         match (self, index) {
-            (Self::Memory(v), Index::Memory(i)) => Ok(PageRows::Memory(v.page(i, after, consumed, limit))),
-            (Self::Disk(v), Index::Disk(_)) => v.page(after, consumed, limit).map(PageRows::Disk),
+            (Self::Memory(v), Index::Memory(i)) => Ok(PageRows::Borrowed(v.page(i, after, consumed, limit))),
+            (Self::Disk(v), Index::Disk(_)) => v.page(after, consumed, limit).map(PageRows::Owned),
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
     pub fn page(&self, index: &Index, after: Option<&Boundary>, consumed: usize, limit: usize) -> io::Result<Vec<Entry>> {
         Ok(match self.rows(index, after, consumed, limit)? {
-            PageRows::Memory(rows) => rows.into_iter().cloned().collect(),
-            PageRows::Disk(rows) => rows,
+            PageRows::Borrowed(rows) => rows.into_iter().cloned().collect(),
+            PageRows::Owned(rows) => rows,
         })
     }
 }

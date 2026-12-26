@@ -36,6 +36,24 @@ use crate::system::copy_file_handle;
 use std::ffi::c_char;
 use std::io;
 
+// SQLite's Unix VFS compares the open inode with the path. This also catches a
+// replacement before a ledger or an ordered listing reuses a stale path.
+// Windows normally prevents deleting an open database and returns NOTFOUND.
+fn database_moved(db: &rusqlite::Connection) -> bool {
+    use rusqlite::ffi;
+    let mut moved = 0i32;
+    // SQLite writes one C int to the supplied pointer during this call.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut i32).cast(),
+        )
+    };
+    moved != 0 || !matches!(rc, ffi::SQLITE_OK | ffi::SQLITE_NOTFOUND)
+}
+
 fn export<T: serde::Serialize>(
     f: impl FnOnce() -> io::Result<T> + std::panic::UnwindSafe,
 ) -> *mut c_char {

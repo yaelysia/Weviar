@@ -196,7 +196,7 @@ impl Ledger {
         &mut self,
         run: impl FnOnce(&mut Self, &mut Connection) -> Result<T>,
     ) -> Result<T> {
-        let mut db = match self.db.take().filter(|db| !database_moved(db)) {
+        let mut db = match self.db.take().filter(|db| !super::database_moved(db)) {
             Some(db) => db,
             None => self.open()?,
         };
@@ -449,23 +449,6 @@ impl Ledger {
         }
         Ok(flags)
     }
-}
-
-// SQLite's Unix VFS compares the open inode with the path. This also catches a
-// replacement before a read-only summary could return data from the old file.
-// Windows normally prevents deleting an open database and returns NOTFOUND.
-fn database_moved(db: &Connection) -> bool {
-    let mut moved = 0i32;
-    // SQLite writes one C int to the supplied pointer during this call.
-    let rc = unsafe {
-        ffi::sqlite3_file_control(
-            db.handle(),
-            c"main".as_ptr(),
-            ffi::SQLITE_FCNTL_HAS_MOVED,
-            (&mut moved as *mut i32).cast(),
-        )
-    };
-    moved != 0 || !matches!(rc, ffi::SQLITE_OK | ffi::SQLITE_NOTFOUND)
 }
 
 fn timed_uncertain(db: &Connection, remote: &str, dir: &str, first: i64, last: i64, period: &str) -> Result<u64> {

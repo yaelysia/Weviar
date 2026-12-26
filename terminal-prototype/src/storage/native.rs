@@ -411,7 +411,7 @@ mod tests {
         let index = listing::Index::load(BufReader::new(data), usize::MAX, |_| true)?.unwrap();
         let view = index.view("", listing::Column::Name, false)?;
         let page = view.rows(&index, None, 0, 2)?;
-        let rows = page.references();
+        let listing::PageRows::Borrowed(rows) = &page else { panic!("expected a borrowed memory page"); };
         assert_eq!(rows.len(), 2);
         assert!(rows[0].directory && rows[0].name == "z");
         assert_eq!(rows[1].name, "A-测试.txt");

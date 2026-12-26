@@ -1,5 +1,5 @@
 use super::{
-    listing::{self, Boundary, Column, Entry, Index, View},
+    listing::{self, Boundary, Column, Entry, Index, PageRows, View},
     locations::{self, Location},
     native,
     rclone::{self, Env},
@@ -11,6 +11,7 @@ use blake2::{
     Blake2sVar,
 };
 use serde_json::{json, Value};
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::io::BufReader;
 use std::path::Path;
@@ -230,54 +231,7 @@ impl Runtime {
             Some(&loc.source), Some(&loc.path), Some(&query), Some(sort), Some(order), connection,
         ])?;
         let legacy = col == Column::Name && !desc && query.is_empty();
-        let a = &req["after"];
-        let (mut after, mut consumed) = (None, 0usize);
-        if !a.is_null() {
-            let (directory, name, value, object) =
-                if legacy && a.as_array().is_some_and(|r| r.len() == 2) {
-                    let n = a[1].as_str().context("无效的分页位置。")?;
-                    (
-                        a[0].as_bool().context("无效的分页位置。")?,
-                        n,
-                        json!(caseless::default_case_fold_str(n)),
-                        None,
-                    )
-                } else {
-                    ensure!(a.is_object() && a["view"] == id, "无效的分页位置。");
-                    let val = &a["value"];
-                    ensure!(
-                        if col == Column::Size {
-                            val.is_i64() || val.is_u64()
-                        } else {
-                            val.is_string()
-                        },
-                        "无效的分页位置。"
-                    );
-                    consumed = a
-                        .get("consumed")
-                        .map_or(Some(0), Value::as_u64)
-                        .context("无效的分页位置。")?
-                        .try_into()
-                        .unwrap_or(usize::MAX);
-                    let object = match a.get("id") {
-                        Some(s) => Some(s.as_str().context("无效的分页位置。")?.to_owned()),
-                        None => None,
-                    };
-                    (
-                        a["directory"].as_bool().context("无效的分页位置。")?,
-                        a["name"].as_str().context("无效的分页位置。")?,
-                        val.clone(),
-                        object,
-                    )
-                };
-            after = Some(Boundary {
-                directory,
-                folded: caseless::default_case_fold_str(name),
-                name: name.into(),
-                value,
-                id: object,
-            });
-        }
+        let (after, consumed) = cursor(&req["after"], &id, col, legacy).context("无效的分页位置。")?;
         let pool_id = self.pooled_id(&loc, &exe, &env)?;
         let standard_local = loc.source == "local" && native::standard_local(&exe, &env);
         let key_id = if loc.source == "local" {
@@ -388,13 +342,8 @@ impl Runtime {
         } else {
             None
         };
-        let (total, matched, mut page) = if let Some(result) = stream_result {
-            let entries = result.entries.iter().collect::<Vec<_>>();
-            (
-                result.total,
-                result.matched,
-                render(&entries, col, &loc, &id, legacy, after.as_ref(), consumed),
-            )
+        let (total, matched, rows) = if let Some(result) = stream_result {
+            (result.total, result.matched, PageRows::Owned(result.entries))
         } else {
             let snapshot = &mut *snap;
             let index = &snapshot.loaded.as_ref().unwrap().0;
@@ -414,9 +363,12 @@ impl Runtime {
             };
             let n = view.len();
             let rows = view.rows(index, after.as_ref(), consumed, PAGE + 1)?;
-            let page = render(&rows.references(), col, &loc, &id, legacy, after.as_ref(), consumed);
             snapshot.views.push_back((view_key, view));
-            (index.len(), n, page)
+            (index.len(), n, rows)
+        };
+        let mut page = match rows {
+            PageRows::Borrowed(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed),
+            PageRows::Owned(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed),
         };
         drop(snap);
         native::mark_unaddressable(&loc, &env, &exe, &mut page.0, standard_local)?;
@@ -449,8 +401,40 @@ impl Runtime {
     }
 }
 
+fn cursor(a: &Value, view: &str, col: Column, legacy: bool) -> Option<(Option<Boundary>, usize)> {
+    if a.is_null() {
+        return Some((None, 0));
+    }
+    if legacy && a.as_array().is_some_and(|v| v.len() == 2) {
+        let name = a[1].as_str()?;
+        let folded = caseless::default_case_fold_str(name);
+        let key = Boundary {
+            directory: a[0].as_bool()?, name: name.into(), value: Value::String(folded.clone()), folded, id: None,
+        };
+        return Some((Some(key), 0));
+    }
+    let value = &a["value"];
+    let valid = if col == Column::Size { value.is_i64() || value.is_u64() } else { value.is_string() };
+    if !a.is_object() || a["view"] != view || !valid {
+        return None;
+    }
+    let name = a["name"].as_str()?;
+    let key = Boundary {
+        directory: a["directory"].as_bool()?,
+        name: name.into(),
+        folded: caseless::default_case_fold_str(name),
+        value: value.clone(),
+        id: match a.get("id") {
+            Some(id) => Some(id.as_str()?.to_owned()),
+            None => None,
+        },
+    };
+    let consumed = a.get("consumed").map_or(Some(0), Value::as_u64)?;
+    Some((Some(key), consumed.try_into().unwrap_or(usize::MAX)))
+}
+
 fn render(
-    rows: &[&Entry],
+    rows: &[impl Borrow<Entry>],
     col: Column,
     loc: &Location,
     view: &str,
@@ -458,13 +442,6 @@ fn render(
     after: Option<&Boundary>,
     consumed: usize,
 ) -> (Vec<Value>, Value) {
-    let value = |r: &Entry| {
-        if col == Column::Size {
-            json!(r.size)
-        } else {
-            json!(col.text(r))
-        }
-    };
     let same = |a: &Entry, b: &Entry| {
         a.name == b.name
             && a.directory == b.directory
@@ -475,7 +452,7 @@ fn render(
             }
     };
     let mut entries = Vec::with_capacity(rows.len().min(PAGE));
-    for e in rows.iter().take(PAGE) {
+    for e in rows.iter().take(PAGE).map(Borrow::borrow) {
         let mut item = json!({"name":e.name,"type":e.extension,"size":e.size,"directory":e.directory,
         "modified":e.modified,"path":locations::join(&loc.path,&e.name,loc.source=="local")});
         if e.ambiguous {
@@ -487,12 +464,12 @@ fn render(
     }
     let mut cursor = Value::Null;
     if rows.len() > PAGE {
-        let (last, following) = (rows[PAGE - 1], rows[PAGE]);
+        let (last, following) = (rows[PAGE - 1].borrow(), rows[PAGE].borrow());
         let dup = same(last, following);
         if legacy && !dup {
             cursor = json!([last.directory, last.name]);
         } else {
-            let v = value(last);
+            let v = if col == Column::Size { json!(last.size) } else { json!(col.text(last)) };
             cursor = json!({"view":view,"directory":last.directory,"name":last.name,"value":v});
             if dup {
                 cursor["id"] = json!(last.object_id);
@@ -507,6 +484,7 @@ fn render(
                 let count = rows[..PAGE]
                     .iter()
                     .rev()
+                    .map(Borrow::borrow)
                     .take_while(|e| same(last, e) && last.object_id == e.object_id)
                     .count();
                 cursor["consumed"] = json!(if earlier {
