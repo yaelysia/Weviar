@@ -91,9 +91,7 @@ class AgentConsoleTest(unittest.TestCase):
                 ready.assert_not_called()
 
     def test_node_runtime_uses_its_mcp_port_and_keeps_sessions_without_the_sdk(self):
-        fixture = fixtures.WorkbenchCheck()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
+        fixture = fixtures.workbench(self)
         project = fixture.project_id
         with patch.object(wb, 'NODE_STATE', str(wb.STATE)), patch.object(wevia_update, 'PORT', 12345), \
                 patch.object(wb, 'ensure_tunnel'), patch.object(wb, 'prepare'), \
@@ -164,9 +162,7 @@ class AgentConsoleTest(unittest.TestCase):
                                 native_features.session_operation(project, {**request, 'action': action})
 
     def test_inherited_route_remains_readable_without_sdk(self):
-        fixture = fixtures.WorkbenchCheck()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
+        fixture = fixtures.workbench(self)
         route = sessions.create(fixture.project_id, fresh=False)
         session = wb.state(route)['session_id']
         with patch.object(wb, 'NODE_STATE', str(wb.STATE)), \

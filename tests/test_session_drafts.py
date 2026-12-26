@@ -18,7 +18,7 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class SessionDraftCheck(unittest.TestCase):
+class SessionDraftCheck(fixtures.ProjectCase):
     def test_live_tail_follows_committed_native_text_during_tools(self):
         import agent_panel
         import cc_terminal
@@ -199,11 +199,8 @@ class SessionDraftCheck(unittest.TestCase):
             self.assertEqual(shown(own),('own-model','medium','auto',False))
 
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-        self.remote=patch.object(wb,'rpc',return_value={'sessions':[]});self.rpc=self.remote.start()
-
-    def tearDown(self):
-        self.remote.stop();self.fixture.tearDown()
+        super().setUp()
+        self.rpc = self.fixture.override(wb, 'rpc', return_value={'sessions': []})
 
     def test_catalog_reads_one_route_snapshot_and_picks_up_the_next_rename(self):
         routes = [sessions.create(self.project) for _ in range(4)]

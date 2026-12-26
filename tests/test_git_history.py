@@ -20,9 +20,9 @@ import sync_tasks
 import project_sync as ps
 
 
-class GitHistoryCheck(unittest.TestCase):
+class GitHistoryCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
+        super().setUp()
         self.local=self.fixture.workspace
         history.run(self.local,'init','-b','master')
         history.run(self.local,'config','user.name','Fixture Author')
@@ -33,7 +33,6 @@ class GitHistoryCheck(unittest.TestCase):
         self.fixture.cloud=self.cloud
         history.run(self.cloud,'config','user.name','Cloud Author')
         history.run(self.cloud,'config','user.email','cloud@example.invalid')
-        self.project=self.fixture.project_id
         self.remote=wb.config(self.project)['host']+':'+wb.state(self.project)['remote_root']+'/project'
         self.original_run=history.run
         self.network_fetches=0
@@ -43,9 +42,8 @@ class GitHistoryCheck(unittest.TestCase):
                 args=tuple(str(self.cloud) if arg==self.remote else arg for arg in args)
                 values.pop('ssh',None)
             return self.original_run(repo,*args,**values)
-        self.transport=patch.object(history,'run',side_effect=transport);self.transport.start()
-        self.rpc=patch.object(wb,'rpc',side_effect=self.fixture.capture);self.rpc.start()
-        self.transfer=patch.object(bridge,'transfer',side_effect=self.fixture.transfer);self.transfer.start()
+        self.fixture.override(history, 'run', side_effect=transport)
+        self.fixture.stack.enter_context(self.fixture.local_transfers())
         @contextmanager
         def guard(project):
             def call(op,**values):
@@ -57,10 +55,7 @@ class GitHistoryCheck(unittest.TestCase):
             controller=ps.Coordinator(project)
             controller.call=call
             yield controller,'fixture-lease'
-        self.guard=patch.object(ps,'git_guard',guard);self.guard.start()
-
-    def tearDown(self):
-        self.guard.stop();self.transfer.stop();self.rpc.stop();self.transport.stop();self.fixture.tearDown()
+        self.fixture.override(ps, 'git_guard', guard)
 
     def commit(self,repo,message,path=None,content=None):
         if path:

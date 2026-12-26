@@ -2,7 +2,6 @@
 import base64
 import hashlib
 import json
-from pathlib import Path
 import threading
 import unittest
 from unittest.mock import patch
@@ -28,16 +27,15 @@ import workbench as wb
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=')
 
 
-class RuntimeInputCheck(unittest.TestCase):
+class RuntimeInputCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
-        self.project=self.fixture.project_id;self.sid=str(uuid.uuid4())
+        super().setUp()
+        self.sid=str(uuid.uuid4())
         wb.update_state(self.project,session_id=self.sid,cli_alive=True,native={'generation':'first'})
 
     def tearDown(self):
         with activity.IMAGE_LOCK:
             activity.IMAGE_CACHE.clear()
-        self.fixture.tearDown()
 
     def upload(self,name,data):
         return attachments.upload(self.project,name,base64.b64encode(data).decode())

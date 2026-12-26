@@ -1,5 +1,4 @@
 from contextlib import contextmanager
-from pathlib import Path
 import threading
 import time
 import unittest
@@ -12,16 +11,15 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class CacheCheck(unittest.TestCase):
+class CacheCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
+        super().setUp()
         self.runtime=wb.runtime_folder(self.project)
 
     def tearDown(self):
         for _ in range(500):
             if self.project not in cache.RUNNING:break
             time.sleep(.01)
-        self.fixture.tearDown()
 
     def job(self,status='completed',legacy=False):
         id='j_'+'a'*24;root=(wb.folder(self.project) if legacy else self.runtime)/'validations'/id

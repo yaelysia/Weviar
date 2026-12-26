@@ -15,14 +15,13 @@ import updater
 import workbench as wb
 
 
-class ModelCatalogCheck(unittest.TestCase):
+class ModelCatalogCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
+        super().setUp()
         self.models=[{'value':'fable','displayName':'Fable 5.2','resolvedModel':'claude-fable-5-2'},
                      {'value':'claude-fable-5-1','displayName':'Fable 5.1'}]
     def tearDown(self):
         catalog.RUNNING.discard(str(catalog.path(self.project)))
-        self.fixture.tearDown()
     def seed(self,**extra):
         return catalog.accept(self.project,{'models':self.models,'cli_version':'2.1.321',**extra})
     def test_fresh_cache_does_not_probe_and_sse_pushes_replacement(self):

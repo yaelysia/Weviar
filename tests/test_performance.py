@@ -1,4 +1,5 @@
 """Offline regressions for shared views, streaming deltas and isolated data reuse."""
+from contextlib import ExitStack
 import json
 import shutil
 from pathlib import Path
@@ -62,20 +63,19 @@ def overlay_checks(directory):
 
 
 def overlay_job_checks():
-    fixture=fixtures.WorkbenchCheck();fixture.setUp()
-    try:
+    with ExitStack() as stack:
+        fixture = fixtures.Workbench().open(stack)
         source=fixture.fixed_data_fixture()/'Config/input.json'
         for script,passed in [
             ("from pathlib import Path;p=Path('fixed-data/Config/input.json');assert p.resolve().is_relative_to(Path.cwd());assert p.read_text()=='{\"value\":42}\\n';print('OVERLAY_JOB_OK')",True),
             ("from pathlib import Path;Path('fixed-data/Config/input.json').write_text('changed')",False)]:
             job=fixture.legacy_job({'argv':['{python}','-c',script]})
-            with patch.object(wb,'rpc',side_effect=fixture.capture),patch.object(bridge,'transfer',side_effect=fixture.transfer):
+            with fixture.local_transfers():
                 wb.validate_job(fixture.project_id,job['id'],data_overlay=True)
             result=wb.read(wb.job_path(fixture.project_id,job['id'])/'status.json')
             assert result['status']==('completed' if passed else 'failed'),result
             if not passed:assert 'Source changed during validation' in result['error']
             assert source.read_text()=='{"value":42}\n'
-    finally:fixture.tearDown()
 
 
 class DataPerformanceCheck(unittest.TestCase):
@@ -90,11 +90,7 @@ class DataPerformanceCheck(unittest.TestCase):
             self.assertNotIn(directory,Path('/proc/self/mountinfo').read_text())
 
 
-class ViewPerformanceCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-    def tearDown(self):self.fixture.tearDown()
-
+class ViewPerformanceCheck(fixtures.ProjectCase):
     def test_shared_refresh_and_per_connection_snapshot(self):
         one,two=live.ProjectView(self.project),live.ProjectView(self.project)
         self.assertIs(one.source,two.source)

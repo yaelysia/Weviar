@@ -6,7 +6,6 @@ import os
 import queue
 import subprocess
 import threading
-import time
 import unittest
 from unittest.mock import Mock,patch
 
@@ -19,11 +18,7 @@ import native_features
 import native_runtime
 
 
-class ConnectionRecoveryCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-    def tearDown(self):self.fixture.tearDown()
-
+class ConnectionRecoveryCheck(fixtures.ProjectCase):
     def silent(self):
         feed=fixtures.REAL_REMOTE_FOLLOW.__new__(fixtures.REAL_REMOTE_FOLLOW)
         feed.frames=queue.Queue();feed.closed=threading.Event();feed.process=Mock();feed.process.poll.return_value=None

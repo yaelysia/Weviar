@@ -7,14 +7,11 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import uuid
 
 import activity
 import base64
-import bridge
-import live_updates as live
 import native_features as nf
 import remote_session as rs
 import session_service as service
@@ -69,7 +66,7 @@ class NativeProjectDiscoveryTest(unittest.TestCase):
                 alive.assert_called_once_with(lane)
 
 
-class NativeCheck(unittest.TestCase):
+class NativeCheck(fixtures.ProjectCase):
     def test_logged_tool_result_keeps_text_and_serves_its_local_image(self):
         sid = wb.state(self.project).get('session_id') or 'image-session'
         png = b'\x89PNG\r\n\x1a\nfixture'
@@ -90,13 +87,9 @@ class NativeCheck(unittest.TestCase):
             activity.tool_image(self.project,'other-session','tool-image',0)
 
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
-        self.project=self.fixture.project_id
+        super().setUp()
         self.sid=str(uuid.uuid4())
         wb.update_state(self.project,session_id=self.sid,cli_alive=True,phase='working')
-
-    def tearDown(self):
-        self.fixture.tearDown()
 
     def test_new_session_isolated_routes_queues_tokens_and_shared_project_files(self):
         before=wb.state(self.project)

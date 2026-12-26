@@ -2,10 +2,8 @@
 import io
 import base64
 import json
-from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
@@ -21,12 +19,10 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class RuntimeSwitchCheck(unittest.TestCase):
+class RuntimeSwitchCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
+        super().setUp()
         wb.update_state(self.project,session_id='fixture',cli_alive=True,native={'generation':'same'})
-    def tearDown(self):self.fixture.tearDown()
-
     def test_ignored_effort_is_reported_without_false_success_or_saved_launch_selection(self):
         native_runtime.save(self.project,applied={'model':'haiku','effort':'medium'})
         with patch.object(wb,'rpc',return_value={'application':{'ignored':['effortLevel']},'settings':{'applied':{'model':'haiku','effort':'medium'}}}):

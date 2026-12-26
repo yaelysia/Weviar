@@ -39,9 +39,7 @@ class AgentPlatformTest(unittest.TestCase):
         child.wait.assert_called_once_with(timeout=2)
 
     def test_unknown_installer_ends_monitoring(self):
-        fixture = fixtures.WorkbenchCheck()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
+        fixture = fixtures.workbench(self)
         with patch.object(updater.wb(), 'rpc', side_effect=ValueError('更新任务不存在')) as rpc:
             updater.monitor(fixture.project_id, 'f' * 32)
         self.assertEqual(updater.status(fixture.project_id)['phase'], 'error')

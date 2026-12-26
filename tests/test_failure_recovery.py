@@ -17,11 +17,7 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class FailureRecoveryCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-    def tearDown(self):self.fixture.tearDown()
-
+class FailureRecoveryCheck(fixtures.ProjectCase):
     def queued_job(self,route=None):
         route=route or self.project
         row=self.fixture.legacy_job({'argv':[sys.executable,'-c','print(42)']},route)

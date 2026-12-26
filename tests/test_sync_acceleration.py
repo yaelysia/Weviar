@@ -16,11 +16,10 @@ import workbench as wb
 import remote_session as remote
 
 
-class SyncAccelerationCheck(unittest.TestCase):
+class SyncAccelerationCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-    def tearDown(self):local_rpc.stop();self.fixture.tearDown()
-
+        super().setUp()
+        self.addCleanup(local_rpc.stop)
     def test_exact_content_snapshot_needs_no_network_transfer(self):
         root=self.fixture.base/'candidate';root.mkdir();(root/'file').write_text('fixed snapshot')
         capture={'path':'remote','content_manifest':bridge.manifest(root)}

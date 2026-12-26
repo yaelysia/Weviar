@@ -11,14 +11,10 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class CloudChangesCheck(unittest.TestCase):
+class CloudChangesCheck(fixtures.SyncCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-        self.rpc=patch.object(wb,'rpc',side_effect=self.fixture.capture);self.rpc.start()
-        self.transfer=patch.object(bridge,'transfer',side_effect=self.fixture.transfer);self.transfer.start()
-        self.spawn=patch.object(tasks,'spawn');self.spawn.start()
-
-    def tearDown(self):self.spawn.stop();self.transfer.stop();self.rpc.stop();self.fixture.tearDown()
+        super().setUp()
+        self.fixture.override(tasks, 'spawn')
 
     def signal(self):
         value=cloud.dirty(self.project);cloud.update(self.project,not_before=0);return value['generation']

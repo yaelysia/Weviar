@@ -5,7 +5,6 @@ import json
 import subprocess
 import sys
 import threading
-import unittest
 import uuid
 from unittest.mock import patch
 
@@ -26,12 +25,9 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class AuditRecoveryCheck(unittest.TestCase):
+class AuditRecoveryCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture = fixtures.WorkbenchCheck()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.tearDown)
-        self.project = self.fixture.project_id
+        super().setUp()
         self.base = self.fixture.base
 
     def test_first_publication_is_serialized_and_retry_uses_fresh_files(self):
@@ -64,7 +60,7 @@ class AuditRecoveryCheck(unittest.TestCase):
         self.assertEqual(set(bridge.manifest(wb.baseline_path(project))),{'current'})
 
     def test_new_source_in_snapshot_invalidates_successful_command(self):
-        with patch.object(wb,'rpc',side_effect=self.fixture.capture), patch.object(bridge,'transfer',side_effect=self.fixture.transfer):
+        with self.fixture.local_transfers():
             job = self.fixture.legacy_job({'argv':[sys.executable,'-c',"open('src/new.py','w').close()"]})
             wb.validate_job(self.project,job['id'])
         status = wb.read(wb.job_path(self.project,job['id'])/'status.json')

@@ -59,6 +59,7 @@ CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Nod
 - 两个网络组件（`tools/network_components.py`）按源码、补丁、工具链和构建步骤的摘要复用。组件先通过自身测试才会被记录，任何输入变化都会重新编译和测试。
 - `tests/` 下新增的 `test_*.py` 默认进入 Linux 节点回归。Windows 只重复依赖系统差异或直接驱动发行程序的部分，清单在 `tools/test-node.py`。旧协作台的文件同步模块不进入发行包，相应测试列在该脚本的 `retired` 组，CI 不运行。成员出借带宽的用例依赖机器有余力，在其余用例跑完后单独运行。
 - 本地 HTTP 夹具由 `tests/ports.py` 管理回环端口、线程和关闭顺序。协作台测试复用 `tests/test_dashboard.py` 的 `console_server`、`CONSOLE_AUTH` 和 `write_headers`，实际校验控制台实例凭据、HTTPS 来源和 CSRF。
+- 协作台项目测试复用 `tests/test_dashboard.py` 的 `ProjectCase`，只在个别用例中需要项目时调用 `workbench(self)`。同步测试可用 `SyncCase` 或在指定步骤进入 `fixture.local_transfers()`。这些夹具在登记项目之前就注册清理，初始化失败也会还原状态和传输函数。
 - 用例会同时运行。夹具需要先定端口时使用 `tests/ports.py` 的 `free_port`，不要依赖进程在极短时间内启动。
 - 编译缓存只由 `master` 写入，PR 只读。仓库缓存上限为 10 GB，超过后 GitHub 会先删最久未用的缓存。
 

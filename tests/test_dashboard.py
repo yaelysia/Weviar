@@ -3,7 +3,7 @@ import json
 import io
 import os
 import queue
-from contextlib import redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,24 +47,22 @@ def write_headers(base):
     return {**CONSOLE_AUTH, 'X-Workspace-Token': ui.CSRF, 'Origin': base.replace('http:', 'https:')}
 
 
-class WorkbenchCheck(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix='project-workbench-check-')
-        self.base = Path(self.temporary.name)
-        self.state_patch = patch.object(wb, 'STATE', self.base / 'state')
-        self.state_patch.start()
-        self.wake_patch = patch.object(wb, 'WATCH_EVENTS', {})
-        self.wake_patch.start()
-        self.quota_patch = patch.object(wb, 'QUOTA_CHECKERS', {})
-        self.quota_patch.start()
+class Workbench:
+    """一个测试独享的协作台，所有临时目录和替换按获取顺序的逆序释放。"""
+    def open(self, stack):
+        self.stack = stack
+        self.base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='project-workbench-check-')))
+        self.override(wb, 'STATE', self.base / 'state')
+        self.override(wb, 'WATCH_EVENTS', {})
+        self.override(wb, 'QUOTA_CHECKERS', {})
+
         class FakeFollow:
             def __init__(self, project_id, offset, wake):self.project_id=project_id;self.offset=offset
             def next(self, timeout=.25):
                 value=wb.rpc(self.project_id,'poll',offset=self.offset)
                 self.offset=value['offset'];return value
             def close(self):pass
-        self.follow_patch=patch.object(live,'RemoteFollow',FakeFollow)
-        self.follow_patch.start()
+        self.override(live, 'RemoteFollow', FakeFollow)
         (wb.STATE / 'projects').mkdir(parents=True)
         bridge.save(wb.STATE / 'projects.json', {'projects': [], 'selected': None})
         self.workspace = self.base / 'source'
@@ -82,13 +80,16 @@ class WorkbenchCheck(unittest.TestCase):
         wb.save_config(self.project_id, c)
         wb.update_state(self.project_id, prepared=True)
         shutil.copytree(self.workspace, wb.folder(self.project_id) / 'baseline')
+        return self
 
-    def tearDown(self):
-        self.follow_patch.stop()
-        self.quota_patch.stop()
-        self.wake_patch.stop()
-        self.state_patch.stop()
-        self.temporary.cleanup()
+    def override(self, *args, **kwargs):
+        return self.stack.enter_context(patch.object(*args, **kwargs))
+
+    @contextmanager
+    def local_transfers(self):
+        with patch.object(wb, 'rpc', side_effect=self.capture), \
+                patch.object(bridge, 'transfer', side_effect=self.transfer) as transfer:
+            yield transfer
 
     def capture(self, project_id, op, **values):
         if op=='git_sync_action':return git_history.action(self.cloud,values['action'],values.get('expected'),values.get('target'),values.get('allow_unrelated',False),values.get('object_format'),values.get('import_refs'))
@@ -97,7 +98,8 @@ class WorkbenchCheck(unittest.TestCase):
                 return rs.dispatch({'root': str(self.base), 'op': op, **values})
         if op == 'release':
             return {'released':True}
-        self.assertEqual(op, 'capture')
+        if op != 'capture':
+            raise AssertionError(f'意外的协作台操作 {op}')
         target = self.base / values['snapshot']
         shutil.copytree(self.cloud, target)
         git=git_history.describe(self.cloud) if (self.cloud/'.git').exists() else {'available':False,'nested':False,'reason':'No Git in fixture'}
@@ -112,6 +114,83 @@ class WorkbenchCheck(unittest.TestCase):
         if kwargs.get('delete') and destination.exists():
             shutil.rmtree(destination)
         shutil.copytree(source, destination, dirs_exist_ok=True)
+
+    def legacy_job(self, arguments=None, route=None, capture=None):
+        """Write the on-disk request of a validation accepted before retirement."""
+        route = route or self.project_id
+        c = {**wb.config(route), 'test_timeout_seconds': 1800,
+             'validation_python': sys.executable, 'validation_env': {}}
+        check = verification.stored_check(c, arguments if arguments is not None else {
+            'name': '快照检查', 'argv': [sys.executable, '-B', 'tests/check.py'],
+        })
+        job_id = 'j_' + uuid.uuid4().hex[:24]
+        path = wb.runtime_folder(route) / 'validations' / job_id
+        path.mkdir(parents=True)
+        session = wb.state(route)
+        worktree = check.get('worktree')
+        snapshot = (capture or self.capture)(route, 'capture', snapshot=job_id, data_paths=c['data_paths'],
+                                             **({'worktree': worktree} if worktree else {}))
+        stamp = wb.now()
+        job = {'id': job_id, 'name': check['name'], 'status': 'working', 'stage': 'queued',
+               'created_at': stamp, 'updated_at': stamp, 'session_id': session.get('session_id'),
+               'route_id': route, 'project_id': wb.sessions.project_id(route)}
+        bridge.save(path / 'status.json', job)
+        bridge.save(path / 'request.json', {'config': c, 'check': check, 'capture': snapshot,
+                                            'remote_project': worktree or session['remote_root'] + '/project'})
+        wb.mark_validation_snapshot(route, path)
+        return job
+
+    def fixed_data_fixture(self):
+        data=self.workspace/'fixed-data';(data/'Config').mkdir(parents=True)
+        (data/'Config/input.json').write_text('{"value":42}\n')
+        c=wb.config(self.project_id);c['data_paths']=['fixed-data'];wb.save_config(self.project_id,c)
+        return data
+
+    def limit_fixture(self, window='five_hour', status='rejected'):
+        events=[{'type':'rate_limit_event','rate_limit_info':{'status':status,'rateLimitType':window,'resetsAt':1300,'isUsingOverage':False}},
+                {'type':'assistant',**({'error':'rate_limit'} if status=='rejected' else {}),'message':{'content':[{'type':'text','text':'limit reached'}]}},
+                {'type':'result','uuid':'quota-terminal','is_error':False}]
+        wb.update_state(self.project_id,parsed_offset=0,quota_error_seen=False,quota_wait=None,last_rate_limit=None)
+        (wb.folder(self.project_id)/'stream.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
+        with patch.object(wb.time,'time',return_value=1000):wb.parse_stream(self.project_id)
+
+    def merge_inputs(self, path, base, local, cloud):
+        for root, data in ((wb.baseline_path(self.project_id), base), (self.workspace, local), (self.cloud, cloud)):
+            file = root / path
+            if data is None:
+                file.unlink(missing_ok=True)
+            else:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data.encode() if isinstance(data, str) else data)
+                file.chmod(0o644)
+
+
+def resources(case):
+    stack = ExitStack()
+    case.addCleanup(stack.close)
+    return stack
+
+
+def workbench(case):
+    return Workbench().open(resources(case))
+
+
+class ProjectCase(unittest.TestCase):
+    def setUp(self):
+        self.fixture = workbench(self)
+        self.project = self.fixture.project_id
+
+
+class SyncCase(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        self.local, self.cloud = self.fixture.workspace, self.fixture.cloud
+        self.fixture.stack.enter_context(self.fixture.local_transfers())
+
+
+class WorkbenchCheck(Workbench, unittest.TestCase):
+    def setUp(self):
+        self.open(resources(self))
 
     def rpc(self, method, **params):
         return ui.rpc_response(self.project_id, {'jsonrpc':'2.0','id':1,'method':method,
@@ -362,7 +441,7 @@ class WorkbenchCheck(unittest.TestCase):
         task = self.rpc('tasks/get', taskId=job['id'])['result']
         self.assertEqual(task['status'], 'working')
         (self.cloud / 'src/value.txt').write_text('v2')
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             wb.validate_job(self.project_id,task['taskId'])
         result = self.rpc('tasks/get',taskId=task['taskId'])['result']
         self.assertEqual(result['status'],'completed')
@@ -730,34 +809,9 @@ os.execv(provider, [provider, *command[2:]])
             wb.start_remote(self.project_id)
         self.assertEqual((rpc.call_args.kwargs['model'],rpc.call_args.kwargs['effort']),('chosen-alias','high'))
 
-    def legacy_job(self, arguments=None, route=None, capture=None):
-        """Write the on-disk request of a validation accepted before retirement."""
-        route = route or self.project_id
-        c = {**wb.config(route), 'test_timeout_seconds': 1800,
-             'validation_python': sys.executable, 'validation_env': {}}
-        check = verification.stored_check(c, arguments if arguments is not None else {
-            'name': '快照检查', 'argv': [sys.executable, '-B', 'tests/check.py'],
-        })
-        job_id = 'j_' + uuid.uuid4().hex[:24]
-        path = wb.runtime_folder(route) / 'validations' / job_id
-        path.mkdir(parents=True)
-        session = wb.state(route)
-        worktree = check.get('worktree')
-        snapshot = (capture or self.capture)(route, 'capture', snapshot=job_id, data_paths=c['data_paths'],
-                                             **({'worktree': worktree} if worktree else {}))
-        stamp = wb.now()
-        job = {'id': job_id, 'name': check['name'], 'status': 'working', 'stage': 'queued',
-               'created_at': stamp, 'updated_at': stamp, 'session_id': session.get('session_id'),
-               'route_id': route, 'project_id': wb.sessions.project_id(route)}
-        bridge.save(path / 'status.json', job)
-        bridge.save(path / 'request.json', {'config': c, 'check': check, 'capture': snapshot,
-                                            'remote_project': worktree or session['remote_root'] + '/project'})
-        wb.mark_validation_snapshot(route, path)
-        return job
-
     def custom_job(self, arguments):
         job_id = self.legacy_job(arguments)['id']
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             wb.validate_job(self.project_id, job_id)
         status = wb.read(wb.job_path(self.project_id, job_id) / 'status.json')
         self.assertEqual(status['status'], 'completed', status)
@@ -849,12 +903,6 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual(wb.test_details(self.project_id, job)['source'], result['source'])
         self.assertEqual((self.cloud/'src/value.txt').read_text(), 'v1')
 
-    def fixed_data_fixture(self):
-        data=self.workspace/'fixed-data';(data/'Config').mkdir(parents=True)
-        (data/'Config/input.json').write_text('{"value":42}\n')
-        c=wb.config(self.project_id);c['data_paths']=['fixed-data'];wb.save_config(self.project_id,c)
-        return data
-
     def test_fixed_data_stays_inside_snapshot_after_resolve(self):
         data=self.fixed_data_fixture()
         request={'argv':['{python}','-'],'stdin':
@@ -876,7 +924,7 @@ os.execv(provider, [provider, *command[2:]])
         data=self.fixed_data_fixture()
         request={'argv':['{python}','-c',"from pathlib import Path;Path('fixed-data/Config/input.json').write_text('changed')"]}
         job = self.legacy_job(request)
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             wb.validate_job(self.project_id,job['id'])
         result=wb.read(wb.job_path(self.project_id,job['id'])/'status.json')
         self.assertEqual(result['status'],'failed');self.assertIn('Source changed during validation',result['error'])
@@ -887,7 +935,7 @@ os.execv(provider, [provider, *command[2:]])
         job = self.legacy_job(arguments)
         arguments['stdin']='raise RuntimeError("changed request")'
         (self.cloud/'src/value.txt').write_text('v2')
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):wb.validate_job(self.project_id,job['id'])
+        with self.local_transfers():wb.validate_job(self.project_id,job['id'])
         self.assertTrue(wb.read(wb.job_path(self.project_id,job['id'])/'status.json')['passed'])
 
     def test_custom_timeout_returns_output_and_exit_code(self):
@@ -907,7 +955,7 @@ os.execv(provider, [provider, *command[2:]])
                  "while len(list(p.iterdir()))<2 and time.monotonic()<end:time.sleep(.02)\n"
                  "assert len(list(p.iterdir()))==2,'Independent snapshots were serialized'\n")
         jobs=[self.legacy_job({'argv':['{python}','-'],'stdin':program}) for _ in range(2)]
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             threads=[threading.Thread(target=wb.validate_job,args=(self.project_id,j['id'])) for j in jobs]
             for thread in threads:thread.start()
             for thread in threads:thread.join(timeout=8)
@@ -981,14 +1029,6 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual(git(other,'rev-parse','HEAD'),new)
         self.assertEqual(git(self.workspace,'rev-parse','HEAD'),original)
         self.assertEqual((other/'src/value.txt').read_text(),'v1')
-
-    def limit_fixture(self, window='five_hour', status='rejected'):
-        events=[{'type':'rate_limit_event','rate_limit_info':{'status':status,'rateLimitType':window,'resetsAt':1300,'isUsingOverage':False}},
-                {'type':'assistant',**({'error':'rate_limit'} if status=='rejected' else {}),'message':{'content':[{'type':'text','text':'limit reached'}]}},
-                {'type':'result','uuid':'quota-terminal','is_error':False}]
-        wb.update_state(self.project_id,parsed_offset=0,quota_error_seen=False,quota_wait=None,last_rate_limit=None)
-        (wb.folder(self.project_id)/'stream.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
-        with patch.object(wb.time,'time',return_value=1000):wb.parse_stream(self.project_id)
 
     def test_quota_warning_and_weekly_limit_do_not_schedule_five_hour_resume(self):
         self.limit_fixture(status='allowed_warning')
@@ -1156,7 +1196,7 @@ os.execv(provider, [provider, *command[2:]])
         self.assertIsNone(wb.state(self.project_id)['quota_wait'])
 
     def test_apply_checks_real_folder_conflicts_without_blocking_diff_view(self):
-        with patch.object(wb,'rpc',side_effect=self.capture), patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             self.assertEqual(wb.refresh_changes(self.project_id),['src/value.txt'])
             self.assertEqual(wb.apply_changes(self.project_id),['src/value.txt'])
             self.assertEqual((self.workspace/'src/value.txt').read_text(),'v1')
@@ -1167,22 +1207,12 @@ os.execv(provider, [provider, *command[2:]])
                 wb.apply_changes(self.project_id)
             self.assertEqual((self.workspace/'src/value.txt').read_text(),'local edit')
 
-    def merge_inputs(self, path, base, local, cloud):
-        for root, data in ((wb.baseline_path(self.project_id), base), (self.workspace, local), (self.cloud, cloud)):
-            file = root / path
-            if data is None:
-                file.unlink(missing_ok=True)
-            else:
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(data.encode() if isinstance(data, str) else data)
-                file.chmod(0o644)
-
     def test_sync_preview_auto_merge_includes_local_only_edits_in_shared_baseline(self):
         path = 'src/notes.md'
         base = 'title\n\none\ntwo\nthree\n\nend\n'
         self.merge_inputs(path, base, base.replace('title', '本机标题'), base.replace('end', '云端进度'))
         self.merge_inputs('src/local-only.md', 'old\n', 'local only\n', 'old\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer), patch.object(wb, 'ensure_watch') as watch:
+        with self.local_transfers(), patch.object(wb, 'ensure_watch') as watch:
             plan = sync.prepare(self.project_id)
             row = next(r for r in plan['files'] if r['path'] == path)
             self.assertEqual(row['resolution'], 'auto'); self.assertTrue(row['resolved'])
@@ -1203,7 +1233,7 @@ os.execv(provider, [provider, *command[2:]])
             watch.assert_not_called()
 
     def test_sync_preview_reuses_last_cloud_tree_without_changing_common_baseline(self):
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer) as transfer:
+        with self.local_transfers() as transfer:
             old=sync.prepare(self.project_id)
             self.assertEqual(transfer.call_args.kwargs['copy_dest'],wb.baseline_path(self.project_id))
             reference=sync.load(self.project_id,old['id'])[0]/'cloud'
@@ -1214,7 +1244,7 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual(old['files'],next_plan['files'])
 
     def test_sync_preview_transfer_failure_keeps_previous_plan_and_releases_snapshot(self):
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):old=sync.prepare(self.project_id)
+        with self.local_transfers():old=sync.prepare(self.project_id)
         before=bridge.manifest(wb.baseline_path(self.project_id))
         with patch.object(wb,'rpc',side_effect=self.capture) as rpc,patch.object(bridge,'transfer',side_effect=RuntimeError('connection lost')):
             with self.assertRaisesRegex(RuntimeError,'connection lost'):sync.prepare(self.project_id)
@@ -1263,7 +1293,7 @@ os.execv(provider, [provider, *command[2:]])
     def test_sync_conflict_editor_preserves_saved_results_when_rescanned(self):
         path = 'src/doc.md'
         self.merge_inputs(path, 'base\n', '本机修改\n', '云端修改\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             detail = sync.detail(self.project_id, plan['id'], path)
             self.assertEqual(plan['unresolved'], 1)
@@ -1290,7 +1320,7 @@ os.execv(provider, [provider, *command[2:]])
         self.merge_inputs('src/binary.bin', b'\0base', b'\0local', b'\0cloud')
         self.merge_inputs('src/script.sh', 'echo base\n', 'echo base\n', 'echo cloud\n')
         (self.workspace/'src/script.sh').chmod(0o755)
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             self.assertEqual(plan['unresolved'], 2)
             self.assertTrue(sync.detail(self.project_id, plan['id'], 'src/binary.bin')['versions']['local']['binary'])
@@ -1306,7 +1336,7 @@ os.execv(provider, [provider, *command[2:]])
 
     def test_sync_refuses_stale_local_cloud_and_baseline_before_applying(self):
         self.merge_inputs('src/doc.md', 'base\n', 'local\n', 'cloud\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             for location, message in ((self.workspace, '本机文件'), (self.cloud, '云端文件'), (wb.baseline_path(self.project_id), '同步基线')):
                 plan = sync.prepare(self.project_id)
                 plan = sync.resolve(self.project_id, plan['id'], plan['revision'], 'src/doc.md', 'manual', 'merged\n')
@@ -1334,7 +1364,7 @@ os.execv(provider, [provider, *command[2:]])
                 sync.apply(self.project_id, plan['id'], plan['revision'])
             self.assertEqual((self.workspace/'src/doc.md').read_text(), 'concurrent local edit\n')
             self.assertEqual((self.cloud/'src/doc.md').read_text(), 'merged\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             plan = sync.resolve(self.project_id, plan['id'], plan['revision'], 'src/doc.md', 'local')
             sync.apply(self.project_id, plan['id'], plan['revision'])
@@ -1360,7 +1390,7 @@ os.execv(provider, [provider, *command[2:]])
             self.assertEqual((self.workspace/'src/doc.md').read_text(), 'merged\n')
 
     def test_sync_rejects_symlinks_and_non_preview_paths(self):
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             with self.assertRaisesRegex(ValueError, '不在这份'):
                 sync.detail(self.project_id, plan['id'], '../../secret')
@@ -1377,7 +1407,7 @@ os.execv(provider, [provider, *command[2:]])
                 body = json.dumps(value).encode() if value is not None else None
                 with urlopen(Request(base + path, data=body, headers=headers), timeout=5) as response:
                     return json.load(response)
-            with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+            with self.local_transfers():
                 view = live.ProjectView(self.project_id); view.refresh()
                 plan = call('/api/sync-prepare', {'id': self.project_id})['plan']
                 self.assertEqual(view.refresh()[1]['sync']['id'], plan['id'])
@@ -1403,7 +1433,7 @@ os.execv(provider, [provider, *command[2:]])
 
     def test_configured_test_files_can_be_modified_and_synced(self):
         (self.cloud/'tests/check.py').write_text('print("updated test")\n')
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             self.assertIn('tests/check.py',wb.refresh_changes(self.project_id))
             wb.apply_changes(self.project_id)
         self.assertEqual((self.workspace/'tests/check.py').read_text(),'print("updated test")\n')

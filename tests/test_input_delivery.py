@@ -224,11 +224,10 @@ time.sleep(.8)
         self.assertFalse((self.control/'sent'/(MID+'.json')).exists())
 
 
-class ControllerReceiptTest(unittest.TestCase):
+class ControllerReceiptTest(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture = fixtures.WorkbenchCheck(); self.fixture.setUp()
-        self.addCleanup(self.fixture.tearDown)
-        self.route = self.fixture.project_id
+        super().setUp()
+        self.route = self.project
         wb.update_state(self.route, session_id=SID)
 
     def test_original_message_and_attachments_survive_unknown_until_same_session_confirmation(self):

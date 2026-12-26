@@ -112,11 +112,10 @@ class RemoteUpdateCheck(unittest.TestCase):
         self.assertEqual(value['id'],folder.name);self.assertEqual(value['phase'],'complete')
 
 
-class LocalUpdateCheck(unittest.TestCase):
+class LocalUpdateCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-        self.catalog_refresh=patch.object(model_catalog,'refresh');self.catalog_refresh.start();self.addCleanup(self.catalog_refresh.stop)
-    def tearDown(self):self.fixture.tearDown()
+        super().setUp()
+        self.fixture.override(model_catalog, 'refresh')
     def test_cached_status_and_sse_never_issue_ssh(self):
         with patch.object(wb,'rpc') as rpc:
             updater.write(self.project,phase='available',installed_version='2.1.319',available_version='2.1.321',checked_at=123)

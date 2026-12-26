@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 import threading
-import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 import uuid
@@ -17,17 +16,12 @@ import workbench as wb
 from tests import test_dashboard as fixtures
 
 
-class NodeDispatchTest(unittest.TestCase):
+class NodeDispatchTest(fixtures.ProjectCase):
     def setUp(self):
-        fixture = fixtures.WorkbenchCheck()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
-        self.fixture = fixture
-        self.route = wb.sessions.create(fixture.project_id)
-        self.other = wb.sessions.create(fixture.project_id)
-        ctx = patch.object(wb, 'NODE_STATE', str(wb.STATE))
-        ctx.start()
-        self.addCleanup(ctx.stop)
+        super().setUp()
+        self.route = wb.sessions.create(self.project)
+        self.other = wb.sessions.create(self.project)
+        self.fixture.override(wb, 'NODE_STATE', str(wb.STATE))
         self.node = Mock()
         self.node.component_url.return_value = serve_http(self, dashboard.OwnerHandler)
 

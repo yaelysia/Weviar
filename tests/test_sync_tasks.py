@@ -3,7 +3,6 @@ from pathlib import Path
 import unittest
 import subprocess
 import sys
-import time
 from unittest.mock import patch
 
 import bridge
@@ -17,14 +16,10 @@ from urllib.error import HTTPError
 from urllib.request import Request,urlopen
 
 
-class SyncTasksCheck(unittest.TestCase):
+class SyncTasksCheck(fixtures.SyncCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-        self.rpc=patch.object(wb,'rpc',side_effect=self.fixture.capture);self.rpc.start()
-        self.transfer=patch.object(bridge,'transfer',side_effect=self.fixture.transfer);self.transfer.start()
-        self.spawn_patch=patch.object(tasks,'spawn');self.spawn=self.spawn_patch.start()
-
-    def tearDown(self):self.spawn_patch.stop();self.transfer.stop();self.rpc.stop();self.fixture.tearDown()
+        super().setUp()
+        self.spawn = self.fixture.override(tasks, 'spawn')
 
     def test_start_returns_immediately_and_worker_publishes_persisted_result(self):
         task=tasks.start(self.project,'prepare');self.assertEqual(task['status'],'queued')
