@@ -426,28 +426,41 @@ fn list(v:&Value)->Result<Value> {
     // key, never a phase, worker handle or output. A freshly created folder
     // may not have a receipt yet and must be retried on the next listing.
     use std::{collections::HashMap,sync::{LazyLock,Mutex}};
-    static CREATED: LazyLock<Mutex<HashMap<PathBuf,f64>>> = LazyLock::new(Mutex::default);
-    let mut index=CREATED.lock().map_err(|_|anyhow::anyhow!("任务索引不可用"))?;
-    let mut rows=Vec::with_capacity(index.len());
-    let mut current=HashMap::with_capacity(index.len());
-    for entry in fs::read_dir(root()?)? {
-        let entry=entry?;
-        let id=entry.file_name();
-        if !entry.file_type()?.is_dir() || !hex(&id.to_string_lossy(),32) {continue;}
-        let dir=entry.path();
-        let created=if let Some(time)=index.get(&dir) {Some(*time)} else {
-            if !dir.join("status.json").is_file(){continue;}
-            record(&dir).ok().and_then(|r|r["created"].as_f64())
-        };
-        if let Some(time)=created {current.insert(dir.clone(),time);}
-        rows.push((dir,created.unwrap_or(0.)));
+    #[derive(Default)]
+    struct Index {
+        root:PathBuf, stamp:Option<SystemTime>, times:HashMap<PathBuf,f64>, ordered:Vec<PathBuf>,
     }
-    *index=current;
-    drop(index);
-    rows.sort_unstable_by(|(a,ta),(b,tb)|tb.total_cmp(ta).then_with(||a.cmp(b)));
-    let total=rows.len();
+    static CREATED: LazyLock<Mutex<Index>> = LazyLock::new(Mutex::default);
+    let root=root()?;
+    let stamp=fs::metadata(&root)?.modified().ok();
+    let mut index=CREATED.lock().map_err(|_|anyhow::anyhow!("任务索引不可用"))?;
+    if index.root!=root || stamp.is_none() || index.stamp!=stamp {
+        let mut rows=Vec::with_capacity(index.times.len());
+        let mut current=HashMap::with_capacity(index.times.len());
+        let mut ready=true;
+        for entry in fs::read_dir(&root)? {
+            let entry=entry?;
+            let id=entry.file_name();
+            if !entry.file_type()?.is_dir() || !hex(&id.to_string_lossy(),32) {continue;}
+            let dir=entry.path();
+            let created=if let Some(time)=index.times.get(&dir) {Some(*time)} else {
+                if !dir.join("status.json").is_file(){ready=false;continue;}
+                record(&dir).ok().and_then(|r|r["created"].as_f64())
+            };
+            if let Some(time)=created {current.insert(dir.clone(),time);} else {ready=false;}
+            rows.push((dir,created.unwrap_or(0.)));
+        }
+        rows.sort_unstable_by(|(a,ta),(b,tb)|tb.total_cmp(ta).then_with(||a.cmp(b)));
+        index.ordered=rows.into_iter().map(|(dir,_)|dir).collect();
+        index.times=current;
+        index.root=root;
+        index.stamp=if ready { stamp } else { None };
+    }
+    let total=index.ordered.len();
     let offset=offset.min(total as u64) as usize;
-    let page=rows.into_iter().skip(offset).take(limit).map(|(dir,_)|{
+    let selected=index.ordered[offset..total.min(offset+limit)].to_vec();
+    drop(index);
+    let page=selected.into_iter().map(|dir|{
         status_at(&dir).unwrap_or_else(|e|json!({"id":dir.file_name().and_then(|id|id.to_str()),
             "phase":"unknown","message":e.to_string()}))
     }).collect::<Vec<_>>();
@@ -465,7 +478,7 @@ fn output(v:&Value)->Result<Value> {
     ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let path=dir.join(format!("{stream}.log"));
     let mut result=match File::open(path) {
-        Ok(mut file)=>page(&mut file,offset,limit,format,active(&status))?,
+        Ok(mut file)=>page(&mut file,offset,limit,format,active(&status) || status["phase"]=="unknown")?,
         Err(e) if e.kind()==io::ErrorKind::NotFound && offset==0=>json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false}),
         Err(e)=>return Err(e.into()),
     };
