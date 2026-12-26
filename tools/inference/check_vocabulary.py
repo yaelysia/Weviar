@@ -38,6 +38,29 @@ def check_rows(a, b):
     b.reset()
 
 
+def check_cold_guesses(a):
+    # Cross the expansion block boundary and then restart with different IDs.
+    p = a.profile
+    vector = np.eye(1, p.width, dtype="<f4").tobytes()
+    def offered(top):
+        return vector + vote_codec.VOTE.pack(0, top)
+    def adopt(start, values):
+        weights = np.zeros((len(values), p.width), "<f4")
+        weights[:, 0] = values
+        a.adopt(list(range(start, start+len(values))), (weights.view("<u4") >> 16).astype("<u2").tobytes())
+    adopt(20, [2] + [1]*31)
+    assert a.guess(offered(1))[0] == 20 and a.guess(offered(2))[0] == 0
+    adopt(52, [2])
+    assert a.guess(offered(1))[0] == 20
+    adopt(53, [3])
+    assert a.guess(offered(1))[0] == 53
+    a.reset()
+    assert a.guess(offered(1))[0] == 0
+    adopt(99, [2])
+    assert a.guess(offered(1))[0] == 99
+    a.reset()
+
+
 def check_bound(a, b):
     random = np.random.default_rng(42)
     p = b.profile
@@ -188,6 +211,7 @@ def main():
                          args.kernel, 1)
     with closing(shard("a")) as a, closing(shard("b")) as b:
         check_rows(a, b)
+        check_cold_guesses(a)
         check_bound(a, b)
         check_single_cold(a, b)
         check_refinement(a, b)
