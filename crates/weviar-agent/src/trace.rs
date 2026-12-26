@@ -26,9 +26,9 @@ pub(super) fn ongoing(s: &Value) -> Value {
         .collect::<Vec<_>>())
 }
 
-pub(super) fn mark(s: &mut Value, seq: usize, slot: usize, elapsed: u64, note: String) {
+pub(super) fn mark(s: &mut Value, slot: usize, elapsed: u64, note: String) {
     let at = s["messages"].as_array().unwrap().len() - 1;
-    let e = &mut s["events"][seq - 1];
+    let e = s["events"].as_array_mut().unwrap().last_mut().unwrap();
     e["trace"] = json!([at, slot]);
     e["elapsed_ms"] = json!(elapsed);
     if !note.is_empty() {

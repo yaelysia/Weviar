@@ -36,7 +36,7 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) {
     if reduced {
         pictures::retire(s, true);
         s["private_before"] = json!(s["messages"].as_array().unwrap().len());
-        s["retired_refs"] = json!(s["events"].as_array().unwrap().len());
+        s["retired_refs"] = json!(event_count(s));
         if actions::pending(s).is_some() {
             s["hide_pending"] = json!(true)
         }

@@ -139,9 +139,12 @@ fn settle_receipt(s: &mut Value, req: &Value, active: bool) -> Result<()> {
     Ok(())
 }
 
+fn event_count(s: &Value) -> usize {
+    count(s, "_event_base") as usize + s["events"].as_array().unwrap().len()
+}
 fn event(s: &mut Value, kind: &str, text: &str) {
-    let events = s["events"].as_array_mut().unwrap();
-    events.push(json!({"seq":events.len()+1,"kind":kind,"text":text}));
+    let seq = event_count(s) + 1;
+    s["events"].as_array_mut().unwrap().push(json!({"seq":seq,"kind":kind,"text":text}));
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -157,16 +160,25 @@ impl Inner {
         self.db.query_row("SELECT version FROM session_list WHERE id=?", [id], |r| r.get(0))
             .context("未找到会话")
     }
-    fn snapshot(&self, id: &str) -> Result<(i64, Value)> {
-        let (version, body): (i64, String) = self.db
-            .query_row("SELECT rowid,body FROM sessions WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+    // Mutations append to the journal. Keep its immutable prefix in SQLite
+    // instead of rebuilding thousands of Value maps under the runtime lock.
+    // Repairing a legacy closing answer and reading a trace need the full log.
+    fn snapshot(&self, id: &str, full: bool) -> Result<(i64, Value)> {
+        let (version, body): (i64, String) = self.db.query_row(
+            "SELECT rowid, CASE
+                WHEN ?2 OR length(CAST(body AS BLOB)) < 16384 THEN body
+                WHEN json_array_length(body,'$.events') >= 256
+                     AND json_extract(body,'$.state') IS NOT 'Completed'
+                THEN json_set(body,'$._event_base',json_array_length(body,'$.events'),'$.events',json('[]'))
+                ELSE body END FROM sessions WHERE id=?1",
+            params![id,full], |r| Ok((r.get(0)?, r.get(1)?)))
             .context("未找到会话")?;
         let mut s = serde_json::from_str(&body)?;
         budget::recover_final(&mut s);
         Ok((version, s))
     }
     fn load(&self, id: &str) -> Result<Value> {
-        Ok(self.snapshot(id)?.1)
+        Ok(self.snapshot(id, false)?.1)
     }
     fn pause(&mut self, s: &mut Value, reason: String) -> Result<()> {
         s["state"] = json!("Paused");
@@ -184,10 +196,23 @@ impl Inner {
 
     fn persist(db: &Connection, s: &Value) -> Result<()> {
         let id = text(&s["id"]);
-        db.execute(
-            "INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
-            params![id, serde_json::to_string(s)?],
-        )?;
+        let body = serde_json::to_string(s)?;
+        if let Some(base) = s["_event_base"].as_u64() {
+            // Keep the on-disk body readable by previous releases. Append only
+            // to the observed prefix, never overwrite a concurrent append.
+            let changed = db.execute(
+                "INSERT OR REPLACE INTO sessions(id,body)
+                 SELECT id,json_set(json_remove(?2,'$._event_base'),'$.events',
+                    json(CASE WHEN json_array_length(?2,'$.events')=0 THEN body->'events'
+                         ELSE substr(body->'events',1,length(body->'events')-1)
+                              || ',' || substr(?2->'events',2) END))
+                 FROM sessions WHERE id=?1 AND json_array_length(body,'$.events')=?3",
+                params![id,body,base],
+            )?;
+            ensure!(changed == 1, "会话记录已变化，请重新读取");
+        } else {
+            db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)", params![id,body])?;
+        }
         let state = if budget::broken_final(s) { "Paused" } else { text(&s["state"]) };
         db.execute(
             "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain) VALUES(?,?,?,?,?)",
@@ -325,7 +350,7 @@ impl Runtime {
                 .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
             json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
         } else {
-            inner.load(&id)?
+            inner.snapshot(&id, op == "tool-detail")?.1
         };
         let active = inner.jobs.contains_key(&id);
         // Closing a manually checked receipt must not open a new inference
@@ -731,7 +756,7 @@ impl Runtime {
             let (version, mut s) = {
                 let g = self.lock()?;
                 check(cancel)?;
-                g.snapshot(id)?
+                g.snapshot(id, false)?
             };
             if s["stopping"] == true {
                 let mut g = self.lock()?;

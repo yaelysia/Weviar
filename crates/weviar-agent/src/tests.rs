@@ -672,6 +672,31 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     let next = request(poll)?;
     assert_eq!(next["events"][0]["seq"], 10001);
     assert_ne!(next["version"], first["version"]);
+    // Exercise the actual long-session write path. A raw reader from an
+    // earlier release must still see the original events and absolute IDs.
+    {
+        let inner = rt.lock()?;
+        let mut work = inner.load("a")?;
+        assert_eq!(event_count(&work), 10001);
+        assert_eq!(work["events"], json!([]));
+        inner.save(&work)?;
+        let stale = work.clone();
+        event(&mut work, "user", "图片");
+        assert_eq!(pictures::message(&mut work, "图片", &[json!("inline")])?["upload"], "10002");
+        event(&mut work, "tool", "工具记录");
+        trace::mark(&mut work, 0, 12, String::new());
+        inner.save(&work)?;
+        assert!(inner.save(&stale).is_err());
+        let old: String = inner.db.query_row("SELECT body FROM sessions WHERE id='a'", [], |r| r.get(0))?;
+        let restored: Value = serde_json::from_str(&old)?;
+        assert!(restored.get("_event_base").is_none());
+        assert_eq!(restored["events"][0], s["events"][0]);
+        assert_eq!(restored["events"][10000], s["events"][10000]);
+        assert_eq!(restored["events"][10001]["image_count"], 1);
+        assert_eq!(restored["events"][10002]["seq"], 10003);
+        assert_eq!(restored["events"][10002]["elapsed_ms"], 12);
+        assert_eq!(inner.snapshot("a", true)?.1, restored);
+    }
     for i in 0..201 {
         let mut other = fixture();
         other["id"] = json!(format!("done-{i}"));
@@ -683,6 +708,10 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     assert_eq!(older["sessions"][1]["id"], "a");
     let waiting = request(json!({"op":"list","open":true,"before":page["next"]}))?;
     assert_eq!(waiting["sessions"][0]["id"], "a");
+    request(json!({"op":"stop","session":"a"}))?;
+    let stopped = request(json!({"op":"get","session":"a","after":10003}))?;
+    assert_eq!(stopped["state"], "Cancelled");
+    assert_eq!(stopped["events"][0]["seq"], 10004);
     Ok(())
 }
 
@@ -741,7 +770,7 @@ fn rejected_responses_charge_and_pause_in_one_commit() -> Result<()> {
     let id = rt.request(&json!({"op":"start","text":"你好"}), Arc::new(Empty), cfg)?["id"].clone();
     let until = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let (version, s) = rt.lock()?.snapshot(text(&id))?;
+        let (version, s) = rt.lock()?.snapshot(text(&id), false)?;
         if s["state"] == "Paused" {
             assert_eq!(s["tokens"], 17);
             assert_eq!(s["error"], "模型返回空内容");
