@@ -108,6 +108,8 @@ internal object StorageContractProbe {
                     .put("operation", JSONObject().put("method", "storage.open_write").put("intent_id", partial)))
                 ParcelFileDescriptor.AutoCloseOutputStream(writer.fd).use { it.write(payload) }
                 closeWitness(partial, stream, payload)
+                expect("incomplete") { control("storage.finish", JSONObject().put("intent_id", partial)
+                    .put("bytes_written", payload.size + 1)) }
                 val persisted = JSONObject(File(context.noBackupFilesDir, "storage/state.json").readText())
                 val path = persisted.getJSONObject("objects").getJSONObject(
                     started.getJSONObject("object").getString("object_id")).getString("locator")
@@ -203,7 +205,23 @@ internal object StorageContractProbe {
             history.older("tasks", latest = true)
             check(history.window("tasks", page).length() == 101 && !page.getBoolean("historical_tasks"))
             assertions.put("legacy_history_page_keeps_pending_and_unread")
-            val original = constructor.newInstance(isolated).also { it.setOwner(caller) }
+            val original = constructor.newInstance(isolated)
+            val cold = "b".repeat(32)
+            val coldSource = File(directory, "cold.txt").apply { writeText("cold") }
+            original.beginShareImport(cold)
+            try {
+                val part = original.stageShare(cold, android.net.Uri.fromFile(coldSource), "cold.txt",
+                    "text/plain", CancellationSignal()) { false }
+                original.enqueueShare(JSONObject(), listOf(part), cold)
+                expect("unavailable") { original.prepareSend(cold, JSONObject().put("member", caller)) }
+            } finally { original.endShareImport(cold) }
+            original.setOwner(caller)
+            val coldFile = original.prepareSend(cold, JSONObject().put("member", caller))
+                .getJSONObject("content").getJSONArray("files").getJSONObject(0)
+            check(coldFile.getJSONObject("owner").getString("endpoint") == caller.getString("endpoint"))
+            original.control(request("storage.stat", JSONObject().put("reference", coldFile)))
+            original.completeSend(cold, null)
+            assertions.put("cold_share_binds_owner_before_first_send")
             val root = original.localStatus().getJSONArray("roots").getJSONObject(0).getJSONObject("object")
             val persisted = File(directory, "storage/state.json")
             val managed = File(directory, "storage/" + root.getString("root"))

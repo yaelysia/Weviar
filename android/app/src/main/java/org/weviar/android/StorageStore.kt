@@ -357,6 +357,8 @@ internal class StorageStore private constructor(private val context: Context) {
                 save()
                 fail("conflict", "提供方修改了目标名称，本次对象已清理。")
             }
+            if (!directory && parent.root.getString("kind") == "saf")
+                record.put("created_stamp", fileStamp(Uri.parse(locator)))
             record.put("state", if (directory) "completed" else "ready")
                 .put("object", metadata.getJSONObject("object")).put("entry", metadata)
             save()
@@ -373,7 +375,9 @@ internal class StorageStore private constructor(private val context: Context) {
             !current.isNull("size") -> current.getLong("size") == 0L
             else -> resolver.openInputStream(Uri.parse(resolved.locator))?.use { it.read() == -1 } == true
         }
+        val stamp = record.stringOr("created_stamp", "")
         if (record.optString("state") != "ready" || !empty ||
+            (stamp.isNotEmpty() && fileStamp(Uri.parse(resolved.locator)) != stamp) ||
             (!version.isNullOrBlank() && current.stringOr("version", "") != version) ||
             current.getString("name") != record.getJSONObject("request").getString("name")) {
             fail("conflict", "无法确认空文件仍属于本次创建，已保留原对象。")
@@ -450,7 +454,11 @@ internal class StorageStore private constructor(private val context: Context) {
         if (expected is Number && expected.toLong() != bytes) fail("incomplete", "写入长度与请求不一致。")
         val resolved = resolve(record.getJSONObject("object"), write = true, checkVersion = false)
         val metadata = entry(resolved)
-        if (resolved.root.getString("kind") == "saf") verifyDocument(record, resolved, metadata, deleting = false)
+        if (resolved.root.getString("kind") == "saf") {
+            verifyDocument(record, resolved, metadata, deleting = false)
+            if (record.getJSONObject("closed").getLong("bytes") != bytes)
+                fail("incomplete", "文件关闭时确认的写入长度与提交的长度不一致。")
+        }
         val observed = metadata.opt("size")
         if (observed is Number && observed.toLong() != bytes) fail("incomplete", "提供方报告的文件长度与已写入字节不一致。")
         record.put("state", "completed").put("bytes_written", bytes)
@@ -965,7 +973,13 @@ internal class StorageStore private constructor(private val context: Context) {
             val ref = files.getJSONObject(index)
             if (ref.optString("root") != "outbox" || ref.isNull("version"))
                 fail("stale_reference", "附件缺少原始版本，请重新选择。")
-            if (first) ref.put("grant_version", root.getLong("grant_version"))
+            if (first) {
+                ref.put("grant_version", root.getLong("grant_version"))
+                // A cold share can finish importing before the node first
+                // publishes its identity. Bind only our own unsubmitted import.
+                if (ref.isNull("owner") && objects.optJSONObject(ref.getString("object_id"))?.has("imported_identity") == true)
+                    ref.put("owner", state.optJSONObject("owner") ?: fail("unavailable", "节点身份尚未就绪。"))
+            }
             val resolved = resolve(ref)
             val stored = objects.getJSONObject(resolved.token)
             if (stored.has("imported_identity") && stored.getString("imported_identity") != managedIdentity(managedFile(resolved)))
