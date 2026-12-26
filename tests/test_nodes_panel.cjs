@@ -2,31 +2,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-// 只模拟 nodes.js 和 management.js 用到的元素接口。
-function element(tag = 'div') {
-    return {
-        tag, children: [], dataset: {}, textContent: '', className: '', classList: {toggle() {}, add() {}},
-        style: {setProperty(name, value) { this[name] = value; }},
-        append(...nodes) { this.children.push(...nodes); },
-        after() {},
-        replaceChildren(...nodes) { this.children = nodes; this.replacements = (this.replacements || 0) + 1; },
-        setAttribute(name, value) { this[name] = value; },
-        removeAttribute(name) { delete this[name]; },
-        toggleAttribute(name, on) { if (on) this[name] = ''; else delete this[name]; },
-        querySelector() { return null; },
-        querySelectorAll() { return []; },
-        addEventListener(name, listener) { this['on' + name] = listener; }
-    };
-}
-const flatten = node => typeof node === 'string' ? [node] : [node.textContent, ...node.children.flatMap(flatten)];
-const words = node => flatten(node).join(' ');
+const {panel, content} = require('./panel.cjs');
+const words = node => content(node, ' ');
 
 async function check() {
-    const elements = new Map();
-    function get(id) {
-        if (!elements.has(id)) elements.set(id, element());
-        return elements.get(id);
-    }
     const endpoint = 'a'.repeat(64);
     let reply = {
         local: {name: '本机', platform: 'linux', mode: 'workbench'},
@@ -43,18 +22,11 @@ async function check() {
         send(name, data) { this.handlers[name]({data: JSON.stringify(data)}); }
         close() { this.closed = true; }
     }
-    const statuses = [], toasts = [];
-    const context = vm.createContext({
-        storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data), refreshTransferSummary: async () => []},
-        document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}, dispatchEvent() {}},
-        location: {origin: 'http://localhost', hash: ''}, setInterval() {}, endpoint, performance, EventSource: EventStream,
-        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, WeviarUI: {...require('../console-ui.js'), confirm: async () => true, setCommands() {}, toast: (...args) => toasts.push(args),
-            icon: name => element('svg ' + name), thread: () => element('thread'), color: () => '', registerDevices() {}, hand: () => null, assistantReady: () => false,
-            state(label, tone) { const node = element('state'); node.textContent = label; node.dataset.tone = tone; return node; },
-            dev(id, name) { const node = element('dev'); node.textContent = name; return node; }, meter: () => element('meter'), side: {key: null, close() {}}}
+    const statuses = [];
+    const {get, run, context, toasts} = panel({
+        endpoint, EventSource: EventStream, fetch: (...args) => fetchNodes(...args),
+        storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data), refreshTransferSummary: async () => []}
     });
-    vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
-    const run = script => vm.runInContext(script, context);
     const code = 'wevia-join-v1.' + Buffer.from(JSON.stringify({profile: {name:'新设备',endpoint}})).toString('base64url');
     get('mesh-application').value = code;
     assert.equal(run('previewApplication().endpoint'), endpoint);
@@ -194,6 +166,11 @@ async function check() {
     assert.equal(run('snapshot.message'), '推送状态');
     assert.equal(run('snapshot.peers[0].endpoint'), endpoint);
     assert.equal(statuses.at(-1).jobs[0].id, 'sample');
+    eventStream.send('patch', {storage_devices: [{id: 'peer/' + endpoint, connection: 'old'}]});
+    run("sessionPanels.set('sessions:' + endpoint, {items: ['old']})");
+    eventStream.send('patch', {storage_devices: null});
+    assert.equal(run('sessionPanels.size'), 0, '撤掉存储连接后仍保留旧代次的会话');
+    assert.equal(run('storageSource(endpoint)'), undefined);
     run('document.hidden = true; stopPanelEvents()');
     assert.equal(eventStream.closed, true);
 

@@ -46,12 +46,13 @@ const storageView = (() => {
 
     const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && JSON.stringify(a.object || null) === JSON.stringify(b.object || null) && !!a.native_path === !!b.native_path;
     const same = (a, b) => samePath(a, b) && a.connection === b.connection;
-    const findSource = pane => sources.find(item => item.id === pane?.location?.source);
+    const sourceOf = (location, project = false) => rowsById(project ? deviceSnapshot : sources).get(location?.source);
+    const findSource = pane => sourceOf(pane?.location);
     const boundSource = source => source?.kind === 'peer' || source?.kind === 'native' || source?.id.startsWith('cloud/');
     const defaultLocation = source => ({source: source.id, path: source.object_storage ? '' : source.path,
         ...(boundSource(source) ? {connection: source.connection} : {})});
     const validLocation = (location, project = false) => {
-        const source = (project ? deviceSnapshot : sources)?.find(item => item.id === location?.source);
+        const source = sourceOf(location, project);
         return !!source && (!boundSource(source) || (!!source.connection && source.connection === location.connection));
     };
     const visible = pane => pane === primary || pane === secondary;
@@ -82,10 +83,11 @@ const storageView = (() => {
         ? {source:pane.location.source, connection:pane.location.connection, object:entry.object}
         : {...pane.location, path:entry.path, ...(entry.object_id ? {object_id:entry.object_id} : {})};
     const canonicalLocation = (location, result) => result.object_storage ? {...result.location} : {...location, path:result.path};
+    const nativeFolder = pane => pane.location.object && pane.nativeFolders.get(JSON.stringify(pane.location.object));
     const parentLocation = pane => pane.result?.object_storage
-        ? (pane.location.object ? pane.nativeParents.get(JSON.stringify(pane.location.object)) || defaultLocation(findSource(pane)) : null)
+        ? (pane.location.object ? nativeFolder(pane)?.parent || defaultLocation(findSource(pane)) : null)
         : (pane.result && pane.result.parent !== pane.location.path ? {...pane.location, path:pane.result.parent} : null);
-    const title = pane => (pane.location.object && pane.nativeNames?.get(JSON.stringify(pane.location.object))) || pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path?.split(/[\\/]/).filter(Boolean).at(-1) || findSource(pane)?.name || '文件夹';
+    const title = pane => nativeFolder(pane)?.name || pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path?.split(/[\\/]/).filter(Boolean).at(-1) || findSource(pane)?.name || '文件夹';
 
     function listingPayload(location, query = '', sort = 'name', order = 'asc', after = null) {
         return {action: 'storage-browse', location: {...location}, after, query, sort, order};
@@ -246,7 +248,7 @@ const storageView = (() => {
     }
 
     function warmAvailable(location, project) {
-        const source = (project ? deviceSnapshot : sources)?.find(s => s.id === location.source);
+        const source = sourceOf(location, project);
         return (project ? $('project-picker')?.open : available) &&
             validLocation(location, project) && source?.status !== 'offline';
     }
@@ -330,7 +332,7 @@ const storageView = (() => {
         return {id: ++paneCount, location, history: [location], index: 0, view: active?.view || 'list', sort: 'name', order: 'asc',
             query: '', selected: new Set(), mark: 0, anchor: 0, result: null, shown: '', last: null, pick: null, reveal: false, editing: false,
             loading: false, error: '', request: 0, timer: null, cursors: [null], dom: null, invalid: false, inflight: 0, requested: 0,
-            disposed: false, refreshLocation: null, nativeParents: new Map(), nativeNames: new Map()};
+            disposed: false, refreshLocation: null, nativeFolders: new Map()};
     }
 
     function clearSelection(pane) {
@@ -539,10 +541,19 @@ const storageView = (() => {
     }
 
     function withDeviceSnapshot(list, devices) {
-        const local = list.find(source => source.id === 'local');
+        const local = rowsById(list).get('local');
         return [...devices.map(source => source.id === 'local' ? {...local, ...source, baseRoots: local?.baseRoots || source.baseRoots, roots: [...new Set([...(local?.baseRoots || []), ...(source.roots || [])])]} : source),
             ...list.filter(source => source.kind === 'remote' && (!source.owner_device ||
                 devices.some(device => device.id === 'peer/' + source.owner_device && device.connection === source.connection)))];
+    }
+
+    function invalidateChanged(previous, next, devicesOnly = false) {
+        const current = rowsById(next);
+        const changed = new Set(previous.filter(old => {
+            const item = current.get(old.id);
+            return !item || ((devicesOnly || boundSource(old)) && old.connection !== item.connection);
+        }).map(old => old.id));
+        if (changed.size) invalidatePages(location => changed.has(location.source));
     }
 
     function reconcileSources(next, usable, reload = false) {
@@ -551,13 +562,7 @@ const storageView = (() => {
         sources = next;
         available = usable;
         if (reload || (previous.length && availabilityChanged)) invalidatePages();
-        else {
-            const changedSources = new Set(previous.filter(old => {
-                const current = next.find(s => s.id === old.id);
-                return !current || (boundSource(old) && old.connection !== current.connection);
-            }).map(old => old.id));
-            if (changedSources.size) invalidatePages(location => changedSources.has(location.source));
-        }
+        else invalidateChanged(previous, next);
         if (clipboard && (!available || !validLocation(clipboard.from))) clipboard = null;
         let rebuild = false;
         if (!primary && sources.length) {
@@ -568,12 +573,13 @@ const storageView = (() => {
         }
         for (const pane of [...tabs, secondary].filter(Boolean)) {
             const source = findSource(pane);
-            const old = previous.find(item => item.id === pane.location.source);
+            const old = rowsById(previous).get(pane.location.source);
             const changed = !!source && boundSource(source) && source.connection !== pane.location.connection;
             if (changed) {
                 // Paths (including history) are scoped to the pairing they came from.
                 pane.location = defaultLocation(source);
                 pane.history = [pane.location];
+                pane.nativeFolders.clear();
                 pane.index = 0;
                 pane.query = '';
                 pane.editing = false;
@@ -583,6 +589,8 @@ const storageView = (() => {
             clearTimeout(pane.timer);
             pane.timer = null;
             resetPage(pane);
+            // 来源消失或换了连接后，同名位置也必须先重新读取。
+            if (changed || !source) pane.last = pane.pick = null;
             pane.loading = false;
             pane.invalid = available && validLocation(pane.location);
             if (!pane.invalid) pane.error = GONE;
@@ -609,7 +617,7 @@ const storageView = (() => {
             // Android capacity rows describe a partition, never an authorized root.
             if (source.object_storage) return {...source, path:'', volumes:[], baseRoots:[], roots:[], shortcuts:[]};
             if (source.kind === 'remote') return source;
-            const peer = source.id.startsWith('peer/') ? panel?.peers?.find(p => 'peer/' + p.endpoint === source.id) : null;
+            const peer = source.id.startsWith('peer/') ? byEndpoint(panel?.peers).get(source.id.slice(5)) : null;
             const sample = source.kind === 'local' ? panel?.local_resources : peer?.result?.resources || peer?.last_resources;
             const windows = (source.platform || (source.kind === 'local' ? panel?.local?.platform : peer?.result?.node?.platform)) === 'windows';
             const stale = !sample || !Number.isFinite(sample.sampled_at) ||
@@ -626,14 +634,11 @@ const storageView = (() => {
     }
 
     function syncDevices(panel) {
-        if (!Array.isArray(panel.storage_devices)) return;
-        const next = annotateDevices(panel.storage_devices, panel);
+        const list = panel.storage_devices === null && deviceSnapshot ? [] : panel.storage_devices;
+        if (!Array.isArray(list)) return;
+        const next = annotateDevices(list, panel);
         if (JSON.stringify(deviceSnapshot) === JSON.stringify(next)) return;
-        const changed = new Set((deviceSnapshot || []).filter(old => {
-            const current = next.find(s => s.id === old.id);
-            return !current || old.connection !== current.connection;
-        }).map(old => old.id));
-        if (changed.size) invalidatePages(location => changed.has(location.source));
+        if (deviceSnapshot) invalidateChanged(deviceSnapshot, next, true);
         deviceSnapshot = next;
         deviceEpoch++;
         if (started && loadedSources) reconcileSources(withDeviceSnapshot(sources, deviceSnapshot), available);
@@ -723,7 +728,6 @@ const storageView = (() => {
     }
 
     /* 位置的名称和路径 */
-    const sourceOf = location => sources.find(source => source.id === location?.source);
     const isCloud = source => source?.kind === 'remote';
     const ownerId = source => !source || source.id === 'local' ? LOCAL : isCloud(source) ? source.owner_device || LOCAL : source.id.slice(5);
     const tint = source => WeviarUI.thread(colorKey(ownerId(source)));
@@ -759,7 +763,6 @@ const storageView = (() => {
     const notify = (message, tone = 'good') => WeviarUI.toast(message, tone);
     const plain = (name, label, run, className) => {
         const node = make('button', className, icon(name));
-        node.type = 'button';
         node.title = label;
         node.setAttribute('aria-label', label);
         node.addEventListener('click', run);
@@ -806,7 +809,7 @@ const storageView = (() => {
     }
     const spaceText = info => Number.isFinite(info?.available) ? (info.freeEstimated ? '约剩 ' : '剩 ') + size(info.available) : '';
     function railRows() {
-        const rows = [], byName = (a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id);
+        const rows = [];
         const place = (source, path, label, more = {}) => rows.push({source: source.id, connection: source.connection || '', path, label,
             off: source.status === 'offline', owner: ownerId(source), ...more});
         const space = info => info && {used: info.used, total: info.total, text: spaceText(info), stale: !!info.stale, near: !!(info.cloud && quotaPressure(info.cloud))};
@@ -841,7 +844,6 @@ const storageView = (() => {
         if (row.icon === 'folder') image.classList.add('dir');
         const node = make('button', 'fx-loc', row.thread && WeviarUI.thread(colorKey(row.owner)), image, space && Number.isFinite(space.total) && space.total > 0
             ? make('span', 'fx-cap', make('span', '', label, note), WeviarUI.meter(space.used, space.total, row.label + ' 占用')) : label, !(space?.total > 0) && note.textContent && note);
-        node.type = 'button';
         node.disabled = row.off;
         Object.assign(node.dataset, {source: row.source, path: row.path, key: row.key});
         node.toggleAttribute('data-drive', !!row.drive);
@@ -913,10 +915,9 @@ const storageView = (() => {
         if (!entry.directory) return showInfo(pane, entry);
         if (!derivedNavigation(pane)) return;
         if (entry.object) {
-            if (pane.nativeParents.size > 128) pane.nativeParents.delete(pane.nativeParents.keys().next().value);
-            pane.nativeParents.set(JSON.stringify(entry.object), {...pane.location});
-            if (pane.nativeNames.size > 128) pane.nativeNames.delete(pane.nativeNames.keys().next().value);
-            pane.nativeNames.set(JSON.stringify(entry.object), entry.name);
+            const folders = pane.nativeFolders;
+            if (folders.size > 128) folders.delete(folders.keys().next().value);
+            folders.set(JSON.stringify(entry.object), {parent: {...pane.location}, name: entry.name});
         }
         navigate(pane, entryLocation(pane, entry));
     }
@@ -1305,7 +1306,6 @@ const storageView = (() => {
         popup.replaceChildren(...items.filter((item, i) => item !== false && (item || items[i + 1])).map(item => {
             if (!item) return make('hr');
             const control = make('button', '', item.ai && icon('weave'), make('span', 'grow', item.text), item.checked && icon('check'));
-            control.type = 'button';
             control.setAttribute('role', item.checked === undefined ? 'menuitem' : 'menuitemradio');
             if (item.checked !== undefined) control.setAttribute('aria-checked', String(!!item.checked));
             control.disabled = !!item.off;
@@ -1545,7 +1545,7 @@ const storageView = (() => {
     function dropPlace(target) {
         const node = target.closest?.('.fx-loc');
         if (node) {
-            const source = sources.find(item => item.id === node.dataset.source);
+            const source = rowsById(sources).get(node.dataset.source);
             return node.disabled || !source || source.object_storage ? null : {node, location: {...defaultLocation(source), path: node.dataset.path}};
         }
         const list = target.closest?.('.fx-list'), pane = [primary, secondary].find(item => item?.dom?.list === list && list);
@@ -1595,7 +1595,7 @@ const storageView = (() => {
     // 两端各是哪台设备。云盘写云盘名，颜色用连接它的设备。
     function jobEnd(location, id) {
         const source = String(location?.source || ''), cloud = /^(remote|cloud)\//.test(source);
-        return [colorKey(id), cloud ? sources.find(item => item.id === source)?.name || location.name || source.replace(/^[^/]+\//, '') : deviceName(id)];
+        return [colorKey(id), cloud ? rowsById(sources).get(source)?.name || location.name || source.replace(/^[^/]+\//, '') : deviceName(id)];
     }
     const jobPath = location => pathText(location) || location?.name || '根目录';
     function jobRow(key) {
@@ -1720,7 +1720,7 @@ const storageView = (() => {
     function chooseExecutor(group, target, at) {
         const targets = [{id: 'local', name: deviceName(LOCAL)}];
         for (const peer of snapshot.peers || []) {
-            const info = peer.result?.node || peer.last_node, source = sources.find(item => item.id === 'peer/' + peer.endpoint);
+            const info = peer.result?.node || peer.last_node, source = rowsById(sources).get('peer/' + peer.endpoint);
             if (source?.connection && source.status !== 'offline' && info?.capabilities?.includes('storage.explicit-dispatch.v1'))
                 targets.push({id: peer.endpoint, name: source.name, connection: source.connection});
         }
@@ -1759,8 +1759,7 @@ const storageView = (() => {
 
     function invalidateDestination(destination, job) {
         if (!destination || destination.unavailable) return;
-        const source = sources.find(item => item.id === destination.source)
-            || deviceSnapshot?.find(item => item.id === destination.source);
+        const source = sourceOf(destination) || sourceOf(destination, true);
         const normalize = path => normalizeDiskPath(source, path);
         const folder = normalize(destination.path);
         const target = job.directory && job.target != null ? normalize(job.target) : null;
@@ -1932,7 +1931,7 @@ const storageView = (() => {
     }
 
     function openStorageLocation(id,path,connection,nativePath=false){
-        const source = sources.find(s=>s.id===id);
+        const source = rowsById(sources).get(id);
         if (!loadedSources || !active || (!source && loadingSources)) {
             pendingLocation = {source:id,path,connection,nativePath};
             return;
@@ -1991,7 +1990,7 @@ const storageView = (() => {
         // 地址变化时调用。浏览器的后退和前进对应这一栏自己的历史，不另加一条。
         visit([id = '', path = ''] = []) {
             if (!id) return;
-            const key = id === 'local' || id.includes('/') ? id : 'peer/' + id, source = loadedSources && active && sources.find(item => item.id === key);
+            const key = id === 'local' || id.includes('/') ? id : 'peer/' + id, source = loadedSources && active && rowsById(sources).get(key);
             const target = source && {...defaultLocation(source), ...(source.object_storage || !path ? {} : {path: wirePath(source, path)})};
             if (target && same(target, active.location)) return;
             const offset = target && [-1, 1].find(n => same(active.history[active.index + n], target));

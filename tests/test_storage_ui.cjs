@@ -12,7 +12,7 @@ async function exerciseExplorer({section, check, tick, wait}) {
     const cursor = {view: 'token', directory: false, name: 'needle1.txt', value: 1};
     let releaseOldBrowse, releaseSlowSearch, releaseCapacity, releaseReturn, holdReturn = false, available = true, peer = null, copyNumber = 0;
     let rejectCopy = '', rejectCapacity = '', holdPolicy = false, releasePolicy;
-    let publishBeforeCopyReply;
+    let publishBeforeCopyReply, resumeBrowse;
     const detailReplies = [];
     let cloudQuota = {used: 1024, free: 0};
     const capacitySnapshots = {
@@ -120,6 +120,7 @@ async function exerciseExplorer({section, check, tick, wait}) {
                 const name = searching ? (payload.after ? 'needle2.txt' : 'needle1.txt') : 'sample.txt';
                 data = listing(location, name, searching && !payload.after ? cursor : null);
                 if (location.source.startsWith('peer/')) {
+                    if (resumeBrowse) await new Promise(resolve => { resumeBrowse = resolve; });
                     data.entries = [{name: 'docs', path: '/docs', directory: true}];
                 }
                 if (location.source === remote.id) {
@@ -314,6 +315,17 @@ async function exerciseExplorer({section, check, tick, wait}) {
     check(byId('clipboard').hidden && byId('pasteBtn').disabled && byId('copyBtn').disabled
         && panes()[0].querySelector('[aria-label="后退"]').disabled, 'Old pairing references or history survived');
     check(calls.filter(c => c.action === 'storage-browse').at(-1).location.connection === 'bob', 'Browse reused the old pairing');
+    panelDevices = null;
+    await load();
+    check(!nav('远端新名称') && !row(panes()[0], 'docs'), '清空设备列表后仍显示之前连接的文件');
+    panelDevices = [source, peer];
+    resumeBrowse = true;
+    await load();
+    await waitFor(() => typeof resumeBrowse === 'function', '恢复存储设备后未重新核验位置');
+    check(!row(panes()[0], 'docs') && byId('copyBtn').disabled, '恢复前一连接时复用了失效的文件');
+    resumeBrowse();
+    resumeBrowse = null;
+    await waitFor(() => row(panes()[0], 'docs') && !refreshing(panes()[0]), '恢复后没有展示重新读取的文件');
     row(panes()[0], 'docs').click();
     byId('copyBtn').click();
     nav('工作目录').click();
@@ -680,22 +692,31 @@ async function exerciseNativeExplorer({section, check, tick, wait}) {
     const nav=name=>[...byId('rail').querySelectorAll('.fx-loc')].find(b=>b.querySelector('.grow').textContent===name);
     const refreshing=()=>!pane().querySelector('.fx-foot .fx-late').hidden;
     await waitFor(()=>nav('测试手机'),'Native source is missing');
-    check(!byId('rail').textContent.includes('/data'), 'Android capacity leaked into folder navigation');
+    async function openCatalog() {
+        check(!byId('rail').textContent.includes('/data'), 'Android capacity leaked into folder navigation');
+        storageView.openLocation(phone.id, '/data', phone.connection);
+        await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
+        if (finishSources) {
+            check(calls.some(p=>p.action==='storage-browse' && p.location.source==='local'),'Home must load while the catalog is pending');
+            finishSources();
+            finishSources = null;
+            await tick(10);
+        }
+        check(row('已授权目录'),'Late catalog reset the active member folder');
+        check(!pane().querySelector('.note').hidden && pane().querySelector('.note').textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
+        check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
+        nav('测试手机').click();
+    }
     storageView.openLocation('remote/slow','');
-    storageView.openLocation(phone.id, '/data', phone.connection);
-    await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
-    check(calls.some(p=>p.action==='storage-browse' && p.location.source==='local'),'Home must load while the catalog is pending');
-    finishSources();await tick(10);
-    check(row('已授权目录'),'Late catalog reset the active member folder');
-    check(!pane().querySelector('.note').hidden && pane().querySelector('.note').textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
-    check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
-    nav('测试手机').click();
+    await waitFor(() => finishSources, 'Missing initial source catalog read');
+    await openCatalog();
     await waitFor(()=>row('已授权目录'),'Native root catalog did not load');
     row('已授权目录').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
     await waitFor(()=>row('hello.txt'),'SAF root did not load');
     check(pane().querySelector('.note').hidden,'Authorization hint leaked into a folder');
     row('子目录').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
     await waitFor(()=>row('inside.txt'),'Child ObjectRef did not load');
+    check(pane().getAttribute('aria-label').includes('子目录'), '手机目录名称与对象不匹配');
     pane().querySelector('[aria-label="上一级"]').click();
     await waitFor(()=>row('hello.txt'),'Object parent navigation failed');
     pane().querySelector('[aria-label="上一级"]').click();
@@ -704,15 +725,7 @@ async function exerciseNativeExplorer({section, check, tick, wait}) {
     await waitFor(()=>row('hello.txt') && !refreshing(),'Root re-read did not finish');
     row('hello.txt').click();
     byId('copyBtn').click();
-    check(!byId('rail').textContent.includes('/data'), 'Android capacity leaked into folder navigation');
-    storageView.openLocation(phone.id, '/data', phone.connection);
-    await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
-    check(calls.some(p=>p.action==='storage-browse' && p.location.source==='local'),'Home must load while the catalog is pending');
-    finishSources();await tick(10);
-    check(row('已授权目录'),'Late catalog reset the active member folder');
-    check(!pane().querySelector('.note').hidden && pane().querySelector('.note').textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
-    check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
-    nav('测试手机').click();
+    await openCatalog();
     await waitFor(()=>row('已授权目录') && !refreshing(),'Native catalog did not reopen');
     check(byId('pasteBtn').disabled,'The grant catalog must not be offered as a writable directory');
     pane().dispatchEvent(new KeyboardEvent('keydown',{key:'v',ctrlKey:true,bubbles:true}));

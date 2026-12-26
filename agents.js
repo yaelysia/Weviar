@@ -200,14 +200,10 @@ function agentMarkdown(){
 function prepareAgentBlocks(body){
     for(const a of body.querySelectorAll('a')) { a.target='_blank'; a.rel='noopener noreferrer'; }
     for(const code of body.querySelectorAll('pre>code')){
-        const copy=document.createElement('button');
-        copy.className='agent-copy';
-        copy.type='button';
-        copy.textContent='复制';
-        copy.onclick=async()=>{
+        const copy=button('复制',async()=>{
             try{await navigator.clipboard.writeText(code.textContent);copy.textContent='已复制';}
             catch{copy.textContent='复制失败';}
-        };
+        },'agent-copy');
         code.before(copy);
     }
 }
@@ -441,12 +437,13 @@ function createSessionFeed(client,changed){
 const agentRecents=(()=>{
     const KEY='weviar.sessions.recent';
     function all(){
-        try{const list=JSON.parse(localStorage.getItem(KEY));return Array.isArray(list)?list.filter(row=>row?.device&&row.path&&row.provider):[];}catch{return [];}
+        const list=WeviarUI.prefs.load(KEY);
+        return Array.isArray(list)?list.filter(row=>row?.device&&row.path&&row.provider):[];
     }
     const same=(a,b)=>a.device===b.device && a.path===b.path && (a.project_id||'')===(b.project_id||'');
     function save(row){
         const list=[{...row,at:Date.now()},...all().filter(old=>!(same(old,row) && old.provider===row.provider))].slice(0,16);
-        try{localStorage.setItem(KEY,JSON.stringify(list));}catch{ /* 隐私模式下只在这次打开期间有效。 */ }
+        WeviarUI.prefs.save(KEY,list);
     }
     return {all,save,find:place=>all().find(row=>same(row,place))};
 })();
@@ -465,7 +462,7 @@ function createAgentPage(request){
 
     /* 草稿按会话保存在本机，关掉页面再打开还在。附件只在这次打开期间保留。 */
     const DRAFTS='weviar.sessions.drafts', files=new Map();
-    const drafts=(()=>{try{return new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]);}catch{return new Map();}})();
+    const drafts=(()=>{try{return new Map(WeviarUI.prefs.load(DRAFTS)||[]);}catch{return new Map();}})();
     const draftKey=p=>p.thread?[p.target.device,p.provider,p.thread.thread_id].join('/'):
         p.task?[p.target.device,'codex','task',p.task].join('/'):'new';
     function clearDraft(key){drafts.delete(key);files.delete(key);}
@@ -476,7 +473,7 @@ function createAgentPage(request){
         if(text.trim())drafts.set(key,text.slice(0,32000));
         while(drafts.size>40)drafts.delete(drafts.keys().next().value);
         if(page.files.length && !(page.sending && ui('prompt').value))files.set(key,page.files);else files.delete(key);
-        try{localStorage.setItem(DRAFTS,JSON.stringify([...drafts]));}catch{ /* 存不下时仍保留在当前页面里。 */ }
+        WeviarUI.prefs.save(DRAFTS,[...drafts]);
     }
     // 切走时保留另一份草稿和待核对标记。附件和备用草稿只在当前页面内存里。
     const recoveries=new Map();
@@ -848,7 +845,8 @@ function createAgentPage(request){
 
     /* 列表 */
     const VIEW='weviar.sessions.view', view={state:'',by:'time',devices:new Set(),agents:new Set(),archived:false};
-    try{const saved=JSON.parse(localStorage.getItem(VIEW));if(['time','project','device'].includes(saved?.by))view.by=saved.by;}catch{ /* 用默认分组。 */ }
+    const groupBy=WeviarUI.prefs.load(VIEW)?.by;
+    if(['time','project','device'].includes(groupBy))view.by=groupBy;
     const items=new Map();
     function dayGroup(time){
         const start=new Date();start.setHours(0,0,0,0);
@@ -938,7 +936,11 @@ function createAgentPage(request){
         };
         const flag=(set,id)=>on=>{if(on)set.add(id);else set.delete(id);};
         const seg=make('div','seg',...[['time','时间'],['project','项目'],['device','设备']].map(([key,label])=>{
-            const item=button(label,()=>{view.by=key;try{localStorage.setItem(VIEW,JSON.stringify({by:key}));}catch{ /* 只影响下次打开。 */ }items.clear();ui('list').replaceChildren();drawList();drawFilters();});
+            const item=button(label,()=>{
+                view.by=key;
+                WeviarUI.prefs.save(VIEW,{by:key});
+                items.clear();ui('list').replaceChildren();drawList();drawFilters();
+            });
             item.setAttribute('aria-pressed',String(view.by===key));
             item.dataset.key=key;
             return item;

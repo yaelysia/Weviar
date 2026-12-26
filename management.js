@@ -102,8 +102,7 @@ const nodeManagement = (() => {
     }
     function bindTarget(id) {
         if (id === 'local') return {id};
-        const source = snapshot.storage_devices?.find(s => s.id === 'peer/' + id);
-        return {id, connection: findPeer(id)?.connection || source?.connection};
+        return {id, connection: findPeer(id)?.connection || storageSource(id)?.connection};
     }
     function call(op, params={}) {
         return callTarget(target,op,params);
@@ -139,7 +138,8 @@ const nodeManagement = (() => {
     // 换安装包来源不改变目标设备。旧版设备继续自己下载；交给成员分发失败后，
     // 不会换来源或换安装方式重试。
     function supportsUpdate(id, cap) {
-        const peer=id==='local'?snapshot?.local:(findPeer(id)?.result?.node||findPeer(id)?.last_node);
+        const remote=findPeer(id);
+        const peer=id==='local'?snapshot?.local:(remote?.result?.node||remote?.last_node);
         return !!peer?.capabilities?.includes(cap);
     }
     function providerChoices(exclude) {
@@ -529,11 +529,9 @@ const nodeManagement = (() => {
         seg.setAttribute('aria-label','线路策略');
         const modeButtons = new Map();
         for (const [mode, name] of routeModes) {
-            const item = create('button', name);
-            item.type = 'button';
+            const item = button(name, () => chooseMode(mode));
             item.setAttribute('aria-pressed', 'false');
             item.disabled = true;
-            item.addEventListener('click', () => chooseMode(mode));
             modeButtons.set(mode, item);
             seg.append(item);
         }

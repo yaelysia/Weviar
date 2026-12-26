@@ -128,6 +128,8 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
     check(!$id('phone-storage').disabled && shown($id('phone-control')) && $id('phone-resource-time').textContent.includes('更新于') &&
         !/SSH|显存|CPU|\/data/.test(phonePage.innerText), '手机页面残留桌面操作或资源时间错误');
     check(phonePage.scrollWidth <= phonePage.clientWidth+1, '手机详情横向溢出');
+    eventStream.send('patch', {storage_devices:[{id:'peer/'+sharedId,connection:'p'}]});
+    check($id('phone-storage').disabled, '缺少对象存储授权时仍可进入手机文件');
     eventStream.send('snapshot',{...mobile,peers:[peer,{...phone,last_node:reported,last_resources:capacity}]});
     check(shown($id('device-away')) && !shown($id('phone-main')) && !shown($id('device-terminal')), '离线手机仍显示旧状态');
 
@@ -349,6 +351,12 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
     peer.result.node.capabilities = [...caps, 'terminal.wsl.v1'];
     await load();
     const shellDialog = $id('terminal-shell-dialog'), shellSelect = $id('terminal-shell-select');
+    const previous = calls.filter(p => p.action === 'terminal-new').length;
+    $id('terminal-new').click();
+    await until(() => shellDialog.open, 'terminal picker did not open');
+    shellDialog.close();
+    await tick();
+    check(calls.filter(p => p.action === 'terminal-new').length === previous, 'closing the picker launched a terminal');
     $id('terminal-new').click();
     await until(() => shellDialog.open, 'WSL choice missing for persistent terminal');
     check(shellSelect.value === '' && [...shellSelect.options].map(o => o.value).join(',') === ',Ubuntu,Debian', 'terminal picker did not offer native and both WSL choices');
