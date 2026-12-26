@@ -208,6 +208,24 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     );
 }
 
+#[test]
+fn parallel_read_panics_are_reported_for_each_call() {
+    let rt = memory_runtime();
+    let mut s = fixture();
+    let reply = calls_reply(&[("first", "fail", json!({})), ("other", "fail", json!({}))]);
+    push(&mut s, reply["message"].clone());
+    rt.lock().unwrap().save(&s).unwrap();
+    // Dummy panics on every external call, on both the session and worker threads.
+    rt.tool_round(
+        "a", &AtomicBool::new(false), &json!({}), &Dummy, &[tool_def("fail")],
+        actions::pending(&s).unwrap(), 4096,
+    ).unwrap();
+    let saved = rt.lock().unwrap().load("a").unwrap();
+    for id in ["first", "other"] {
+        assert_eq!(tool_answer(&saved, id)["error"], "工具异常");
+    }
+}
+
 fn fixture() -> Value {
     json!({"id":"a","title":"测试","state":"WaitingModel","messages":[{"role":"user","content":"query"}],"events":[]})
 }
@@ -234,20 +252,13 @@ fn direct_calls_use_canonical_id_and_stale_approval_is_rejected() {
                 Ok((name.to_owned(), args.clone()))
             }
         }
-        fn prepare_message(&self, message: &mut Value) {
-            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                for call in calls {
-                    if call["function"]["name"] != "start_remote" {
-                        continue;
-                    }
-                    let mut args: Value =
-                        serde_json::from_str(text(&call["function"]["arguments"])).unwrap();
-                    if args.get("connection").is_none() {
-                        args["connection"] = json!("gen-1");
-                    }
-                    call["function"]["arguments"] = json!(args.to_string());
-                }
+        fn prepare_params(&self, id: &str, params: &mut Value) -> bool {
+            assert_eq!(id, "terminal.background.start");
+            if params.get("connection").is_some() {
+                return false;
             }
+            params["connection"] = json!("gen-1");
+            true
         }
         fn access(&self, id: &str, _: &Value) -> Access {
             assert_eq!(id, "terminal.background.start");
@@ -378,12 +389,18 @@ fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
                 Dummy.canonical(name, args)
             }
         }
+        fn prepare_params(&self, id: &str, params: &mut Value) -> bool {
+            assert_eq!(id, "terminal.background.start");
+            params["connection"] = json!("generation");
+            true
+        }
         fn access(&self, id: &str, _: &Value) -> Access {
             assert_eq!(id, "terminal.background.start");
             Access::Write
         }
         fn preflight(&self, id: &str, params: &Value) -> Result<()> {
             assert_eq!(id, "terminal.background.start");
+            assert_eq!(params["connection"], "generation");
             assert_eq!(params["request_id"].as_str().unwrap().len(), 32);
             Ok(())
         }
@@ -398,17 +415,22 @@ fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
     }
     let rt = memory_runtime();
     let host = Mapping;
-    let mut message = json!({"role":"assistant","tool_calls":[
+    let message = json!({"role":"assistant","tool_calls":[
         {"id":"d","function":{"name":"start_job","arguments":json!({"device":"peer","command":"x"}).to_string()}},
-        {"id":"g","function":{"name":"call_capability","arguments":json!({"id":"terminal.background.start","arguments":{"device":"peer","command":"y"}}).to_string()}}
+        {"id":"g","function":{"name":"call_capability","arguments":json!({"id":"terminal.background.start","follow_task":true,"arguments":{"device":"peer","command":"y"}}).to_string()}}
     ]});
-    actions::assign_requests(&host, &rt.lock().unwrap().db, &mut message).unwrap();
+    let reply = json!({"message":message,"finish_reason":"tool_calls"});
+    let message = rt.prepare_reply(&host, &reply).unwrap();
+    let retry = rt.prepare_reply(&host, &json!({"message":message,"finish_reason":"tool_calls"})).unwrap();
+    assert_eq!(message, retry, "existing request IDs must survive preparation");
     let direct: Value =
         serde_json::from_str(text(&message["tool_calls"][0]["function"]["arguments"])).unwrap();
     let generic: Value =
         serde_json::from_str(text(&message["tool_calls"][1]["function"]["arguments"])).unwrap();
     assert_eq!(direct["request_id"].as_str().unwrap().len(), 32);
     assert_eq!(generic["arguments"]["request_id"].as_str().unwrap().len(), 32);
+    assert_eq!(generic["follow_task"], true);
+    assert_ne!(direct["request_id"], generic["arguments"]["request_id"]);
     assert_eq!(actions::label(&host, &message["tool_calls"][0]), "terminal.background.start");
     assert_eq!(actions::label(&host, &message["tool_calls"][1]), "terminal.background.start");
     for call in message["tool_calls"].as_array().unwrap() {

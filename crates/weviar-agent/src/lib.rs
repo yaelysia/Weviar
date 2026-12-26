@@ -102,6 +102,11 @@ pub trait Host: Send + Sync + 'static {
     // Fill runtime-known defaults (for example the current remote connection)
     // into the assistant tool call before the message is persisted.
     fn prepare_message(&self, _message: &mut Value) {}
+    // Called with canonical business parameters for both direct and wrapped
+    // tools. Return true only when defaults were filled in.
+    fn prepare_params(&self, _id: &str, _params: &mut Value) -> bool {
+        false
+    }
     fn preflight(&self, _id: &str, _params: &Value) -> Result<()> {
         Ok(())
     }
@@ -955,20 +960,19 @@ impl Runtime {
                 }
             };
             retries = 0;
-            let authorization = host.validate();
-            // Resolve runtime defaults before taking the session lock; the stored
-            // assistant message is the single source for approval and receipts.
-            let mut prepared = out["message"].clone();
-            if authorization.is_ok() { host.prepare_message(&mut prepared); }
+            // Do not resolve device defaults under the session lock. Keep
+            // authorization and reply errors separate until usage is charged.
+            let prepared = host.validate().map(|_| self.prepare_reply(host, &out));
             let mut g = self.lock()?;
             check(cancel)?;
             let mut s = g.load(id)?;
             let closing = s["closing"].is_string();
             budget::charge(&mut s, &out, &messages, if closing { &[] } else { &tools });
             // Keep the charge and pause atomic. No tool is accepted on either path.
-            if let Err(error) = authorization {
-                return g.pause(&mut s, error.to_string());
-            }
+            let validated = match prepared {
+                Ok(reply) => reply,
+                Err(error) => return g.pause(&mut s, error.to_string()),
+            };
             if out["finish_reason"] == "length" {
                 return g.pause(&mut s, format!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens")));
             }
@@ -1002,39 +1006,11 @@ impl Runtime {
                 }
                 return g.pause(&mut s, "模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。".into());
             }
-            // Validation failures must still settle provider usage. Avoid
-            // writing a second full snapshot on every successful response.
-            let validated = (|| -> Result<Value> {
-                let mut message = prepared;
-                ensure!(message["role"] == "assistant", "无效的模型回复角色");
-                actions::assign_requests(host, &g.db, &mut message)?;
-                let msg = &message;
-                ensure!(
-                    out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
-                    "响应被截断或未正常完成，未执行工具"
-                );
-                let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
-                ensure!(
-                    calls.is_some() || !text(&msg["content"]).trim().is_empty(),
-                    "模型返回空内容"
-                );
-                if let Some(calls) = calls {
-                    let mut ids = std::collections::HashSet::new();
-                    ensure!(
-                        calls.len() <= 8
-                            && calls
-                                .iter()
-                                .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
-                        "工具调用编号异常或数量过多"
-                    );
-                }
-                Ok(message)
-            })();
             let msg = match validated {
                 Ok(message) => message,
                 Err(error) => return g.pause(&mut s, error.to_string()),
             };
-            let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
+            let has_tools = msg["tool_calls"].as_array().is_some_and(|v| !v.is_empty());
             s["calls"] = json!(count(&s, "calls") + 1);
             if s["repair_answer"] == true {
                 s["answer_only"] = Value::Null;
@@ -1042,7 +1018,6 @@ impl Runtime {
             s["repair_answer"] = Value::Null;
             s["images"] = Value::Null;
             pictures::retire(&mut s, false);
-            push(&mut s, msg.clone());
             if let Some(summary) = out["public_summary"]
                 .as_str()
                 .filter(|x| !x.trim().is_empty())
@@ -1052,10 +1027,11 @@ impl Runtime {
             if !text(&msg["content"]).is_empty() {
                 event(&mut s, "assistant", text(&msg["content"]))
             }
-            let done = calls.is_none() && !s["pending"].is_array();
+            push(&mut s, msg);
+            let done = !has_tools && !s["pending"].is_array();
             s["state"] = json!(if done {
                 "Completed"
-            } else if calls.is_some() {
+            } else if has_tools {
                 "WaitingTool"
             } else {
                 "Running"

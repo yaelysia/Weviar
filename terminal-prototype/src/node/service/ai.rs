@@ -13,7 +13,7 @@ pub(super) use delegate::Worker;
 fn directory() -> &'static [Value] {
     static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     ROWS.get_or_init(||{
-        let mut rows=capabilities::ai_catalog().to_vec();
+        let mut rows=capabilities::ai_catalog();
         // These are local panel intents, never public MCP methods. Membership
         // changes always come back to the panel for a specific user decision.
         for (op,description,keys) in [
@@ -43,9 +43,9 @@ fn directory() -> &'static [Value] {
 fn lookup(id: &str) -> Option<&'static Value> {
     directory().iter().find(|row| row["id"] == id)
 }
-fn schema(id: &str) -> Option<Value> {
+fn schema(id: &str) -> Option<&'static Value> {
     if id.starts_with("panel.") {
-        lookup(id).cloned()
+        lookup(id)?.get("inputSchema")
     } else {
         capabilities::ai_schema(id)
     }
@@ -132,13 +132,13 @@ impl Policy {
             .collect();
         granted.sort_by_key(|row| {
             let id = row["id"].as_str().unwrap_or_default();
-            (tool_category(id), id.to_owned())
+            (tool_category(id), id)
         });
         for row in granted {
             let id = row["id"].as_str().unwrap_or_default();
             let Some(t) = schema(id) else { continue };
             let tool = json!({"type":"function","function":{
-                "name":t["direct_tool"],"description":row["description"],"parameters":t["inputSchema"]
+                "name":row["direct_tool"],"description":row["description"],"parameters":t
             }});
             let cost = weviar_agent::estimate(&tool);
             if used + cost > limit {
@@ -247,95 +247,41 @@ impl PanelHost {
         }
         capability_call(&self.node, id, args)
     }
-    fn fill_connection(&self, id: &str, params: &mut Value) {
-        let Some(row) = lookup(id) else { return };
-        if self.mode(row) == Access::Deny {
-            return;
-        }
-        let Some(definition) = schema(id) else { return };
-        let properties = definition["inputSchema"]["properties"].as_object();
-        let top = row["annotations"]["readOnlyHint"] != true
-            && properties.is_some_and(|p| p.get("connection").is_some());
-        let locations = location_fields(&definition);
-        if (!top && locations.is_empty()) || !params.is_object() {
-            return;
-        }
-        let Ok(rows) = mcp::snapshot(&self.node) else {
-            return;
-        };
-        if top
-            && params
-                .get("connection")
-                .is_none_or(Value::is_null)
-        {
-            let connection = {
-                let resolved = mcp::resolve(&self.node, params).ok();
-                let view = resolved.as_deref().unwrap_or(params);
-                default_connection(&rows, view)
-            };
-            if let Some(connection) = connection {
-                if let Some(object) = params.as_object_mut() {
-                    object.insert("connection".into(), json!(connection));
-                }
-            }
-        }
-        fill_location_connections(&definition, params, |source| {
-            connection_for_source(&self.node, &rows, source)
-        });
-    }
 }
 
-fn location_fields(definition: &Value) -> Vec<String> {
-    definition["inputSchema"]["properties"]
-        .as_object()
-        .map(|properties| {
-            properties
-                .iter()
-                .filter(|(_, spec)| {
-                    spec["type"] == "object"
-                        && spec["properties"].get("source").is_some()
-                        && spec["properties"].get("connection").is_some()
-                })
-                .map(|(name, _)| name.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+fn location_fields(schema: &Value) -> impl Iterator<Item = &str> {
+    schema["properties"].as_object().into_iter().flatten().filter_map(|(field, spec)| {
+        let props = &spec["properties"];
+        (spec["type"] == "object" && props.get("source").is_some() && props.get("connection").is_some())
+            .then_some(field.as_str())
+    })
+}
+
+// Native objects carry their own grant and version. Only ordinary peer paths
+// use the desktop connection generation.
+fn peer_source(location: &Value) -> Option<&str> {
+    if !location["object"].is_null() {
+        return None;
+    }
+    location["source"].as_str().filter(|s| s.starts_with("peer/"))
 }
 
 fn fill_location_connections(
-    definition: &Value,
+    schema: &Value,
     params: &mut Value,
     resolve: impl Fn(&str) -> Option<String>,
-) {
-    for field in location_fields(definition) {
-        let Some(location) = params.get_mut(&field).and_then(Value::as_object_mut) else {
-            continue;
-        };
-        if location
-            .get("connection")
-            .is_some_and(|value| !value.is_null())
-        {
-            continue;
+) -> bool {
+    let mut changed = false;
+    for field in location_fields(schema) {
+        let Some(location) = params.get_mut(field) else { continue };
+        if location["connection"].is_null() {
+            if let Some(id) = peer_source(location).and_then(&resolve) {
+                location["connection"] = Value::String(id);
+                changed = true;
+            }
         }
-        if location
-            .get("object")
-            .is_some_and(|value| !value.is_null())
-        {
-            continue;
-        }
-        let Some(source) = location
-            .get("source")
-            .and_then(Value::as_str)
-            .filter(|source| source.starts_with("peer/"))
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let Some(connection) = resolve(&source) else {
-            continue;
-        };
-        location.insert("connection".into(), json!(connection));
     }
+    changed
 }
 
 fn connection_for_source(node: &Node, rows: &[Value], source: &str) -> Option<String> {
@@ -406,71 +352,48 @@ fn default_connection(rows: &[Value], params: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn check_connection(
-    definition: &Value,
+fn write_connection(schema: &Value, read_only: bool) -> bool {
+    !read_only && schema["properties"].get("connection").is_some()
+}
+
+fn connections<'a>(
+    schema: &'a Value,
     read_only: bool,
-    rows: &[Value],
+    params: &'a Value,
+) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    let device = call_device(params)
+        .filter(|d| *d != "local" && write_connection(schema, read_only))
+        .map(|d| (d, &params["connection"]));
+    let paths = location_fields(schema).filter_map(move |field| {
+        let location = &params[field];
+        let peer = peer_source(location)?.strip_prefix("peer/")?;
+        let connection = &location["connection"];
+        (!connection.is_null()).then_some((peer, connection))
+    });
+    device.into_iter().chain(paths)
+}
+
+fn check_connection(
+    schema: &Value,
+    read_only: bool,
+    snapshot: impl FnOnce() -> Result<Vec<Value>>,
     params: &Value,
 ) -> Result<()> {
-    if !read_only
-        && definition["inputSchema"]["properties"]
-            .get("connection")
-            .is_some()
-    {
-        if let Some(device) = call_device(params).filter(|value| *value != "local") {
-            let target = diagnostics::target(rows, device, true)?;
-            if target["local"] != true {
-                ensure!(
-                    params["connection"].is_string() && params["connection"] == target["connection"],
-                    "请先查询当前设备连接代次，再使用最新 connection"
-                );
-            }
-        }
+    let mut checks = connections(schema, read_only, params).peekable();
+    if checks.peek().is_none() {
+        return Ok(());
     }
-    for field in location_fields(definition) {
-        let Some(location) = params.get(&field).filter(|value| value.is_object()) else {
-            continue;
-        };
-        if location.get("object").is_some_and(|value| !value.is_null()) {
-            continue;
-        }
-        let Some(peer) = location["source"].as_str().and_then(|source| source.strip_prefix("peer/")) else {
-            continue;
-        };
-        if location["connection"].is_null() {
-            continue;
-        }
-        let target = diagnostics::target(rows, peer, true)?;
+    let rows = snapshot()?;
+    for (device, connection) in checks {
+        let target = diagnostics::target(&rows, device, true)?;
         if target["local"] != true {
             ensure!(
-                location["connection"].is_string()
-                    && location["connection"] == target["connection"],
+                connection.is_string() && *connection == target["connection"],
                 "请先查询当前设备连接代次，再使用最新 connection"
             );
         }
     }
     Ok(())
-}
-
-fn connection_check_needed(definition: &Value, read_only: bool, params: &Value) -> bool {
-    if !read_only
-        && definition["inputSchema"]["properties"]
-            .get("connection")
-            .is_some()
-        && call_device(params).is_some_and(|device| device != "local")
-    {
-        return true;
-    }
-    location_fields(definition).iter().any(|field| {
-        params.get(field).is_some_and(|location| {
-            location.is_object()
-                && location.get("object").is_none_or(Value::is_null)
-                && location["source"]
-                    .as_str()
-                    .is_some_and(|source| source.starts_with("peer/"))
-                && !location["connection"].is_null()
-        })
-    })
 }
 
 fn read_external_tools(node: &Arc<Node>, device: &str, connection: Option<&str>) -> Result<Value> {
@@ -779,46 +702,32 @@ impl Host for PanelHost {
     fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
         canonical_call(name, args)
     }
-    fn prepare_message(&self, message: &mut Value) {
-        if message["role"] != "assistant" {
-            return;
+    fn prepare_params(&self, id: &str, params: &mut Value) -> bool {
+        let Some(row) = lookup(id) else { return false };
+        if self.mode(row) == Access::Deny {
+            return false;
         }
-        let Some(calls) = message
-            .get_mut("tool_calls")
-            .and_then(Value::as_array_mut)
-        else {
-            return;
-        };
-        for call in calls {
-            let Some(raw) = call["function"]["name"].as_str().map(str::to_owned) else {
-                continue;
-            };
-            let Ok(mut args) = serde_json::from_str::<Value>(
-                call["function"]["arguments"].as_str().unwrap_or(""),
-            ) else {
-                continue;
-            };
-            if !args.is_object() {
-                continue;
-            }
-            let Ok((id, mut params)) = self.canonical(&raw, &args) else {
-                continue;
-            };
-            if !params.is_object() {
-                continue;
-            }
-            let before = params.clone();
-            self.fill_connection(&id, &mut params);
-            if params == before {
-                continue;
-            }
-            if raw == "call_capability" {
-                args["arguments"] = params;
-            } else {
-                args = params;
-            }
-            call["function"]["arguments"] = json!(args.to_string());
+        let Some(schema) = schema(id) else { return false };
+        let top = write_connection(schema, row["annotations"]["readOnlyHint"] == true)
+            && params["connection"].is_null();
+        if !top && !location_fields(schema).any(|field| {
+            let location = &params[field];
+            location["connection"].is_null() && peer_source(location).is_some()
+        }) {
+            return false;
         }
+        let Ok(rows) = mcp::snapshot(&self.node) else { return false };
+        let mut changed = false;
+        if top {
+            let resolved = mcp::resolve(&self.node, params).ok();
+            if let Some(connection) = default_connection(&rows, resolved.as_deref().unwrap_or(params)) {
+                params["connection"] = Value::String(connection);
+                changed = true;
+            }
+        }
+        fill_location_connections(schema, params, |source| {
+            connection_for_source(&self.node, &rows, source)
+        }) || changed
     }
     fn can_follow_task(&self) -> bool {
         self.events && self.allowed_read("task.record.get")
@@ -852,7 +761,7 @@ impl Host for PanelHost {
         let row = lookup(id).context("未知操作")?;
         let params = &*mcp::resolve(&self.node, params)?;
         let definition = schema(id).context("未知操作")?;
-        capabilities::ai_validate(params, &definition["inputSchema"])
+        capabilities::ai_validate(params, definition)
             .map_err(anyhow::Error::msg)?;
         // Only a new local request can be ruled out before submission.
         // Existing receipts remain readable after a worker is removed.
@@ -867,11 +776,7 @@ impl Host for PanelHost {
             );
         }
         let read_only = row["annotations"]["readOnlyHint"] == true;
-        if connection_check_needed(&definition, read_only, params) {
-            let rows = mcp::snapshot(&self.node)?;
-            check_connection(&definition, read_only, &rows, params)?;
-        }
-        Ok(())
+        check_connection(definition, read_only, || mcp::snapshot(&self.node), params)
     }
     fn recover(&self, id: &str, params: &Value) -> Option<Value> {
         if self.validate().is_err() || self.mode(lookup("task.record.get")?) != Access::Read {
@@ -981,7 +886,7 @@ impl Host for PanelHost {
         if args["kind"] == "task" {
             let task = &args["task"];
             let spec = schema(op).context("缺少任务查询定义")?;
-            capabilities::ai_validate(&json!({"task":task}), &spec["inputSchema"])
+            capabilities::ai_validate(&json!({"task":task}), spec)
                 .map_err(anyhow::Error::msg)?;
             ensure!(
                 task["owner_account"] == condition["identity"][3],
@@ -1324,20 +1229,20 @@ mod tests {
         }
         let definition = schema("terminal.command.run").unwrap();
         let fresh = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-1"});
-        assert!(check_connection(&definition, false, &rows, &fresh).is_ok());
+        assert!(check_connection(definition, false, || Ok(rows.clone()), &fresh).is_ok());
         let stale = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-old"});
-        let error = check_connection(&definition, false, &rows, &stale)
+        let error = check_connection(definition, false, || Ok(rows.clone()), &stale)
             .unwrap_err()
             .to_string();
         assert!(error.contains("连接代次"), "{error}");
-        assert!(check_connection(&definition, true, &rows, &stale).is_ok());
+        assert!(check_connection(definition, true, || Ok(rows.clone()), &stale).is_ok());
         let ambiguous = json!({"device":"Server","command":"echo","connection":"gen-1"});
-        let error = check_connection(&definition, false, &rows, &ambiguous)
+        let error = check_connection(definition, false, || Ok(rows.clone()), &ambiguous)
             .unwrap_err()
             .to_string();
         assert!(error.contains("设备名称不唯一"), "{error}");
         let task = json!({"task":{"owner_device":"b".repeat(64)},"connection":"gen-1"});
-        assert!(check_connection(&schema("task.record.cancel").unwrap(), false, &rows, &task).is_ok());
+        assert!(check_connection(schema("task.record.cancel").unwrap(), false, || Ok(rows.clone()), &task).is_ok());
     }
 
     #[test]
@@ -1409,7 +1314,7 @@ mod tests {
             "destination": {"source": "peer/Desk", "path": "/b"},
             "directory": false
         });
-        fill_location_connections(&transfer, &mut params, resolve);
+        fill_location_connections(transfer, &mut params, resolve);
         assert_eq!(params["source"]["connection"], "gen-1");
         assert_eq!(params["destination"]["connection"], "gen-1");
 
@@ -1418,33 +1323,33 @@ mod tests {
             "destination": {"source": "cloud/drive", "path": "/b"},
             "directory": false
         });
-        fill_location_connections(&transfer, &mut fixed, resolve);
+        fill_location_connections(transfer, &mut fixed, resolve);
         assert_eq!(fixed["source"]["connection"], "kept");
         assert!(fixed["destination"].get("connection").is_none());
 
         let mut local = json!({"location": {"source": "local", "path": "/x"}});
         let browse = schema("storage.directory.browse").unwrap();
-        fill_location_connections(&browse, &mut local, resolve);
+        fill_location_connections(browse, &mut local, resolve);
         assert!(local["location"].get("connection").is_none());
 
         let mut read = json!({"location": {"source": "peer/Desk", "path": "/x"}});
-        fill_location_connections(&browse, &mut read, resolve);
+        fill_location_connections(browse, &mut read, resolve);
         assert_eq!(read["location"]["connection"], "gen-1");
 
         let object = json!({"owner": {"endpoint": id, "member": "m", "incarnation": "i"},
             "root": "/r", "grant_version": 1, "object_id": "o"});
         let mut native = json!({"location": {"source": format!("peer/{id}"), "object": object}});
-        fill_location_connections(&browse, &mut native, resolve);
+        fill_location_connections(browse, &mut native, resolve);
         assert!(native["location"].get("connection").is_none());
 
         for source in ["peer/Server", "peer/Offline"] {
             let mut skipped = json!({"location": {"source": source, "path": "/x"}});
-            fill_location_connections(&browse, &mut skipped, resolve);
+            fill_location_connections(browse, &mut skipped, resolve);
             assert!(skipped["location"].get("connection").is_none(), "{source}");
         }
 
         let mut bare = browse.clone();
-        bare["inputSchema"]["properties"]["location"]["properties"]
+        bare["properties"]["location"]["properties"]
             .as_object_mut()
             .unwrap()
             .remove("connection");
@@ -1455,13 +1360,16 @@ mod tests {
         let rows = snapshot_rows();
         let fresh = json!({"location": {"source": format!("peer/{id}"), "path": "/x", "connection": "gen-1"}});
         let stale = json!({"location": {"source": format!("peer/{id}"), "path": "/x", "connection": "gen-old"}});
-        assert!(check_connection(&browse, true, &rows, &fresh).is_ok());
-        let error = check_connection(&browse, true, &rows, &stale)
+        assert!(check_connection(browse, true, || Ok(rows.clone()), &fresh).is_ok());
+        let error = check_connection(browse, true, || Ok(rows.clone()), &stale)
             .unwrap_err()
             .to_string();
         assert!(error.contains("连接代次"), "{error}");
-        assert!(connection_check_needed(&browse, true, &stale));
-        assert!(connection_check_needed(&browse, true, &fresh));
+        assert_eq!(connections(browse, true, &stale).count(), 1);
+        assert_eq!(connections(browse, true, &fresh).count(), 1);
+        for params in [local, native, json!({"location":{"source":"peer/Desk"}})] {
+            check_connection(browse, true, || panic!("unexpected directory lookup"), &params).unwrap();
+        }
     }
 
     #[test]

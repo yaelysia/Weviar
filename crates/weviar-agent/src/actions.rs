@@ -50,23 +50,79 @@ fn parse(call: &Value) -> Result<Value> {
 fn name(call: &Value) -> &str {
     text(&call["function"]["name"])
 }
-// Convert a model tool call into the canonical operation ID and business
-// parameters. Every caller goes through Host::canonical.
-pub(super) fn canonical(host: &dyn Host, call: &Value) -> Result<(String, Value)> {
-    let args = parse(call)?;
-    host.canonical(name(call), &args)
+// Resolve only the current batch. Never reuse a previous authorization or
+// preflight decision when resuming a session or accepting an approval.
+struct Invocation<'a> {
+    call: &'a Value,
+    op: String,
+    params: Result<Value>,
+    lookup: Option<String>,
 }
-pub(super) fn label(host: &dyn Host, call: &Value) -> String {
-    let f = name(call);
-    match canonical(host, call) {
-        Ok((id, _)) => id,
-        Err(_) if f == "call_capability" => parse(call)
-            .ok()
-            .and_then(|args| args["id"].as_str().map(String::from))
-            .unwrap_or_default(),
-        Err(_) => f.into(),
+
+impl<'a> Invocation<'a> {
+    fn new(host: &dyn Host, call: &'a Value, group: bool) -> Self {
+        let raw = name(call);
+        let parsed = parse(call);
+        // Coalesce only whitelisted pure reads by their original arguments.
+        // Never use the canonical ID alone as a key or share a receipt.
+        let lookup = (group && matches!(
+            raw,
+            "list_capabilities" | "describe_capability" | "get_device_status"
+                | "list_devices" | "list_projects" | "read_result" | "inspect_device" | "inspect_agent"
+        )).then(|| match &parsed {
+            Ok(args) => args.to_string(),
+            Err(_) => text(&call["function"]["arguments"]).to_owned(),
+        });
+        let fallback = |args: &Value| {
+            if raw == "call_capability" { text(&args["id"]).to_owned() } else { raw.to_owned() }
+        };
+        let (op, params) = match parsed {
+            Ok(args) => match host.canonical(raw, &args) {
+                Ok((id, params)) => (id, Ok(params)),
+                Err(e) => (fallback(&args), Err(e)),
+            },
+            Err(e) => (fallback(&Value::Null), Err(e)),
+        };
+        Self { call, op, params, lookup }
+    }
+
+    fn access(&self, host: &dyn Host, tools: &[Value]) -> Access {
+        let f = name(self.call);
+        if !tools.iter().any(|t| t["function"]["name"] == f) {
+            return Access::Deny;
+        }
+        match f {
+            "read_result" | "list_capabilities" | "describe_capability" | "recall" => Access::Read,
+            "wait_for_event" | "watch_session" | "remember" => Access::Write,
+            _ => match &self.params {
+                Ok(params) => host.access(&self.op, params),
+                // Report the argument error. An invalid wrapper cannot reach host.call.
+                Err(_) if f == "call_capability" => Access::Read,
+                Err(_) => Access::Deny,
+            },
+        }
+    }
+
+    fn args(&self) -> Result<&Value> {
+        self.params.as_ref().map_err(|e| anyhow::Error::msg(e.to_string()))
+    }
+
+    fn preflight(&self, host: &dyn Host) -> Result<&Value> {
+        let params = self.args()?;
+        host.preflight(&self.op, params)?;
+        Ok(params)
     }
 }
+
+pub(super) fn label(host: &dyn Host, call: &Value) -> String {
+    Invocation::new(host, call, false).op
+}
+
+pub(super) fn describe(host: &dyn Host, call: &Value) -> (String, Value) {
+    let action = Invocation::new(host, call, false);
+    (action.op, action.params.unwrap_or_else(|_| json!({})))
+}
+
 fn clip(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
@@ -95,12 +151,7 @@ fn destination_label(location: &Value) -> String {
         path.to_owned()
     }
 }
-fn task_detail_object(host: &dyn Host, op: &str, call: &Value, result: &Value) -> Option<String> {
-    let raw = parse(call).ok()?;
-    let params = host
-        .canonical(name(call), &raw)
-        .map(|(_, params)| params)
-        .unwrap_or(raw);
+fn task_detail_object(op: &str, params: &Value, result: &Value) -> Option<String> {
     match op {
         "terminal.background.start" => {
             let command = params["command"]
@@ -156,52 +207,67 @@ fn task_detail_object(host: &dyn Host, op: &str, call: &Value, result: &Value) -
     }
 }
 
-// Allocate missing business identifiers once, before approval or execution.
-// A response-to-question ID and an existing caller-supplied ID must never be replaced.
-pub(super) fn assign_requests(
-    host: &dyn Host,
-    db: &Connection,
-    message: &mut Value,
-) -> Result<()> {
-    for call in message
-        .get_mut("tool_calls")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        let raw = name(call).to_owned();
-        let Ok(mut args) = parse(call) else { continue };
-        let Ok((id, mut params)) = host.canonical(&raw, &args) else {
-            continue;
-        };
-        let length = match id.as_str() {
-            "agent.codex.submit" | "agent.claude.project_open" => 24,
-            "project.workspace.create"
-            | "project.directory.add"
-            | "terminal.background.start"
-            | "content.item.send"
-            | "content.item.mark_read"
-            | "event.github.watch"
-            | "android.control.open"
-            | "android.control.close"
-            | "android.input.execute" => 32,
-            _ => continue,
-        };
-        if params.is_object() && params.get("request_id").is_none() {
-            let rid = new_id(db)?;
-            params["request_id"] = json!(&rid[..length]);
-            if raw == "call_capability" {
-                args["arguments"] = params;
-            } else {
-                args = params;
-            }
-            call["function"]["arguments"] = json!(args.to_string());
-        }
-    }
-    Ok(())
-}
-
 impl Runtime {
+    // Prepare once, before approval. Defaults may read the device directory,
+    // so only the ID allocation itself may hold the session lock.
+    pub(super) fn prepare_reply(&self, host: &dyn Host, out: &Value) -> Result<Value> {
+        let mut message = out["message"].clone();
+        host.prepare_message(&mut message);
+        ensure!(message["role"] == "assistant", "无效的模型回复角色");
+        ensure!(
+            out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
+            "响应被截断或未正常完成，未执行工具"
+        );
+        let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut)
+            .filter(|calls| !calls.is_empty()) else {
+            ensure!(!text(&message["content"]).trim().is_empty(), "模型返回空内容");
+            return Ok(message);
+        };
+        let mut ids = std::collections::HashSet::new();
+        ensure!(
+            calls.len() <= 8 && calls.iter()
+                .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
+            "工具调用编号异常或数量过多"
+        );
+        for call in calls {
+            let raw = name(call);
+            let Ok(mut args) = parse(call) else { continue };
+            let Ok((id, mut params)) = host.canonical(raw, &args) else { continue };
+            if !params.is_object() {
+                continue;
+            }
+            let mut changed = host.prepare_params(&id, &mut params);
+            // Never replace caller-supplied IDs or answers to previous questions.
+            let length = match id.as_str() {
+                "agent.codex.submit" | "agent.claude.project_open" => 24,
+                "project.workspace.create"
+                | "project.directory.add"
+                | "terminal.background.start"
+                | "content.item.send"
+                | "content.item.mark_read"
+                | "event.github.watch"
+                | "android.control.open"
+                | "android.control.close"
+                | "android.input.execute" => 32,
+                _ => 0,
+            };
+            if length != 0 && params.get("request_id").is_none() {
+                let rid = new_id(&self.lock()?.db)?;
+                params["request_id"] = json!(&rid[..length]);
+                changed = true;
+            }
+            if changed {
+                if raw == "call_capability" {
+                    args["arguments"] = params;
+                } else {
+                    args = params;
+                }
+                call["function"]["arguments"] = Value::String(args.to_string());
+            }
+        }
+        Ok(message)
+    }
+
     pub(super) fn tool_round(
         &self,
         id: &str,
@@ -214,31 +280,7 @@ impl Runtime {
     ) -> Result<bool> {
         ensure!(calls.len() <= 8, "单次工具数量过多");
         let cap = result_cap(budget, calls.len());
-        let access = |call: &Value| {
-            let f = name(call);
-            if !tools.iter().any(|t| t["function"]["name"] == f) {
-                return Access::Deny;
-            }
-            match f {
-                "read_result" | "list_capabilities" | "describe_capability" | "recall" => {
-                    Access::Read
-                }
-                "wait_for_event" | "watch_session" | "remember" => Access::Write,
-                _ => match canonical(host, call) {
-                    Ok((id, params)) => host.access(&id, &params),
-                    // Let the preflight branch record the canonical error instead of
-                    // treating a malformed generic call as an unauthorized tool.
-                    Err(_) if f == "call_capability" => Access::Read,
-                    Err(_) => Access::Deny,
-                },
-            }
-        };
-        let preflight = |call: &Value| -> Result<(String, Value)> {
-            let (id, params) = canonical(host, call)?;
-            host.preflight(&id, &params)?;
-            Ok((id, params))
-        };
-        let (start, end, mode, token, retired) = {
+        let (start, batch, mode, token, retired) = {
             let g = self.lock()?;
             check(cancel)?;
             let mut s = g.load(id)?;
@@ -252,12 +294,14 @@ impl Runtime {
                 return Ok(true);
             }
             let call = &calls[start];
-            let mode = access(call);
+            let first = Invocation::new(host, call, start + 1 < calls.len());
+            let mode = first.access(host, tools);
             let ticket = new_id(&g.db)?;
-            let mut token = json!({"ticket":ticket,"call":call,"operation":label(host, call),"revision":config["revision"]});
+            let mut token = json!({"ticket":ticket,"call":call,"operation":first.op,"revision":config["revision"]});
             // Submissions must pass preflight before approval or a durable receipt.
-            if matches!(mode, Access::Write | Access::Ask) {
-                if let Err(e) = preflight(call) {
+            let submitting = matches!(mode, Access::Write | Access::Ask);
+            if submitting {
+                if let Err(e) = first.preflight(host) {
                     let result = progress::normalize(json!({"error":e.to_string(),"status":"not_started"}));
                     let status = match text(&result["error_code"]) {
                         "invalid_arguments" | "binding_changed" => "参数未通过校验",
@@ -265,18 +309,18 @@ impl Runtime {
                     };
                     record(&mut s, &call["id"], result);
                     s["once"] = Value::Null;
-                    event(&mut s, "tool", &format!("{} · {status}", label(host, call)));
+                    event(&mut s, "tool", &format!("{} · {status}", first.op));
                     trace::mark(&mut s, start, 0, "执行前检查未通过，操作未提交。".into());
                     g.save(&s)?;
                     return Ok(true);
                 }
             }
-            if s["hide_pending"] == true && matches!(mode, Access::Write | Access::Ask) {
+            if s["hide_pending"] == true && submitting {
                 record(&mut s, &call["id"], json!({"error":"权限已变化，未执行旧请求"}));
                 g.save(&s)?;
                 return Ok(true);
             }
-            if s["pending"].is_array() && matches!(mode, Access::Write | Access::Ask) {
+            if s["pending"].is_array() && submitting {
                 s["once"] = Value::Null;
                 record(
                     &mut s,
@@ -301,14 +345,14 @@ impl Runtime {
             {
                 s["approval"] = token;
                 s["state"] = json!("WaitingUser");
-                event(&mut s, "status", &format!("等待单次授权 · {}", label(host, call)));
+                event(&mut s, "status", &format!("等待单次授权 · {}", first.op));
                 g.save(&s)?;
                 drop_job(g, id);
                 return Ok(false);
             }
-            if matches!(mode, Access::Write | Access::Ask) {
+            if submitting {
                 if mode == Access::Ask {
-                    token = s["once"].clone()
+                    token = s["once"].take()
                 }
                 s["once"] = Value::Null;
                 if matches!(name(call), "wait_for_event" | "watch_session") {
@@ -338,16 +382,15 @@ impl Runtime {
                         continuity::register(&mut s, host, &token, condition, note.as_deref())
                     });
                     let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
-                    let op = label(host, call);
+                    let op = &first.op;
                     let failed = progress::failed(&result);
                     let result = progress::normalize(result);
-                    let slot = s["answers"].as_array().map_or(0, Vec::len);
                     event(
                         &mut s,
                         "tool",
                         &format!("{op} · {}", if failed { "未执行或失败" } else { "已返回" }),
                     );
-                    trace::mark(&mut s, slot, 0, trace::note(&op, &result));
+                    trace::mark(&mut s, start, 0, trace::note(op, &result));
                     record(&mut s, &call["id"], result);
                     g.save(&s)?;
                     return Ok(true);
@@ -378,31 +421,34 @@ impl Runtime {
                 g.save(&s)?;
                 return Ok(true);
             }
-            let end = if mode == Access::Read && name(call) != "refresh_agent" {
-                start
-                    + calls[start..]
-                        .iter()
-                        .take_while(|c| name(c) != "refresh_agent" && access(c) == Access::Read)
-                        .count()
-            } else {
-                start + 1
-            };
-            (start, end, mode, token, count(&s, "retired_refs"))
+            let mut batch = vec![first];
+            if mode == Access::Read && name(call) != "refresh_agent" {
+                for next in &calls[start + 1..] {
+                    if name(next) == "refresh_agent" {
+                        break;
+                    }
+                    let action = Invocation::new(host, next, true);
+                    if action.access(host, tools) != Access::Read {
+                        break;
+                    }
+                    batch.push(action);
+                }
+            }
+            (start, batch, mode, token, count(&s, "retired_refs"))
         };
-        let invoke = |call: &Value| -> Result<Value> {
+        let invoke = |action: &Invocation| -> Result<Value> {
             check(cancel)?;
-            let f = name(call);
+            let f = name(action.call);
             ensure!(mode != Access::Deny, "未获授权，不能执行此操作或绕过限制");
             host.validate()?;
-            // A read batch may mix direct tools, generic calls and local lookups.
-            // Check every distinct operation, including the ones after the first.
-            let (op, params) = if mode == Access::Read {
-                match preflight(call) {
-                    Ok(pair) => pair,
+            // Every distinct read must pass preflight, including mixed batches.
+            let params = if mode == Access::Read {
+                match action.preflight(host) {
+                    Ok(params) => params,
                     Err(e) => return Ok(json!({"error":e.to_string(),"status":"not_started"})),
                 }
             } else {
-                canonical(host, call)?
+                action.args()?
             };
             if f == "read_result" {
                 let key = text(&params["ref"]);
@@ -414,78 +460,66 @@ impl Runtime {
                         "原结果授权已收紧，请按当前权限重新查询"
                     );
                 }
-                return self.read_result(id, &params, cap);
+                return self.read_result(id, params, cap);
             }
             if f == "recall" {
                 let g = self.lock()?;
-                return continuity::recall(&g.db, config, &params);
+                return continuity::recall(&g.db, config, params);
             }
-            host.call(&op, params.clone()).or_else(|error| {
-                if matches!(mode, Access::Write | Access::Ask) {
-                    if let Some(receipt) = host.recover(&op, &params) {
-                        return Ok(receipt);
-                    }
-                }
-                Err(error)
-            })
+            let result = host.call(&action.op, params.clone());
+            if mode == Access::Read {
+                result
+            } else {
+                result.or_else(|error| host.recover(&action.op, params).ok_or(error))
+            }
         };
-        // Coalesce only identical pure lookups within this contiguous read batch.
-        // Keep one response per model call ID. Never coalesce submissions or approvals.
         let started = std::time::Instant::now();
         let results = thread::scope(|scope| {
-            let mut jobs = vec![];
-            let mut slots = vec![];
+            enum Job<T> {
+                First,
+                Concurrent(T),
+                Reuse(usize),
+            }
+            let mut jobs = Vec::with_capacity(batch.len());
             let mut unique = HashMap::new();
-            for c in &calls[start..end] {
-                let f = name(c);
-                if mode == Access::Read
-                    && matches!(
-                        f,
-                        "list_capabilities"
-                            | "describe_capability"
-                            | "get_device_status"
-                            | "list_devices"
-                            | "list_projects"
-                            | "read_result"
-                            | "inspect_device"
-                            | "inspect_agent"
-                    )
-                {
-                    let key = (
-                        f,
-                        parse(c)
-                            .ok()
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| text(&c["function"]["arguments"]).to_owned()),
-                    );
-                    if let Some(&slot) = unique.get(&key) {
-                        slots.push(slot);
+            for action in &batch {
+                if let Some(args) = &action.lookup {
+                    let slot = *unique.entry((name(action.call), args)).or_insert(jobs.len());
+                    if slot != jobs.len() {
+                        jobs.push(Job::Reuse(slot));
                         continue;
                     }
-                    unique.insert(key, jobs.len());
                 }
-                slots.push(jobs.len());
-                jobs.push(scope.spawn(move || invoke(c)));
+                jobs.push(if jobs.is_empty() {
+                    Job::First
+                } else {
+                    Job::Concurrent(scope.spawn(move || invoke(action)))
+                });
             }
-            let results = jobs
-                .into_iter()
-                .map(|j| {
-                    j.join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("工具异常")))
-                        .map_err(|e| e.to_string())
-                })
-                .collect::<Vec<_>>();
-            slots
-                .into_iter()
-                .map(|i| results[i].clone())
-                .collect::<Vec<_>>()
+            // The session already owns a worker. Run the first operation here
+            // after scheduling the other reads, with the same panic boundary.
+            let mut results: Vec<Result<Value, String>> = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                let result = match job {
+                    Job::First => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke(&batch[0]))),
+                    Job::Concurrent(handle) => handle.join(),
+                    Job::Reuse(i) => {
+                        results.push(results[i].clone());
+                        continue;
+                    }
+                };
+                results.push(result.unwrap_or_else(|_| Err(anyhow::anyhow!("工具异常")))
+                    .map_err(|e| e.to_string()));
+            }
+            results
         });
         let mut g = self.lock()?;
         check(cancel)?;
         let mut s = g.load(id)?;
         let tx = g.db.transaction()?;
-        for (call, out) in calls[start..end].iter().zip(results) {
-            let op = label(host, call);
+        for (action, out) in batch.iter().zip(results) {
+            let call = action.call;
+            let op = &action.op;
             if matches!(mode, Access::Write | Access::Ask) {
                 ensure!(s["inflight"] == token, "操作编号已失效");
                 if let Err(e) = &out {
@@ -586,7 +620,7 @@ impl Runtime {
                 } else if let Some(existing) = continuity::find_task_wait(&s, &task) {
                     result["following"] = existing["ticket"].clone();
                 } else {
-                    let object = task_detail_object(host, &op, call, &result);
+                    let object = task_detail_object(op, action.args()?, &result);
                     match continuity::push_task_wait(
                         &mut s,
                         host,
@@ -601,9 +635,9 @@ impl Runtime {
                 }
             }
             let seq = event_count(&s) + 1;
-            let note = trace::note(&op, &result);
+            let note = trace::note(op, &result);
             let reference = format!("r{seq}");
-            evidence::observe(&mut s, &op, &mut result, seq);
+            evidence::observe(&mut s, op, &mut result, seq);
             if name(call) != "read_result" {
                 if let Some((body, truncated)) = truncate_result(&result, cap, &reference) {
                     tx.execute(
@@ -638,7 +672,7 @@ impl Runtime {
             }
             record(&mut s, &call["id"], result);
         }
-        if end == calls.len() {
+        if start + batch.len() == calls.len() {
             finish(&mut s);
             s["state"] = json!("Running")
         }

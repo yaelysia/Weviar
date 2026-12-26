@@ -449,12 +449,11 @@ pub(crate) fn ai_discover(host:&mut impl Host,name:&str,args:&Value,panel:&[Valu
 }
 
 // One canonical operation ID per grant. Never expose the legacy component or a nested RPC.
-pub(crate) fn ai_catalog() -> &'static [Value] {
-    static ROWS:OnceLock<Vec<Value>>=OnceLock::new();
-    ROWS.get_or_init(||operations().iter().map(|op|op.brief()).collect())
+pub(crate) fn ai_catalog() -> Vec<Value> {
+    operations().iter().map(Operation::brief).collect()
 }
-pub(crate) fn ai_schema(id:&str)->Option<Value>{
-    find(id).ok().map(|op|op.entry(true))
+pub(crate) fn ai_schema(id: &str) -> Option<&'static Value> {
+    find(id).ok().map(|op| &op.schema)
 }
 pub(crate) fn ai_validate(args:&Value, schema:&Value)->Result<(),String>{
     validate(args,schema,"arguments")
