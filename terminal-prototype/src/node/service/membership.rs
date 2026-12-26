@@ -105,25 +105,36 @@ impl Schedule {
     }
 
     fn acknowledge_notice(&mut self,state:&Path,id:&str,key:(String,String))->Result<()> {
-        self.notified.insert(id.to_owned(),key);
-        let data=json!({"domain":self.notice_domain,"notified":self.notified});
-        mesh::durable_replace(&state.join("mesh/retirement-acks.json"),&serde_json::to_vec(&data)?)
+        let mut notified=self.notified.clone();
+        notified.insert(id.to_owned(),key);
+        let data=json!({"domain":self.notice_domain,"notified":notified});
+        mesh::durable_replace(&state.join("mesh/retirement-acks.json"),&serde_json::to_vec(&data)?)?;
+        self.notified=notified;
+        Ok(())
     }
 
     fn candidate(&self, tasks:&BTreeSet<String>, now:Instant)->Option<String> {
-        tasks.iter().filter(|id| !self.busy.contains(*id)).filter(|id| {
+        // Departure jobs are keyed by exit/<incarnation>/<endpoint>. Recipients
+        // of the same departure update a shared file, so keep all notices in
+        // one slot and never dial a busy recipient under a second job key.
+        let notice=|id:&str|id.starts_with("exit/") || self.retired.contains_key(id);
+        let sending_notice=self.busy.iter().any(|id|notice(id));
+        tasks.iter().filter(|id| {
+            !(sending_notice && notice(id)) &&
+                !self.busy.iter().any(|other|other.rsplit('/').next()==id.rsplit('/').next())
+        }).filter(|id| {
             self.due.get(*id).is_none_or(|(t,_)|*t<=now) ||
-                (self.signature.iter().any(|(endpoint,_,_,_)|endpoint==*id)
+                (self.signature.binary_search_by(|row|row.0.cmp(*id)).is_ok()
                     && self.due.get(*id).is_some_and(|(_,attempts)|*attempts==0)
                     && self.project_ready(id,now))
         }).min_by_key(|id| {
             let membership=self.due.get(*id).map(|(t,_)|*t);
             let projects=self.project_ready(id,now).then(||self.project_due.get(*id).map(|(t,_)|*t));
-            projects.map_or(membership,|p|p.min(membership))
+            (notice(id), projects.map_or(membership,|p|p.min(membership)))
         }).cloned()
     }
     fn project_ready(&self, endpoint:&str, now:Instant)->bool {
-        !self.signature.iter().any(|(id,_,_,ssh)|id==endpoint && ssh.is_none())
+        !self.signature.binary_search_by(|row|row.0.as_str().cmp(endpoint)).is_ok_and(|i|self.signature[i].3.is_none())
             && self.project_busy.len()<2 && !self.project_busy.contains_key(endpoint)
             && self.project_due.get(endpoint).is_none_or(|(due,_)|*due<=now)
     }
@@ -640,13 +651,8 @@ impl Node {
         tasks.extend(outbox.keys().cloned());
         plan.due.retain(|id,_|tasks.contains(id));
         plan.sync_errors.retain(|id,_|tasks.contains(id));
-        // Reserve capacity for live members even during a backlog of notices.
-        let live:BTreeSet<_>=tasks.iter().filter(|id|!plan.retired.contains_key(*id)).cloned().collect();
         while plan.busy.len()<4 {
-            let Some(id)=plan.candidate(&live,now).or_else(|| {
-                if plan.busy.iter().any(|id|plan.retired.contains_key(id)) {None}
-                else {plan.candidate(&tasks,now)}
-            }) else {break};
+            let Some(id)=plan.candidate(&tasks,now) else {break};
             let before=plan.signature.clone();
             let native=plan.native.clone();
             let domain=plan.notice_domain.clone();
@@ -675,19 +681,19 @@ impl Node {
                     plan.migration_errors.remove(&id);
                 }
             }
-            if was_sync {
-                match &result {
-                    Ok(()) => {
-                        plan.sync_errors.remove(&id);
-                        if let Some(key)=retired {
-                            if let Err(error)=plan.acknowledge_notice(&node.state,&id,key) {
-                                eprintln!("无法保存退役通知回执：{error}");
-                            }
-                        }
-                        else {plan.confirmed.insert(id.clone());}
-                    }
-                    Err(e) => {plan.sync_errors.insert(id.clone(),format!("{e:#}"));}
+            let result=result.and_then(|()| {
+                if !was_sync {return Ok(());}
+                if let Some(key)=retired {
+                    plan.acknowledge_notice(&node.state,&id,key).context("无法保存退役通知回执")?;
+                } else {
+                    plan.confirmed.insert(id.clone());
                 }
+                Ok(())
+            });
+            match &result {
+                Ok(()) => {plan.sync_errors.remove(&id);}
+                Err(e) if was_sync => {plan.sync_errors.insert(id.clone(),format!("{e:#}"));}
+                Err(_) => {}
             }
             let attempts=if result.is_ok(){0}else{plan.due.get(&id).map_or(1,|(_,n)|n.saturating_add(1))};
             let delay=if attempts!=0 {(4u64<<attempts.min(6)).min(240)} else {180};
@@ -736,6 +742,8 @@ mod project_schedule_tests {
         let runtime=Runtime::new();
         let mut plan=runtime.schedule.lock().unwrap();
         plan.update_notices(state,"first",retired.clone());
+        assert!(plan.acknowledge_notice(&state.join("missing"),"peer",old.clone()).is_err());
+        assert!(plan.notified.is_empty());
         plan.acknowledge_notice(state,"peer",old.clone())?;
         drop(plan);
         let next=Runtime::new();
@@ -749,6 +757,22 @@ mod project_schedule_tests {
         plan.update_notices(state,"second",retired);
         assert!(plan.notified.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn departures_share_a_single_slot_without_delaying_live_members() {
+        let runtime=Runtime::new();
+        let mut p=runtime.schedule.lock().unwrap();
+        let now=Instant::now();
+        let mut tasks:BTreeSet<_>=["exit/old/a","exit/old/b","z"].into_iter().map(str::to_owned).collect();
+        assert_eq!(p.candidate(&tasks,now).as_deref(),Some("z"));
+        p.busy.insert("z".to_owned());
+        assert_eq!(p.candidate(&tasks,now).as_deref(),Some("exit/old/a"));
+        p.busy.insert("exit/old/a".to_owned());
+        tasks.insert("a".to_owned());
+        assert!(p.candidate(&tasks,now).is_none());
+        tasks.insert("c".to_owned());
+        assert_eq!(p.candidate(&tasks,now).as_deref(),Some("c"));
     }
 
     #[test]
