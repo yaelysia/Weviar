@@ -652,3 +652,36 @@ fn minimum_input_fits_first_request_with_runtime_tools() {
     assert!(context::prepare(&history, required - request_overhead(&tools)).is_ok());
     assert!(minimum_input(&json!({"memory":true}), vec![]) > required as u64);
 }
+
+#[test]
+fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let mut s = fixture();
+    s["state"] = json!("WaitingEvent");
+    for _ in 0..10_000 { event(&mut s, "status", "进展"); }
+    rt.lock()?.save(&s)?;
+    let request = |req: Value| rt.request(&req, Arc::new(Dummy), Value::Null);
+    let first = request(json!({"op":"get","session":"a","after":9999}))?;
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    let poll = json!({"op":"get","session":"a","after":10000,"known_version":first["version"]});
+    let same = request(poll.clone())?;
+    assert_eq!(same["same"], true);
+    assert!(same.to_string().len() < 200);
+    event(&mut s, "assistant", "更新");
+    rt.lock()?.save(&s)?;
+    let next = request(poll)?;
+    assert_eq!(next["events"][0]["seq"], 10001);
+    assert_ne!(next["version"], first["version"]);
+    for i in 0..201 {
+        let mut other = fixture();
+        other["id"] = json!(format!("done-{i}"));
+        other["state"] = json!("Completed");
+        rt.lock()?.save(&other)?;
+    }
+    let page = request(json!({"op":"list"}))?;
+    let older = request(json!({"op":"list","before":page["next"]}))?;
+    assert_eq!(older["sessions"][1]["id"], "a");
+    let waiting = request(json!({"op":"list","open":true,"before":page["next"]}))?;
+    assert_eq!(waiting["sessions"][0]["id"], "a");
+    Ok(())
+}

@@ -87,11 +87,46 @@ const weviarHome = (() => {
         return runStates[data?.state] || ['', 'none'];
     }
 
-    /* 读取。明细只为没结束的和最近几条取一次，结束后不再重复读取。 */
+    let pastLimit = 20, hasOlder = false;
+    const inflight = new Map();
+    function readDetail(id) {
+        if (inflight.has(id)) return inflight.get(id);
+        const previous = details.get(id);
+        const cursor = previous?.version ? {known_version:previous.version, after:previous.events.length} : {};
+        const pending = call('get', {session:id, ...cursor}).then(result => {
+            const value = result.same
+                ? result.draft === previous.draft ? previous : {...previous,draft:result.draft}
+                : result.after ? {...result,events:previous.events.concat(result.events)} : result;
+            if (inflight.get(id) === pending) details.set(id,value);
+            return value;
+        }).finally(() => { if (inflight.get(id) === pending) inflight.delete(id); });
+        inflight.set(id, pending);
+        return pending;
+    }
+
+    async function listSessions() {
+        const page = await call('list'), rows = [...page.sessions];
+        let cursor = page.next;
+        // Walk only as far back as the user requested, then fetch older open
+        // sessions from their own index. The cursor is the last visible rowid.
+        while (cursor && rows.filter(row => ended(row.state)).length < pastLimit + RECENT) {
+            const older = await call('list', {before:cursor});
+            rows.push(...older.sessions);
+            cursor = older.next;
+        }
+        hasOlder = !!cursor;
+        while (cursor) {
+            const pending = await call('list', {before:cursor,open:true});
+            rows.push(...pending.sessions);
+            cursor = pending.next;
+        }
+        return {rows, version:page.revision};
+    }
+
     function sync() {
         if (!supported || reading) return reading || Promise.resolve();
         reading = (async () => {
-            const {sessions: rows, revision: version} = await call('list');
+            const {rows,version} = await listSessions();
             if (version && settings && settings.revision !== version) {
                 const previous = settings, next = await call('settings');
                 if (settings === previous) {
@@ -100,10 +135,11 @@ const weviarHome = (() => {
                 }
             }
             sessions = rows;
-            const wanted = rows.filter((row, i) => i < RECENT || !ended(row.state)).slice(0, 12)
-                .filter(row => !(ended(row.state) && details.get(row.id)?.state === row.state));
+            const wanted = rows.filter((row, i) => i < RECENT || !ended(row.state)).slice(0,12)
+                .filter(row => row.id !== talkPart?.current || !talkPart?.host)
+                .filter(row => !row.version || details.get(row.id)?.version !== row.version);
             await Promise.all(wanted.map(async row => {
-                try { details.set(row.id, await call('get', {session: row.id})); } catch { /* 下一轮再读。 */ }
+                try { await readDetail(row.id); } catch { /* 下一轮再读。 */ }
             }));
         })().catch(() => { /* 连接中断由外壳提示，这里保留上次的内容。 */ }).finally(() => { reading = null; });
         return reading.then(() => { line(); refresh(); talkPart?.observe(); });
@@ -134,7 +170,7 @@ const weviarHome = (() => {
     }
 
     /* 导航里的一句话 */
-    const waiting = () => sessions.filter(row => row.state === 'WaitingUser' || details.get(row.id)?.uncertain && row.state === 'Paused').length + outside().filter(row => row.state?.[1] === 'warn').length;
+    const waiting = () => sessions.filter(row => row.state === 'WaitingUser' || (row.uncertain || details.get(row.id)?.uncertain) && row.state === 'Paused').length + outside().filter(row => row.state?.[1] === 'warn').length;
     function line() {
         const count = waiting(), busy = sessions.filter(row => active(row.state)).length;
         setText('ai-line', !supported ? '查看设备和进度' : count ? count + ' 件事等你确认' : busy ? '正在处理 ' + busy + ' 件事'
@@ -147,7 +183,9 @@ const weviarHome = (() => {
         const rows = [];
         sessions.forEach((row, i) => {
             if (i >= RECENT && ended(row.state)) return;
-            const data = details.get(row.id), on = involved(data), token = data?.approval;
+            const cached = details.get(row.id);
+            const data = !row.version || row.version === cached?.version ? cached : null;
+            const on = involved(data), token = data?.approval;
             const what = token && describe(token);
             rows.push({key: 'ai/' + row.id, ai: true, title: row.title, href: '#/run/' + row.id, state: stateOf(data || row), on: on.length ? on : [LOCAL], open: !ended(row.state),
                 note: what ? '中控想' + what.label : row.state === 'WaitingEvent' && data?.wait ? waitText(data.wait.condition) : '中控',
@@ -257,6 +295,7 @@ const weviarHome = (() => {
             if (note && note.textContent !== row.note) note.textContent = row.note;
             node?.querySelector('.strand')?.style.setProperty('--p', String(row.job ? transferRatio(row.job) : 0));
         }
+        return new Set(rows.map(row => row.key));
     }
 
     // Model choice is independent of editing a service or granting it local tools.
@@ -319,11 +358,21 @@ const weviarHome = (() => {
             if (tip.textContent !== text) tip.textContent = text;
         }
         setText('home-profile', profile()?.name || profile()?.model || '运行设置');
-        drawWeave();
-        const older = sessions.slice(RECENT).filter(row => ended(row.state));
-        by('home-past').hidden = !older.length;
-        updateList('home-past-list', older.slice(0, 20), () => older.slice(0, 20).map(row =>
-            link('#/run/' + row.id, 'row', create('span', row.title, 'grow cut'), badge(...stateOf(row)))));
+        const shown = drawWeave();
+        const older = sessions.filter(row => !shown.has('ai/' + row.id));
+        const open = older.filter(row => !ended(row.state));
+        const closed = older.filter(row => ended(row.state));
+        const visibleRows = open.concat(closed.slice(0,pastLimit));
+        const more = hasOlder || closed.length > pastLimit;
+        by('home-past').hidden = !visibleRows.length && !more;
+        updateList('home-past-list', [visibleRows,more], () => [
+            ...visibleRows.map(row => link('#/run/' + row.id, 'row', create('span', row.title, 'grow cut'), badge(...stateOf(row)))),
+            more && btn('加载更多会话', async () => {
+                pastLimit += 20;
+                if (hasOlder && closed.length < pastLimit) { if (reading) await reading; await sync(); }
+                else refresh();
+            }, 'plain')
+        ]);
     }
 
     /* 等你确认 */
@@ -695,8 +744,14 @@ const weviarHome = (() => {
 
         function draw(reset) {
             const box = scroller(), follow = reset || !box || box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-            const next = [...new Set((data?.events || []).map(event => event.receipt?.task?.owner_device).filter(Boolean).map(localId))];
             const events = data?.events || [];
+            const rebuild = reset || events.length < shown;
+            const owners = new Set(rebuild ? [] : cols);
+            for (let i = rebuild ? 0 : shown; i < events.length; i++) {
+                const owner = events[i].receipt?.task?.owner_device;
+                if (owner) owners.add(localId(owner));
+            }
+            const next = [...owners];
             if (reset || events.length < shown || next.join() !== cols.join()) { log.replaceChildren(); shown = 0; cols = next; }
             const working = log.querySelector('[data-ongoing]');
             const keepOpen = working?.open;
@@ -730,6 +785,11 @@ const weviarHome = (() => {
         function observe() {
             if (!host || !current) return;
             retitle();
+            const listed = sessions.find(row => row.id === current);
+            if (!busy && data && (!listed || listed.version && listed.version !== data.version)) {
+                if (!active(data.state)) read(false, true);
+                return;
+            }
             const next = details.get(current);
             if (!busy && next && data && !active(data.state) && next !== data && (next.state !== data.state || next.events.length !== data.events.length
                 || (next.approval || next.wait || next.uncertain)?.ticket !== (data.approval || data.wait || data.uncertain)?.ticket)) read();
@@ -739,21 +799,21 @@ const weviarHome = (() => {
             latest.hidden = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 160;
         }
 
-        async function read(reset = false) {
+        async function read(reset = false, observing = false) {
             clearTimeout(poll);
             const seq = ++generation;
             if (!current) { data = null; draw(true); return; }
             try {
-                const next = await call('get', {session: current});
+                const next = await readDetail(current);
                 if (seq !== generation) return;
+                const changed = reset || failure || next !== data;
                 failure = '';
                 data = next;
-                details.set(current, next);
-                draw(reset);
+                if (changed) draw(reset);
                 if (!host) return;
                 if (active(data.state)) poll = setTimeout(() => read(), 500);
                 else if (data.state === 'WaitingEvent') poll = setTimeout(() => read(), 3500);
-                else sync();
+                else if (!observing) sync();
             } catch (error) {
                 if (seq !== generation) return;
                 failure = error.message;
@@ -783,6 +843,7 @@ const weviarHome = (() => {
                 if (resolving || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
                 const fresh = current !== value.id;
                 current = value.id;
+                inflight.delete(current);
                 if (fresh && host === 'run') move({active: HOME, run: current}, true);
                 failure = '';
                 busy = false;
@@ -874,19 +935,18 @@ const weviarHome = (() => {
 
     async function begin(text, fromForm = false) {
         const input = by('home-goal');
-        if (modelBusy || homeBusy || (!text && !homeImages.items.length)) return;
-        if (!fromForm && homeImages.items.length) { input.value=text; input.focus(); return; }
+        if (modelBusy || homeBusy || (!text && !(fromForm && homeImages.items.length))) return false;
         homeBusy = true;
         by('home-send').disabled = input.disabled = true;
         homeImages.disable(true);
         try {
-            const inline_images = homeImages.items.length ? await homeImages.urls() : undefined;
+            const inline_images = fromForm && homeImages.items.length ? await homeImages.urls() : undefined;
             const data = await call('start', {session: '', revision: revision(), text, inline_images});
-            input.value = '';
-            homeImages.set();
+            if (fromForm) { input.value = ''; homeImages.set(); }
             move({active: HOME, run: data.id});
             sync();
-        } catch (error) { WeviarUI.toast(error.message, 'danger'); }
+            return true;
+        } catch (error) { WeviarUI.toast(error.message, 'danger'); return false; }
         finally { homeBusy = false; by('home-send').disabled = input.disabled = false; homeImages.disable(false); }
     }
     // 中控栏里直接交代。侧栏已经打开时接着那段对话说，否则另开一段。
@@ -1065,7 +1125,13 @@ const weviarAiSettings = (() => {
         form.addEventListener('input', event => { if (event.target.name !== 'models' && event.target !== search) { dirty = true; note(); } });
         form.addEventListener('change', drawWatchAccess);
         profiles.addEventListener('change', () => { select(profiles.value); dirty = true; });
-        models.addEventListener('change', () => { if (models.value) model.value = models.value; });
+        models.addEventListener('change', () => {
+            if (models.value && models.value !== model.value) {
+                model.value = models.value;
+                dirty = true;
+                note();
+            }
+        });
         url.addEventListener('input', () => { models.hidden = true; });
         key.addEventListener('input', () => { field('clear_key').checked = false; models.hidden = true; });
         field('clear_key').addEventListener('change', () => { if (field('clear_key').checked) key.value = ''; models.hidden = true; });

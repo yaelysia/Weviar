@@ -583,10 +583,7 @@ impl Runtime {
             finish(&mut s);
             s["state"] = json!("Running")
         }
-        tx.execute(
-            "UPDATE sessions SET body=? WHERE id=?",
-            params![s.to_string(), id],
-        )?;
+        Inner::persist(&tx, &s)?;
         tx.commit()?;
         if waiting {
             drop_job(g, id)

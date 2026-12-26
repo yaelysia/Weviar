@@ -163,11 +163,48 @@ impl Inner {
         Ok(s)
     }
     fn save(&self, s: &Value) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        Self::persist(&tx, s)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn persist(db: &Connection, s: &Value) -> Result<()> {
+        let id = text(&s["id"]);
+        db.execute(
             "INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
-            params![text(&s["id"]), serde_json::to_string(s)?],
+            params![id, serde_json::to_string(s)?],
+        )?;
+        let state = if budget::broken_final(s) { "Paused" } else { text(&s["state"]) };
+        db.execute(
+            "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain) VALUES(?,?,?,?,?)",
+            params![db.last_insert_rowid(), id, text(&s["title"]), state, s["inflight"].is_object()],
         )?;
         Ok(())
+    }
+
+    fn list(&self, req: &Value) -> Result<Value> {
+        let before = req["before"].as_i64().unwrap_or(i64::MAX);
+        let filter = if req["open"] == true {
+            "AND state NOT IN ('Completed','Cancelled','Failed')"
+        } else {
+            ""
+        };
+        let mut q = self.db.prepare(&format!(
+            "SELECT version,id,title,state,uncertain,closing FROM session_list
+             WHERE version < ? {filter} ORDER BY version DESC LIMIT 201"
+        ))?;
+        let mut rows = q.query_map([before], |r| {
+            let mut state: String = r.get(3)?;
+            if r.get::<_,Option<String>>(5)?.is_some_and(|s| budget::malformed(&s)) {
+                state = "Paused".to_owned();
+            }
+            Ok(json!({"version":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,
+                "title":r.get::<_,String>(2)?,"state":state,"uncertain":r.get::<_,bool>(4)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = (rows.len() > 200).then(|| rows[199]["version"].clone());
+        rows.truncate(200);
+        Ok(json!({"sessions":rows,"next":next}))
     }
 }
 impl Runtime {
@@ -180,6 +217,19 @@ impl Runtime {
         CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));
         UPDATE sessions SET body=json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复') WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
         tx.execute_batch("CREATE INDEX IF NOT EXISTS waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+        // Keep only compact summaries in this connection. Existing session JSON
+        // remains readable by older releases. Every save replaces its rowid.
+        tx.execute_batch("CREATE TEMP TABLE session_list(
+            version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER, closing TEXT);
+            INSERT INTO session_list
+            SELECT rowid,id,coalesce(json_extract(body,'$.title'),''),json_extract(body,'$.state'),
+                json_type(body,'$.inflight') IS 'object',
+                CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL
+                     THEN json_extract(body,'$.messages[#-1].content') END
+            FROM sessions;
+            CREATE INDEX session_list_open ON session_list(version)
+            WHERE state NOT IN ('Completed','Cancelled','Failed');
+            CREATE TEMP TABLE tool_page(version INTEGER,seq INTEGER,section TEXT,body TEXT);")?;
         tx.commit()?;
         Ok(Arc::new(Self(Mutex::new(Inner {
             db,
@@ -206,16 +256,38 @@ impl Runtime {
         let op = text(&req["op"]);
         let mut id = text(&req["session"]).to_owned();
         if op == "list" {
-            let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END FROM sessions ORDER BY rowid DESC LIMIT 200")?;
-            let rows = q
-                .query_map([], |r| {
-                    Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"state":if r.get::<_,Option<String>>(3)?.is_some_and(|s|budget::malformed(&s)){"Paused".to_owned()}else{r.get::<_,String>(2)?}}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok(json!({"sessions":rows}));
+            return inner.list(req);
         }
         if op.starts_with("memory-") {
             return continuity::manage(&inner.db, &config, req);
+        }
+        if op == "get" {
+            let version: i64 = inner.db.query_row(
+                "SELECT version FROM session_list WHERE id=?", [&id], |r| r.get(0)
+            ).context("未找到会话")?;
+            let draft = inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("");
+            if req["known_version"] == version {
+                return Ok(json!({"id":id,"version":version,"same":true,"draft":draft}));
+            }
+            let draft = draft.to_owned();
+            let body: String = inner.db.query_row(
+                "SELECT body FROM sessions WHERE id=?", [&id], |r| r.get(0)
+            )?;
+            drop(inner);
+            let mut s = serde_json::from_str(&body)?;
+            budget::recover_final(&mut s);
+            let events = s["events"].as_array().context("会话事件缺失")?;
+            let after = req["after"].as_u64().filter(|n| *n <= events.len() as u64).unwrap_or(0) as usize;
+            let mut activity = s["activity"].clone();
+            if s["state"] == "WaitingEvent" {
+                if !activity.is_object() {
+                    activity = json!({})
+                }
+                activity["tools"] = json!(count(&activity, "tools") + 1);
+            }
+            return Ok(
+                json!({"id":id,"events":&events[after..],"after":after,"version":version,"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"phase":s["progress"]["phase"],"skills":s["skills"],"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":draft}),
+            );
         }
         let mut s = if id.is_empty() && op == "start" {
             id = inner
@@ -225,18 +297,6 @@ impl Runtime {
         } else {
             inner.load(&id)?
         };
-        if op == "get" {
-            let mut activity = s["activity"].clone();
-            if s["state"] == "WaitingEvent" {
-                if !activity.is_object() {
-                    activity = json!({})
-                }
-                activity["tools"] = json!(count(&activity, "tools") + 1);
-            }
-            return Ok(
-                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"phase":s["progress"]["phase"],"skills":s["skills"],"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
-            );
-        }
         let active = inner.jobs.contains_key(&id);
         // Closing a manually checked receipt must not open a new inference
         // request, require credentials or expose history to a new profile.
