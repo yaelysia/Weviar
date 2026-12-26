@@ -121,6 +121,7 @@ pub(super) fn request_join(inner: &Inner) -> Result<()> {
     let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
     let (state, _) = current_state(inner, &roster);
     ensure!(state != "active", "本机已经加入织域。");
+    ensure!(state != "conflicted", "本机入域身份冲突，请先在其他成员上解决冲突，再刷新名册。");
     ensure!(state != "retired", "本机入域身份已退役，不能重新使用；当前版本尚不提供重新入域。");
     let application = Application { ticket: Ticket { profile:inner.profile.clone(), challenge:nonce()? },
         expires_at_ms:unix_ms() + JOIN_LIFETIME_SECS * 1000 };
@@ -796,6 +797,37 @@ mod tests {
         server.unwrap();
         assert!(client.unwrap().applied);
         assert_eq!(state(&host)["members"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn conflicting_phone_can_fetch_a_resolving_roster_without_rejoining() {
+        let temporary = tempfile::tempdir().unwrap();
+        let open = |name:&str| NativeNode::open(temporary.path().join(name).to_str().unwrap(), name).unwrap();
+        let host = open("host");
+        let phone = open("phone");
+        let mut other = open("other").inner.profile.clone();
+        other.endpoint = phone.inner.profile.endpoint.clone();
+        let root = create(&host);
+        let actor = MemberRef::from(&host.inner.profile);
+        let mut roster = root.changed(&actor, Change::Include(phone.inner.profile.clone()), &host.inner.identity).unwrap();
+        phone.install_roster(&serde_json::to_string(&roster).unwrap()).unwrap();
+        let branch = root.changed(&actor, Change::Include(other.clone()), &host.inner.identity).unwrap();
+        roster.union(&branch).unwrap();
+        phone.install_roster(&serde_json::to_string(&roster).unwrap()).unwrap();
+        assert_eq!(state(&phone)["admission"]["state"], "conflicted");
+        assert!(request_join(&phone.inner).is_err());
+        assert_eq!(next_sync_delay(&phone.inner).unwrap(), Some(Duration::ZERO));
+        let old_digest = wire_digest(&phone.inner.roster.lock().unwrap()).unwrap().to_owned();
+        let resolved = roster.changed(&actor, Change::Remove(Instance::from(&other)), &host.inner.identity).unwrap();
+        host.install_roster(&serde_json::to_string(&resolved).unwrap()).unwrap();
+        let (server, response) = exchange(&host, &phone, &roster, Action::Sync, None, None);
+        server.unwrap();
+        phone.install_roster(&response.unwrap().proof.unwrap().to_string()).unwrap();
+        assert_eq!(state(&phone)["admission"]["state"], "active");
+        assert_ne!(wire_digest(&phone.inner.roster.lock().unwrap()).unwrap(),old_digest);
+        let (server, response) = exchange(&phone, &host, &resolved, Action::Sync, None, None);
+        server.unwrap();
+        assert!(response.unwrap().proof.is_none());
     }
 
     #[test]
