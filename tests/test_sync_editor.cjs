@@ -12,8 +12,9 @@ assert.match(syncStatus({phase:'synced',git:{phase:'attention'}}),/文件已同�
 assert.match(syncStatus({phase:'git_operation'}),/Git 操作待完成/);
 
 function element() {
-  const classes=new Set();
+  const classes=new Set(), manual={disabled:false};
   return {value:'',textContent:'',checked:false,disabled:false,open:false,children:[],listeners:{},
+    querySelector(selector){assert.equal(selector,'option[value="manual"]');return manual},
     classList:{toggle(name,on){if(on)classes.add(name);else classes.delete(name)},contains(name){return classes.has(name)}},append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=nodes},
     addEventListener(name,fn){this.listeners[name]=fn},showModal(){this.open=true},close(){this.open=false}};
 }
