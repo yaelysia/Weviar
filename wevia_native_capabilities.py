@@ -15,14 +15,9 @@ def _bind(lib):
 
 
 def dispatch(lib, node, request, version, route=None, bearer=None):
-    retained = None
-    raised = None
-
-    @_CALLBACK
     def host(data):
-        nonlocal retained, raised
         try:
-            params = json.loads(data)
+            params = json.loads(data.decode())
             if params['op'] == 'devices':
                 value = node.device_capabilities()
             elif params['op'] == 'component_url':
@@ -30,19 +25,13 @@ def dispatch(lib, node, request, version, route=None, bearer=None):
                 value = node.component_url(params['device'], params['capability'], **options)
             else:
                 raise ValueError('未知节点能力。')
-            result = {'value': value}
+            return {'value': value}
         except (ValueError, OSError, RuntimeError, KeyError, TypeError) as error:
-            result = {'error': str(error)}
-        except BaseException as error:
-            raised = error
-            return None
-        retained = ctypes.create_string_buffer(json.dumps(result).encode())
-        return ctypes.addressof(retained)
+            return {'error': str(error)}
 
     data = json.dumps({'request': request, 'version': version, 'route': route, 'bearer': bearer}).encode()
-    result = native.read_json(_bind(lib), 'wevia_capabilities_rpc', data, host)
-    if raised is not None:
-        raise raised
+    cb, errors = native.callback(_CALLBACK, host, json_result=True)
+    result = native.read_json(_bind(lib), 'wevia_capabilities_rpc', data, cb, errors=errors)
     if 'reply' in result:
         return result['reply']
     if 'permission' in result:

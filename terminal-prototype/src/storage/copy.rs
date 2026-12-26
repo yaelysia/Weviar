@@ -2,6 +2,7 @@ use super::{
     cloud,
     locations::{self, Location},
     native,
+    path_names::casefold,
     rclone::{self, Env},
     runtime::{now, records, Host, Runtime},
 };
@@ -109,8 +110,8 @@ pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<boo
     }
     #[cfg(windows)]
     {
-        let left = caseless::default_case_fold_str(&left.to_string_lossy());
-        let right = caseless::default_case_fold_str(&right.to_string_lossy());
+        let left = casefold(&left.to_string_lossy());
+        let right = casefold(&right.to_string_lossy());
         if path_matches(Path::new(&left), Path::new(&right), directory) {
             return Ok(true);
         }
@@ -153,8 +154,8 @@ pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<boo
             let matches = path_matches(&normalize(suffix), &normalize(rest), directory);
             #[cfg(windows)]
             let matches = path_matches(
-                Path::new(&caseless::default_case_fold_str(&suffix.to_string_lossy())),
-                Path::new(&caseless::default_case_fold_str(&rest.to_string_lossy())),
+                Path::new(&casefold(&suffix.to_string_lossy())),
+                Path::new(&casefold(&rest.to_string_lossy())),
                 directory,
             );
             #[cfg(not(any(windows, target_os = "macos")))]
@@ -510,7 +511,7 @@ impl Runtime {
                 ),None));
             }
             if peer.platform == "windows" {
-                path = caseless::default_case_fold_str(&path);
+                path = casefold(&path);
             } else if peer.platform == "darwin" {
                 // SFTP does not advertise APFS's volume-specific case setting.
                 path = super::batch::name_key(&path);
@@ -560,7 +561,7 @@ impl Runtime {
                 .get(&format!("RCLONE_CONFIG_{}_SHELL_TYPE", name.to_uppercase()))
                 .is_some_and(|s| s == "powershell")
         {
-            value = caseless::default_case_fold_str(&value);
+            value = casefold(&value);
         }
         Ok(((format!("remote/{name}"), value),None))
     }

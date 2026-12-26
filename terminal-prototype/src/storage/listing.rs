@@ -1,4 +1,5 @@
 //! Compact, reusable indexes over Rclone's depth-one lsjson stream.
+use super::path_names::casefold;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,31 +51,28 @@ impl Entry {
     }
 }
 
-fn folded(value: &str) -> String {
-    caseless::default_case_fold_str(value)
-}
-
 fn entry(row: RcloneEntry) -> Option<Entry> {
     let name = row.name;
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.contains('/')
-        || name.bytes().any(|b| b < 32)
+        || name.bytes().any(|b| b < 32 || b == b'/')
     {
         return None;
     }
-    // posixpath.splitext skips a run of leading dots before the first stem.
-    let extension = name
+    // Case folding preserves dots. Reuse the folded suffix while keeping
+    // posixpath.splitext's rule for leading dots without a stem.
+    let folded = casefold(&name);
+    let extension = folded
         .rsplit_once('.')
         .filter(|(stem, _)| !row.is_dir && !stem.trim_start_matches('.').is_empty())
-        .map(|(_, ext)| folded(ext))
+        .map(|(_, ext)| ext.to_owned())
         .unwrap_or_default();
     let modified = row
         .mod_time
         .filter(|s| !s.is_empty() && !s.starts_with("0001-01-01"));
     Some(Entry {
-        folded: folded(&name),
+        folded,
         name,
         directory: row.is_dir,
         extension,

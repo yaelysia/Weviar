@@ -22,7 +22,8 @@ class Directory:
             raise ValueError('初始化共享目录失败。')
 
     def __del__(self):
-        self.lib.wevia_directory_drop(self.handle)
+        if getattr(self, 'handle', None):
+            self.lib.wevia_directory_drop(self.handle)
 
     def apply(self, local, owner, protected, incoming, direct):
         capabilities = local.get('capabilities')

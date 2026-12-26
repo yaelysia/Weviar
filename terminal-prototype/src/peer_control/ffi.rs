@@ -21,14 +21,12 @@ unsafe fn bytes<'a>(s: *const c_char) -> Option<&'a [u8]> {
 
 #[no_mangle]
 pub extern "C" fn wevia_peer_pool_new() -> *mut Pool {
-    Box::into_raw(Box::new(Pool::default()))
+    crate::ffi::owned(|| Some(Pool::default()))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wevia_peer_pool_drop(pool: *mut Pool) {
-    if !pool.is_null() {
-        drop(Box::from_raw(pool));
-    }
+    crate::ffi::release(pool);
 }
 
 #[no_mangle]
@@ -65,7 +63,7 @@ pub unsafe extern "C" fn wevia_peer_pool_channel(
     key: *const c_char,
 ) -> *const Channel {
     catch_unwind(AssertUnwindSafe(|| {
-        let key: Key = serde_json::from_slice(bytes(key)?).ok()?;
+        let key: Key = crate::ffi::decode(key)?;
         pool.as_ref()?.channel(key).ok().map(Arc::into_raw)
     }))
     .ok()
@@ -93,7 +91,7 @@ pub unsafe extern "C" fn wevia_peer_request(
     struct Success {
         reply: Reply,
     }
-    crate::system::export(AssertUnwindSafe(|| {
+    crate::ffi::export(AssertUnwindSafe(|| {
         let make = || {
             let args = bytes(command()).ok_or_else(|| io::Error::other("missing SSH command"))?;
             serde_json::from_slice(args).map_err(io::Error::other)

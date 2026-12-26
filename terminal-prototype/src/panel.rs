@@ -75,11 +75,14 @@ impl PanelFrame {
                 }
             }
             if out.is_empty() {
-                out.extend_from_slice(if previous.is_some() {
+                let header: &[u8] = if previous.is_some() {
                     b"event: patch\ndata: {"
                 } else {
                     b"event: snapshot\ndata: {"
-                });
+                };
+                // Include the separator, terminator and the ABI's trailing NUL.
+                out.reserve(header.len() + key.len() + value.len() + 5);
+                out.extend_from_slice(header);
             } else {
                 out.push(b',');
             }
@@ -106,13 +109,9 @@ pub unsafe extern "C" fn wevia_panel_apply(
     if edits.is_null() || len > isize::MAX as usize {
         return ptr::null_mut();
     }
-    std::panic::catch_unwind(|| {
+    crate::ffi::owned(|| {
         PanelFrame::apply(previous.as_ref(), std::slice::from_raw_parts(edits, len))
     })
-    .ok()
-    .flatten()
-    .map(|frame| Box::into_raw(Box::new(frame)))
-    .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
@@ -123,16 +122,14 @@ pub unsafe extern "C" fn wevia_panel_event(
     frame: *const PanelFrame,
     previous: *const PanelFrame,
 ) -> *mut c_char {
-    crate::system::export(|| Some(frame.as_ref()?.event(previous.as_ref())))
+    crate::ffi::export(|| Some(frame.as_ref()?.event(previous.as_ref())))
 }
 
 /// # Safety
 /// Called once per owned frame after its last reader finishes.
 #[no_mangle]
 pub unsafe extern "C" fn wevia_panel_drop(frame: *mut PanelFrame) {
-    if !frame.is_null() {
-        drop(Box::from_raw(frame));
-    }
+    crate::ffi::release(frame);
 }
 
 #[cfg(test)]

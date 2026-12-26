@@ -42,26 +42,14 @@ class Channel:
             raise ValueError('未知节点控制入口。')
         if not 0 < port <= 65535 or timeout < 0 or not math.isfinite(timeout):
             raise ValueError('节点控制端口或超时无效。')
-        command_buffer = None
-        command_error = None
-
-        @_COMMAND
         def command():
-            nonlocal command_buffer, command_error
-            try:
-                argv = native_command() if callable(native_command) else native_command
-                packed = json.dumps([os.fspath(arg) for arg in argv]).encode()
-                command_buffer = ctypes.create_string_buffer(packed)
-                return ctypes.addressof(command_buffer)
-            except BaseException as error:
-                command_error = error
-                return None
+            argv = native_command() if callable(native_command) else native_command
+            return [os.fspath(arg) for arg in argv]
 
         body = json.dumps(data, ensure_ascii=False).encode() if data is not None else None
-        result = native.read_json(self.lib, 'wevia_peer_request', self.handle, command, port, path.encode(), body,
-                                  math.ceil(timeout * 1000))
-        if command_error is not None:
-            raise command_error
+        cb, errors = native.callback(_COMMAND, command, json_result=True)
+        result = native.read_json(self.lib, 'wevia_peer_request', self.handle, cb, port, path.encode(), body,
+                                  math.ceil(timeout * 1000), errors=errors)
         if 'reply' in result:
             return tuple(result['reply'])
         code = result['error']
@@ -78,7 +66,8 @@ class Pool:
         self.handle = lib.wevia_peer_pool_new()
 
     def __del__(self):
-        self.lib.wevia_peer_pool_drop(self.handle)
+        if getattr(self, 'handle', None):
+            self.lib.wevia_peer_pool_drop(self.handle)
 
     def channel(self, key):
         handle = self.lib.wevia_peer_pool_channel(self.handle, json.dumps(key).encode())

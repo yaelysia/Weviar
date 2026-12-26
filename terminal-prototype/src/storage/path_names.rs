@@ -7,6 +7,16 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
+// The directory, its cursors and Windows overlap checks use the same
+// default folding. Archive keys additionally require NFD normalization.
+pub(super) fn casefold(value: &str) -> String {
+    if value.is_ascii() {
+        value.to_ascii_lowercase()
+    } else {
+        caseless::default_case_fold_str(value)
+    }
+}
+
 // The archive, mkdir and encoding paths have different case and whitespace
 // rules. Each supplies its own uppercase stem without the extension.
 pub(super) fn windows_device(stem: &str) -> bool {

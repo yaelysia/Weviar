@@ -2,6 +2,7 @@ use super::{
     listing::{self, Boundary, Column, Entry, Index, PageRows, View},
     locations::{self, Location},
     native,
+    path_names::casefold,
     rclone::{self, Env},
     runtime::{Host, Peer, Runtime, Slot},
 };
@@ -124,7 +125,7 @@ impl Cache {
         let norm = |s: &str| {
             let s = s.trim_end_matches(sep);
             if fold {
-                caseless::default_case_fold_str(s)
+                casefold(s)
             } else {
                 s.into()
             }
@@ -207,7 +208,7 @@ impl Runtime {
             .filter(|o| matches!(*o, "asc" | "desc"))
             .context("目录搜索或排序参数无效。")?;
         let desc = order == "desc";
-        let query = caseless::default_case_fold_str(
+        let query = casefold(
             req.get("query")
                 .map_or(Some(""), Value::as_str)
                 .context("目录搜索或排序参数无效。")?,
@@ -408,7 +409,7 @@ fn cursor(a: &Value, view: &str, col: Column, legacy: bool) -> Option<(Option<Bo
     }
     if legacy && a.as_array().is_some_and(|v| v.len() == 2) {
         let name = a[1].as_str()?;
-        let folded = caseless::default_case_fold_str(name);
+        let folded = casefold(name);
         let key = Boundary {
             directory: a[0].as_bool()?, name: name.into(), value: Value::String(folded.clone()), folded, id: None,
         };
@@ -423,7 +424,7 @@ fn cursor(a: &Value, view: &str, col: Column, legacy: bool) -> Option<(Option<Bo
     let key = Boundary {
         directory: a["directory"].as_bool()?,
         name: name.into(),
-        folded: caseless::default_case_fold_str(name),
+        folded: casefold(name),
         value: value.clone(),
         id: match a.get("id") {
             Some(id) => Some(id.as_str()?.to_owned()),

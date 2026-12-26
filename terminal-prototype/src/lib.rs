@@ -273,6 +273,7 @@ impl Drop for Session {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod system;
 
+mod ffi;
 mod panel;
 mod python_json;
 

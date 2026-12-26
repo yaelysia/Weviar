@@ -1,26 +1,20 @@
 use super::Directory;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::ffi::{c_char, CStr};
-use std::ptr;
+use std::ffi::c_char;
 use std::sync::Mutex;
 
 #[no_mangle]
 pub unsafe extern "C" fn wevia_directory_new(rows: *const c_char) -> *mut Mutex<Directory> {
-    if rows.is_null() {
-        return ptr::null_mut();
-    }
-    serde_json::from_slice::<Vec<Value>>(CStr::from_ptr(rows).to_bytes())
-        .ok()
-        .map(|rows| Box::into_raw(Box::new(Mutex::new(Directory::from_records(&rows)))))
-        .unwrap_or(ptr::null_mut())
+    crate::ffi::owned(|| {
+        let rows: Vec<Value> = crate::ffi::decode(rows)?;
+        Some(Mutex::new(Directory::from_records(&rows)))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wevia_directory_drop(handle: *mut Mutex<Directory>) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    crate::ffi::release(handle);
 }
 
 #[derive(Deserialize)]
@@ -37,12 +31,10 @@ pub unsafe extern "C" fn wevia_directory_apply(
     handle: *const Mutex<Directory>,
     data: *const c_char,
 ) -> *mut c_char {
-    if handle.is_null() || data.is_null() {
-        return ptr::null_mut();
-    }
-    crate::system::export(|| {
-        let input: Input = serde_json::from_slice(CStr::from_ptr(data).to_bytes()).ok()?;
-        let mut dir = (*handle).lock().ok()?;
+    crate::ffi::export(|| {
+        let handle = handle.as_ref()?;
+        let input: Input = crate::ffi::decode(data)?;
+        let mut dir = handle.lock().ok()?;
         let direct = input.direct.as_ref().map(|(k, v)| (k.as_str(), v));
         match dir.apply(
             &input.local,

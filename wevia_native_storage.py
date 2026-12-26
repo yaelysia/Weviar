@@ -46,7 +46,12 @@ class DirectoryIndex:
     def read(cls, lib, stream, budget, reserve):
         count = ctypes.c_size_t()
         lib = bind(lib)
-        handle = lib.wevia_storage_index_open(file_handle(stream), budget, Reserve(reserve), ctypes.byref(count))
+        cb, errors = native.callback(Reserve, lambda size: bool(reserve(size)), failure=False)
+        handle = lib.wevia_storage_index_open(file_handle(stream), budget, cb, ctypes.byref(count))
+        if errors:
+            if handle:
+                lib.wevia_storage_index_drop(handle)
+            raise errors[0]
         if handle:
             return cls(lib, handle, count.value)
         if count.value:

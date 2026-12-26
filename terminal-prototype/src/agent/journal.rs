@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ffi::c_char;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::AssertUnwindSafe;
 
 #[derive(Deserialize)]
 struct Header<'a> {
@@ -92,24 +92,18 @@ impl Journal {
 
 #[no_mangle]
 pub unsafe extern "C" fn wevia_journal_open(raw: usize, offset: u64, end: u64) -> *mut Journal {
-    catch_unwind(|| {
-        crate::system::copy_file_handle(raw as isize)
-            .and_then(|f| Journal::new(f, offset, end))
-            .ok()
-            .map(|c| Box::into_raw(Box::new(c)))
-            .unwrap_or(std::ptr::null_mut())
+    crate::ffi::owned(|| {
+        let file = crate::ffi::copy_file_handle(raw as isize).ok()?;
+        Journal::new(file, offset, end).ok()
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 #[no_mangle]
 pub unsafe extern "C" fn wevia_journal_activity(cursor: &mut Journal) -> *mut c_char {
-    crate::system::export(AssertUnwindSafe(|| cursor.activity_page().ok()))
+    crate::ffi::export(AssertUnwindSafe(|| cursor.activity_page().ok()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn wevia_journal_drop(cursor: *mut Journal) {
-    if !cursor.is_null() {
-        drop(Box::from_raw(cursor));
-    }
+    crate::ffi::release(cursor);
 }
 
 #[cfg(test)]

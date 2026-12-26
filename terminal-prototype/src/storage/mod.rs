@@ -33,9 +33,9 @@ pub(crate) mod starts;
 pub mod traffic;
 pub mod transfer;
 
-use crate::system::copy_file_handle;
+use crate::ffi::{self, copy_file_handle};
 use std::ffi::c_char;
-use std::io;
+use std::io::{self, BufReader, Seek};
 
 // SQLite's Unix VFS compares the open inode with the path. This also catches a
 // replacement before a ledger or an ordered listing reuses a stale path.
@@ -55,12 +55,6 @@ fn database_moved(db: &rusqlite::Connection) -> bool {
     moved != 0 || !matches!(rc, ffi::SQLITE_OK | ffi::SQLITE_NOTFOUND)
 }
 
-fn export<T: serde::Serialize>(
-    f: impl FnOnce() -> io::Result<T> + std::panic::UnwindSafe,
-) -> *mut c_char {
-    crate::system::export_json(|| f().ok())
-}
-
 /// # Safety
 /// The caller must hold a valid, readable handle without concurrent reads.
 #[no_mangle]
@@ -72,8 +66,8 @@ pub unsafe extern "C" fn wevia_storage_scan_traffic(
     now: f64,
     finished: bool,
 ) -> *mut c_char {
-    export(|| {
-        let file = copy_file_handle(handle)?;
+    ffi::export_json(|| {
+        let file = copy_file_handle(handle).ok()?;
         traffic::scan(
             file,
             offset,
@@ -81,7 +75,33 @@ pub unsafe extern "C" fn wevia_storage_scan_traffic(
             created,
             now,
             finished,
-        )
+        ).ok()
+    })
+}
+
+// Directory scans always start at zero. The caller retains its original handle.
+unsafe fn reader(handle: isize) -> io::Result<BufReader<std::fs::File>> {
+    let mut file = copy_file_handle(handle)?;
+    file.rewind()?;
+    Ok(BufReader::new(file))
+}
+
+unsafe fn open_index(
+    handle: isize,
+    count: *mut usize,
+    on_error: usize,
+    load: impl FnOnce(BufReader<std::fs::File>) -> io::Result<Option<listing::Index>> + std::panic::UnwindSafe,
+) -> *mut listing::Index {
+    if count.is_null() {
+        return std::ptr::null_mut();
+    }
+    // In-memory parses distinguish malformed data (MAX) from budget refusal
+    // (zero). The optional disk backend uses zero for either fallback.
+    *count = on_error;
+    ffi::owned(|| {
+        let index = load(reader(handle).ok()?).ok()?;
+        *count = index.as_ref().map_or(0, listing::Index::len);
+        index
     })
 }
 
@@ -95,55 +115,23 @@ pub unsafe extern "C" fn wevia_storage_index_open(
     reserve: extern "C" fn(usize) -> bool,
     count: *mut usize,
 ) -> *mut listing::Index {
-    if count.is_null() {
-        return std::ptr::null_mut();
-    }
-    *count = usize::MAX;
-    std::panic::catch_unwind(|| {
-        use std::io::{Seek, SeekFrom};
-        let mut file = copy_file_handle(handle)?;
-        file.seek(SeekFrom::Start(0))?;
-        let index = listing::Index::load(io::BufReader::new(file), budget, |bytes| reserve(bytes))?;
-        Ok::<_, io::Error>(match index {
-            Some(index) => {
-                *count = index.len();
-                Box::into_raw(Box::new(index))
-            }
-            None => {
-                *count = 0;
-                std::ptr::null_mut()
-            }
-        })
+    open_index(handle, count, usize::MAX, |file| {
+        listing::Index::load(file, budget, |bytes| reserve(bytes))
     })
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
 /// Same handle/count ownership as index_open. Optional for older Python clients.
 #[no_mangle]
 pub unsafe extern "C" fn wevia_storage_disk_open(handle:isize,count:*mut usize)->*mut listing::Index {
-    if count.is_null(){return std::ptr::null_mut();}
-    *count=0;
-    std::panic::catch_unwind(|| {
-        use std::io::Seek;
-        let mut file=copy_file_handle(handle)?;
-        file.rewind()?;
-        Ok::<_,io::Error>(match listing::Index::disk(io::BufReader::new(file))? {
-            Some(index)=>{*count=index.len();Box::into_raw(Box::new(index))},
-            None=>std::ptr::null_mut(),
-        })
-    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+    open_index(handle, count, 0, listing::Index::disk)
 }
 
 /// # Safety
 /// Release a live pointer returned by index_open after all its views have finished.
 #[no_mangle]
 pub unsafe extern "C" fn wevia_storage_index_drop(ptr: *mut listing::Index) {
-    if !ptr.is_null() {
-        drop(Box::from_raw(ptr));
-    }
+    ffi::release(ptr);
 }
 
 #[derive(serde::Deserialize)]
@@ -161,28 +149,23 @@ pub unsafe extern "C" fn wevia_storage_view_new(
     request: *const c_char,
     count: *mut usize,
 ) -> *mut listing::View {
-    if index.is_null() || request.is_null() || count.is_null() {
-        return std::ptr::null_mut();
-    }
-    std::panic::catch_unwind(|| {
-        let req: ViewRequest =
-            serde_json::from_slice(std::ffi::CStr::from_ptr(request).to_bytes()).ok()?;
-        let view = (*index).view(&req.query, req.sort, req.descending).ok()?;
-        *count = view.len();
-        Some(Box::into_raw(Box::new(view)))
+    ffi::owned(|| {
+        if count.is_null() {
+            return None;
+        }
+        let index = index.as_ref()?;
+        let req: ViewRequest = ffi::decode(request)?;
+        let view = index.view(&req.query, req.sort, req.descending).ok()?;
+        count.write(view.len());
+        Some(view)
     })
-    .ok()
-    .flatten()
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
 /// Release a live pointer returned by view_new, once all page requests finish.
 #[no_mangle]
 pub unsafe extern "C" fn wevia_storage_view_drop(ptr: *mut listing::View) {
-    if !ptr.is_null() {
-        drop(Box::from_raw(ptr));
-    }
+    ffi::release(ptr);
 }
 
 /// # Safety
@@ -195,13 +178,11 @@ pub unsafe extern "C" fn wevia_storage_view_page(
     consumed: usize,
     limit: usize,
 ) -> *mut c_char {
-    if index.is_null() || view.is_null() || after.is_null() {
-        return std::ptr::null_mut();
-    }
-    export(|| {
-        let boundary: Option<listing::Boundary> =
-            serde_json::from_slice(std::ffi::CStr::from_ptr(after).to_bytes())?;
-        (*view).rows(&*index, boundary.as_ref(), consumed, limit)
+    ffi::export_json(|| {
+        let index = index.as_ref()?;
+        let view = view.as_ref()?;
+        let boundary: Option<listing::Boundary> = ffi::decode(after)?;
+        view.rows(index, boundary.as_ref(), consumed, limit).ok()
     })
 }
 
@@ -218,22 +199,18 @@ pub unsafe extern "C" fn wevia_storage_stream_page(
     if view.is_null() || after.is_null() {
         return std::ptr::null_mut();
     }
-    export(|| {
-        use std::io::{Seek, SeekFrom};
-        let mut file = copy_file_handle(handle)?;
-        file.seek(SeekFrom::Start(0))?;
-        let req: ViewRequest = serde_json::from_slice(std::ffi::CStr::from_ptr(view).to_bytes())?;
-        let boundary = serde_json::from_slice::<Option<listing::Boundary>>(
-            std::ffi::CStr::from_ptr(after).to_bytes(),
-        )?;
+    ffi::export_json(|| {
+        let file = reader(handle).ok()?;
+        let req: ViewRequest = ffi::decode(view)?;
+        let boundary: Option<listing::Boundary> = ffi::decode(after)?;
         listing::stream_page(
-            io::BufReader::new(file),
+            file,
             &req.query,
             req.sort,
             req.descending,
             boundary.as_ref(),
             consumed,
             limit,
-        )
+        ).ok()
     })
 }

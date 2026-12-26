@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import codex_tasks
+from tests.native_fixture import NativeLibraryTest, release_library
 from tests.test_native_http import FixtureHandler
 from wevia_platform import ARCH, SUFFIX
 
@@ -668,14 +669,12 @@ class NativeManagementJobTest(unittest.TestCase):
             self.assertEqual(arguments.read_text().splitlines(), ["['update']", "['--version']"])
 
 
-class NativeJournalTest(unittest.TestCase):
+class NativeJournalTest(NativeLibraryTest):
     def test_partial_row_is_indexed_once_only_after_the_newline_arrives(self):
         import activity
         import wevia_native_system as native
         import wevia_native_journal as journal
-        path = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / native.LIBRARY_NAME
-        lib = native.bind(path)
-        with tempfile.TemporaryFile() as log, patch.object(native, 'library', return_value=lib):
+        with tempfile.TemporaryFile() as log:
             prefix = b'{"type":"stream_event","session_id":"fixture"}\n'
             first = b'{"type":"tool_progress","tool_use_id":"one"}\n'
             log.write(prefix + first + b'{"type":"user"')
@@ -702,8 +701,7 @@ class SourceTaskStateTest(unittest.TestCase):
         import bridge
         import wevia_native_system as native
 
-        root = Path(__file__).resolve().parents[1]
-        lib = native.bind(root / 'terminal-prototype/target/release' / native.LIBRARY_NAME) if self.use_native else None
+        lib = release_library() if self.use_native else None
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
