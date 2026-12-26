@@ -734,6 +734,13 @@ pub(super) fn find_wait_index(s: &Value, ticket: &str) -> Option<usize> {
         .iter()
         .position(|wait| wait["ticket"] == ticket)
 }
+// A rearmed ticket can keep its ID and settings revision. A delayed probe
+// may only update or consume the exact wait it observed.
+fn current_wait(s: &Value, observed: &Value) -> Result<Option<usize>> {
+    let ticket = observed["ticket"].as_str().context("等待缺少票据")?;
+    Ok(find_wait_index(s, ticket).filter(|&i| s["waits"][i] == *observed))
+}
+
 pub(super) fn idle(s: &Value) -> bool {
     matches!(text(&s["state"]), "Completed" | "Cancelled")
         && s["approval"].is_null()
@@ -888,33 +895,21 @@ impl Runtime {
         self.wait_entries(true)
     }
     pub fn note_wait_error(&self, id: &str, wait: &Value) -> Result<()> {
-        self.set_wait_field(id, wait, "notice", Some(json!("检查等待条件失败，正在重试")))
+        self.set_wait_field(id, wait, "notice", json!("检查等待条件失败，正在重试"))
     }
-    fn set_wait_field(
-        &self,
-        id: &str,
-        wait: &Value,
-        field: &str,
-        value: Option<Value>,
-    ) -> Result<()> {
-        let ticket = wait["ticket"].as_str().context("等待缺少票据")?;
+
+    fn set_wait_field(&self, id: &str, wait: &Value, field: &str, value: Value) -> Result<()> {
         let g = self.lock()?;
         let mut live = g.load(id)?;
-        let Some(index) = find_wait_index(&live, ticket) else {
-            return Ok(());
-        };
-        let waits = live["waits"].as_array_mut().unwrap();
-        if waits[index]["revision"] != wait["revision"] {
-            return Ok(());
+        if let Some(index) = current_wait(&live, wait)? {
+            if live["waits"][index][field] != value {
+                live["waits"][index][field] = value;
+                g.save(&live)?;
+            }
         }
-        let value = value.unwrap_or(Value::Null);
-        if waits[index][field] == value {
-            return Ok(());
-        }
-        waits[index][field] = value;
-        g.save(&live)?;
         Ok(())
     }
+
     pub fn wake(
         self: &Arc<Self>,
         id: &str,
@@ -928,24 +923,17 @@ impl Runtime {
         {
             return Ok(());
         }
-        let ticket = wait["ticket"].as_str().context("等待缺少票据")?;
         let generation = {
             let g = self.lock()?;
             let mut s = g.load(id)?;
-            if find_wait_index(&s, ticket).is_none() {
-                return Ok(());
-            }
+            let Some(index) = current_wait(&s, wait)? else { return Ok(()) };
             if !is_idle_for_wake(&s, &g, id) {
                 return Ok(());
             }
             match prepare_session(&mut s, &cfg, false) {
-                Ok(changed) => {
-                    if changed {
-                        g.save(&s)?;
-                    }
-                }
+                Ok(true) => g.save(&s)?,
+                Ok(false) => {}
                 Err(error) => {
-                    let index = find_wait_index(&s, ticket).context("等待已变化")?;
                     let problem = json!(error.to_string());
                     if s["waits"][index]["problem"] != problem {
                         s["waits"][index]["problem"] = problem;
@@ -956,102 +944,58 @@ impl Runtime {
             }
             count(&s, "generation")
         };
-        let authority = host.authority()?;
-        if wait["authority"] != authority {
-            return self.set_wait_field(
-                id,
-                wait,
-                "problem",
-                Some(json!("本机账户或成员身份已变化，请核对后恢复等待")),
-            );
+        let changed_account = || self.set_wait_field(
+            id, wait, "problem", json!("本机账户或成员身份已变化，请核对后恢复等待")
+        );
+        if wait["authority"] != host.authority()? {
+            return changed_account();
         }
         let c = &wait["condition"];
-        let deadline = c.get("until").and_then(Value::as_u64);
-        let expired = deadline.is_some_and(|t| now() >= t);
-        let mut result: Option<Value> = if c["kind"] == "delay" {
+        let expired = c["until"].as_u64().is_some_and(|t| now() >= t);
+        let result = if c["kind"] == "delay" {
             expired.then(|| json!({"reached":true,"time":now()}))
         } else {
             match host.condition(c) {
-                Ok(result) => {
-                    if let Some(mut value) = result {
-                        if expired && value.get("expired").is_none() {
-                            value["expired"] = json!(true);
-                        }
-                        Some(value)
-                    } else if expired {
-                        Some(timeout_observation(c, None))
-                    } else {
-                        None
+                Ok(Some(mut value)) => {
+                    if expired && value.get("expired").is_none() {
+                        value["expired"] = json!(true);
                     }
+                    Some(value)
                 }
+                Ok(None) => expired.then(|| timeout_observation(c, None)),
+                Err(error) if expired => Some(timeout_observation(c, Some(&error.to_string()))),
                 Err(error) => {
                     let msg = error.to_string();
-                    if expired {
-                        Some(timeout_observation(c, Some(&msg)))
-                    } else if ["身份", "账户", "授权", "代次", "已不在当前目录"]
-                        .iter()
-                        .any(|key| msg.contains(key))
-                    {
-                        return self.set_wait_field(
-                            id,
-                            wait,
-                            "problem",
-                            Some(json!("等待对象的身份、账户或授权已变化，请核对后恢复等待")),
-                        );
-                    } else if c["kind"] == "session" && c["trigger"] == "disconnect" {
-                        Some(json!({"finding":"unreachable","error":"未取得会话状态，不能确认已结束"}))
-                    } else {
-                        return self.set_wait_field(
-                            id,
-                            wait,
-                            "notice",
-                            Some(json!("暂时无法读取目标，正在重试")),
-                        );
+                    if ["身份", "账户", "授权", "代次", "已不在当前目录"].iter().any(|key| msg.contains(key)) {
+                        return self.set_wait_field(id, wait, "problem",
+                            json!("等待对象的身份、账户或授权已变化，请核对后恢复等待"));
                     }
+                    if c["kind"] != "session" || c["trigger"] != "disconnect" {
+                        return self.set_wait_field(id, wait, "notice", json!("暂时无法读取目标，正在重试"));
+                    }
+                    Some(json!({"finding":"unreachable","error":"未取得会话状态，不能确认已结束"}))
                 }
             }
         };
-        if result.is_none() {
+        let Some(observation) = result else {
             if !wait["notice"].is_null() {
-                self.set_wait_field(id, wait, "notice", None)?;
+                self.set_wait_field(id, wait, "notice", Value::Null)?;
             }
             return Ok(());
-        }
+        };
         if host.validate().is_err() {
             return Ok(());
         }
-        let authority_now = host.authority()?;
-        if wait["authority"] != authority_now {
-            return self.set_wait_field(
-                id,
-                wait,
-                "problem",
-                Some(json!("本机账户或成员身份已变化，请核对后恢复等待")),
-            );
+        if wait["authority"] != host.authority()? {
+            return changed_account();
         }
-        let observation = result.take().unwrap();
-        let mut g = self.lock()?;
+        let g = self.lock()?;
         let mut s = g.load(id)?;
-        if count(&s, "generation") != generation {
+        if count(&s, "generation") != generation || !is_idle_for_wake(&s, &g, id) {
             return Ok(());
         }
-        let Some(index) = find_wait_index(&s, ticket) else {
-            return Ok(());
-        };
-        if s["waits"][index]["revision"] != cfg["revision"]
-            || s["waits"][index]["authority"] != authority_now
-            || !is_idle_for_wake(&s, &g, id)
-        {
-            return Ok(());
-        }
+        let Some(index) = current_wait(&s, wait)? else { return Ok(()) };
         resume_wait(&mut s, index, &cfg, Some(observation));
-        s["state"] = json!("Running");
-        s["error"] = Value::Null;
-        s["generation"] = json!(count(&s, "generation") + 1);
-        g.save(&s)?;
-        let cancel = attach_job(&mut g, id);
-        drop(g);
-        self.spawn_job(id.to_owned(), cancel, cfg, host);
-        Ok(())
+        self.start_job(g, id.to_owned(), s, cfg, host)
     }
 }

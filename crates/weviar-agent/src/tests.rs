@@ -1693,17 +1693,22 @@ fn stop_active(rt: &Arc<Runtime>, host: Arc<dyn Host>, s: &Value) -> Value {
     {
         let mut g = rt.lock().unwrap();
         g.save(s).unwrap();
-        g.jobs.insert(
-            "a".to_owned(),
-            Active {
-                cancel: Arc::new(AtomicBool::new(false)),
-                draft: String::new(),
-            },
-        );
+        g.jobs.insert("a".to_owned(), Active::default());
     }
     rt.request(&json!({"op":"stop","session":"a"}), host, Value::Null)
         .unwrap();
     rt.lock().unwrap().load("a").unwrap()
+}
+
+#[test]
+fn repeated_stop_after_receipt_leaves_other_waits_wakeable() {
+    // Receipt arrived between the first stop and the worker checking its flag.
+    let rt = memory_runtime();
+    let mut s = session_with_wait("Running", json!({"kind":"online","device":"d"}));
+    s["stopping"] = json!(true);
+    let stopped = stop_active(&rt, Arc::new(Dummy), &s);
+    assert_eq!(stopped["state"], "Cancelled");
+    assert_eq!(rt.waiting_idle().unwrap().len(), 1);
 }
 
 #[test]
@@ -2126,6 +2131,10 @@ fn authority_change_marks_problem_and_rearm_clears_it() {
     let rearmed = rt.lock().unwrap().load("a").unwrap();
     assert!(rearmed["waits"][0]["problem"].is_null());
     assert_eq!(rearmed["waits"][0]["authority"], "new");
+    // The old probe can finish after the user rearmed the same ticket.
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    rt.note_wait_error("a", &waits[0].1).unwrap();
+    assert_eq!(rt.waiting().unwrap()[0].1, rearmed["waits"][0]);
     rt.wake("a", &rearmed["waits"][0], host.clone(), wake_cfg("r")).unwrap();
     let done = wait_session_done(&rt, "a", &host, 1);
     assert!(done["waits"].as_array().unwrap().is_empty());
@@ -3418,7 +3427,7 @@ fn memories_are_shared_across_models_and_context_delta_reports_changes() {
             &json!({"op":"memory-save","name":"偏好","value":"深色","kind":"preference"}),
         )
         .unwrap();
-        let situation = situation(&g.db, &fixture(), &cfg2, &Value::Null).unwrap();
+        let situation = situation(&g.db, &fixture(), &cfg2, Value::Null).unwrap();
         assert_eq!(situation["memory"].as_array().unwrap().len(), 2);
         let list =
             continuity::manage(&g.db, &cfg2, &Dummy, &json!({"op":"memory-list"})).unwrap();
@@ -3429,13 +3438,7 @@ fn memories_are_shared_across_models_and_context_delta_reports_changes() {
     {
         let mut g = rt.lock().unwrap();
         g.save(&s).unwrap();
-        g.jobs.insert(
-            "a".to_owned(),
-            Active {
-                cancel: Arc::new(AtomicBool::new(false)),
-                draft: String::new(),
-            },
-        );
+        g.jobs.insert("a".to_owned(), Active::default());
     }
     let append = |input: &str| {
         rt.request(
@@ -3695,7 +3698,7 @@ fn memory_snapshot_reports_omitted_count_for_recall_within_limit() {
         context::estimate(&section)
     );
     let cfg = json!({"memory":true});
-    let context = situation(&g.db, &fixture(), &cfg, &Value::Null).unwrap();
+    let context = situation(&g.db, &fixture(), &cfg, Value::Null).unwrap();
     assert_eq!(context["memory"].as_array().unwrap().len(), entries.len());
     assert_eq!(context["memory_omitted"], continuity::omitted_memory_note(omitted));
     let hint = text(&context["memory_omitted"]);
@@ -3705,7 +3708,7 @@ fn memory_snapshot_reports_omitted_count_for_recall_within_limit() {
         (Value::Array(entries.to_vec()), omitted)
     );
     assert_eq!(
-        situation(&g.db, &fixture(), &cfg, &Value::Null).unwrap(),
+        situation(&g.db, &fixture(), &cfg, Value::Null).unwrap(),
         context
     );
     drop(g);
@@ -3715,7 +3718,7 @@ fn memory_snapshot_reports_omitted_count_for_recall_within_limit() {
     let (entries, omitted) = continuity::snapshot(&g.db, &json!({"memory":true})).unwrap();
     assert!(entries.is_null());
     assert_eq!(omitted, 1);
-    let context = situation(&g.db, &fixture(), &cfg, &Value::Null).unwrap();
+    let context = situation(&g.db, &fixture(), &cfg, Value::Null).unwrap();
     assert!(context.get("memory").is_none(), "{context}");
     assert_eq!(context["memory_omitted"], continuity::omitted_memory_note(1));
     assert!(context::estimate(&json!({"memory_omitted":context["memory_omitted"]})) <= 2000);

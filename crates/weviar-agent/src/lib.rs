@@ -180,6 +180,7 @@ pub trait Host: Send + Sync + 'static {
     fn tools(&self) -> Vec<Value>;
     fn call(&self, name: &str, args: Value) -> Result<Value>;
 }
+#[derive(Default)]
 struct Active {
     cancel: Arc<AtomicBool>,
     draft: String,
@@ -230,21 +231,22 @@ impl Inner {
             .query_row([session, reference], |row| row.get(0))
     }
     fn version(&self, id: &str) -> Result<i64> {
-        self.db.query_row("SELECT version FROM session_list WHERE id=?", [id], |r| r.get(0))
+        self.db.prepare_cached("SELECT version FROM session_list WHERE id=?")?
+            .query_row([id], |r| r.get(0))
             .context("未找到会话")
     }
     // Mutations append to the journal. Keep its immutable prefix in SQLite
     // instead of rebuilding thousands of Value maps under the runtime lock.
     // Repairing a legacy closing answer and reading a trace need the full log.
     fn snapshot(&self, id: &str, full: bool) -> Result<(i64, Value)> {
-        let (version, body, base): (i64, String, Option<u64>) = self.db.query_row(
+        let (version, body, base): (i64, String, Option<u64>) = self.db.prepare_cached(
             "SELECT s.rowid, CASE WHEN l.head_bytes IS NULL THEN body
                     ELSE CAST(substr(CAST(body AS BLOB),1,l.head_bytes) AS TEXT) || '[]}' END,
                     l.event_count
              FROM sessions s LEFT JOIN session_list l
                ON NOT ?2 AND l.version=s.rowid AND l.id=s.id AND l.head_bytes IS NOT NULL
-             WHERE s.id=?1",
-            params![id,full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+             WHERE s.id=?1")?
+            .query_row(params![id,full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .context("未找到会话")?;
         let mut s: Value = serde_json::from_str(&body)?;
         if let Some(base) = base { s["_event_base"] = json!(base); }
@@ -261,6 +263,22 @@ impl Inner {
         self.jobs.remove(text(&s["id"]));
         Ok(())
     }
+    fn stop(&mut self, id: &str, s: &mut Value, notice: Option<&str>) -> Result<()> {
+        actions::abandon(s);
+        s["state"] = json!("Cancelled");
+        if s["stopping"] == true {
+            s["stopping"] = json!(false);
+        }
+        if let Some(message) = notice {
+            s["error"] = Value::Null;
+            event(s, "status", message);
+        }
+        self.save(s)?;
+        if let Some(job) = self.jobs.remove(id) {
+            job.cancel.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
     fn save(&self, s: &Value) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         Self::persist(&tx, s)?;
@@ -273,8 +291,8 @@ impl Inner {
         let count = event_count(s);
         let broken = budget::broken_final(s);
         let head_bytes = if count < 256 {
-            db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
-                params![id, serde_json::to_string(s)?])?;
+            db.prepare_cached("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)")?
+                .execute(params![id, serde_json::to_string(s)?])?;
             None
         } else {
             // Emit the event array last. The byte boundary belongs only to this
@@ -291,25 +309,26 @@ impl Inner {
                 // Copy the previous array up to (but excluding) its closing ]}.
                 // BLOB slicing counts bytes, even for UTF-8 and escaped strings.
                 tail.replace_range(..1, if count > base as usize { "," } else { "" });
-                let changed = db.execute(
+                let changed = db.prepare_cached(
                     "INSERT OR REPLACE INTO sessions(id,body)
                      SELECT s.id, ?2 || substr(CAST(body AS BLOB),l.head_bytes+1,
                          length(CAST(body AS BLOB))-l.head_bytes-2) || ?3
                      FROM sessions s JOIN session_list l ON l.version=s.rowid AND l.id=s.id
                      WHERE s.id=?1 AND l.head_bytes IS NOT NULL AND l.event_count=?4",
-                    params![id,head,tail,base],
-                )?;
+                )?.execute(params![id,head,tail,base])?;
                 ensure!(changed == 1, "会话记录已变化，请重新读取");
             } else {
-                db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,? || ?)", params![id,head,tail])?;
+                db.prepare_cached("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,? || ?)")?
+                    .execute(params![id,head,tail])?;
             }
             (!broken).then_some(head.len())
         };
         let state = if broken { "Paused" } else { text(&s["state"]) };
         let wait = continuity::wait_list(s);
-        db.execute(
+        db.prepare_cached(
             "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain,head_bytes,event_count,wait_json,idle)
              VALUES(?,?,?,?,?,?,?,?,?)",
+        )?.execute(
             params![db.last_insert_rowid(),id,text(&s["title"]),state,s["inflight"].is_object(),head_bytes,count,wait,continuity::idle(s)],
         )?;
         Ok(())
@@ -322,7 +341,7 @@ impl Inner {
         } else {
             ""
         };
-        let mut q = self.db.prepare(&format!(
+        let mut q = self.db.prepare_cached(&format!(
             "SELECT version,id,title,state,uncertain,wait_json FROM session_list
              WHERE version < ? {filter} ORDER BY version DESC LIMIT 201"
         ))?;
@@ -342,22 +361,40 @@ impl Inner {
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let next = (rows.len() > 200).then(|| rows[199]["version"].clone());
         rows.truncate(200);
-        Ok(json!({"sessions":rows,"next":next}))
+        let mut page = json!({"next":next});
+        page["sessions"] = Value::Array(rows);
+        Ok(page)
     }
 }
-fn attach_job(g: &mut Inner, id: &str) -> Arc<AtomicBool> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Some(old) = g.jobs.insert(
-        id.to_owned(),
-        Active {
-            cancel: cancel.clone(),
-            draft: String::new(),
-        },
-    ) {
-        old.cancel.store(true, Ordering::Release)
+// Only a current, indexed journal has its event array last. On an incremental
+// read, skip the immutable prefix without constructing a Value for every event.
+fn panel_page(mut body: String, index: Option<(usize, usize)>, after: usize) -> Result<(Value, usize)> {
+    if let Some((head, count)) = index {
+        let mut tail = Vec::new();
+        if count != after {
+            let journal = body.get(head..).and_then(|s| s.strip_suffix('}')).context("会话事件缺失")?;
+            let raw: Vec<&serde_json::value::RawValue> = serde_json::from_str(journal)?;
+            ensure!(raw.len() == count && after <= count, "会话事件已变化");
+            tail = raw[after..].iter().map(|v| serde_json::from_str(v.get()))
+                .collect::<serde_json::Result<_>>()?;
+        }
+        ensure!(body.is_char_boundary(head) && body.as_bytes().get(head) == Some(&b'['), "会话事件缺失");
+        body.truncate(head);
+        body.push_str("[]}");
+        let mut s: Value = serde_json::from_str(&body)?;
+        s["events"] = Value::Array(tail);
+        return Ok((s, after));
     }
-    cancel
+    let mut s = serde_json::from_str(&body)?;
+    budget::recover_final(&mut s);
+    let events = s["events"].as_array_mut().context("会话事件缺失")?;
+    if after == 0 || after > events.len() {
+        return Ok((s, 0));
+    }
+    *events = events.split_off(after);
+    Ok((s, after))
 }
+
 // Shared validation and normalization for user actions and automatic wake-ups.
 // Returns whether the session changed and must be saved.
 fn prepare_session(s: &mut Value, config: &Value, append: bool) -> Result<bool> {
@@ -503,18 +540,22 @@ impl Runtime {
                 return Ok(json!({"id":id,"version":version,"same":true,"draft":draft}));
             }
             let draft = draft.to_owned();
-            let body: String = inner.db.query_row(
-                "SELECT body FROM sessions WHERE id=?", [&id], |r| r.get(0)
-            )?;
+            let after = req["after"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+            let (body, index) = inner.db.prepare_cached(
+                "SELECT s.body,l.head_bytes,l.event_count FROM sessions s LEFT JOIN session_list l
+                 ON s.id=l.id AND s.rowid=l.version AND ?2 BETWEEN l.event_count/2 AND l.event_count
+                 WHERE s.id=?1"
+            )?.query_row(params![id, i64::try_from(after).unwrap_or(0)], |r| {
+                Ok((r.get(0)?, r.get::<_, Option<usize>>(1)?.zip(r.get(2)?)))
+            })?;
             drop(inner);
-            let mut s = serde_json::from_str(&body)?;
-            budget::recover_final(&mut s);
-            let events = s["events"].as_array().context("会话事件缺失")?;
-            let after = req["after"].as_u64().filter(|n| *n <= events.len() as u64).unwrap_or(0) as usize;
+            let (mut s, after) = panel_page(body, index, after)?;
             let waits = s["waits"].as_array().map(Vec::as_slice).unwrap_or_default();
-            return Ok(
-                json!({"id":id,"events":&events[after..],"after":after,"version":version,"state":s["state"],"error":s["error"],"approval":s["approval"],"waits":waits,"uncertain":s["inflight"],"budget":budget::report(&s),"activity":s["activity"],"ongoing":trace::ongoing(host.as_ref(), &s),"route":s["route"],"draft":draft}),
-            );
+            let mut view = json!({"id":id, "after":after, "version":version, "state":s["state"], "error":s["error"],
+                "approval":s["approval"], "waits":waits, "uncertain":s["inflight"], "budget":budget::report(&s),
+                "activity":s["activity"], "ongoing":trace::ongoing(host.as_ref(), &s), "route":s["route"], "draft":draft});
+            view["events"] = s["events"].take();
+            return Ok(view);
         }
         let mut s = if id.is_empty() && op == "start" {
             id = new_id(&inner.db)?;
@@ -527,11 +568,7 @@ impl Runtime {
         // request, require credentials or expose history to a new profile.
         if op == "resolve-stop" {
             settle_receipt(&mut s, req, active)?;
-            actions::abandon(&mut s);
-            s["state"] = json!("Cancelled");
-            s["error"] = Value::Null;
-            event(&mut s, "status", &format!("已登记核对结果并停止：{}", input));
-            inner.save(&s)?;
+            inner.stop(&id, &mut s, Some(&format!("已登记核对结果并停止：{input}")))?;
             return Ok(json!({"id":id}));
         }
         if op == "stop" {
@@ -546,14 +583,7 @@ impl Runtime {
                 return Ok(json!({"id":id}));
             }
             ensure!(s["inflight"].is_null(), "请先核对已提交操作的结果");
-            actions::abandon(&mut s);
-            s["state"] = json!("Cancelled");
-            s["error"] = Value::Null;
-            event(&mut s, "status", "用户已停止");
-            inner.save(&s)?;
-            if let Some(j) = inner.jobs.remove(&id) {
-                j.cancel.store(true, Ordering::Release)
-            }
+            inner.stop(&id, &mut s, Some("用户已停止"))?;
             return Ok(json!({"id":id}));
         }
         if op == "unwait" {
@@ -679,45 +709,55 @@ impl Runtime {
                 "请输入有效消息（最多 32000 字节）"
             );
             event(&mut s, "user", input);
+            if op != "append" {
+                budget::reset_answer_mode(&mut s);
+                s["stopping"] = json!(false);
+                actions::abandon(&mut s);
+                s["progress"] = Value::Null;
+                consume(&mut s);
+                if op == "start" {
+                    s["turn_start"] = json!(s["messages"].as_array().unwrap().len());
+                } else {
+                    s["targets"] = Value::Null;
+                    s["page"] = Value::Null;
+                }
+            }
+            let mut message = pictures::message(&mut s, input, uploads)?;
+            message["context"] = situation(&inner.db, &s, &config, environment)?;
             if op == "append" {
                 if !s["pending"].is_array() {
-                    s["pending"] = json!([])
+                    s["pending"] = json!([]);
                 }
-                let mut entry = pictures::message(&mut s, input, uploads)?;
-                entry["context"] = situation(&inner.db, &s, &config, &environment)?;
-                s["pending"].as_array_mut().unwrap().push(entry);
+                s["pending"].as_array_mut().unwrap().push(message);
                 inner.save(&s)?;
                 return Ok(json!({"id":id}));
             }
-        }
-        if matches!(op, "start" | "correct") {
-            budget::reset_answer_mode(&mut s);
-            s["stopping"] = json!(false);
-            actions::abandon(&mut s);
-            s["progress"] = Value::Null;
-            consume(&mut s);
-            if op == "correct" {
-                for key in ["targets", "page"] {
-                    s[key] = Value::Null
-                }
-            }
-            if op == "start" {
-                s["turn_start"] = json!(s["messages"].as_array().unwrap().len());
-            }
-            let mut message = pictures::message(&mut s, input, uploads)?;
-            message["context"] = situation(&inner.db, &s, &config, &environment)?;
             push(&mut s, message);
         }
+        self.start_job(inner, id.clone(), s, config, host)?;
+        Ok(json!({"id":id}))
+    }
+
+    // The new generation must be durable before replacing the previous worker.
+    // Release the lock before starting inference, including for a background wake.
+    fn start_job(
+        self: &Arc<Self>,
+        mut inner: std::sync::MutexGuard<'_, Inner>,
+        key: String,
+        mut s: Value,
+        config: Value,
+        host: Arc<dyn Host>,
+    ) -> Result<()> {
         s["state"] = json!("Running");
         s["error"] = Value::Null;
         s["generation"] = json!(count(&s, "generation") + 1);
         inner.save(&s)?;
-        let cancel = attach_job(&mut inner, &id);
+        let job = Active::default();
+        let cancel = job.cancel.clone();
+        if let Some(old) = inner.jobs.insert(key.clone(), job) {
+            old.cancel.store(true, Ordering::Release);
+        }
         drop(inner);
-        self.spawn_job(id.clone(), cancel, config, host);
-        Ok(json!({"id":id}))
-    }
-    fn spawn_job(self: &Arc<Self>, key: String, cancel: Arc<AtomicBool>, config: Value, host: Arc<dyn Host>) {
         let rt = self.clone();
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -737,6 +777,7 @@ impl Runtime {
                 }
             }
         });
+        Ok(())
     }
 
     // Only completed turns can enter a rolling summary. The first goal and all
@@ -865,21 +906,14 @@ impl Runtime {
         loop {
             host.validate()?;
             let (version, mut s) = {
-                let g = self.lock()?;
-                check(cancel)?;
-                g.snapshot(id, false)?
-            };
-            if s["stopping"] == true {
                 let mut g = self.lock()?;
                 check(cancel)?;
-                let mut current = g.load(id)?;
-                actions::abandon(&mut current);
-                current["state"] = json!("Cancelled");
-                current["stopping"] = json!(false);
-                g.save(&current)?;
-                g.jobs.remove(id);
-                return Ok(());
-            }
+                let (version, mut s) = g.snapshot(id, false)?;
+                if s["stopping"] == true {
+                    return g.stop(id, &mut s, None);
+                }
+                (version, s)
+            };
             if let Some(calls) = actions::pending(&s) {
                 if !self.tool_round(id, cancel, config, host, &tools, calls, budget)? {
                     return Ok(());
@@ -1059,14 +1093,14 @@ fn situation(
     db: &Connection,
     s: &Value,
     config: &Value,
-    environment: &Value,
+    environment: Value,
 ) -> Result<Value> {
     let mut object = serde_json::Map::new();
     if !s["page"].is_null() {
         object.insert("page".into(), s["page"].clone());
     }
     if !environment.is_null() {
-        object.insert("environment".into(), environment.clone());
+        object.insert("environment".into(), environment);
     }
     if config["memory"] == true {
         let (memory, omitted) = continuity::snapshot(db, config)?;
