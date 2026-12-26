@@ -20,6 +20,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
 from network_components import host  # noqa: E402
+from node_package import PackageFiles  # noqa: E402
 
 GROUPS = {
     # Release tooling. Needs no built node.
@@ -97,19 +98,16 @@ def inherited():
 def programs(arch):
     """Point the tests at this build. Return what is still missing."""
     windows = arch.startswith('windows-')
-    suffix = '.exe' if windows else ''
-    native = ROOT / 'terminal-prototype/target/release'
-    rclone = ROOT / 'output/rclone' / arch / f'rclone{suffix}'
-    library = 'workbench_terminal_prototype.dll' if windows else 'libworkbench_terminal_prototype.so'
-    required = [native / f'wevia{suffix}', native / f'workbench{suffix}',
-                native / f'workbench-terminal{suffix}', native / library, rclone]
-    env = {**inherited(), 'WEVIA_TEST_BINARY': str(required[0])}
+    package = PackageFiles(arch)
+    required = [ROOT / path for path in package.restore.values()]
+    rclone = ROOT / package.restore[package.tools + package.rclone]
+    env = {**inherited(), 'WEVIA_TEST_BINARY': str(ROOT / package.restore[package.launcher])}
     if rclone.is_file():
         env['PATH'] = str(rclone.parent) + os.pathsep + env.get('PATH', '')
         env['WEVIA_TEST_LIFETIME_RCLONE'] = str(rclone)
         if not windows:
             env['WEVIA_TEST_PAIRED_RCLONE'] = str(rclone)
-    env['WEVIA_TEST_TERMINAL'] = str(required[2])
+    env['WEVIA_TEST_TERMINAL'] = str(ROOT / package.restore[package.terminal])
     missing = [str(path.relative_to(ROOT)) for path in required if not path.is_file()]
     if not windows and not (shutil.which('sshd') or Path('/usr/sbin/sshd').is_file()):
         missing.append('OpenSSH Server')

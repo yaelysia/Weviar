@@ -43,6 +43,8 @@ python -B tools/prepare-node-release.py status --revision <提交或标签>
 
 实际 ZIP 的冒烟验证隔离节点能启动，健康接口返回匹配的版本、协议和状态标识，页面响应与包内文件一致。首次启动尚未入域时织域端点允许为空。完整包验收复用此次构建及 ZIP。Rust 测试和 release 构建分别核对退出码，release 构建可用 `cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml`。依赖可用后运行真实 SSH、发行版 Rclone 和原生库相关用例，缺依赖导致的跳过要如实记录。
 
+桌面包的启动器、终端程序、系统库、网络组件和 Rclone 路径由 [PackageFiles](../tools/node_package.py) 按目标平台声明。构建、解包回归和发布前资产检查共用此清单。平台、文件内容、执行权限、版本和许可证仍由各入口单独核对。计算清单和构建缓存的文件摘要时分块读取，Python 3.10 也可运行验包测试。
+
 CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Node 24，旧 Git 容器使用发行版 Python。发行包绑定验收提交。同一 PR 的新提交取消旧运行。仅修改根 `README.md`、`AGENTS.md` 或 `docs/` 的普通说明时跳过自动工作流。`NODE-README.md`、Skills、发行配置和代码变动保留 Windows 和 Linux 验证，手动验收运行完整流程。
 
 ### CI 作业

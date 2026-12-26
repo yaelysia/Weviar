@@ -21,25 +21,17 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import network_components  # noqa: E402
-from network_components import NETWORK_NATIVE, PIGEONS_COMMIT, PIGEONS_PATCH, PIGEONS_REVISION, pigeons_name  # noqa: E402
+from network_components import NETWORK_NATIVE, PIGEONS_COMMIT, PIGEONS_PATCH, PIGEONS_REVISION, pigeons_name, sha256_file  # noqa: E402
+from node_package import CORE_NATIVE, NATIVE, PIGEONS_FILES, PackageFiles, system_library  # noqa: E402
 
 RELEASE = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))
 BINS = ROOT / 'output/terminal'
 VERSION = RELEASE['version']
-CORE_NATIVE = ('wevia', 'workbench', 'workbench-terminal')
-NATIVE = (*CORE_NATIVE, NETWORK_NATIVE)
 NETWORK_LICENSES = ('LICENSE-MIT', 'LICENSE-APACHE', 'README.md')
-PIGEONS_FILES = ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt')
 NATIVE_TLS_LICENSES = ('NATIVE-TLS.md', 'rcgen-LICENSE.txt', 'tokio-rustls-LICENSE-MIT.txt',
                        'tokio-rustls-LICENSE-APACHE.txt')
 
 
-def system_library(arch):
-    if arch.startswith('windows-'):
-        return 'workbench_terminal_prototype.dll'
-    if arch.startswith('darwin-'):
-        return 'libworkbench_terminal_prototype.dylib'
-    return 'libworkbench_terminal_prototype.so'
 WEB_TYPES = {'.html', '.css', '.js'}
 RCLONE_VERSION = '1.76.0'
 RCLONE_ASSETS = {
@@ -178,15 +170,6 @@ def bundle_rclone(output, arch):
     archive_file(output, license_path, f'app/tool-bin/{arch}/RCLONE-LICENSE.txt')
 
 
-def bundle_pigeons(output, binaries, arch):
-    prefix = f'app/tool-bin/{arch}/'
-    name = pigeons_name(arch)
-    archive_file(output, binaries / name, prefix + name, executable=True)
-    for name in PIGEONS_FILES:
-        archive_file(output, ROOT / 'vendor/pigeons' / name, prefix + name)
-    archive_file(output, binaries / 'build.json', 'app/build.json')
-
-
 def node_dashboard():
     return (ROOT / 'cc.html').read_text(encoding='utf-8')
 
@@ -222,24 +205,19 @@ def application_files():
 
 
 def native_manifest(binaries, arch, revision):
-    suffix = '.exe' if arch.startswith('windows-') else ''
-    hashes = {}
-    for name in [*(name + suffix for name in NATIVE), system_library(arch), pigeons_name(arch)]:
-        path = binaries / name
-        hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    hashes = {name: sha256_file(binaries / name) for name in PackageFiles(arch).native.values()}
     return {'commit': revision, 'version': VERSION, 'platform': arch, 'sha256': hashes,
             'components': {'pigeons': {'revision': PIGEONS_REVISION, 'upstream_commit': PIGEONS_COMMIT,
-                'patch_sha256': hashlib.sha256((ROOT / PIGEONS_PATCH).read_bytes()).hexdigest()}}}
+                'patch_sha256': sha256_file(ROOT / PIGEONS_PATCH)}}}
 
 
 def native_build(binaries, arch, revision):
-    suffix = '.exe' if arch.startswith('windows-') else ''
     manifest = ROOT / 'terminal-prototype/Cargo.toml'
     target = ROOT / 'terminal-prototype/target'
     subprocess.run(['cargo', 'build', '--bins', '--lib', '--release', '--locked', '--manifest-path', str(manifest),
                     '--target-dir', str(target)], check=True)
     binaries.mkdir(parents=True, exist_ok=True)
-    for name in [*(name + suffix for name in CORE_NATIVE), system_library(arch)]:
+    for name in PackageFiles(arch).core.values():
         shutil.copy2(target / 'release' / name, binaries / name)
     for component in network_components.prepare(arch):
         shutil.copy2(component, binaries / component.name)
@@ -260,8 +238,8 @@ def verify_native_build(binaries, arch, revision):
 
 def build(path, arch, binaries, with_rclone=False):
     windows = arch.startswith('windows-')
-    extension = '.exe' if windows else ''
-    for name in [*(name + extension for name in NATIVE), system_library(arch), pigeons_name(arch)]:
+    layout = PackageFiles(arch)
+    for name in layout.native.values():
         native = binaries / name
         if not native_binary_matches(native, arch):
             raise ValueError(f'{native} does not match the release target {arch}.')
@@ -269,7 +247,8 @@ def build(path, arch, binaries, with_rclone=False):
     stage = path.with_suffix('.tmp')
     try:
         with zipfile.ZipFile(stage, 'w', zipfile.ZIP_DEFLATED) as output:
-            archive_file(output, binaries / ('wevia' + extension), 'Wevia.exe' if windows else 'wevia', executable=True)
+            for entry, name in layout.native.items():
+                archive_file(output, binaries / name, entry, executable=True)
             archive_file(output, ROOT / 'NODE-README.md', 'README.md')
             for name, source in sorted(files.items()):
                 prefix = 'app/web/' if source.suffix in WEB_TYPES else 'app/'
@@ -277,15 +256,8 @@ def build(path, arch, binaries, with_rclone=False):
                     output.writestr(prefix + name,node_dashboard().encode('utf-8'))
                 else:
                     archive_file(output, source, prefix + name)
-            for name in ('workbench', 'workbench-terminal'):
-                artifact = name + extension
-                archive_file(output, binaries / artifact, f'app/terminal-bin/{arch}/{artifact}', executable=True)
-            library = system_library(arch)
-            archive_file(output, binaries / library, f'app/terminal-bin/{arch}/{library}', executable=True)
             for name in NATIVE_TLS_LICENSES:
                 archive_file(output, ROOT / 'vendor/native-tls' / name, 'app/licenses/' + name)
-            network = NETWORK_NATIVE + extension
-            archive_file(output, binaries / network, f'app/tool-bin/{arch}/{network}', executable=True)
             for name in NETWORK_LICENSES:
                 archive_file(output, ROOT / 'vendor/pigeons' / name, 'app/licenses/pigeons/' + name)
             for name in ('markdown-it.min.js', 'markdown-it.LICENSE', 'markdown-it.json', 'xterm.js','xterm.css','xterm.LICENSE'):
@@ -297,7 +269,9 @@ def build(path, arch, binaries, with_rclone=False):
                 raise ValueError('Wevia Skill references are missing.')
             for source in [skill/'SKILL.md', *references]:
                 archive_file(output, source, 'app/' + source.relative_to(ROOT).as_posix())
-            bundle_pigeons(output, binaries, arch)
+            for name in PIGEONS_FILES:
+                archive_file(output, ROOT / 'vendor/pigeons' / name, layout.tools + name)
+            archive_file(output, binaries / 'build.json', 'app/build.json')
             if with_rclone:
                 bundle_rclone(output, arch)
             if windows:

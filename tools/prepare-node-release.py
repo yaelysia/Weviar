@@ -1,6 +1,5 @@
 """Plan a node release, validate its packages, or check its public status."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,9 +13,12 @@ from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from network_components import PIGEONS_REVISION, sha256_file  # noqa: E402
+from node_package import PackageFiles  # noqa: E402
+
 REPOSITORY = 'yaelysia/Weviar'
 TARGETS = ('linux-x86_64', 'windows-x86_64')
-PIGEONS_REVISION = 'v0.2.4-weviar.1'
 ALPHA_CHECKS = ('updates', 'sftp', 'ui')
 
 
@@ -105,17 +107,7 @@ def verify(release, target):
 
 def restore(release, target):
     package = package_path(release, target)
-    windows = target.startswith('windows-')
-    suffix = '.exe' if windows else ''
-    library = ('workbench_terminal_prototype.dll' if windows else
-               'libworkbench_terminal_prototype.dylib' if target.startswith('darwin-') else
-               'libworkbench_terminal_prototype.so')
-    prefix = f'app/terminal-bin/{target}/'
-    native = Path('terminal-prototype/target/release')
-    rclone = f'rclone{suffix}'
-    files = {'Wevia.exe' if windows else 'wevia': native / f'wevia{suffix}',
-             **{prefix + name: native / name for name in (f'workbench{suffix}', f'workbench-terminal{suffix}', library)},
-             f'app/tool-bin/{target}/{rclone}': Path('output/rclone') / target / rclone}
+    files = PackageFiles(target).restore
     with zipfile.ZipFile(package) as archive:
         if json.loads(archive.read('app/wevia-release.json')) != release:
             raise ValueError(f'{package}: unexpected build metadata.')
@@ -200,18 +192,7 @@ def verify_packages(folder, release):
     checksums = []
     for name, target in sorted(expected.items()):
         path = folder / name
-        windows = target.startswith('windows-')
-        suffix = '.exe' if windows else ''
-        library = ('workbench_terminal_prototype.dll' if windows else
-                   'libworkbench_terminal_prototype.dylib' if target.startswith('darwin-') else
-                   'libworkbench_terminal_prototype.so')
-        prefix = f'app/terminal-bin/{target}/'
-        required = {'Wevia.exe' if windows else 'wevia', 'app/wevia-release.json',
-                    prefix + 'workbench' + suffix, prefix + 'workbench-terminal' + suffix,
-                    prefix + library, f'app/tool-bin/{target}/weviar-pigeons{suffix}', f'app/tool-bin/{target}/rclone{suffix}', 'app/build.json',
-                    f'app/tool-bin/{target}/pigeons-{PIGEONS_REVISION}{suffix}',
-                    f'app/tool-bin/{target}/PIGEONS.md', f'app/tool-bin/{target}/PIGEONS-LICENSE-MIT.txt',
-                    f'app/tool-bin/{target}/PIGEONS-LICENSE-APACHE.txt'}
+        required = PackageFiles(target).required
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
             if len(names) != len(set(names)) or not required.issubset(names):
@@ -227,9 +208,7 @@ def verify_packages(folder, release):
                 raise ValueError(f'{name}: packaged Pigeons build record differs from the accepted component.')
             if any(archive.getinfo(item).file_size == 0 for item in required):
                 raise ValueError(f'{name}: an empty required component was found.')
-        with path.open('rb') as package:
-            digest = hashlib.file_digest(package, 'sha256').hexdigest()
-        checksums.append(f'{digest}  {name}\n')
+        checksums.append(f'{sha256_file(path)}  {name}\n')
     apk = android_package(release)
     if apk:
         checksums.append(f"{release['android_sha256']}  {apk}\n")

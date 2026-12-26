@@ -86,6 +86,9 @@ class PublishPackageTest(unittest.TestCase):
 
     def test_complete_set_produces_exact_download_checksums(self):
         self.assertEqual(set(publish.TARGETS), {'linux-x86_64', 'windows-x86_64'})
+        # Cross multiple reads and leave a partial last block.
+        with zipfile.ZipFile(next(self.packages.iterdir()), 'a') as archive:
+            archive.writestr('app/chunks', b'x' * (1024 * 1024 + 1))
         expected = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in self.packages.iterdir()}
         publish.verify_packages(self.folder, self.release)
         lines = (self.packages / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
