@@ -203,10 +203,7 @@ mod invitation_tests {
     use super::*;
     #[test]
     fn keys_are_validated_and_added_idempotently_without_overwriting() {
-        use base64::Engine;
-        let mut raw=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-        raw.extend([42u8;32]);
-        let text=format!("ssh-ed25519 {} fixture",base64::engine::general_purpose::STANDARD.encode(raw));
+        let text = format!("{} fixture", super::super::mesh::fixture::key(42));
         let key=invitation_key(&text).unwrap();
         assert!(invitation_key(&format!("{text}\n{key}")).is_err());
         assert!(invitation_key("ssh-ed25519 AAAA").is_err());

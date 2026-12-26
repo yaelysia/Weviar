@@ -1,11 +1,8 @@
 use super::*;
 use serde_json::json;
 
-fn key(seed:u8)->String {
-    let mut bytes=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-    bytes.extend([seed;32]);
-    format!("ssh-ed25519 {}",STANDARD.encode(bytes))
-}
+use super::fixture::key;
+
 fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
     let incarnation=hex(&[generation;16]);
     let member=if current_profile(state).unwrap().is_some_and(|p|p.incarnation!=incarnation) {

@@ -155,23 +155,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::{mesh, projects, write_json};
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use std::path::Path;
-
-    fn member(state: &Path, seed: u8) -> mesh::Profile {
-        let mut bytes = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-        bytes.extend([seed; 32]);
-        let key = format!("ssh-ed25519 {}", STANDARD.encode(bytes));
-        let profile = mesh::Profile {
-            endpoint: format!("{seed:02x}").repeat(32), member: mesh::local_member(state).unwrap(),
-            incarnation: format!("{seed:02x}").repeat(16),
-            ssh_access:Some(mesh::SshAccess {user: "fixture".into(), control_port: 18769,
-                public_key: key.clone(), host_keys: vec![key]}), native_access:None, name: "fixture".into(),
-        };
-        write_json(&state.join("mesh/profile.json"), &json!(profile)).unwrap();
-        profile
-    }
+    use crate::node::{mesh::{self, fixture::member}, projects};
 
     #[cfg(windows)]
     #[test]

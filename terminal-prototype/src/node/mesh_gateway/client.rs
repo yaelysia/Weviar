@@ -147,57 +147,50 @@ impl Flight {
     }
 
     pub(super) fn connect_spare(state: &Path, target: &str, timeout: Duration) -> Result<Self> {
-        Self::dial(state,target,timeout,None,None,broker::Class::Bulk)
+        Self::dial(state,target,timeout,None,broker::Class::Bulk)
     }
 
     pub(super) fn connect_before(state: &Path, target: &str, timeout: Duration, until: Option<Instant>) -> Result<Self> {
-        Self::dial(state,target,timeout,until,None,broker::Class::Normal)
+        Self::dial(state,target,timeout,until,broker::Class::Normal)
     }
 
-    fn dial(state:&Path, target:&str, timeout:Duration, until:Option<Instant>, attempt:Option<&Attempt>, class:broker::Class) -> Result<Self> {
-        ensure!(hex(target,64), "织域设备地址无效。");
+    fn dial(state:&Path, target:&str, timeout:Duration, until:Option<Instant>, class:broker::Class) -> Result<Self> {
         let maximum = Instant::now() + timeout;
         let end = until.map_or(maximum, |until| until.min(maximum));
-        Self::dial_policy(state, target, end, attempt, class)
+        Self::dial_policy(state, target, end, None, class)
     }
 
     fn dial_policy(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>, class:broker::Class) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
         let (mode, proxy) = crate::node::route_settings::policy(state, target)?;
-        match mode.as_str() {
-            "auto" => Self::dial_auto(state, target, end, attempt, class),
-            "direct" => {
-                let preferred = end.min(Instant::now() + PREFERENCE_WINDOW);
-                match Self::dial_forced(state, target, preferred, attempt, class, &broker::Force::Direct) {
-                    Ok(flight) => Ok(flight),
-                    Err(error) if attempt.is_some_and(|a| a.claimed()) => Err(error),
-                    Err(_) => Self::dial_auto(state, target, end, attempt, class),
-                }
-            }
-            "proxy" => {
-                let force = broker::Force::Proxy(proxy);
-                let preferred = end.min(Instant::now() + PREFERENCE_WINDOW);
-                match Self::dial_forced(state, target, preferred, attempt, class, &force) {
-                    Ok(flight) => Ok(flight),
-                    Err(error) if attempt.is_some_and(|a| a.claimed()) => Err(error),
-                    Err(_) => Self::dial_auto(state, target, end, attempt, class),
-                }
-            }
-            "only" => {
-                let force = broker::Force::Proxy(proxy);
-                Self::dial_forced(state, target, end, attempt, class, &force)
-            }
+        let force = match mode.as_str() {
+            "auto" => return Self::dial_route(state, target, end, attempt, class, None),
+            "direct" => broker::Force::Direct,
+            "proxy" | "only" => broker::Force::Proxy(proxy),
             _ => anyhow::bail!("线路策略无效。"),
+        };
+        let strict = mode == "only";
+        let preferred = if strict { end } else { end.min(Instant::now() + PREFERENCE_WINDOW) };
+        match Self::dial_route(state, target, preferred, attempt, class, Some(&force)) {
+            Err(_) if !strict && !attempt.is_some_and(|a| a.claimed()) =>
+                Self::dial_route(state, target, end, attempt, class, None),
+            result => result,
         }
     }
 
-    fn dial_auto(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>, class:broker::Class) -> Result<Self> {
+    fn dial_route(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>,
+        class:broker::Class, force:Option<&broker::Force>) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
         let started = Instant::now();
-        if let Some((socket, route, reused)) = broker::open(state, target, end, class, |socket| {
+        let observe = |socket: &TcpStream| {
             if let Some(a) = attempt { a.track(Arc::new(Link::Socket(socket.try_clone()?)))?; }
             Ok(())
-        })? {
+        };
+        let resident = match force {
+            Some(route) => Some(broker::open_forced(state, target, end, class, route, observe)?),
+            None => broker::open(state, target, end, class, observe)?,
+        };
+        if let Some((socket, route, reused)) = resident {
             return Self::resident(socket,route,reused,started,end);
         }
         let started = Instant::now();
@@ -216,17 +209,6 @@ impl Flight {
         let flight = Self { input, output, link, timer: Some(timer), member_watch: None, idle_watch:None, relay:None, native_path:b'?', reused:false };
         if let Some(a) = attempt { a.track(flight.link.clone())?; }
         Ok(flight)
-    }
-
-    fn dial_forced(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>,
-        class:broker::Class, force:&broker::Force) -> Result<Self> {
-        ensure!(hex(target,64), "织域设备地址无效。");
-        let started = Instant::now();
-        let (socket, route, reused) = broker::open_forced(state, target, end, class, force, |socket| {
-            if let Some(a) = attempt { a.track(Arc::new(Link::Socket(socket.try_clone()?)))?; }
-            Ok(())
-        })?;
-        Self::resident(socket,route,reused,started,end)
     }
 
     fn resident(socket:TcpStream, route:u8, reused:bool, started:Instant, end:Instant)->Result<Self> {
@@ -389,7 +371,7 @@ fn exchange(
     state:&Path, local:&mesh::Profile, target:&mesh::Profile, traffic:Traffic<'_>,
 ) -> Result<(Flight,Reply)> {
     let class = if matches!(traffic,Traffic::Sync(_)) {broker::Class::Bulk} else {broker::Class::Normal};
-    let flight = Flight::dial(state,&target.endpoint,Duration::from_secs(30),None,None,class)?;
+    let flight = Flight::dial(state,&target.endpoint,Duration::from_secs(30),None,class)?;
     exchange_on(state, local, target, traffic, flight, None)
 }
 
@@ -567,7 +549,7 @@ pub fn probe(state:&Path, expected:&mesh::Profile, path:&str, proxy:&str) -> Res
             let limit = if path == "relay" { Duration::from_secs(super::RELAY_HANDSHAKE_SECS) }
                 else { Duration::from_secs(super::DIRECT_HANDSHAKE_SECS) };
             let end = raw.map_or(started + limit, |until| until.min(started + limit));
-            let flight = Flight::dial_forced(state, endpoint, end, None, broker::Class::ssh(), &force)?;
+            let flight = Flight::dial_route(state, endpoint, end, None, broker::Class::ssh(), Some(&force))?;
             let reused = flight.reused;
             let (flight, _reply) = exchange_on(state, local, target, Traffic::Ssh, flight, None)?;
             (flight, reused)
@@ -583,7 +565,7 @@ pub fn probe(state:&Path, expected:&mesh::Profile, path:&str, proxy:&str) -> Res
                 let flight=super::relay::handshake(state,local,hop,target,flight,false)?;
                 let (flight,_)=exchange_on(state,local,target,Traffic::Ssh,flight,Some(attempt))?;
                 Ok((flight,reused))
-            },Ok)?
+            },Ok).map_err(|failure| failure.error)?
         }
         _ => unreachable!(),
     };
@@ -611,19 +593,8 @@ fn route_label(native_path: u8, member_relay: bool) -> &'static str {
     }
 }
 
-fn record_actual(state:&Path, target:&mesh::Profile, flight:&Flight, started:Instant, reason:&str) {
-    let path = route_label(flight.native_path, flight.relay.is_some());
-    let ms = started.elapsed().as_millis().clamp(1, 600_000) as u64;
-    let reason = match reason {
-        "direct_fallback" => "直连未能在限定时间内建立",
-        "proxy_fallback" => "代理线路未能在限定时间内建立",
-        _ => "",
-    };
-    crate::node::route_settings::record(state, target, path, ms, flight.reused, reason);
-}
-
-fn bridge_verified(state:&Path,local:&mesh::Profile,target:&mesh::Profile,routes:&Routes,
-    (flight,reply):(Flight,Reply), actual:Option<(Instant,&str)>) -> Result<()> {
+fn bridge_verified(state:&Path, local:&mesh::Profile, target:&mesh::Profile, routes:&Routes,
+    (flight, reply, started):(Flight, Reply, Instant), reason:&str) -> Result<()> {
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
         // helper can still reject an SSH session using newer retirement data.
@@ -633,9 +604,9 @@ fn bridge_verified(state:&Path,local:&mesh::Profile,target:&mesh::Profile,routes
             ensure!(effective.iter().any(|p|p.same_enrollment(hop)), "中转成员已失效。");
         }
     }
-    if let Some((started, reason)) = actual {
-        record_actual(state, target, &flight, started, reason);
-    }
+    let path = route_label(flight.native_path, flight.relay.is_some());
+    let ms = started.elapsed().as_millis().clamp(1, 600_000) as u64;
+    crate::node::route_settings::record(state, target, path, ms, flight.reused, reason);
     flight.bridge(state,local,target,routes)
 }
 
@@ -716,7 +687,7 @@ enum RaceEvent<T> {
 // Socket shutdown also cancels the broker's pre-ACK dial. Scoped workers
 // cannot outlive this proxy or leave a fallback Pigeons child behind.
 fn race_and_use<T: Send,R>(limits: &[Duration], delay: Duration, deadline: Option<Instant>,
-    connect: impl Fn(&Attempt, Instant) -> Result<T> + Sync, use_winner:impl FnOnce(T)->Result<R>) -> Result<R> {
+    connect: impl Fn(&Attempt, Instant) -> Result<T> + Sync, use_winner:impl FnOnce(T)->Result<R>) -> Result<R, RouteFailure> {
     let race = Mutex::new(Race::default());
     let (send, recv) = mpsc::channel();
     let public_path = || { let _ = send.send(RaceEvent::PublicPath); };
@@ -772,10 +743,16 @@ fn race_and_use<T: Send,R>(limits: &[Duration], delay: Duration, deadline: Optio
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("SSH 连接期限已耗尽。")))
             .context("无法直达目标，也未找到可用的织域成员中转。")
+    }).map_err(|error| RouteFailure {
+        // Workers have joined. A timeout can race with claim(), so consult
+        // the same record that stopped other paths before permitting fallback.
+        claimed: race.into_inner().unwrap().winner.is_some(),
+        error,
     })
 }
 
-struct ForcedFailure {
+#[derive(Debug)]
+struct RouteFailure {
     error: anyhow::Error,
     claimed: bool,
 }
@@ -783,33 +760,18 @@ struct ForcedFailure {
 fn ssh_try_forced(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile,
     force: broker::Force, limit: Duration, deadline: Option<Instant>,
-) -> std::result::Result<(Flight, Reply, Instant), ForcedFailure> {
-    let claimed = std::sync::atomic::AtomicBool::new(false);
-    let result: Result<(Flight, Reply, Instant)> = race_and_use(&[limit], Duration::ZERO, deadline,
-        |attempt, end| {
-            let started = Instant::now();
-            let flight = Flight::dial_forced(state, &target.endpoint, end, Some(attempt), broker::Class::ssh(), &force);
-            let outcome = flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, Some(attempt)));
-            match outcome {
-                Ok((flight, reply)) => {
-                    network_stage("route_forced", started);
-                    Ok((flight, reply, started))
-                }
-                Err(error) => {
-                    if attempt.claimed() {
-                        claimed.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    if attempt.race.lock().unwrap().winner.is_none() {
-                        network_stage("route_failed", started);
-                    }
-                    Err(error)
-                }
-            }
-        }, |pair| Ok::<_, anyhow::Error>(pair));
-    result.map_err(|error| ForcedFailure {
-        error,
-        claimed: claimed.load(std::sync::atomic::Ordering::Acquire),
-    })
+) -> Result<(Flight, Reply, Instant), RouteFailure> {
+    race_and_use(&[limit], Duration::ZERO, deadline, |attempt, end| {
+        let started = Instant::now();
+        let dial = Flight::dial_route(state, &target.endpoint, end, Some(attempt), broker::Class::ssh(), Some(&force));
+        let result = dial.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, Some(attempt)));
+        if result.is_ok() {
+            network_stage("route_forced", started);
+        } else if !attempt.claimed() {
+            network_stage("route_failed", started);
+        }
+        result.map(|(flight, reply)| (flight, reply, started))
+    }, Ok)
 }
 
 fn ssh_route_race(
@@ -835,7 +797,7 @@ fn ssh_route_race(
         // a member hop still obeys the policy of the hop endpoint it dials.
         let flight = match relay {
             Some(hop) => Flight::dial_policy(state, &hop.endpoint, end, Some(attempt), class),
-            None => Flight::dial_auto(state, &target.endpoint, end, Some(attempt), class),
+            None => Flight::dial_route(state, &target.endpoint, end, Some(attempt), class, None),
         };
         let outcome = flight.and_then(|flight| match relay {
             Some(hop) => super::relay::handshake(state,local,hop,target,flight,routes.spare),
@@ -858,8 +820,8 @@ fn ssh_route_race(
                 Err(error)
             }
         }
-    }, |(flight, reply, started)| bridge_verified(state, local, target, routes,
-        (flight, reply), Some((started, reason))))
+    }, |verified| bridge_verified(state, local, target, routes, verified, reason))
+        .map_err(|failure| failure.error)
 }
 
 fn ssh_route(
@@ -867,44 +829,24 @@ fn ssh_route(
     profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>,
 ) -> Result<()> {
     let (mode, proxy) = crate::node::route_settings::policy(state, &target.endpoint)?;
-    match mode.as_str() {
-        "auto" => ssh_route_race(state, local, target, profiles, routes, deadline, "auto"),
-        "direct" => {
-            match ssh_try_forced(state, local, target, broker::Force::Direct, PREFERENCE_WINDOW, deadline) {
-                Ok((flight, reply, started)) => bridge_verified(state, local, target, routes,
-                    (flight, reply), Some((started, "direct"))),
-                Err(failure) if failure.claimed => Err(failure.error),
-                Err(_) => {
-                    if !proxy.is_empty() {
-                        match ssh_try_forced(state,local,target,broker::Force::Proxy(proxy),PREFERENCE_WINDOW,deadline) {
-                            Ok((flight,reply,started)) => return bridge_verified(state,local,target,routes,
-                                (flight,reply),Some((started,"direct_fallback"))),
-                            Err(failure) if failure.claimed => return Err(failure.error),
-                            Err(_) => {}
-                        }
-                    }
-                    ssh_route_race(state,local,target,profiles,routes,deadline,"direct_fallback")
-                }
-            }
-        }
-        "proxy" => {
-            match ssh_try_forced(state, local, target, broker::Force::Proxy(proxy), PREFERENCE_WINDOW, deadline) {
-                Ok((flight, reply, started)) => bridge_verified(state, local, target, routes,
-                    (flight, reply), Some((started, "proxy"))),
-                Err(failure) if failure.claimed => Err(failure.error),
-                Err(_) => ssh_route_race(state, local, target, profiles, routes, deadline, "proxy_fallback"),
-            }
-        }
-        "only" => {
-            // Strictly one proxy path. No member relay (including a spare
-            // download hop) may bypass the policy.
-            let (flight, reply, started) = ssh_try_forced(state, local, target,
-                broker::Force::Proxy(proxy), Duration::from_secs(super::DIRECT_HANDSHAKE_SECS), deadline)
-                .map_err(|failure| failure.error)?;
-            bridge_verified(state, local, target, routes, (flight, reply), Some((started, "only")))
-        }
+    let (first, second, fallback) = match mode.as_str() {
+        "auto" => return ssh_route_race(state, local, target, profiles, routes, deadline, ""),
+        "direct" => (broker::Force::Direct, (!proxy.is_empty()).then_some(broker::Force::Proxy(proxy)), "直连未能在限定时间内建立"),
+        "proxy" | "only" => (broker::Force::Proxy(proxy), None, "代理线路未能在限定时间内建立"),
         _ => anyhow::bail!("线路策略无效。"),
+    };
+    // Strict proxy mode cannot fall back to a member (even a spare download hop).
+    let strict = mode == "only";
+    let limit = if strict { Duration::from_secs(super::DIRECT_HANDSHAKE_SECS) } else { PREFERENCE_WINDOW };
+    let mut reason = "";
+    for force in [Some(first), second].into_iter().flatten() {
+        match ssh_try_forced(state, local, target, force, limit, deadline) {
+            Ok(verified) => return bridge_verified(state, local, target, routes, verified, reason),
+            Err(failure) if strict || failure.claimed => return Err(failure.error),
+            Err(_) => reason = fallback,
+        }
     }
+    ssh_route_race(state, local, target, profiles, routes, deadline, reason)
 }
 
 pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,_domain:&str,proof:&Value)->Result<()> {
@@ -940,7 +882,7 @@ mod route_budget_tests {
 
     fn race_routes<T:Send>(limits:&[Duration],delay:Duration,deadline:Option<Instant>,
         connect:impl Fn(&Attempt,Instant)->Result<T>+Sync)->Result<T> {
-        race_and_use(limits,delay,deadline,connect,Ok)
+        race_and_use(limits,delay,deadline,connect,Ok).map_err(|failure| failure.error)
     }
 
     // Even candidate 3 must get a chance before the original 1.8s head start expires.
@@ -1024,14 +966,7 @@ mod route_budget_tests {
 #[cfg(test)]
 mod route_policy_tests {
     use super::*;
-    use std::net::{Ipv4Addr, TcpListener};
-
-    const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
-
-    fn descriptor(state: &Path, listener: &TcpListener) {
-        std::fs::write(state.join("network-broker-v1"),
-            format!("WVN2 {} {TOKEN}\n", listener.local_addr().unwrap().port())).unwrap();
-    }
+    use broker::fixture::{listen, receive, PROXY};
 
     #[test]
     fn route_labels_distinguish_proxy_relay_member_and_direct() {
@@ -1045,27 +980,15 @@ mod route_policy_tests {
 
     #[test]
     fn forced_dial_uses_proxy_path_ack_and_reuse() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        descriptor(temp.path(), &listener);
-        let url = "http://127.0.0.1:8080";
+        let (temp, listener) = listen("WVN2")?;
         let server = std::thread::spawn(move || -> Result<()> {
-            let (mut socket, _) = listener.accept()?;
-            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-            let mut header = [0u8; 104];
-            socket.read_exact(&mut header)?;
-            assert_eq!(&header[..4], b"WVP1");
-            let mut length = [0u8; 2];
-            socket.read_exact(&mut length)?;
-            let mut payload = vec![0u8; u16::from_be_bytes(length) as usize];
-            socket.read_exact(&mut payload)?;
-            assert_eq!(payload, url.as_bytes());
+            let (mut socket, _) = receive(&listener, b"WVP1")?;
             socket.write_all(b"OP1")?;
             Ok(())
         });
-        let flight = Flight::dial_forced(temp.path(), &"a".repeat(64),
+        let flight = Flight::dial_route(temp.path(), &"a".repeat(64),
             Instant::now() + Duration::from_secs(3), None, broker::Class::Normal,
-            &broker::Force::Proxy(url.into()))?;
+            Some(&broker::Force::Proxy(PROXY.into())))?;
         assert_eq!((flight.native_path, flight.reused), (b'P', true));
         drop(flight);
         server.join().expect("broker fixture panicked")?;
@@ -1074,25 +997,16 @@ mod route_policy_tests {
 
     #[test]
     fn forced_dial_errors_instead_of_degrading_a_mismatched_ack() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        descriptor(temp.path(), &listener);
+        let (temp, listener) = listen("WVN2")?;
         let server = std::thread::spawn(move || -> Result<()> {
-            let (mut socket, _) = listener.accept()?;
-            let mut header = [0u8; 104];
-            socket.read_exact(&mut header)?;
-            assert_eq!(&header[..4], b"WVP1");
-            let mut length = [0u8; 2];
-            socket.read_exact(&mut length)?;
-            let mut payload = vec![0u8; u16::from_be_bytes(length) as usize];
-            socket.read_exact(&mut payload)?;
+            let (mut socket, _) = receive(&listener, b"WVP1")?;
             socket.write_all(b"OD1")?;
             Ok(())
         });
         let started = Instant::now();
-        let error = Flight::dial_forced(temp.path(), &"a".repeat(64),
+        let error = Flight::dial_route(temp.path(), &"a".repeat(64),
             Instant::now() + Duration::from_secs(3), None, broker::Class::Normal,
-            &broker::Force::Proxy("http://127.0.0.1:8080".into())).err().context("must reject mismatch")?;
+            Some(&broker::Force::Proxy(PROXY.into()))).err().context("must reject mismatch")?;
         assert!(error.to_string().contains("指定线路"), "{error:#}");
         assert!(started.elapsed() < Duration::from_secs(2));
         server.join().expect("broker fixture panicked")?;
@@ -1101,15 +1015,9 @@ mod route_policy_tests {
 
     #[test]
     fn default_policy_dial_keeps_broker_direct_and_reuse() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        descriptor(temp.path(), &listener);
+        let (temp, listener) = listen("WVN2")?;
         let server = std::thread::spawn(move || -> Result<()> {
-            let (mut socket, _) = listener.accept()?;
-            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-            let mut header = [0u8; 104];
-            socket.read_exact(&mut header)?;
-            assert_eq!(&header[..4], b"WVN1");
+            let (mut socket, _) = receive(&listener, b"WVN1")?;
             socket.write_all(b"OD1")?;
             Ok(())
         });
@@ -1118,6 +1026,18 @@ mod route_policy_tests {
         drop(flight);
         server.join().expect("broker fixture panicked")?;
         Ok(())
+    }
+
+    #[test]
+    fn failed_route_only_allows_fallback_before_claim() {
+        for claim in [false, true] {
+            let failure = race_and_use(&[Duration::from_secs(1)], Duration::ZERO, None, |attempt, _| {
+                if claim { attempt.claim()?; }
+                anyhow::bail!("disconnected")
+            }, |_: ()| Ok(())).unwrap_err();
+            assert_eq!(failure.claimed, claim);
+            assert_eq!(failure.error.root_cause().to_string(), "disconnected");
+        }
     }
 
     #[test]

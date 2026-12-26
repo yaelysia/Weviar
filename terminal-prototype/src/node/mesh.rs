@@ -678,6 +678,29 @@ fn departure_proof(state:&Path, profile:&Profile, self_only:bool)->Result<Option
 }
 
 #[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+
+    pub fn key(seed:u8)->String {
+        let mut bytes=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+        bytes.extend([seed;32]);
+        format!("ssh-ed25519 {}", STANDARD.encode(bytes))
+    }
+
+    pub fn member(state: &Path, seed: u8) -> Profile {
+        let key = key(seed);
+        let profile = Profile {
+            endpoint: hex(&[seed; 32]), member: local_member(state).unwrap(),
+            incarnation: hex(&[seed; 16]), name: "fixture".into(), native_access: None,
+            ssh_access: Some(SshAccess { user: "fixture".into(), control_port: 18769,
+                public_key: key.clone(), host_keys: vec![key] }),
+        };
+        super::super::write_json(&directory(state).join("profile.json"), &serde_json::json!(profile)).unwrap();
+        profile
+    }
+}
+
+#[cfg(test)]
 mod tests;
 
 pub fn standalone_active(remote:&Value)->Result<Vec<Profile>> {
