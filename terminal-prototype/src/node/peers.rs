@@ -96,6 +96,7 @@ struct Registry {
     local: Value,
     pending: VecDeque<String>,
     active: HashSet<String>,
+    before_native_enable: HashSet<String>,
     network_stamp: Option<std::time::SystemTime>,
     next: Instant,
 }
@@ -539,6 +540,7 @@ impl Peers {
                 local: Value::Null,
                 pending: VecDeque::new(),
                 active: HashSet::new(),
+                before_native_enable: HashSet::new(),
                 network_stamp: None,
                 next: Instant::now(),
             }),
@@ -766,6 +768,9 @@ impl Peers {
 
     pub(super) fn native_enabled(self:&Arc<Self>) {
         let mut reg=lock(&self.inner);
+        // An in-flight check can already have observed the previous local
+        // setting, but still be waiting to publish its answer under this lock.
+        reg.before_native_enable=reg.active.clone();
         let mut retry=Vec::new();
         for (id,p) in &mut reg.pairs {
             if p.entry["result"]["unavailable"]=="local_native_disabled" {
@@ -774,6 +779,7 @@ impl Peers {
                 retry.push(id.clone());
             }
         }
+        if !retry.is_empty() {reg.dirty_pairs=true;}
         for id in retry { self.enqueue(&mut reg,&id,true); }
         self.pump(&mut reg);
     }
@@ -1033,12 +1039,16 @@ impl Peers {
     fn finish_probe(self: &Arc<Self>, id: &str, generation: &str, found: Result<Value>) {
         let mut reg = lock(&self.inner);
         reg.active.remove(id);
+        let stale_disabled=reg.before_native_enable.remove(id)
+            && found.as_ref().is_ok_and(|v|v["unavailable"]=="local_native_disabled");
         self.probes_done.notify_all();
         if reg.suspended || self.stopped.load(Ordering::Acquire) {
             return;
         }
         let mut directory_changed = false;
-        if reg
+        if stale_disabled && reg.pairs.contains_key(id) {
+            self.enqueue(&mut reg,id,true);
+        } else if reg
             .pairs
             .get(id)
             .is_some_and(|p| p.generation == generation)
@@ -1446,6 +1456,30 @@ mod tests {
         assert_eq!(peers.peer_rows()[0]["online"],false);
         peers.close();
         assert!(!std::fs::read_to_string(path).unwrap().contains("total_ms"));
+    }
+
+    #[test]
+    fn enabling_native_rejects_a_late_disabled_probe_and_retries() {
+        let temporary=tempfile::tempdir().unwrap();
+        let id="b".repeat(64);
+        write_json(&temporary.path().join("nodes.json"),&json!([{"endpoint":id,"ssh_user":"fixture"}])).unwrap();
+        let (sent,retry)=std::sync::mpsc::channel();
+        let peers=Peers::open(temporary.path().into(),18769,Arc::new(move|_,_|{
+            let _=sent.send(());
+            bail!("synthetic retry")
+        })).unwrap();
+        let (generation,_)=peers.pairing(&id).unwrap();
+        let disabled=json!({"unavailable":"local_native_disabled"});
+        {
+            let mut reg=lock(&peers.inner);
+            reg.pairs[&id].entry["result"]=disabled.clone();
+            reg.active.insert(id.clone());
+        }
+        peers.native_enabled();
+        peers.finish_probe(&id,&generation,Ok(disabled));
+        retry.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(lock(&peers.inner).pairs[&id].entry["result"].is_null());
+        peers.close();
     }
 
     #[test]
