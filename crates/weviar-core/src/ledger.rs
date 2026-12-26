@@ -328,6 +328,13 @@ impl Proof {
             }
             Ok(out)
         };
+        // Decode each native identity once per verification. Binding checks
+        // still use the exact signed causal past, not the final active set.
+        let native_keys = ordered.iter().map(|entry| match &entry.change {
+            Change::Create(p)|Change::Migrate(p)|Change::Include(p) => p.native_access.as_ref(),
+            Change::NativeAccess(value) => Some(value),
+            _ => None,
+        }.map(NativeAccess::ca_key_id).transpose()).collect::<Result<Vec<_>>>()?;
         let mut previous: Option<(&str,View)> = None;
         for (i, c) in ordered.iter().enumerate() {
             if matches!(c.change,Change::Create(_)|Change::Migrate(_)) {continue;}
@@ -353,7 +360,7 @@ impl Proof {
                 Change::Include(p) => {
                     let key = Instance::from(p);
                     ensure!(!v.removed.contains(&key), "不能重放已退役的入域身份。");
-                    if let Some(access)=&p.native_access { validate_native_binding(&ordered,&closure[i],&key,access)?; }
+                    if p.native_access.is_some() { validate_native_binding(&ordered,&closure[i],&key,&native_keys,i)?; }
                     ensure!(!v.members.iter().any(|(other, existing)| v.permits(other) && other != &key
                         && (other.member == key.member || existing.endpoint == p.endpoint
                             || existing.same_login(p))), "旧成员身份尚未退役。");
@@ -370,7 +377,7 @@ impl Proof {
                     v.members.get_mut(&c.actor).context("缺少成员自身的连接资料。")?.set_control_port(*port)?;
                 }
                 Change::NativeAccess(access) => {
-                    validate_native_binding(&ordered,&closure[i],&c.actor,access)?;
+                    validate_native_binding(&ordered,&closure[i],&c.actor,&native_keys,i)?;
                     v.members.get_mut(&c.actor).context("缺少成员自身的连接资料。")?.bind_native(access)?;
                 }
                 Change::Remove(key) => {
@@ -415,20 +422,18 @@ impl Proof {
     }
 }
 
-fn validate_native_binding(ordered:&[&Checkpoint], basis:&Ancestors, owner:&Instance, access:&NativeAccess)->Result<()> {
-    let key=access.ca_key_id()?;
+fn validate_native_binding(ordered:&[&Checkpoint], basis:&Ancestors, owner:&Instance, keys:&[Option<String>], index:usize)->Result<()> {
+    let key=keys[index].as_ref().context("原生身份缺少密钥。")?;
     // Inspect the signed causal history, including retired and conflicting
     // bindings. A resolved profile alone keeps only one of concurrent values.
-    for (_,entry) in ordered.iter().enumerate().filter(|(i,_)|contains(basis,*i)) {
+    for (i,entry) in ordered.iter().enumerate().filter(|(i,_)|contains(basis,*i)) {
         let (other, previous)=match &entry.change {
             Change::Create(p)|Change::Migrate(p)|Change::Include(p)=> (Instance::from(p),p.native_access.as_ref()),
             Change::NativeAccess(value)=>(entry.actor.clone(),Some(value)),
             _=>continue,
         };
-        if other != *owner {
-            if let Some(previous)=previous {
-                ensure!(previous.ca_key_id()? != key,"原生 CA 密钥已绑定其他入域身份，请生成新的接入密钥。");
-            }
+        if other != *owner && previous.is_some() {
+            ensure!(keys[i].as_ref() != Some(key),"原生 CA 密钥已绑定其他入域身份，请生成新的接入密钥。");
         }
     }
     Ok(())

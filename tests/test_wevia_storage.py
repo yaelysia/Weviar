@@ -202,6 +202,26 @@ class StorageTest(unittest.TestCase):
             finally:
                 api.close()
 
+    def test_large_directory_only_pays_for_one_oversize_rc_reply(self):
+        import wevia_browse_pool as pool
+        with patch.object(pool.subprocess, 'Popen'), patch.object(pool.threading, 'Thread'), \
+                patch.object(pool, 'HTTPConnection') as http, patch.object(pool.time, 'monotonic', return_value=1) as clock:
+            reader = pool.Reader('fixture', {})
+            reader.ready.set()
+            reader.port = 1
+            reader.process.poll.return_value = None
+            response = http.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [b'x' * (pool.MAX_REPLY + 1), b'{"list":[]}', b'{"list":[]}']
+            for _ in range(2):
+                with self.assertRaises(pool.Fallback):
+                    reader.listing('remote:', 'large')
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual(reader.listing('remote:', 'small'), [])
+            clock.return_value = 92
+            self.assertEqual(reader.listing('remote:', 'large'), [])
+            self.assertEqual(http.call_count, 3)
+
     def test_browse_pool_path_preserves_absolute_relative_and_windows_roots(self):
         from wevia_browse_pool import listing_path
         cases = [
@@ -327,6 +347,37 @@ class StorageTest(unittest.TestCase):
                 self.assertIsNone(second['next'])
                 self.assertEqual([row['name'] for row in second['entries']], [f'item-{i:03}.txt' for i in range(200, 204)])
 
+    def test_source_copy_preserves_resume_data_and_native_request_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            api = storage.Storage(SimpleNamespace(state=state))
+            self.addCleanup(api.close)
+            folder = state / 'storage-transfers'
+            def create(index, **fields):
+                task = folder / f'{index:032x}'
+                task.mkdir(parents=True)
+                row = dict(id=task.name, phase='complete', created=index)
+                row.update(fields)
+                (task / 'job.json').write_text(json.dumps(row))
+                (task / 'checkpoint').touch()
+                return task
+            cancelled = create(0, mode='native', phase='cancelled')
+            done = create(1, mode='native', native_request={'source': 'existing'})
+            other = create(2, mode='future-worker')
+            discarded = create(14, mode='native', phase='cancelled', checkpoint_discarded=True)
+            for i in range(15, 26):
+                create(i)
+            with patch.object(storage.subprocess, 'Popen', side_effect=OSError('test')), self.assertRaises(OSError):
+                api.start_copy(['rclone'], {}, 'test', '/test', None)
+            for task in (cancelled, other):
+                self.assertTrue((task / 'checkpoint').exists())
+            self.assertFalse(done.exists())
+            self.assertFalse(discarded.exists())
+            self.assertTrue(json.loads((state / 'storage-transfer-receipts' / (discarded.name + '.json')).read_text())['checkpoint_discarded'])
+            receipt = json.loads((state / 'storage-transfer-receipts' / (done.name + '.json')).read_text())
+            self.assertTrue(receipt['history_pruned'])
+            self.assertEqual(receipt['native_request']['source'], 'existing')
+
     def test_worker_survives_node_restart_and_can_be_cancelled_from_new_instance(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
@@ -403,6 +454,28 @@ class CloudManagementTest(unittest.TestCase):
                 restarted.prepare(cloud.scope(source, destination), [], state, now, cmd, {})
             with self.assertRaises(ValueError):
                 restarted.save('b', {**defaults, 'upload_rate': 0})
+
+    def test_native_cloud_retry_has_process_boundaries_not_progress_rollbacks(self):
+        import wevia_cloud as cloud
+        lines = [b'{"stats":{"bytes":60}}', b'{"weviaCloudAttempt":2}', b'{"stats":{"bytes":0}}',
+                 b'{"stats":{"bytes":100}}', b'{"stats":{"bytes":80}}', b'{"stats":{"bytes":100}}']
+        self.assertEqual(cloud.measure(lines), 160)
+        self.assertEqual(cloud.active_stats(lines)[0], 160)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'transfer.log'
+            scanner = cloud.TrafficScan()
+            with patch.object(cloud.wevia_native_storage, 'scan_traffic', return_value=None):
+                for line in lines:
+                    with path.open('ab') as f:
+                        f.write(line + b'\n')
+                    scanner.read(path, 10, 20)
+            self.assertEqual(scanner.count, 160)
+            self.assertEqual(sum(scanner.buckets.values()), 160)
+            offset = path.stat().st_size
+            self.assertEqual(storage.log_tail(path.parent, offset), b'')
+            with path.open('ab') as f:
+                f.write(b'{"nativeStats":{"bytes":9}}')
+            self.assertEqual(json.loads(storage.log_tail(path.parent, offset))['nativeStats']['bytes'], 9)
 
     def test_server_side_and_partial_stats_and_unknown_capacity(self):
         import wevia_cloud as cloud

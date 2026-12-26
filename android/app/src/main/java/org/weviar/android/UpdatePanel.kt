@@ -18,6 +18,7 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
     private var action: Button? = null
     private var sourcePicker: Button? = null
     private var experiment: Button? = null
+    private var recheck: Button? = null
     private var cancel: Button? = null
     private val item = ui.actionRow("应用更新", "直连 GitHub 或由电脑代下载", "download") { show() }
     val row get() = item.view
@@ -33,6 +34,7 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
         info?.text = status.text
         sourcePicker?.isEnabled = !status.busy
         experiment?.isEnabled = !status.busy
+        recheck?.visibility = if (status.ready && !status.busy) android.view.View.VISIBLE else android.view.View.GONE
         cancel?.apply {
             visibility = if (status.busy) android.view.View.VISIBLE else android.view.View.GONE
             isEnabled = !status.stopping
@@ -48,6 +50,7 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
         }
     }
     private fun show() {
+        AndroidUpdater.checkCache(activity)
         val body = ui.column()
         info = ui.text(status.text, 15f)
         body.addView(info)
@@ -86,6 +89,8 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
             }
         }
         body.addView(experiment)
+        recheck = ui.button("重新检查正式版") { AndroidUpdater.checkNow(activity, service(), selected) }
+        body.addView(recheck)
         action = ui.button("检查并下载正式版", true) {
             if (status.ready) install() else AndroidUpdater.checkNow(activity, service(), selected)
         }
@@ -98,12 +103,10 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
     }
     private fun install() {
         try {
+            AndroidUpdater.checkCache(activity)
+            if (!status.ready) return
             if (!activity.packageManager.canRequestPackageInstalls()) {
                 activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.packageName)))
-                return
-            }
-            if (!AndroidUpdater.apk(activity).isFile) {
-                Toast.makeText(activity, "安装包已失效，请重新检查指定版本。", Toast.LENGTH_LONG).show()
                 return
             }
             val uri = ExchangeProvider.uri(activity, "update", UUID.randomUUID().toString().replace("-", ""))

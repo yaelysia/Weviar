@@ -61,7 +61,7 @@ fn finish(s: &mut Value) {
         s["messages"].as_array_mut().unwrap().extend(answers);
         if s["hide_pending"].take() == true {
             s["private_before"] = json!(s["messages"].as_array().unwrap().len());
-            s["retired_refs"] = json!(s["events"].as_array().unwrap().len());
+            s["retired_refs"] = json!(event_count(s));
         }
     }
 }
@@ -180,15 +180,24 @@ impl Runtime {
                         json!({"error":e.to_string(),"status":"not_started"}),
                     );
                     s["once"] = Value::Null;
-                    event(&mut s, "tool", &format!("{} · 参数未通过校验", label(call)));
-                    let seq = s["events"].as_array().unwrap().len();
-                    trace::mark(&mut s, seq, start, 0, "参数未通过校验，操作未提交".into());
+                    event(&mut s, "tool", &format!("{} · 未提交", label(call)));
+                    trace::mark(&mut s, start, 0, "执行前检查未通过，操作未提交。".into());
                     g.save(&s)?;
                     return Ok(true);
                 }
             }
             if s["hide_pending"] == true && matches!(mode, Access::Write | Access::Ask) {
                 record(&mut s, call, json!({"error":"权限已变化，未执行旧请求"}));
+                g.save(&s)?;
+                return Ok(true);
+            }
+            if s["pending"].is_array() && matches!(mode, Access::Write | Access::Ask) {
+                s["once"] = Value::Null;
+                record(
+                    &mut s,
+                    call,
+                    json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
+                );
                 g.save(&s)?;
                 return Ok(true);
             }
@@ -217,15 +226,6 @@ impl Runtime {
                     token = s["once"].clone()
                 }
                 s["once"] = Value::Null;
-                if s["pending"].is_array() {
-                    record(
-                        &mut s,
-                        call,
-                        json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
-                    );
-                    g.save(&s)?;
-                    return Ok(true);
-                }
                 if matches!(name(call), "wait_for_event" | "watch_session") {
                     if calls.len() != 1 {
                         record(
@@ -470,7 +470,7 @@ impl Runtime {
                 "未执行或失败"
             };
             let task = result["task"].clone();
-            let seq = s["events"].as_array().unwrap().len() + 1;
+            let seq = event_count(&s) + 1;
             let note = trace::note(&op, &result);
             let reference = format!("r{seq}");
             let brief = evidence::observe(&mut s, &op, &mut result, seq);
@@ -538,23 +538,23 @@ impl Runtime {
             let slot = s["answers"].as_array().map_or(0, Vec::len);
             trace::mark(
                 &mut s,
-                seq,
                 slot,
                 started.elapsed().as_millis() as u64,
                 note,
             );
+            let latest = s["events"].as_array_mut().unwrap().last_mut().unwrap();
             if name(call) == "inspect_agent" {
-                s["events"][seq - 1]["finding"] = result["finding"].clone();
-                s["events"][seq - 1]["provider"] = result["provider"].clone();
+                latest["finding"] = result["finding"].clone();
+                latest["provider"] = result["provider"].clone();
             }
             if result["error_code"].is_string() {
-                s["events"][seq - 1]["error_code"] = result["error_code"].clone()
+                latest["error_code"] = result["error_code"].clone()
             }
             if result["device"].is_string() {
-                s["events"][seq - 1]["device"] = result["device"].clone()
+                latest["device"] = result["device"].clone()
             }
             if matches!(mode, Access::Write | Access::Ask) {
-                s["events"][seq - 1]["receipt"] =
+                latest["receipt"] =
                     json!({"ticket":token["ticket"],"task":task,"call_id":call["id"]});
             }
             if mode != Access::Deny
@@ -582,10 +582,7 @@ impl Runtime {
             finish(&mut s);
             s["state"] = json!("Running")
         }
-        tx.execute(
-            "UPDATE sessions SET body=? WHERE id=?",
-            params![s.to_string(), id],
-        )?;
+        Inner::persist(&tx, &s)?;
         tx.commit()?;
         if waiting {
             drop_job(g, id)

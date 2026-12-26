@@ -47,7 +47,10 @@ pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->i
     if matches!(op, "agent-new" | "agent-new-wsl") {
         let args=object(stream)?;
         let cwd = match args.get("cwd").filter(|value| !value.is_null()) {
-            Some(value) => Some(value.as_str().map(Path::new).filter(|p| p.is_absolute() && p.is_dir())
+            Some(value) => Some(value.as_str().map(Path::new).filter(|p| {
+                (op=="agent-new-wsl" && p.to_str().is_some_and(|s| s.starts_with('/')))
+                    || (p.is_absolute() && p.is_dir())
+            })
                 .ok_or_else(|| error("Invalid working directory"))?),
             None => None,
         };

@@ -318,14 +318,17 @@ if (typeof document !== 'undefined') (() => {
             input.value = '';
             close();
             input.blur();
-            command.run();
+            const result = command.run();
+            if (command.ai) Promise.resolve(result).then(sent => {
+                if (sent === false && !input.value) input.value = command.text;
+            });
         }
         function filter() {
             const text = input.value.trim(), query = text.toLocaleLowerCase();
             matches = commands.filter(({label, hint}) => (label + ' ' + hint).toLocaleLowerCase().includes(query)).slice(0, query ? 7 : 8);
             // 与某一项开头一致时先选那一项，否则先选「交给中控」。
             if (query && assistant.ready()) {
-                const ask = {label: '交给中控：' + text, hint: 'Enter', ai: true, run: () => assistant.tell(text)};
+                const ask = {label: '交给中控：' + text, hint: 'Enter', ai: true, text, run: () => assistant.tell(text)};
                 if (matches[0]?.label.toLocaleLowerCase().startsWith(query)) matches.push(ask); else matches.unshift(ask);
             }
             list.replaceChildren(...matches.map(({label, hint, ai}, i) => {

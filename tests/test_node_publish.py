@@ -16,6 +16,18 @@ spec.loader.exec_module(publish)
 
 
 class PublishPackageTest(unittest.TestCase):
+    def test_ui_regression_requires_a_matching_passed_test(self):
+        with patch.object(publish.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            for report in (b'<testcase name="tests/fixture.cjs"/>',
+                           b'<testcase name="another"/>',
+                           b'<testcase name="fixture skipped"><skipped/></testcase>'):
+                run.return_value.stdout = b'<testsuites>' + report + b'</testsuites>'
+                with self.assertRaisesRegex(RuntimeError, 'No matching UI'):
+                    publish.ui_regression('tests/fixture.cjs', 'fixture')
+            run.return_value.stdout = b'<testsuites><testcase name="fixture success"/></testsuites>'
+            publish.ui_regression('tests/fixture.cjs', 'fixture')
+
     def test_stable_retry_requires_an_exact_request_and_no_existing_tag(self):
         stable = {"version": "1.1.1"}
         event = {"head_commit": {"message": "修复验收\n\nRelease-Retry: v1.1.1"}}

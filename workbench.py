@@ -70,6 +70,14 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _warn(message):
+    # Redirected Windows stdout may reject Chinese text. A closed diagnostic
+    # stream must not interrupt delivery, receipt recovery or the watcher.
+    if sys.stderr is not None:
+        with suppress(OSError, ValueError):
+            print(message, file=sys.stderr, flush=True)
+
+
 def read(path, default=None):
     try:
         return json.loads(path.read_text(encoding='utf-8-sig'))
@@ -436,7 +444,7 @@ def discover_native_projects():
     try:
         workspaces = native_features.session_workspaces()
     except (ImportError, OSError) as error:
-        print(f'Claude 项目探测失败：{error}', file=sys.stderr, flush=True)
+        _warn(f'Claude 项目探测失败：{error}')
         return
     known = {Path(row['workspace']).resolve() for row in read(STATE / 'projects.json', {'projects': []})['projects']}
     for workspace in workspaces:
@@ -805,7 +813,7 @@ def ensure_tunnel():
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             # A failed inspection cannot justify starting a competing forward.
             TUNNEL_CHECK_AT = time.monotonic() + 3
-            print('MCP 隧道检查失败：' + str(error), flush=True)
+            _warn(f'MCP 隧道检查失败：{error}')
             return
         if alive:
             return True
@@ -841,12 +849,14 @@ def record_queued_input(project_id, message):
         sessions.note_input(project_id, message)
 
 
-def await_input(project_id, message, receipt):
+def await_input(project_id, message, receipt, *, notice_seq=None):
     """Keep the original message until the native CLI confirms its identity."""
     bound = (receipt.get('session_id') or message.get('expected_session_id')
              or message.get('history_session') or state(project_id).get('session_id'))
     record = {'version': 2, 'message': message, 'session_id': bound,
               'delivery_state': receipt.get('delivery_state', 'legacy_unverified')}
+    if notice_seq is not None:
+        record.update(notice_seq=notice_seq, notice_started=time.time())
     if receipt.get('reason'):
         record['reason'] = receipt['reason']
     bridge.save(folder(project_id) / 'awaiting-cli' / message['id'], record)
@@ -865,6 +875,14 @@ def confirm_awaiting_input(project_id, identifier, session_id):
         if bound != session_id:
             return False
         activity.confirm_input(project_id, identifier)
+        if receipt.get('notice_seq'):
+            try:
+                github_events.Store(STATE).sent(receipt['notice_seq'], identifier)
+            except sqlite3.Error as error:
+                # Keep the durable receipt for the next check. A notification
+                # store failure cannot be allowed to stop the output stream.
+                _warn(f'通知交付回执暂未更新：{error}')
+                return False
         for item in receipt.get('message', {}).get('attachments', ()):
             (attachments.path(project_id, item['id']) / 'draft').unlink(missing_ok=True)
         confirmed = now()
@@ -874,11 +892,16 @@ def confirm_awaiting_input(project_id, identifier, session_id):
         return confirmed
 
 
-def refresh_input_receipts(project_id, after=''):
+def awaiting_inputs(project_id):
+    for path in (folder(project_id) / 'awaiting-cli').glob('*'):
+        if path.is_file() and re.fullmatch(r'[a-f0-9-]{36}', path.name):
+            yield path
+
+
+def refresh_input_receipts(project_id, after='', *, stopped=False):
     """One bounded batch per watcher tick, including after a lost RPC reply."""
     base = folder(project_id) / 'awaiting-cli'
-    keys = sorted(path.name for path in base.glob('*')
-                  if path.is_file() and re.fullmatch(r'[a-f0-9-]{36}', path.name) and path.name > after)
+    keys = sorted(path.name for path in awaiting_inputs(project_id) if path.name > after)
     if not keys:
         return ''
     batch = keys[:200]
@@ -902,6 +925,13 @@ def refresh_input_receipts(project_id, after=''):
                 updated['session_id'] = value['session_id']
             if value.get('reason'):
                 updated['reason'] = value['reason']
+            if previous.get('notice_seq') and not previous.get('notice_checked'):
+                try:
+                    if github_events.Store(STATE).check_managed(
+                            previous['notice_seq'], identifier, previous['notice_started'], stopped=stopped):
+                        updated['notice_checked'] = True
+                except sqlite3.Error as error:
+                    _warn(f'通知交付状态暂未更新：{error}')
             if updated != previous:
                 bridge.save(path, updated)
     return batch[-1] if len(keys) > len(batch) else ''
@@ -960,6 +990,13 @@ def offer_github_event(route):
         return
     seq = event['seq']
     identifier = github_events.message_id(event)
+    # One durable CLI receipt owns delivery until acknowledged, including
+    # after a restart. A lost RPC reply may only retry the same UUID.
+    with LOCK:
+        pending = read(folder(route) / 'awaiting-cli' / identifier, {})
+        if pending.get('notice_seq') == seq:
+            store.check_managed(seq, identifier, pending['notice_started'])
+            return
     text = github_events.notification(store.members(seq))
     message = {'id': identifier, 'text': text, 'at': now(), 'origin': 'github_event', 'message_mode': 'queue',
                'expected_session_id': state_now['session_id']}
@@ -968,14 +1005,12 @@ def offer_github_event(route):
         store.release(seq)
         return
     with LOCK:
-        base = folder(route)
-        await_input(route, message, receipt)
+        await_input(route, message, receipt, notice_seq=seq)
         if not any(row['id'] == identifier for row in messages(route)):
             append(route, 'user', text, id=identifier, delivery='queued', origin='github_event',
                    message_mode='queue', session_id=state_now['session_id'])
         if receipt.get('delivery_state') == 'confirmed':
             confirm_awaiting_input(route, identifier, receipt.get('session_id'))
-    store.sent(seq)
 
 
 def github_watches(route):
@@ -1044,7 +1079,8 @@ def start_connection_monitor():
     def loop():
         while not live.STOPPING.wait(3):
             try:reconcile_connections()
-            except Exception as error:print('连接自愈检查失败：'+str(error),flush=True)
+            except Exception as error:
+                _warn(f'连接自愈检查失败：{error}')
     threading.Thread(target=loop,name='connection-health',daemon=True).start()
 
 
@@ -1066,9 +1102,10 @@ def start_remote(project_id):
 def _start_remote(project_id):
     import native_runtime
     c, s = config(project_id), state(project_id)
+    native_cwd = sessions.native_workspace(project_id) if NODE_STATE else None
     if NODE_STATE and s.get('session_id') and not s.get('fresh_session'):
         import remote_session
-        if remote_session.legacy_session_running(Path(c['workspace']), s['session_id']):
+        if remote_session.legacy_session_running(Path(native_cwd or c['workspace']), s['session_id']):
             raise ValueError('此会话正在项目同步协作台运行，请在那里继续。')
     prepare(project_id)
     ensure_tunnel()
@@ -1093,7 +1130,7 @@ def _start_remote(project_id):
         sync_source=(ROOT / 'sync_runtime.py').read_text(encoding='utf-8'),
         mcp_url=mcp_url,
         mcp_token=token(project_id),
-        weviar_project=binding,
+        weviar_project=binding, native_cwd=native_cwd,
         project_snapshot=read(folder(project_id) / 'project-snapshot.json', None) if binding else None)
     if result.get('started'):
         update_state(project_id, active_prompt=c['system_prompt'], **selection, launch_pending=False,launch_permission=None)
@@ -1436,8 +1473,28 @@ def watch(project_id):
                             feed = None
                         start_remote(project_id)
                         awaiting_start = True
-                    outgoing = {key: value for key, value in message.items() if key not in ('history_offset', 'history_session')}
-                    receipt = rpc(project_id, 'message', message=attachments.wire(project_id, outgoing))
+                    outgoing = {key: value for key, value in message.items()
+                                if key not in ('history_offset', 'history_session', 'attempted')}
+                    try:
+                        payload = attachments.wire(project_id, outgoing)
+                    except (ValueError, FileNotFoundError, PermissionError, IsADirectoryError, KeyError) as error:
+                        # No RPC on this pass. A previous interrupted attempt may
+                        # have reached the CLI, so retain its identity for review.
+                        with LOCK:
+                            reason = '附件无法读取，请重新添加：' + str(error)
+                            if message.get('attempted'):
+                                reason = '上次送达结果未知，请先核对原生会话。' + reason
+                                await_input(project_id, message, {'delivery_state':'uncertain'})
+                            else:
+                                bridge.save(folder(project_id)/'failed-input'/message['id'],
+                                            {'delivery_state':'failed', 'error':reason, 'message':message})
+                            path.unlink()
+                            update_state(project_id, failed_input={'id':message['id'], 'error':reason})
+                            append(project_id, 'event', reason)
+                        continue
+                    if message.get('attachments') and not message.get('attempted'):
+                        bridge.save(path, {**message, 'attempted':True})
+                    receipt = rpc(project_id, 'message', message=payload)
                     if not receipt.get('queued'):
                         raise ValueError('执行端未接受消息，原消息仍在本机队列中')
                     with LOCK:
@@ -1450,9 +1507,9 @@ def watch(project_id):
                     next_github = time.monotonic() + 1
                     try:
                         offer_github_event(project_id)
-                    except sqlite3.Error as error:
+                    except (sqlite3.Error, ValueError, KeyError, OSError) as error:
                         # A webhook database failure must not stop the Claude output feed.
-                        print(f'GitHub 通知暂未投递：{error}', flush=True)
+                        _warn(f'GitHub 通知暂未投递：{error}')
                         next_github = time.monotonic() + 5
                 if feed is None:
                     recovery=state(project_id).get('connection_recovery') or {}
@@ -1504,11 +1561,12 @@ def watch(project_id):
                                  error=None, connection_error=None)
                 parse_stream(project_id)
                 if value.get('native', {}).get('input_delivery_version') == 2 and (not value['alive'] or time.monotonic() >= next_receipts):
-                    receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
+                    receipt_cursor = refresh_input_receipts(project_id, receipt_cursor if value['alive'] else '',
+                                                            stopped=not value['alive'])
                     # A stopped worker has no next tick. Finish this pass in
                     # bounded requests before closing the output subscription.
                     while not value['alive'] and receipt_cursor:
-                        receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
+                        receipt_cursor = refresh_input_receipts(project_id, receipt_cursor, stopped=True)
                     if not value['alive']:
                         update_state(project_id, input_receipts_pending=False)
                     next_receipts = time.monotonic() + 1
@@ -1517,7 +1575,10 @@ def watch(project_id):
                 waiting = state(project_id).get('quota_wait')
                 pending = any(outbox.glob('*.json')) and state(project_id).get('phase') != 'stopping'
                 if not waiting and not pending and not value['alive'] and value['eof'] and value['state'].get('phase') not in ('starting', 'not_started'):
-                    update_state(project_id, phase=value['state']['phase'], connected=False)
+                    remote = value['state']
+                    failure = remote.get('error') or value.get('native', {}).get('initialize_error')
+                    update_state(project_id, phase=remote['phase'], connected=False,
+                                 error=str(failure)[:2048] if remote['phase']=='error' and failure else None)
                     return
                 if not waiting and not pending and value['state'].get('phase') == 'not_started':
                     update_state(project_id, phase='stopped', connected=False)
@@ -1651,7 +1712,7 @@ def start_validation_monitor():
                 if not reconcile_validations():
                     return
             except Exception as error:
-                print('验证任务状态核对失败：'+str(error),file=sys.stderr,flush=True)
+                _warn(f'验证任务状态核对失败：{error}')
             time.sleep(5)
     threading.Thread(target=run,name='validation-monitor',daemon=True).start()
 

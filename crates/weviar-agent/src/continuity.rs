@@ -36,7 +36,7 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) {
     if reduced {
         pictures::retire(s, true);
         s["private_before"] = json!(s["messages"].as_array().unwrap().len());
-        s["retired_refs"] = json!(s["events"].as_array().unwrap().len());
+        s["retired_refs"] = json!(event_count(s));
         if actions::pending(s).is_some() {
             s["hide_pending"] = json!(true)
         }
@@ -226,7 +226,7 @@ pub(super) fn wait(args: &Value, host: &dyn Host, mut ticket: Value) -> Result<V
 impl Runtime {
     pub fn waiting(&self) -> Result<Vec<(String, Value)>> {
         let g = self.lock()?;
-        let mut q=g.db.prepare("SELECT id,json_extract(body,'$.wait') FROM sessions WHERE json_extract(body,'$.state')='WaitingEvent'")?;
+        let mut q=g.db.prepare("SELECT id,wait_json FROM session_list WHERE state='WaitingEvent'")?;
         let rows = q.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;

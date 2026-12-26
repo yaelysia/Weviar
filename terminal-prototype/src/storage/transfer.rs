@@ -243,6 +243,11 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
     let log_path = folder.join("transfer.log");
     let outcome = (|| -> Result<&str> {
         let request: Value = serde_json::from_reader(input)?;
+        if request["native"].is_object() && request["native"]["attempt"] != row["attempt"] {
+            // This delayed process belongs to an earlier launch. Never use
+            // its plan to execute or finalize the current attempt.
+            return Ok("superseded");
+        }
         let peer = request.get("peer").filter(|p| p.is_object());
         let commands = if request.is_array() {
             request.clone()
@@ -285,6 +290,7 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         run_copy(&commands, folder, &log, mkdir_if_missing, upload)
     })();
     let error = match outcome {
+        Ok("superseded") => return Ok(()),
         Ok("error") => Some(failure(&log_path)),
         Ok(phase) => {
             row["phase"] = json!(phase);
@@ -317,7 +323,13 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             .and_then(|r| r.count);
         row["cloud_bytes"] = json!(count);
     }
-    super::lifetime::persist(&path, &row)
+    super::lifetime::persist(&path, &row)?;
+    // Until completion is durable a late cancellation can still require
+    // this snapshot on resume. Cleanup must not invalidate a delivered job.
+    if row["mode"] == "native" && row["phase"] == "complete" && row["cloud_source"].is_object() {
+        let _ = std::fs::remove_dir_all(folder.join("cloud-source"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

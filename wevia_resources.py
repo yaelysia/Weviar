@@ -315,6 +315,11 @@ def valid_snapshot(value):
             result['memory'].update(free=free, reclaimable=reclaimable)
     if value.get('gpu_classification') == 'discrete-v1':
         result['gpu_classification'] = 'discrete-v1'
+        if value.get('gpu_status') in ('complete', 'partial', 'unavailable'):
+            result['gpu_status'] = value['gpu_status']
+        gpu_at = value.get('gpu_sampled_at')
+        if type(gpu_at) in (float, int) and 0 < gpu_at < 1e11:
+            result['gpu_sampled_at'] = gpu_at
     if value.get('sampler') == 'rust':
         result['sampler'] = 'rust'
     if isinstance(value.get('gpus'), list):

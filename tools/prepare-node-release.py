@@ -10,6 +10,7 @@ import subprocess
 import sys
 import unittest
 import zipfile
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,6 +126,24 @@ def restore(release, target):
             path.chmod(0o755)
 
 
+def ui_regression(path, pattern):
+    # With no match Node can report a successful testcase for the file itself.
+    # Require a real, matching, non-skipped test instead of the aggregate count.
+    command = ['node', '--test', '--test-reporter=junit', '--test-name-pattern', pattern, str(path)]
+    result = subprocess.run(command, stdout=subprocess.PIPE)
+    if result.returncode:
+        print(result.stdout.decode('utf-8', errors='replace'), file=sys.stderr)
+        result.check_returncode()
+    cases = ElementTree.fromstring(result.stdout).iter('testcase')
+    passed = [case.get('name', '') for case in cases
+              if case.get('name') not in (str(path), case.get('file'))
+              and re.search(pattern, case.get('name', ''))
+              and not any(case.find(tag) is not None for tag in ('skipped', 'failure', 'error'))]
+    if not passed:
+        raise RuntimeError(f'No matching UI regression passed in {path} for {pattern!r}.')
+    print(f'{path}: {len(passed)} UI regression(s) passed.')
+
+
 def regress(release):
     if '-alpha.' not in release['version']:
         return  # A stable release waits for the complete regression instead.
@@ -149,8 +168,8 @@ def regress(release):
         if not result.wasSuccessful() or result.skipped:
             raise RuntimeError('Every selected alpha regression must run and pass.')
     if 'ui' in checks:
-        subprocess.run(['node', '--test', '--test-name-pattern', '^中控', 'tests/test_console_ui.cjs'], check=True)
-        subprocess.run(['node', '--test', '--test-name-pattern', 'storage explorer uses', 'tests/test_storage_ui.cjs'], check=True)
+        ui_regression('tests/test_console_ui.cjs', '^中控')
+        ui_regression('tests/test_storage_ui.cjs', 'storage explorer uses')
 
 
 def archive_targets(release, targets=TARGETS):

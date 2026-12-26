@@ -70,7 +70,7 @@ pub struct Node {
     mesh_mode: AtomicBool,
     storage: runtime::Runtime,
     management: manage::Snapshots,
-    resources: Arc<Cache>,
+    resources: resources::ResourceCache,
     agents: Arc<Cache>,
     claude: Arc<Cache>,
     storage_ready: AtomicBool,
@@ -79,6 +79,8 @@ pub struct Node {
     notices: notices::Notices,
     copies: copies::Copies,
     dispatch_checked: Mutex<Option<Instant>>,
+    dispatch_index: Mutex<dispatch::DispatchIndex>,
+    message_index: Mutex<messages::MessageIndex>,
     cloud_catalogs: cloud_route::Catalogs,
     distribution_jobs: update_distribution::Jobs,
 }
@@ -220,7 +222,7 @@ impl Node {
             peers,
             storage: runtime::Runtime::new(app.to_owned(), state.to_owned()),
             management: Default::default(),
-            resources: Cache::new(Value::Null),
+            resources: resources::ResourceCache::new(),
             agents: Cache::new(json!({})),
             claude: Cache::new(json!({"label":"正在检测 Claude Code","message":"","ready":false})),
             storage_ready: false.into(),
@@ -229,6 +231,8 @@ impl Node {
             notices: notices::Notices::new(state.join("task-notices")),
             copies: copies::Copies::new(state.join("copy-starts")),
             dispatch_checked: Mutex::new(None),
+            dispatch_index: Mutex::default(),
+            message_index: Mutex::default(),
             cloud_catalogs: Default::default(),
             distribution_jobs: Default::default(),
             #[cfg(windows)]
@@ -308,7 +312,7 @@ impl Node {
         });
     }
     pub fn resources(&self, force: bool) -> Value {
-        self.resources.refresh(force, 15, resources::collect)
+        self.resources.refresh(force)
     }
     fn device(&self) -> Value {
         self.peers.device()
@@ -326,7 +330,10 @@ impl Node {
             let version = self.owner_pipe_version.load(Ordering::Acquire);
             if version >= 1 { caps.push(crate::peer_control::WINDOWS_MANAGEMENT_PIPE); }
             if version >= 2 { caps.push(crate::peer_control::WINDOWS_NATIVE_MANAGEMENT_PIPE); }
-            if version >= 3 { caps.push(crate::peer_control::WINDOWS_MANAGEMENT_FORWARD); }
+            if version >= 3 {
+                caps.push(crate::peer_control::WINDOWS_MANAGEMENT_FORWARD);
+                caps.push(crate::peer_control::WINDOWS_PROBE_FORWARD);
+            }
         }
         if !endpoint.is_empty() && ssh_enabled {
             caps.push("terminal.ssh");
@@ -565,6 +572,7 @@ impl Node {
             if due{*last=Some(Instant::now());}
             due
         };
+        if dispatch_due { self.pump_attachments(); }
         if dispatch_due && !self.dispatch_recovery.load(Ordering::Acquire)
             && storage::dispatch_receipt::has_receipts(&self.state.join("storage-dispatch-out"))
             && !self.dispatch_recovery.swap(true,Ordering::AcqRel){

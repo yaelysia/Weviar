@@ -114,7 +114,8 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
         let unavailable = peer["result"]["unavailable"] == "local_native_disabled";
         let state = if peer["confirmed_via"].is_string() { "online" }
             else if !fresh || unavailable { "unknown" } else if current.is_object() { "online" }
-            else if peer["result"]["ssh_connected"] == true { "ssh_only" } else { "offline" };
+            else if peer["result"]["ssh_connected"] == true { "ssh_only" }
+            else if peer["probe_state"]=="suspect" { "suspect" } else { "offline" };
         let (caps, source) = if current["capabilities"].is_array() {
             (&current["capabilities"], if fresh {"verified_probe"} else {"last_probe"})
         } else if peer["last_node"]["capabilities"].is_array() {
@@ -202,7 +203,23 @@ mod tests {
             json!({"id":c,"name":"server","connection":"f".repeat(32)})];
         let expanded = |args:Value| { assert!(shortened(&args),"{args}"); let mut args=args; expand(&mut args,&rows).map(|_|args) };
         assert_eq!(expanded(json!({"device":"desk","connection":"ffffffffffff","command":"device"})).unwrap(),
-            json!({"device":a,"connection":"f".repeat(32),"command":"device"}));
+            json!({"device":a,"connection":"ffffffffffff","command":"device"}));
+        assert_eq!(expanded(json!({"provider_device":"server","provider_connection":"ffffffffffff"})).unwrap(),
+            json!({"provider_device":c,"provider_connection":"f".repeat(32)}));
+        assert_eq!(expanded(json!({"device":"Desk","connection":"d".repeat(32),
+            "provider_device":"cccccccc","provider_connection":"ffffffffffff"})).unwrap(),
+            json!({"device":a,"connection":"d".repeat(32),"provider_device":c,"provider_connection":"f".repeat(32)}));
+        let distinct=[rows[0].clone(),rows[2].clone()];
+        let page=device_page(distinct.to_vec(),&json!({"detail":"brief"}));
+        let mut install=json!({"device":"Desk","connection":page["devices"][0]["connection"],
+            "provider_device":"server","provider_connection":page["devices"][1]["connection"]});
+        expand(&mut install,&distinct).unwrap();
+        assert_eq!(install,json!({"device":a,"connection":"d".repeat(32),
+            "provider_device":c,"provider_connection":"f".repeat(32)}));
+        for stale in ["0123456789ab","dddddddddddd","ffffffffffff"] {
+            assert_eq!(expanded(json!({"provider_device":a,"provider_connection":stale})).unwrap()["provider_connection"],stale);
+        }
+        assert!(expanded(json!({"provider_device":"SERVER"})).is_err());
         assert_eq!(expanded(json!({"task":{"owner_device":"cccccccc"},"source":{"source":"peer/Server","path":"peer/Desk"}})).unwrap(),
             json!({"task":{"owner_device":c},"source":{"source":format!("peer/{b}"),"path":"peer/Desk"}}));
         // An exact name wins over spelling; otherwise two matches are an error.
@@ -511,7 +528,10 @@ pub(super) fn resolve<'a>(node:&Node, args:&'a Value) -> Result<std::borrow::Cow
     expand(&mut args, &rows)?;
     Ok(std::borrow::Cow::Owned(args))
 }
-const DEVICE_KEYS: [&str;4] = ["device","owner_device","executor_device","execution_device"];
+const DEVICE_KEYS: [&str;5] = ["device","owner_device","executor_device","execution_device","provider_device"];
+const CONNECTION_ROLES: [(&str,&str);3] = [
+    ("connection","device"),("executor_connection","executor_device"),("provider_connection","provider_device")
+];
 const NESTED_KEYS: [&str;4] = ["task","source","destination","location"];
 const SHORT_CONNECTION: usize = 12;
 fn hex(text:&str) -> bool { !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
@@ -520,7 +540,7 @@ fn part_connection(text:&str) -> bool { (8..32).contains(&text.len()) && hex(tex
 fn shortened(args:&Value) -> bool {
     args.as_object().is_some_and(|fields| fields.iter().any(|(key,value)| match (key.as_str(),value.as_str()) {
         (key,Some(text)) if DEVICE_KEYS.contains(&key) => !whole_device(text),
-        ("connection"|"executor_connection",Some(text)) => part_connection(text),
+        (key,Some(text)) if CONNECTION_ROLES.iter().any(|(field,_)|key==*field) => part_connection(text),
         ("source",Some(text)) => text.strip_prefix("peer/").is_some_and(|id| !whole_device(id)),
         (key,None) if NESTED_KEYS.contains(&key) => shortened(value),
         _ => false,
@@ -538,10 +558,17 @@ fn expand(args:&mut Value, rows:&[Value]) -> Result<()> {
             if let Some(name) = text.strip_prefix("peer/").filter(|id| !whole_device(id)) {
                 *value = format!("peer/{}",device_id(name,rows)?).into();
             }
-        } else if matches!(key.as_str(),"connection"|"executor_connection") && part_connection(&text) {
-            // An outdated prefix stays as it is and fails the usual check.
-            let mut found = rows.iter().filter_map(|row| row["connection"].as_str()).filter(|c| c.starts_with(&text));
-            if let (Some(whole),None) = (found.next(),found.next()) { *value = whole.into(); }
+        }
+    }
+    // Resolve names first so a generation prefix can never silently select
+    // another device. Ambiguous or stale values fail normal admission checks.
+    for (key,role) in CONNECTION_ROLES {
+        let Some(text)=args[key].as_str().filter(|s|part_connection(s)) else {continue};
+        let mut found=rows.iter().filter(|r|r["connection"].as_str().is_some_and(|c|c.starts_with(text)));
+        if let (Some(row),None)=(found.next(),found.next()) {
+            if args[role].is_null() || args[role]==row["id"] {
+                args[key]=row["connection"].clone();
+            }
         }
     }
     Ok(())

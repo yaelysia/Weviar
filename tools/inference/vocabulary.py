@@ -5,6 +5,7 @@ token. Its local winner is a useful guess. Only the other shard can compare
 that score with every missing logit. The two sets together contain exactly
 the original input/output matrix.
 """
+import ctypes as C
 import json
 from pathlib import Path
 
@@ -64,7 +65,14 @@ class Partition:
                            (len(ids), profile.width), True)
         self.resident_bytes = self.weight_bytes + self.index.nbytes + ids.nbytes
         if role == "a":
-            self.resident_bytes += self.stride*context
+            # The existing pool reserves one BF16 row per context position.
+            self.cold_rows = bytearray(self.stride*context)
+            self.resident_bytes += len(self.cold_rows)
+            library = C.CDLL(str(Path(kernel).resolve(strict=True)))
+            self.project_cold = getattr(library, "vocabulary_rows", None)
+            if self.project_cold is not None:
+                self.project_cold.argtypes = [C.c_void_p]*3 + [C.c_int]*3
+                self.project_cold.restype = C.c_int
         else:
             self.norms = weight_norms(self.table)
             self.resident_bytes += self.norms.nbytes
@@ -73,16 +81,19 @@ class Partition:
     def reset(self):
         self.offered = set()
         self.cache = {}
+        self.cold_ids = []
 
     def close(self):
         self.reset()
+        self.cold_rows = self.project_cold = None
         self.table = self.linear = self.ids = self.index = self.partition = self.norms = None
 
     def _row(self, token):
         # Inverse of lite._load, one row from a 16-wide packed AVX tile.
         slot = int(self.index[token])
         if slot < 0:
-            return self.cache[token]
+            start = self.cache[token] * self.stride
+            return memoryview(self.cold_rows)[start:start+self.stride]
         tile = self.table.reshape(-1, self.profile.width, 2, 2, 4)[slot//16]
         return tile[:, (slot//4)%2, slot//8%2, slot%4].tobytes()
 
@@ -112,8 +123,13 @@ class Partition:
         return keys, data
 
     def adopt(self, keys, data):
-        for n, key in enumerate(keys):
-            self.cache[key] = data[n*self.stride:(n+1)*self.stride]
+        if self.role != "a" or len(data) != len(keys)*self.stride or len(keys) + len(self.cache) > self.context:
+            raise ValueError("invalid cold embedding batch")
+        start = len(self.cache)*self.stride
+        self.cold_rows[start:start+len(data)] = data
+        for key in keys:
+            self.cache[key] = len(self.cold_ids)
+            self.cold_ids.append(key)
 
     def _winners(self, hidden):
         logits = self.linear(hidden, self.table)
@@ -151,9 +167,28 @@ class Partition:
         # Evaluate these request-local rows too, for drafting only. B still
         # verifies its entire set using the original packed projection.
         if self.cache:
-            known = _expand(b"".join(self.cache.values())).reshape(-1, self.profile.width)
-            scores = np.einsum("ij,j->i", known, np.frombuffer(row, "<f4", self.profile.width))
-            j = int(scores.argmax())
-            if scores[j] > top:
-                token = list(self.cache)[j]
+            # Rank the BF16 rows directly. This reduction is for drafts only:
+            # the verifier still computes final logits with the packed table.
+            width = self.profile.width
+            hidden = np.frombuffer(row, "<f4", width)
+            n = len(self.cold_ids)
+            if self.project_cold is not None and n >= 32:
+                weights = np.frombuffer(self.cold_rows, "<u2", n * width)
+                scores = np.empty(n, np.float32)
+                if self.project_cold(scores.ctypes.data, hidden.ctypes.data, weights.ctypes.data, 1, width, n):
+                    raise ValueError("unsupported native vocabulary shape")
+                j = int(scores.argmax())
+                return (self.cold_ids[j] if scores[j] > top else token), 1.
+            # Small batches and older kernels use bounded expansion.
+            rows = memoryview(self.cold_rows)
+            block = min(32, len(self.cold_ids))
+            scratch = np.empty(block * width, np.float32)
+            for start in range(0, len(self.cold_ids), block):
+                stop = min(start + block, len(self.cold_ids))
+                packed = rows[start*self.stride:stop*self.stride]
+                known = _expand(packed, scratch[:(stop-start)*width]).reshape(-1, width)
+                scores = np.einsum("ij,j->i", known, hidden)
+                j = int(scores.argmax())
+                if scores[j] > top:
+                    token, top = self.cold_ids[start+j], scores[j]
         return token, 1.  # The sender estimates coverage using confirmed votes.

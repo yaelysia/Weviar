@@ -13,6 +13,7 @@ pub(super) struct Grants {
     id:String,
     executor:Option<MemberRef>,
     held:Vec<Held>,
+    pub(super) versioned_read:bool,
     arguments:BTreeMap<String,String>,
     _guard:Option<File>,
     adopted:bool,
@@ -119,7 +120,7 @@ pub(super) fn prove(rt:&Runtime,loc:&Location,exe:&Path,env:&Env,alias:&str,gran
 
 pub(super) fn acquire(rt:&Runtime,host:&impl Host,id:&str,exe:&Path,env:&Env,source:(&Location,Option<&str>),target:(&Location,Option<&str>),required:bool)->Result<Grants>{
     let executor=if source.0.peer.is_some()||target.0.peer.is_some(){host.resource_member()?}else{None};
-    let mut result=Grants {state:rt.state.clone(),id:id.into(),executor,held:vec![],arguments:BTreeMap::new(),_guard:None,adopted:false};
+    let mut result=Grants {state:rt.state.clone(),id:id.into(),executor,held:vec![],versioned_read:false,arguments:BTreeMap::new(),_guard:None,adopted:false};
     if result.executor.is_none(){ensure!(!required||(source.0.peer.is_none()&&target.0.peer.is_none()),"本机尚未加入织域。");return Ok(result);}
     let mut groups:BTreeMap<String,(&Location,&Peer,String,Vec<WireClaim>)>=BTreeMap::new();
     for ((loc,verified_wire),write) in [(source,false),(target,true)]{
@@ -152,6 +153,9 @@ pub(super) fn acquire(rt:&Runtime,host:&impl Host,id:&str,exe:&Path,env:&Env,sou
         let executor=result.executor.as_ref().unwrap().clone();
         let reply=host.resource_peer(peer,"resource-reserve",&json!({"executor":executor,"owner":owner,"request_id":id,"scopes":scopes}))?;
         let grant=&reply["grant"];
+        if loc.argument==source.0.argument && reply["versioned_read"]==true {
+            result.versioned_read=true;
+        }
         let grant_id=grant["id"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("资源占用编号无效。")?.to_owned();
         ensure!(grant["executor"]==serde_json::to_value(&executor)? && grant["owner"]==serde_json::to_value(&owner)? && grant["request_id"]==id,"资源占用回执身份不匹配。");
         result.held.push(Held{peer:peer.clone(),owner:owner.clone(),grant:grant_id.clone(),ticket:String::new(),alias:alias.clone(),ssh:vec![],stream_port:None,archive:false});
@@ -179,7 +183,7 @@ impl Runtime {
         let _jobs=self.jobs.lock().unwrap();
         let table=super::reservation::Table::open(&self.state)?;
         let grant=table.reserve(&self.state,executor,id,scopes,proof_only,&records(&self.folder())?,&|g|self.resource_released(g))?;
-        Ok(json!({"grant":grant}))
+        Ok(json!({"grant":grant,"versioned_read":!grant.read_versions.is_empty()}))
     }
 
     pub(crate) fn release_finished_grants(&self,host:&impl Host)->Result<()>{

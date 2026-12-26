@@ -30,6 +30,11 @@ PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4
 class RuntimeInputCheck(unittest.TestCase):
     def setUp(self):
         self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
+        aliases = patch('model_catalog.status', return_value={'models':[
+            dict(value='native-alias', resolvedModel='resolved-native'),
+            dict(value='haiku', resolvedModel='resolved-haiku')]})
+        aliases.start()
+        self.addCleanup(aliases.stop)
         self.project=self.fixture.project_id;self.sid=str(uuid.uuid4())
         wb.update_state(self.project,session_id=self.sid,cli_alive=True,native={'generation':'first'})
 
@@ -54,6 +59,25 @@ class RuntimeInputCheck(unittest.TestCase):
         wb.update_state(self.project,native={'generation':'second'})
         value=native.save(self.project,mcp_servers=[])
         self.assertNotIn('applied',value,'A restarted CLI must not inherit stale applied settings')
+
+    def test_rejected_model_or_wrong_readback_cannot_replace_launch_settings(self):
+        wb.update_state(self.project, launch_settings={'model':'old'})
+        for application, model in [({'error':'unavailable'}, 'new'), ({}, 'old')]:
+            with patch.object(wb,'rpc',return_value={'application':application,'settings':{'applied':{'model':model}}}):
+                with self.assertRaisesRegex(ValueError, 'unavailable|未确认所选模型'):
+                    native.apply(self.project, {'model':'new'})
+            self.assertEqual(wb.state(self.project)['launch_settings'], {'model':'old'})
+            self.assertEqual(wb.read(wb.folder(self.project)/'runtime.json')['applied']['model'], model)
+
+    def test_file_index_reuses_sorted_candidates_and_detects_replacement(self):
+        path = wb.folder(self.project) / 'file-suggestions.json'
+        wb.bridge.save(path, dict(checked_at=native.time.time(),files=['a/b','B_long']+['foo'+str(n) for n in range(41)]))
+        self.assertTrue(native.file_suggestions(self.project,'')['more'])
+        before = native._file_index.cache_info().hits
+        self.assertEqual(native.file_suggestions(self.project,'b')['files'],['B_long','a/b'])
+        self.assertEqual(native._file_index.cache_info().hits, before+1)
+        wb.bridge.save(path, dict(checked_at=native.time.time(),files=['only']))
+        self.assertEqual(native.file_suggestions(self.project,'')['files'],['only'])
 
     def test_acknowledged_settings_read_failure_is_reported_without_fake_applied_values(self):
         with patch.object(wb,'rpc',side_effect=RuntimeError('readback offline')):
@@ -192,6 +216,53 @@ class RuntimeInputCheck(unittest.TestCase):
         self.assertEqual(wb.messages(self.project), before)
         attachments.discard(self.project, draft['id'])
         self.assertFalse(attachments.path(self.project, draft['id']).exists())
+
+    def test_bad_attachment_does_not_block_later_messages_or_hide_worker_error(self):
+        item = self.upload('broken.txt',b'before')
+        with patch.object(wb,'ensure_watch'):
+            first = wb.send(self.project,'first',attachment_ids=[item['id']])
+            second = wb.send(self.project,'second')
+        attachments.get(self.project,item['id'])[1].write_bytes(b'changed')
+        stopped = {'state':{'phase':'error','error':'CLI 文件不存在'},'alive':False,'offset':0,'eof':True,
+                   'chunk':base64.b64encode(zlib.compress(b'')).decode(),'stderr':''}
+        with patch.object(wb,'start_remote'), patch.object(wb,'rpc',side_effect=[{'queued':True},stopped]) as rpc:
+            wb.watch(self.project)
+        self.assertEqual(rpc.call_args_list[0].kwargs['message']['id'],second['id'])
+        self.assertEqual(activity.with_input_receipts(self.project,[first])[0]['delivery_state'],'failed')
+        self.assertEqual(wb.state(self.project)['error'],'CLI 文件不存在')
+        attachments.discard(self.project,item['id'])
+
+    def test_missing_body_and_malformed_metadata_do_not_stall_other_messages(self):
+        removed = self.upload('missing.txt', b'x')
+        broken = self.upload('metadata.txt', b'x')
+        with patch.object(wb,'ensure_watch'):
+            first = wb.send(self.project,'first',attachment_ids=[removed['id']])
+            second = wb.send(self.project,'second',attachment_ids=[broken['id']])
+            last = wb.send(self.project,'last')
+        attachments.get(self.project,removed['id'])[1].unlink()
+        wb.bridge.save(attachments.path(self.project,broken['id'])/'metadata.json', ['unexpected'])
+        stopped = {'state':{'phase':'idle'},'alive':False,'offset':0,'eof':True,
+                   'chunk':base64.b64encode(zlib.compress(b'')).decode(),'stderr':''}
+        with patch.object(wb,'start_remote'), patch.object(wb,'rpc',side_effect=[{'queued':True}, stopped]) as rpc:
+            wb.watch(self.project)
+        self.assertEqual(rpc.call_args_list[0].kwargs['message']['id'],last['id'])
+        for item in (first, second):
+            self.assertEqual(activity.with_input_receipts(self.project,[item])[0]['delivery_state'],'failed')
+        attachments.discard(self.project, removed['id'])
+        self.assertFalse(attachments.path(self.project,removed['id']).exists())
+
+    def test_pending_native_index_skips_archived_records(self):
+        control = self.fixture.base/'control'
+        (control/'requests').mkdir(parents=True,exist_ok=True)
+        for n in range(100):
+            rs.native_request_path(control,str(n)).write_text('not read')
+        path = rs.native_request_path(control,'new')
+        record = dict(id='new',generation='current',status='pending')
+        rs.save(path,record)
+        state = dict(generation='current',pending_requests={'new':True})
+        self.assertEqual(rs.native_status(control,state)['requests'],[record])
+        rs.save(path,dict(record,status='answered'))
+        self.assertEqual(rs.native_status(control,state)['requests'],[])
 
     def test_committed_outbox_keeps_attachment_across_interruption_and_delivery(self):
         sent = self.upload('used.txt', b'message bytes')

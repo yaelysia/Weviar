@@ -301,6 +301,45 @@ class WeviaUpdateTest(unittest.TestCase):
             (app.parent / ('Wevia.exe' if os.name == 'nt' else 'wevia')).touch()
             self.assertEqual(update.active_root(state), app.parent)
 
+    def test_source_start_restart_and_selected_native_alpha_use_their_own_layout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            with patch.object(update, 'health', side_effect=[{}, {'protocol': 1, 'state_id': workbench_node.state_id(state)}]), \
+                    patch.object(update.subprocess, 'Popen') as spawn:
+                workbench_node.start(state)
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[:6], [sys.executable, '-B', '-X', 'utf8', str(update.ROOT/'workbench_node.py'), 'serve'])
+            (state / 'node.pid').write_text('123')
+            with patch.object(update, 'health', return_value={'version': update.VERSION}), patch.object(update.time, 'sleep'), \
+                    patch.object(update, 'wait_until', return_value=True), patch.object(update, 'verify_started'), \
+                    patch.object(update.subprocess, 'Popen') as spawn:
+                update.restart(state, 123)
+                self.assertEqual(spawn.call_args.args[0], command)
+
+            for selected, baseline, accepted in [('1.2.3-alpha.2', '1.2.2', True), ('1.2.3', '1.2.3-alpha.9', True),
+                                                 ('1.2.3-alpha.1', '1.2.3', False), ('1.2.3-alpha.0', '1.2.2', False)]:
+                slot = f'v{selected}-' + 'a'*32
+                root = state / 'updates/versions' / slot
+                (root/'app').mkdir(parents=True)
+                launcher = root / ('Wevia.exe' if update.WINDOWS else 'wevia')
+                launcher.touch()
+                update.write_json(root/'app/wevia-release.json', {'version': selected, 'node_runtime': 'rust'})
+                update.write_json(state/'updates/current.json', {'version': selected, 'slot': slot})
+                with self.subTest(selected=selected), patch.object(update, 'VERSION', baseline):
+                    self.assertEqual(update.active_root(state), root if accepted else update.ROOT)
+                    if accepted:
+                        self.assertEqual(update.installed_slot(state, root / 'app'), slot)
+                        self.assertEqual(update.node_command(root, state)[0], str(launcher))
+                        # A packaged rollback or restart calls from app/ itself.
+                        self.assertEqual(update.node_command(root / 'app', state)[0], str(launcher))
+
+            slot = 'v1.2.3-alpha.2-' + 'a'*32
+            app = state / 'updates/versions' / slot / 'app'
+            update.write_json(app/'wevia-release.json', {'version':'1.2.3', 'node_runtime':'rust'})
+            update.write_json(state/'updates/current.json', {'version':'1.2.3', 'slot':slot})
+            with patch.object(update, 'VERSION', '1.2.2'):
+                self.assertEqual(update.active_root(state), update.ROOT)
+
     def test_trial_node_installs_shared_components_only_after_its_slot_is_committed(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

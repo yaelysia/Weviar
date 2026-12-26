@@ -15,7 +15,9 @@ def wb():
     return workbench
 
 
-def path(project):return updater.folder(project)/'models.json'
+def path(project):
+    from subscription import cache_path
+    return cache_path(updater.folder(project), 'models.json')
 
 
 def status(project):
@@ -55,7 +57,7 @@ def settings_changed(since):
     """Aliases and defaults come from the user settings on this device."""
     if not wb().NODE_STATE:return False
     import cli_updates
-    try:return (cli_updates.HOME/'.claude/settings.json').stat().st_mtime > since
+    try:return (cli_updates.config_dir()/'settings.json').stat().st_mtime > since
     except OSError:return False
 
 

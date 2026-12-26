@@ -66,6 +66,9 @@ def session_paths(request):
         if not isinstance(lane, str) or not re.fullmatch(r'v_[a-f0-9]{32}', lane):
             raise ValueError('Invalid session runtime')
         control = control / 'sessions' / lane
+        if os.environ.get('WEVIA_CLAUDE_STATE') and request.get('native_cwd'):
+            import native_features
+            project = native_features.validated_workspace(project, request['native_cwd'])
     return root, project, control
 
 
@@ -363,11 +366,14 @@ def read_native_output(control, state, lifecycle=None):
                     path.parent.mkdir(exist_ok=True)
                     save(path,{'id':identifier,'request':event['request'],'generation':state['generation'],
                                'status':'pending','created_at':time.time()})
+                    if 'pending_requests' in state:
+                        state['pending_requests'][identifier] = True
                     state['phase'] = 'waiting_input'
             elif kind == 'control_cancel_request':
                 path = native_request_path(control,event.get('request_id',''))
                 if path.exists():
                     request = json.loads(path.read_text());request['status']='cancelled';save(path,request)
+                    state.get('pending_requests', {}).pop(event.get('request_id'), None)
             elif kind == 'control_response':
                 response = event.get('response',{})
                 identifier = response.get('request_id','')
@@ -393,8 +399,15 @@ def read_native_output(control, state, lifecycle=None):
 
 def native_status(control, state):
     pending = []
-    for path in (control/'requests').glob('*.json'):
-        item=json.loads(path.read_text())
+    # Only the worker writes session.json. It indexes its own generation, while
+    # older workers remain readable via the original history scan.
+    paths = ((native_request_path(control, key) for key in state['pending_requests'])
+             if 'pending_requests' in state else (control/'requests').glob('*.json'))
+    for path in paths:
+        try:
+            item = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
         if item.get('generation')==state.get('generation') and item['status']=='pending':
             if not item.get('generation'):
                 pending.append(item)
@@ -613,7 +626,7 @@ def _worker(config):
              'model': config.get('model'), 'effort': config.get('effort'), 'tmux_session': config.get('tmux_session'),
              'manager': config.get('manager'),
              'api_version':2,'input_delivery_version':2,'github_event_watch':True,'sync_guard_version':sync_runtime.GUARD_VERSION,'generation':uuid.uuid4().hex,'permission_mode':config.get('permission_mode'),'initialized':False,
-             'initialize_id':'initialize-'+uuid.uuid4().hex,
+             'initialize_id':'initialize-'+uuid.uuid4().hex,'pending_requests':{},
              'control_offset':(control/'stream.jsonl').stat().st_size if (control/'stream.jsonl').exists() else 0}
     lease = sync_runtime.TurnLease(root)
     child = None
@@ -738,6 +751,8 @@ def _worker(config):
                                 replace_file(message, native_sent/message.name)
                                 continue
                         write(wire)
+                        if wire.get('type') == 'control_response':
+                            state['pending_requests'].pop(wire['response']['request_id'], None)
                         if data.get('permission_mode'):
                             state.setdefault('pending_modes',{})[data['wire']['request_id']]=data['permission_mode']
                         save(control/'session.json',state)

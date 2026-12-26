@@ -350,7 +350,7 @@ async function renderChat(){
   if(messagesChanged||chatMessages===null){for(const item of current.messages){
    ids.add(item.id);let cached=chatRows.get(item.id);const key=cached?.item===item?cached.key:JSON.stringify(item)+':'+pending.has(item.id);
    const delivered=cached?.pending!==pending.has(item.id)||cached?.awaiting!==awaiting.has(item.id)||cached?.deliveryState!==item.delivery_state;
-   if(!cached||cached.key!==key||delivered){const row=node('div','message '+item.kind);if(['assistant','user'].includes(item.kind)){const author=node('div','author');author.append(node('strong','',item.kind==='user'?({quota_resume:'自动续接',github_event:'GitHub'}[item.origin]||'你'):'Claude'),node('span','',time(item.at)));if(item.message_mode)author.append(node('span','',item.message_mode==='queue'?'排队':'引导'));if(item.kind==='user'&&item.delivery==='queued')author.append(node('span','',pending.has(item.id)?'待发送':item.cli_confirmed?'已送达':['uncertain','legacy_unverified'].includes(item.delivery_state)?'结果未知 · 原消息已保留':awaiting.has(item.id)?'等待 CLI 确认':'送达未确认'));row.append(author,messageBody(item.text,item.kind==='assistant'))}else row.textContent=item.text;cached={key,row,item,pending:pending.has(item.id),awaiting:awaiting.has(item.id),deliveryState:item.delivery_state};chatRows.set(item.id,cached);changed=true}
+   if(!cached||cached.key!==key||delivered){const row=node('div','message '+item.kind);if(['assistant','user'].includes(item.kind)){const author=node('div','author');author.append(node('strong','',item.kind==='user'?({quota_resume:'自动续接',github_event:'GitHub'}[item.origin]||'你'):'Claude'),node('span','',time(item.at)));if(item.message_mode)author.append(node('span','',item.message_mode==='queue'?'排队':'引导'));if(item.kind==='user'&&item.delivery==='queued')author.append(node('span','',pending.has(item.id)?'待发送':item.cli_confirmed?'已送达':item.delivery_state==='failed'?'未发送 · 请重新添加附件':['uncertain','legacy_unverified'].includes(item.delivery_state)?'结果未知 · 原消息已保留':awaiting.has(item.id)?'等待 CLI 确认':'送达未确认'));row.append(author,messageBody(item.text,item.kind==='assistant'))}else row.textContent=item.text;cached={key,row,item,pending:pending.has(item.id),awaiting:awaiting.has(item.id),deliveryState:item.delivery_state};chatRows.set(item.id,cached);changed=true}
    if(typeof decorateNativeMessage==='function')decorateNativeMessage(cached.row,item);
    if(typeof decorateMessageFiles==='function')decorateMessageFiles(cached.row,item);
    wanted.push(cached.row);
@@ -484,7 +484,22 @@ function connectRealtime(id){
  for(const kind of ['snapshot','update','heartbeat'])source.addEventListener(kind,event=>{if(source!==liveSource)return;try{acceptRealtime(kind,JSON.parse(event.data),id)}catch(e){liveReady=false;toast(e.message)}});
  source.onerror=()=>{if(source!==liveSource)return;liveReady=false;$('connection-text').textContent='实时推送重连中，临时轮询';$('connection-dot').style.background='#e59f25'};
 }
-async function choose(id){if(projectId)messageDrafts.set(projectId,$('message-input').value);if(typeof switchSessionProject==='function')switchSessionProject(projectId,id);stopRealtime();projectId=id;current=null;chatStamp='';settingsLoaded='';$('message-input').value=messageDrafts.get(id)||'';const url=new URL(location.href);url.searchParams.set('project',id);url.searchParams.delete('session');window.history.replaceState(null,'',url);await poll();await loadSettings()}
+async function choose(id){
+ const scoped=typeof switchSessionProject==='function';
+ if(scoped)switchSessionProject(projectId,id);
+ else if(projectId)messageDrafts.set(projectId,$('message-input').value);
+ stopRealtime();projectId=id;current=null;chatStamp='';settingsLoaded='';
+ const draft=scoped?restoreSessionDraft():null;
+ if(!scoped)$('message-input').value=messageDrafts.get(id)||'';
+ const url=new URL(location.href);url.searchParams.set('project',id);
+ if(scoped&&selectedSessionId)url.searchParams.set('session',selectedSessionId);else url.searchParams.delete('session');
+ window.history.replaceState(null,'',url);
+ const key=scoped?sessionKey():id;
+ await poll();
+ if(projectId!==id||scoped&&key!==sessionKey(selectedSessionId))return;
+ if(draft&&!draft.follow)$('chat').scrollTop=draft.scroll;
+ await loadSettings();
+}
 async function poll(){
  if(busy)return;busy=true;
  const pageVersion=typeof sessionViewVersion==='number'?sessionViewVersion:0;

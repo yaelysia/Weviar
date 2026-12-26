@@ -54,6 +54,42 @@ fn lost_receipt_never_replays_a_write_on_resume() {
         rt.lock().unwrap().load("a").unwrap()["inflight"]["call"]["id"],
         "a1"
     );
+    let mut settle = json!({"session":"a","op":"resolve-stop","ticket":"wrong","text":"已核对"});
+    assert!(rt.request(&settle, host.clone(), Value::Null).is_err());
+    settle["ticket"] = rt.lock().unwrap().load("a").unwrap()["inflight"]["ticket"].clone();
+    rt.request(&settle, host.clone(), Value::Null).unwrap();
+    let closed = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(closed["state"], "Cancelled");
+    assert!(closed["inflight"].is_null());
+    assert!(rt.request(&settle, host.clone(), Value::Null).is_err());
+    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn appended_input_supersedes_an_unapproved_write() {
+    struct Ask;
+    impl Host for Ask {
+        fn access(&self, _: &str, _: &Value) -> Access {
+            Access::Ask
+        }
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"function":{"name":"effect"}})]
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            panic!("superseded write dispatched")
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    let calls = vec![json!({"id":"a1","function":{"name":"effect","arguments":"{}"}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    s["pending"] = json!(["先检查"]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let flag = AtomicBool::new(false);
+    assert!(rt.tool_round("a", &flag, &json!({}), &Ask, &Ask.tools(), calls, 10000).unwrap());
+    let s = rt.lock().unwrap().load("a").unwrap();
+    assert!(s["approval"].is_null());
+    assert!(text(&s["answers"][0]["content"]).contains("未提交"));
 }
 
 #[test]
@@ -603,4 +639,166 @@ fn exercise_repair_with_new_input(op: &str, malformed_retry: bool) {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*host.requests.lock().unwrap(), vec![true,false,true]);
+}
+
+#[test]
+fn minimum_input_fits_first_request_with_runtime_tools() {
+    let cfg = json!({"window":4096});
+    let required = minimum_input(&cfg, vec![]) as usize;
+    assert!((2049..4096).contains(&required));
+    let tools = inference_tools(&cfg, vec![]);
+    let mut history = vec![json!({"role":"system"}), json!({"role":"user","content":"你好"})];
+    skills::inject(&json!({}), &mut history, &tools);
+    assert!(context::prepare(&history, required - request_overhead(&tools)).is_ok());
+    assert!(minimum_input(&json!({"memory":true}), vec![]) > required as u64);
+}
+
+#[test]
+fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let mut s = fixture();
+    s["state"] = json!("WaitingEvent");
+    s["title"] = json!("会话\n\"}, 🦀");
+    for _ in 0..10_000 { event(&mut s, "status", "进展"); }
+    s["events"][17]["text"] = json!("转义\n ]} \" 🦀");
+    rt.lock()?.save(&s)?;
+    let request = |req: Value| rt.request(&req, Arc::new(Dummy), Value::Null);
+    let first = request(json!({"op":"get","session":"a","after":9999}))?;
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    let poll = json!({"op":"get","session":"a","after":10000,"known_version":first["version"]});
+    let same = request(poll.clone())?;
+    assert_eq!(same["same"], true);
+    assert!(same.to_string().len() < 200);
+    event(&mut s, "assistant", "更新");
+    rt.lock()?.save(&s)?;
+    let next = request(poll)?;
+    assert_eq!(next["events"][0]["seq"], 10001);
+    assert_ne!(next["version"], first["version"]);
+    // Exercise the actual long-session write path. A raw reader from an
+    // earlier release must still see the original events and absolute IDs.
+    {
+        let inner = rt.lock()?;
+        let mut work = inner.load("a")?;
+        assert_eq!(event_count(&work), 10001);
+        assert_eq!(work["events"], json!([]));
+        inner.save(&work)?;
+        let stale = work.clone();
+        event(&mut work, "user", "图片");
+        assert_eq!(pictures::message(&mut work, "图片", &[json!("inline")])?["upload"], "10002");
+        event(&mut work, "tool", "工具记录");
+        trace::mark(&mut work, 0, 12, String::new());
+        inner.save(&work)?;
+        assert!(inner.save(&stale).is_err());
+        let old: String = inner.db.query_row("SELECT body FROM sessions WHERE id='a'", [], |r| r.get(0))?;
+        let restored: Value = serde_json::from_str(&old)?;
+        assert!(restored.get("_event_base").is_none());
+        assert_eq!(restored["title"], s["title"]);
+        assert_eq!(restored["events"][0], s["events"][0]);
+        assert_eq!(restored["events"][17], s["events"][17]);
+        assert_eq!(restored["events"][10000], s["events"][10000]);
+        assert_eq!(restored["events"][10001]["image_count"], 1);
+        assert_eq!(restored["events"][10002]["seq"], 10003);
+        assert_eq!(restored["events"][10002]["elapsed_ms"], 12);
+        assert_eq!(inner.snapshot("a", true)?.1, restored);
+    }
+    for i in 0..201 {
+        let mut other = fixture();
+        other["id"] = json!(format!("done-{i}"));
+        other["state"] = json!("Completed");
+        rt.lock()?.save(&other)?;
+    }
+    let page = request(json!({"op":"list"}))?;
+    let older = request(json!({"op":"list","before":page["next"]}))?;
+    assert_eq!(older["sessions"][1]["id"], "a");
+    let waiting = request(json!({"op":"list","open":true,"before":page["next"]}))?;
+    assert_eq!(waiting["sessions"][0]["id"], "a");
+    request(json!({"op":"stop","session":"a"}))?;
+    let stopped = request(json!({"op":"get","session":"a","after":10003}))?;
+    assert_eq!(stopped["state"], "Cancelled");
+    assert_eq!(stopped["events"][0]["seq"], 10004);
+    // On reconnect, an old writer may have reordered the JSON fields.
+    rt.lock()?.db.execute("UPDATE session_list SET head_bytes=NULL,event_count=NULL", [])?;
+    let full = rt.lock()?.load("a")?;
+    assert_eq!(full["events"][10003]["seq"], 10004);
+    assert_eq!(full["events"][17]["text"], s["events"][17]["text"]);
+    Ok(())
+}
+
+#[test]
+fn restart_invalidates_cached_running_state_and_lists_repairable_answers() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE sessions(id TEXT UNIQUE NOT NULL, body TEXT NOT NULL);")?;
+    let mut broken = fixture();
+    broken["id"] = json!("broken");
+    broken["state"] = json!("Completed");
+    broken["closing"] = json!("attempts");
+    push(&mut broken, json!({"role":"assistant","content":"<tool_call>"}));
+    db.execute_batch("CREATE INDEX waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+    let mut waiting = fixture();
+    waiting["id"] = json!("pending");
+    waiting["state"] = json!("WaitingEvent");
+    waiting["wait"] = json!({"ticket":"old","condition":{"kind":"delay","until":42}});
+    db.execute("INSERT INTO sessions VALUES('pending',?)", [waiting.to_string()])?;
+    db.execute("INSERT INTO sessions VALUES('broken',?)", [broken.to_string()])?;
+    db.execute("INSERT INTO sessions VALUES('a',?)", [fixture().to_string()])?;
+    let version = db.last_insert_rowid();
+    let rt = Runtime::from_connection(db)?;
+    assert_eq!(rt.waiting()?, vec![("pending".to_owned(), waiting["wait"].clone())]);
+    rt.note_wait_error("pending", &waiting["wait"])?;
+    assert_eq!(rt.waiting()?[0].1["notice"], "检查等待条件失败，正在重试");
+    let get = rt.request(&json!({"op":"get","session":"a","known_version":version}), Arc::new(Dummy), Value::Null)?;
+    assert_eq!(get["state"], "Paused");
+    assert_ne!(get["version"], version);
+    let open = rt.lock()?.list(&json!({"open":true}))?;
+    assert!(open["sessions"].as_array().unwrap().iter().any(|item|
+        item["id"] == "broken" && item["state"] == "Paused"));
+    assert_eq!(open["sessions"][1]["state"], "Paused");
+    Ok(())
+}
+
+#[test]
+fn appended_requirement_preempts_a_prepared_model_attempt() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let prepared = fixture();
+    rt.lock()?.save(&prepared)?;
+    let version = rt.lock()?.version("a")?;
+    let mut current = prepared.clone();
+    event(&mut current, "user", "先等等");
+    rt.lock()?.save(&current)?;
+    let result = rt.infer("a", &json!({}), &[], &[json!({})], &AtomicBool::new(false),
+        &Dummy, Some((version, prepared, json!({}))), &mut |_| {})?;
+    assert!(result.is_none());
+    assert_eq!(rt.lock()?.load("a")?, current);
+    Ok(())
+}
+
+#[test]
+fn rejected_responses_charge_and_pause_in_one_commit() -> Result<()> {
+    struct Empty;
+    impl Host for Empty {
+        fn candidates(&self) -> Vec<String> { vec!["fixture".into()] }
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("unexpected tool") }
+        fn environment(&self) -> Value { json!({"device":"local"}) }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            Ok(json!({"finish_reason":"stop","message":{"role":"assistant","content":""},"usage":{"total_tokens":17}}))
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let cfg = json!({"model":"fixture","url":"http://localhost","remote_only":true,"max_tokens":4096});
+    let id = rt.request(&json!({"op":"start","text":"你好"}), Arc::new(Empty), cfg)?["id"].clone();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (version, s) = rt.lock()?.snapshot(text(&id), false)?;
+        if s["state"] == "Paused" {
+            assert_eq!(s["tokens"], 17);
+            assert_eq!(s["error"], "模型返回空内容");
+            assert!(s["environment"].is_null());
+            assert_eq!(version, 3); // start, dispatch, rejected response
+            break;
+        }
+        ensure!(std::time::Instant::now() < until, "fixture timeout: {s}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }

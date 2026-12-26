@@ -295,6 +295,7 @@ class ProjectSource:
     def _read(self):
         import workbench as wb
         import session_service
+        import subscription
         import updater
         import model_catalog
         previous = self.value
@@ -311,7 +312,7 @@ class ProjectSource:
             'state':('state.json', lambda:wb.state(self.project_id)),
             'config':(wb.folder(wb.sessions.project_id(self.project_id))/'config.json', lambda:wb.config(self.project_id)),
             'messages':('messages.jsonl', lambda:session_service.live_messages(self.project_id)),
-            'usage_ledger':(wb.STATE/'usage-ledger.json',lambda:__import__('usage_ledger').cached()),
+            'usage_ledger':(subscription.cache_path(wb.STATE,'usage-ledger.json'),lambda:__import__('usage_ledger').cached()),
             'activity':('activity-stamp.json', lambda:session_service.session_activity(self.project_id)),
             'context':('context.json', lambda:wb.read(self.base/'context.json')),
             'runtime':('runtime.json', lambda:wb.read(self.base/'runtime.json')),
@@ -342,9 +343,9 @@ class ProjectSource:
                     self.versions.pop('messages',None)
                     self.versions.pop('activity',None)
                     self.next_jobs=0
-        quota_version = file_version(wb.STATE/'quota.json')
+        quota_version = file_version(subscription.cache_path(wb.STATE))
         if 'quota' not in value or self.versions.get('quota') != quota_version:
-            value['quota'] = wb.read(wb.STATE/'quota.json')
+            value['quota'] = wb.read(subscription.cache_path(wb.STATE))
             self.versions['quota'] = quota_version
         if time.monotonic() >= self.next_jobs or 'jobs' not in value:
             value['jobs'] = [] if wb.NODE_STATE else session_service.live_jobs(self.project_id)

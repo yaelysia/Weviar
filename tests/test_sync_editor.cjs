@@ -12,8 +12,9 @@ assert.match(syncStatus({phase:'synced',git:{phase:'attention'}}),/文件已同�
 assert.match(syncStatus({phase:'git_operation'}),/Git 操作待完成/);
 
 function element() {
-  const classes=new Set();
+  const classes=new Set(), manual={disabled:false};
   return {value:'',textContent:'',checked:false,disabled:false,open:false,children:[],listeners:{},
+    querySelector(selector){assert.equal(selector,'option[value="manual"]');return manual},
     classList:{toggle(name,on){if(on)classes.add(name);else classes.delete(name)},contains(name){return classes.has(name)}},append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=nodes},
     addEventListener(name,fn){this.listeners[name]=fn},showModal(){this.open=true},close(){this.open=false}};
 }
@@ -62,6 +63,28 @@ async function check() {
   vm.createContext(state);vm.runInContext(fs.readFileSync('sync-editor.js','utf8'),state);
   await state.openSyncReview('doc.md');
   assert.equal(elements.get('sync-base').textContent,'doc.md base');
+  const original=state.request;
+  for(const flag of ['limited','binary']){
+    state.request=async(path,payload)=>{
+      const reply=await original(path,payload);
+      if(reply.versions)Object.assign(reply.versions.result,{[flag]:true,text:null});
+      return reply;
+    };
+    await state.loadSyncFile('doc.md');
+    assert.equal(elements.get('sync-result').disabled,true);
+    assert.equal(elements.get('sync-executable').disabled,true);
+    assert.equal(elements.get('sync-save').disabled,true);
+    await elements.get('sync-save').listeners.click();
+    assert.equal(calls.some(c=>c.path==='/api/sync-resolve'),false,'Missing preview must never save empty text');
+    elements.get('sync-choice').listeners.change({target:{value:'cloud'}});
+    assert.equal(elements.get('sync-save').disabled,false);
+    await elements.get('sync-save').listeners.click();
+    assert.equal(calls.at(-2).payload.choice,'cloud');
+    server.revision='v1';server.files[0].resolved=false;server.unresolved=1;
+    calls.length=0;
+  }
+  state.request=original;
+  await state.loadSyncFile('doc.md');
   assert.equal(elements.get('sync-apply').disabled,true);
   elements.get('sync-result').value='合并后的中文🙂';elements.get('sync-result').listeners.input();
   await state.loadSyncFile('code.py');

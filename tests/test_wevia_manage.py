@@ -91,12 +91,17 @@ class ManagementTest(unittest.TestCase):
 
     def test_saving_disabled_receiver_port_keeps_incoming_access_disabled(self):
         self.node.receiver_status = lambda: (False, '')
+        extra = {'member_gateway': True, 'future_setting': {'keep': 1}}
+        wb.save(self.node.receiver, {**extra, 'enabled': False, 'port': 22})
         with patch.object(self.node, 'start_receiver') as start:
             manage.system.switch_port(self.node, 2222)
-            self.assertEqual(wb.load(self.node.receiver, {}), {'enabled': False, 'port': 2222})
+            self.assertEqual(wb.load(self.node.receiver, {}), {**extra, 'enabled': False, 'port': 2222})
             self.assertEqual(self.node.listen_port, 2222)
             self.assertIsNone(self.node.control)
             start.assert_not_called()
+        wb.save_receiver(self.node.receiver, True, 2222)
+        self.node.stop_receiver()
+        self.assertEqual(wb.load(self.node.receiver, {}), {**extra, 'enabled': False, 'port': 2222})
 
     def test_restarted_node_observes_detached_updater_until_verification_finishes(self):
         update = wb.wevia_update

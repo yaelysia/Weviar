@@ -250,6 +250,6 @@ Debug APK 含受 `android.permission.DUMP` 保护的 `ProbeReceiver`；Release M
 | copy_query / copy_cancel / copy_resume | 原 request_id | 查询、取消或恢复同一执行端任务 |
 | storage_contract | test_id、可选已授权 root_id | Debug 提供方 FD、冲突、回执回归；可选真实 SAF 根，不替代网络复制验收 |
 
-广播 action 为 `org.weviar.android.PROBE`，目标组件为 `org.weviar.android/org.weviar.android.ProbeReceiver`，请求仍为 base64 UTF-8 JSON。结果存于本包 `files/probe-results/<request_id>.json`。每个新动作使用新 ID；结果不明时通过 `-ReadResultOnly` 读取同一 ID。已有回执不重放动作，进程退出遗留的未完成收据返回 unknown。
+广播 action 为 `org.weviar.android.PROBE`，目标组件为 `org.weviar.android/org.weviar.android.ProbeReceiver`，请求仍为 base64 UTF-8 JSON。结果存于本包 `files/probe-results/<request_id>.json`。每个新动作使用新 ID；结果不明时通过 `-ReadResultOnly` 读取同一 ID。只读查询会通过独立的 `org.weviar.android.PROBE_STATUS` 广播确认原进程是否仍在处理。等待超时但仍在执行时返回 `running`，已有登记且进程退出而无结果时返回 `unknown`。查询不会重放动作或写入终态。
 
 验证结束后停止本次启动的服务、宿主和模拟器，删除临时请求和分发文件。保留仍在使用的合成身份、授权与名册。协议与运行时约束见 [原生节点架构](../docs/ANDROID_NATIVE_PLAN.md)。

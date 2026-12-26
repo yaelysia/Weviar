@@ -1,6 +1,9 @@
 'use strict';
 // Chinese help for commands reported by the CLI. This does not register commands.
 const nativeCommandZh = {
+ 'tasks': {description:'管理当前会话的后台任务。'},
+ 'resume': {description:'选择要继续的原生会话。'},
+ 'permissions': {description:'查看或调整原生权限。'},
  'send-to-project': {description:'将当前会话的工作发送到 Claude Project。',hint:'["项目名称"或 ID] [消息]'},
  'design': {description:'授予或撤销 Claude 对 Design 项目的访问。',hint:'consent | revoke'},
  'design-sync': {description:'打包 React 设计系统的实际组件代码，并上传到 Claude Design。',hint:'[项目名称或提示]'},
@@ -71,3 +74,25 @@ const nativeCommandZh = {
  'skill-creator': {description:'创建或改进技能，并通过评估与性能测试检查效果。'},
  'xlsx': {description:'创建、读取、编辑和整理 Excel、CSV 等电子表格及其公式与格式。'}
 };
+
+// Interactive commands are a separate catalog. Help-only and service entries
+// must not change delivery tracking or become executable menu options.
+const terminalCommands = new Set([
+    'send-to-project', 'design', 'design-sync', 'dataviz', 'update-config', 'verify',
+    'debug', 'code-review', 'simplify', 'batch', 'fewer-permission-prompts', 'doctor',
+    'loop', 'schedule', 'claude-api', 'run', 'run-skill-generator', 'plugin-authoring',
+    'advisor', 'auto-mode-setup', 'autocompact', 'clear', 'color', 'compact',
+    'config', 'output-style', 'context', 'effort', 'fast', 'focus',
+    'heapdump', 'init', 'mcp', 'import', 'model', 'reload-plugins',
+    'reload-skills', 'rename', 'ultrareview', 'security-review', 'usage-credits', 'extra-usage',
+    'usage', 'insights', 'recap', 'skill-doctor', 'goal', 'design-consent',
+    'design-revoke', 'list-agents', 'team-onboarding', 'artifact-emulator', 'built-in-browser', 'chrome-browser',
+    'computer-use', 'deep-research', 'docs', 'docx', 'google-workspace', 'import-memory',
+    'morning', 'pdf', 'pptx', 'setup-writing-style', 'skill-creator', 'xlsx',
+    'tasks', 'resume', 'permissions',
+]);
+const terminalCommandHelp = [...terminalCommands].map(name=>[name,nativeCommandZh[name]||{description:''}]);
+function terminalSlashCommand(text){
+    const slash=/^\/([\w:-]+)(?:\s|$)/.exec(text.trimStart());
+    return !!slash && terminalCommands.has(slash[1]);
+}

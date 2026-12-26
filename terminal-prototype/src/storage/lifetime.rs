@@ -108,7 +108,12 @@ pub(super) struct Launch {
 impl Launch {
     pub fn new(folder: &Path, kind: &str, program: impl AsRef<OsStr>, keep_input: bool) -> Result<Self> {
         let nonce = super::rclone::token()?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let executable = std::env::current_exe()?;
+        // The Rust test harness has no __storage-exec command. Integration
+        // fixtures exercise the same launch handshake with the built node.
+        #[cfg(test)]
+        let executable = std::env::var_os("WEVIA_TEST_NODE_BINARY").map(PathBuf::from).unwrap_or(executable);
+        let mut command = Command::new(executable);
         command.arg("__storage-exec").arg(folder).arg(&nonce)
             .arg(if keep_input { "pipe" } else { "null" }).arg(program);
         Ok(Self { command, folder: folder.into(), nonce, keep_input, kind: kind.into() })

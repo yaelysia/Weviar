@@ -505,9 +505,10 @@ async function exerciseClaudeReload(){
     };
     await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
     async function until(check){
-        // Virtual time runs ahead of the real reload on a busy machine.
         for(let n=0;n<500;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
-        throw Error('刷新会话等待超时');
+        throw Error('刷新会话等待超时 '+JSON.stringify({restored:Boolean(restored),ready:chat?.ready,
+            pending:chat?.pending.length,busy:chat?.busy,visibility:document.visibilityState,
+            status:$('terminal-status').textContent,error:$('error').textContent}));
     }
     if(!restored){
         await until(()=>!$('new-session').disabled);
@@ -831,7 +832,7 @@ async function exerciseManagement() {
                 if(p.action==='route-probe'&&p.path==='member')
                     return new Response(JSON.stringify({error:'没有可用中转'}),{status:503});
                 value=p.action==='route-probe'?{path:p.path,ms:42,reused:false,at:1700000000}:
-                    {mode:p.mode||'auto',last:{path:'direct',ms:19,reused:true,at:1700000000}};
+                    {mode:p.mode||'auto',last:{path:'direct',ms:5019,handshake_ms:19,reason:'首选代理超时',reused:true,at:1700000000}};
             }
             else if(p.action==='node-manage'){
                 calls.push(p);
@@ -955,7 +956,8 @@ async function exerciseManagement() {
     buttonNamed('优先代理').click();
     check(!calls.some(x=>x.action==='route-settings'&&x.save),'读取前改变线路策略');
     holdRoute=false;releaseRoute();
-    await until(()=>!body.inert&&body.textContent.includes('19 ms'),'远端端口阻塞了本机线路设置');
+    await until(()=>!body.inert&&body.textContent.includes('5019 ms'),'远端端口阻塞了本机线路设置');
+    check(body.textContent.includes('握手 19 ms')&&body.textContent.includes('首选代理超时'),'线路回退遗漏握手时间或首选失败原因');
     click(body,'优先代理');
     await until(()=>calls.some(x=>x.action==='route-settings'&&x.save&&x.mode==='proxy'),'没有保存目标线路');
     click(body,'测试四条线路');
@@ -1099,9 +1101,17 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
     let html = fs.readFileSync(path.join(root,file),'utf8').replace(/(href|src)="\/(?:(?:assets|vendor)\/)?([^"/]+)"/g,
         (_,attr,name)=>attr+'="'+pathToFileURL(path.join(root,['markdown-it.min.js','xterm.js','xterm.css'].includes(name)?'vendor/'+name:name)).href+'"');
     if (claude) html = html.replace(/<!-- standalone -->[\s\S]*?<!-- \/standalone -->/g,'').replace('<body>','<body class="wevia-node-claude" data-native-history="available" data-native-rename="available" data-native-fork="available" data-execution-device="执行设备测试">');
-    const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
+    const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){if(window.reportReload)return window.reportReload(value);document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
     let page = path.join(dir,'index.html');
     fs.writeFileSync(page,html.replace('<head>','<head>'+harness));
+    if (exercise === exerciseClaudeReload) {
+        // Chrome's virtual clock can expire while a real reload is still committing.
+        const result = spawnSync(process.execPath,[path.join(root,'tools/test-node-browser.cjs'),'--console-reload',page],
+            {encoding:'utf8',timeout:35000,env:{...process.env,CHROME_BIN:chrome}});
+        assert.ifError(result.error);
+        assert.equal(result.status,0,result.stderr);
+        return;
+    }
     if (narrow) {
         const child = pathToFileURL(page).href;
         page = path.join(dir,'viewport.html');
@@ -1390,7 +1400,9 @@ async function exerciseCodex() {
     picker.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
     check(picker.isConnected && !get('chooser').hidden,'选词时回车误选文件');
     picker.dispatchEvent(new CompositionEvent('compositionend'));
-    check(get('chooser').textContent.includes('没有匹配'),'选词完成后没有更新结果');
+    await until(()=>get('chooser').textContent.includes('没有匹配'),'选词完成后没有更新结果');
+    check(calls.some(p=>p.operation==='agent-workspace' && p.params.view==='files' &&
+        p.params.query==='中文' && p.params.offset===0),'选词完成后没有从第一页查询工作区文件');
     get('chooser').querySelector('input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     get('prompt').value='请看 ';
     get('prompt').dispatchEvent(new KeyboardEvent('keydown',{key:'@',cancelable:true}));

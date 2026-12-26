@@ -30,6 +30,11 @@ pub(super) fn normalize(mut v: Value) -> Value {
             "capability_not_reported",
             "先解释目标设备未公布所需能力，核对服务状态，勿直接重试同一接口。",
         )
+    } else if v["status"] == "not_started" && reason.contains("缺少") && reason.contains("组件") {
+        (
+            "component_missing",
+            "操作尚未提交。请先核对执行节点的组件安装情况。",
+        )
     } else if reason.contains("超时") {
         (
             "timeout",

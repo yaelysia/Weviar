@@ -297,6 +297,18 @@ impl Host for PanelHost {
         let definition = schema(id).context("未知操作")?;
         capabilities::ai_validate(params, &definition["inputSchema"])
             .map_err(anyhow::Error::msg)?;
+        // Only a new local request can be ruled out before submission.
+        // Existing receipts remain readable after a worker is removed.
+        if id == "terminal.background.start"
+            && self.device(params["device"].as_str().unwrap_or("local"))?["local"] == true
+            && super::super::components::bin(&self.node.app, "workbench").is_err()
+        {
+            let request = params["request_id"].as_str().context("缺少后台任务 ID")?;
+            ensure!(
+                crate::terminal_agent::job_dir(request)?.join("status.json").try_exists()?,
+                "当前执行账户缺少 Workbench 工作进程组件，命令未提交"
+            );
+        }
         if let Some(device) = params["device"].as_str().filter(|v| *v != "local") {
             if definition["inputSchema"]["properties"]
                 .get("connection")
@@ -486,6 +498,7 @@ impl Host for PanelHost {
                 | "canceled"
                 | "exited"
                 | "stopped"
+                | "timed_out"
                 | "question"
                 | "waiting_input"
         )
@@ -534,7 +547,7 @@ impl Node {
         };
         let mut config = Value::Null;
         let host;
-        if matches!(op, "get" | "list" | "stop") {
+        if matches!(op, "get" | "list" | "stop" | "resolve-stop") {
             host = PanelHost {
                 node: self.clone(),
                 revision: String::new(),

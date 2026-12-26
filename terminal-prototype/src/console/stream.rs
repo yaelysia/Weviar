@@ -43,16 +43,29 @@ async fn relay(browser:hyper::upgrade::OnUpgrade,pool:Arc<routes::Pool>,config:A
     let hello:Hello=serde_json::from_str(first.as_text().context("hello")?)?;
     let host=format!("127.0.0.1:{}",config.descriptor.port);
     let body=serde_json::to_vec(&serde_json::json!({"id":hello.id,"session":hello.session,"terminal":hello.terminal}))?;
-    let request=Request::post(format!("https://{host}/api/cc-stream"))
-        .header("host",&host).header("origin",format!("https://{host}"))
-        .header("x-wevia-console",&config.descriptor.credential).header("x-workspace-token",hello.csrf)
-        .header("connection","Upgrade").header("upgrade",PROTOCOL)
-        .header("content-type","application/json").header("content-length",body.len())
-        .body(Full::new(Bytes::from(body)).map_err(|never|match never{}).boxed_unsync())?;
     pool.touch();
-    let response=timeout(Duration::from_secs(15),pool.stream_client().request(request)).await??;
-    ensure!(response.status()==101 && response.headers().get("upgrade").is_some_and(|v|v==PROTOCOL),"upgrade");
-    let upstream=TokioIo::new(hyper::upgrade::on(response).await?);
+    // Only the upgrade handshake can be retried. Do not consume any key frames
+    // until the authenticated upstream has been selected once and for all.
+    let mut selected = None;
+    for (route, client) in pool.stream_clients() {
+        let handshake = async {
+            let request=Request::post(format!("https://{host}/api/cc-stream"))
+                .header("host",&host).header("origin",format!("https://{host}"))
+                .header("x-wevia-console",&config.descriptor.credential).header("x-workspace-token",&hello.csrf)
+                .header("connection","Upgrade").header("upgrade",PROTOCOL)
+                .header("content-type","application/json").header("content-length",body.len())
+                .body(Full::new(Bytes::from(body.clone())).map_err(|never|match never{}).boxed_unsync())?;
+            let response = client.request(request).await?;
+            ensure!(response.status()==101 && response.headers().get("upgrade").is_some_and(|v|v==PROTOCOL),"upgrade");
+            Ok::<_, anyhow::Error>(hyper::upgrade::on(response).await?)
+        };
+        if let Ok(Ok(stream)) = timeout(Duration::from_secs(15), handshake).await {
+            selected = Some(stream);
+            break;
+        }
+        pool.failed_upgrade(route);
+    }
+    let upstream=TokioIo::new(selected.context("没有可用的终端线路")?);
     let (rx,mut tx)=tokio::io::split(upstream);
     let (mut sink,mut source)=ws.split();
     let input=async {

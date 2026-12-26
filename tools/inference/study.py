@@ -109,12 +109,20 @@ def trial(session, row, mode, args):
 
 def run(args):
     cases = {r["name"]: r for r in map(json.loads, args.fixture.read_text("utf8").splitlines())}
+    # Prefix reuse is a per-session optimization. A mode must see the same
+    # ordered request history, including the initially empty cache.
+    groups = [[mode] for mode in args.modes] if args.reuse_prefix else [args.modes]
+    for modes in groups:
+        measure_session(args, cases, modes)
+
+
+def measure_session(args, cases, modes):
     impair = args.rtt_ms or args.kib_s or args.fault in ("up", "down", "both", "shared")
     def wrap(proc):
         return Link(proc, rtt_ms=args.rtt_ms, up_kib_s=args.kib_s)
     start = clock()
     with open_session(args, wrap if impair else None) as session:
-        print(json.dumps(dict(ready_s=round(clock()-start, 3), model=session.worker.profile.model_type,
+        print(json.dumps(dict(ready_s=round(clock()-start, 3), modes=modes, model=session.worker.profile.model_type,
                               local_role=args.role, context=session.context, rtt_added_ms=args.rtt_ms,
                               kib_s=args.kib_s, fault=args.fault, standby_ms=session.prepare_ms,
                               vote_codec=args.vote_codec, depth=args.depth, merge=args.merge,
@@ -124,9 +132,9 @@ def run(args):
                 row = cases[name]
                 if row["model"] != session.worker.profile.model_type:
                     raise ValueError("reference for a different model")
-                for mode in (args.modes[::-1] if i%2 else args.modes):
+                for mode in (modes[::-1] if i%2 else modes):
                     result = trial(session, row, mode, args)
-                    print(json.dumps(dict(case=name, mode=mode, cycle=i, **result)), flush=True)
+                    print(json.dumps(dict(case=name, mode=mode, cycle=i, reuse_prefix=args.reuse_prefix, **result)), flush=True)
 
 
 def main():

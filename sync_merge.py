@@ -307,24 +307,50 @@ def row_for(plan, path):
     return row
 
 
-def detail(project_id, plan_id, path):
+PREVIEW_BYTES = 512 * 1024
+
+
+def preview(file):
+    if not file.is_file():
+        return dict(exists=False, text=None, binary=False, limited=False, size=0, executable=False)
+    with file.open('rb') as stream:
+        meta = os.fstat(stream.fileno())
+        limited = meta.st_size > PREVIEW_BYTES
+        data = stream.read(8192)
+        binary = b'\0' in data
+        value = None
+        if not binary and not limited:
+            data += stream.read(PREVIEW_BYTES + 1 - len(data))
+            limited = len(data) > PREVIEW_BYTES
+            binary = b'\0' in data
+            if not limited and not binary:
+                try:
+                    value = data.decode('utf-8')
+                except UnicodeDecodeError:
+                    binary = True
+    return dict(exists=True, text=value, binary=binary, limited=limited,
+                size=meta.st_size, executable=bool(meta.st_mode & 0o111))
+
+
+def detail(project_id, plan_id, path, *, include_diffs=False):
     with locked(project_id):
         root, plan = load(project_id, plan_id)
         row = row_for(plan, path)
-        versions = {}
-        for side in ('base', 'local', 'cloud', 'result'):
-            file = target(root / side, path, allow_directory=True)
-            value = text(file)
-            versions[side] = {'exists': file.is_file(), 'text': value, 'binary': file.is_file() and value is None,
-                              'size': file.stat().st_size if file.is_file() else 0,
-                              'executable': bool(file.is_file() and file.stat().st_mode & 0o111)}
-        diffs = {}
-        for side, label in (('local', '本机'), ('cloud', '云端')):
+        versions = {side:preview(target(root / side, path, allow_directory=True))
+                    for side in ('base','local','cloud','result')}
+    output = {'plan':summary(plan), 'file':row, 'versions':versions}
+    if include_diffs:
+        diffs = output['diffs'] = {}
+        for side, label in (('local','本机'),('cloud','云端')):
             a, b = versions['base'], versions[side]
-            diffs[side] = ('二进制文件，请查看文件大小并选择保留的版本。' if a['binary'] or b['binary'] else
-                ''.join(difflib.unified_diff((a['text'] or '').splitlines(True), (b['text'] or '').splitlines(True),
-                                             fromfile='共同基线', tofile=label)))
-        return {'plan': summary(plan), 'file': row, 'versions': versions, 'diffs': diffs}
+            if a['binary'] or b['binary']:
+                diffs[side] = '二进制文件，请查看文件大小并选择保留的版本。'
+            elif a['size'] + b['size'] > 128 * 1024 or any((v['text'] or '').count('\n') > 2000 for v in (a,b)):
+                diffs[side] = '文件较大，已略过逐行差异。'
+            else:
+                diffs[side] = ''.join(difflib.unified_diff((a['text'] or '').splitlines(True),
+                    (b['text'] or '').splitlines(True),fromfile='共同基线',tofile=label))
+    return output
 
 
 def resolve(project_id, plan_id, revision, path, choice, content=None, executable=False):

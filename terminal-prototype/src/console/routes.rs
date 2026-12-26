@@ -59,9 +59,17 @@ fn git_connect() -> Option<PathBuf> {
 struct Choice {
     index: usize,
     latency: Vec<Option<u64>>,
+    lanes: Vec<[Option<u64>; 2]>,
     last_use: Instant,
 }
 impl Choice {
+    fn lane_sample(&mut self, n: usize, ms: Option<u64>) {
+        let route = n / 2;
+        self.lanes[route][n % 2] = ms;
+        let fastest = self.lanes[route].iter().flatten().copied().min();
+        self.sample(route, fastest);
+    }
+
     fn sample(&mut self, index: usize, ms: Option<u64>) {
         self.latency[index] = ms;
         let best = self
@@ -124,6 +132,7 @@ impl Pool {
         let choice = Mutex::new(Choice {
             index: 0,
             latency: vec![None; configs.len()],
+            lanes: vec![[None; 2]; configs.len()],
             last_use: Instant::now(),
         });
         let lanes = if configs.len() > 1 {
@@ -166,8 +175,16 @@ impl Pool {
     pub(super) fn enabled(&self) -> bool {
         !self.lanes.is_empty()
     }
-    pub(super) fn stream_client(&self) -> HttpClient {
-        self.streams[self.choice.lock().unwrap().index].clone()
+    pub(super) fn stream_clients(&self) -> Vec<(usize, HttpClient)> {
+        let choice = self.choice.lock().unwrap();
+        let mut clients: Vec<_> = self.streams.iter().cloned().enumerate().collect();
+        clients.sort_by_key(|(i, _)| (*i != choice.index, choice.latency[*i].is_none(), choice.latency[*i]));
+        clients
+    }
+    pub(super) fn failed_upgrade(&self, route: usize) {
+        let mut choice = self.choice.lock().unwrap();
+        choice.lanes[route] = [None; 2];
+        choice.sample(route, None);
     }
     pub(super) fn touch(&self) {
         self.choice.lock().unwrap().last_use = Instant::now();
@@ -182,15 +199,18 @@ impl Pool {
                 let best = self
                     .lanes
                     .iter()
-                    .filter_map(|lane| {
+                    .enumerate()
+                    .filter_map(|(n, lane)| {
                         let slot = lane.sender.try_lock().ok()?;
                         if !slot.as_ref()?.is_ready() {
                             return None;
                         }
-                        let i = lane.index;
-                        Some((i, slot))
+                        Some((n, slot))
                     })
-                    .min_by_key(|(i, _)| (c.latency[*i].is_none(), *i != c.index, c.latency[*i]));
+                    .min_by_key(|(n, _)| {
+                        let i = *n / 2;
+                        (c.latency[i].is_none(), i != c.index, c.latency[i])
+                    });
                 if let Some(result) = best {
                     return result;
                 }
@@ -200,7 +220,7 @@ impl Pool {
     }
 
     pub(super) async fn terminal(&self, mut request: Request<Body>, path: &str) -> Reply {
-        let Ok((i, mut slot)) = timeout(Duration::from_secs(12), self.checkout()).await else {
+        let Ok((n, mut slot)) = timeout(Duration::from_secs(12), self.checkout()).await else {
             return reject(503, "终端通道尚未就绪，本次输入未发送。");
         };
         *request.uri_mut() = path.parse().unwrap();
@@ -214,7 +234,7 @@ impl Pool {
             strip_hop_headers(&mut parts.headers);
             parts.headers.insert(
                 "x-weviar-route",
-                hyper::header::HeaderValue::from_static(self.names[i]),
+                hyper::header::HeaderValue::from_static(self.names[n / 2]),
             );
             let bytes = http_body_util::Limited::new(body, 16 * 1024 * 1024)
                 .collect()
@@ -231,12 +251,12 @@ impl Pool {
         match timeout(Duration::from_secs(90), send).await {
             Ok(Ok(response)) => {
                 let elapsed = started.elapsed().as_millis() as u64;
-                self.choice.lock().unwrap().sample(i, Some(elapsed));
+                self.choice.lock().unwrap().lane_sample(n, Some(elapsed));
                 *slot = Some(sender);
                 response
             }
             _ => {
-                self.choice.lock().unwrap().sample(i, None);
+                self.choice.lock().unwrap().lane_sample(n, None);
                 reject(502, "终端连接中断，请核对画面，不要重复发送。")
             }
         }
@@ -251,6 +271,7 @@ impl Pool {
             let mut slot = lane.sender.lock().await;
             if !active {
                 slot.take();
+                self.choice.lock().unwrap().lane_sample(n, None);
                 checked = None;
             } else if slot.as_ref().is_none_or(Sender::is_closed)
                 || checked.is_none_or(|at| at.elapsed() > Duration::from_secs(24))
@@ -291,10 +312,11 @@ impl Pool {
                     Ok::<_, anyhow::Error>((sender, start.elapsed().as_millis() as u64))
                 };
                 if let Ok(Ok((sender, ms))) = timeout(Duration::from_secs(14), test).await {
-                    self.choice.lock().unwrap().sample(lane.index, Some(ms));
+                    self.choice.lock().unwrap().lane_sample(n, Some(ms));
                     *slot = Some(sender);
                     checked = Some(Instant::now());
                 } else {
+                    self.choice.lock().unwrap().lane_sample(n, None);
                     drop(slot);
                     tokio::time::sleep(Duration::from_secs(6)).await;
                     continue;
@@ -314,6 +336,7 @@ mod tests {
         let mut c = Choice {
             index: 0,
             latency: vec![None; 3],
+            lanes: vec![[None; 2]; 3],
             last_use: Instant::now(),
         };
         c.sample(0, Some(260));
@@ -326,6 +349,14 @@ mod tests {
         assert_eq!(c.index, 1);
         c.sample(1, None);
         assert_eq!(c.index, 0);
+        c.lane_sample(2, Some(55));
+        c.lane_sample(3, Some(65));
+        c.lane_sample(2, None);
+        assert_eq!(c.index, 1);
+        c.lane_sample(3, None);
+        assert_eq!(c.index, 0);
+        c.lane_sample(3, Some(45));
+        assert_eq!(c.index, 1);
     }
     #[test]
     fn overrides_only_ssh_carrier() {

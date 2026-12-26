@@ -31,6 +31,30 @@ use std::{
 mod skills;
 use skills::SYSTEM;
 
+fn inference_tools(config: &Value, mut tools: Vec<Value>) -> Vec<Value> {
+    if config["events"] != true {
+        tools.retain(|t| t["function"]["name"] != "refresh_agent");
+    }
+    tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取长结果。继续时将上次的 next 直接作为 offset（从 0 开始），不要重读预览，不用字节数作偏移。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}}}));
+    continuity::add_tools(config, &mut tools);
+    tools
+}
+
+fn request_overhead(tools: &[Value]) -> usize {
+    context::estimate(&json!(tools)) + 512
+}
+
+/// Reserve the same tools and base instructions as the first inference, plus a short prompt.
+pub fn minimum_input(config: &Value, tools: Vec<Value>) -> u64 {
+    let tools = inference_tools(config, tools);
+    let mut messages = vec![
+        json!({"role":"system","content":SYSTEM}),
+        json!({"role":"user","content":"你好"}),
+    ];
+    skills::inject(&json!({}), &mut messages, &tools);
+    (request_overhead(&tools) + messages.iter().map(context::estimate).sum::<usize>() + 256) as u64
+}
+
 pub struct Inference<'a> {
     pub config: &'a Value,
     pub messages: &'a [Value],
@@ -99,9 +123,28 @@ struct Inner {
     jobs: HashMap<String, Active>,
 }
 pub struct Runtime(Mutex<Inner>);
+fn settle_receipt(s: &mut Value, req: &Value, active: bool) -> Result<()> {
+    ensure!(
+        !active
+            && s["inflight"]["ticket"].is_string()
+            && req["ticket"] == s["inflight"]["ticket"],
+        "操作已变化"
+    );
+    let note = text(&req["text"]).trim();
+    ensure!(!note.is_empty() && note.len() <= 4000, "请填写实际核对结果");
+    let result = json!({"user_verified":note});
+    let call = s["inflight"]["call"].clone();
+    actions::record(s, &call, result);
+    s["inflight"] = Value::Null;
+    Ok(())
+}
+
+fn event_count(s: &Value) -> usize {
+    count(s, "_event_base") as usize + s["events"].as_array().unwrap().len()
+}
 fn event(s: &mut Value, kind: &str, text: &str) {
-    let events = s["events"].as_array_mut().unwrap();
-    events.push(json!({"seq":events.len()+1,"kind":kind,"text":text}));
+    let seq = event_count(s) + 1;
+    s["events"].as_array_mut().unwrap().push(json!({"seq":seq,"kind":kind,"text":text}));
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -113,33 +156,164 @@ fn count(s: &Value, k: &str) -> u64 {
     s[k].as_u64().unwrap_or_default()
 }
 impl Inner {
-    fn load(&self, id: &str) -> Result<Value> {
-        let body: String = self
-            .db
-            .query_row("SELECT body FROM sessions WHERE id=?", [id], |r| r.get(0))
+    fn version(&self, id: &str) -> Result<i64> {
+        self.db.query_row("SELECT version FROM session_list WHERE id=?", [id], |r| r.get(0))
+            .context("未找到会话")
+    }
+    // Mutations append to the journal. Keep its immutable prefix in SQLite
+    // instead of rebuilding thousands of Value maps under the runtime lock.
+    // Repairing a legacy closing answer and reading a trace need the full log.
+    fn snapshot(&self, id: &str, full: bool) -> Result<(i64, Value)> {
+        let (version, body, base): (i64, String, Option<u64>) = self.db.query_row(
+            "SELECT s.rowid, CASE WHEN l.head_bytes IS NULL THEN body
+                    ELSE CAST(substr(CAST(body AS BLOB),1,l.head_bytes) AS TEXT) || '[]}' END,
+                    l.event_count
+             FROM sessions s LEFT JOIN session_list l
+               ON NOT ?2 AND l.version=s.rowid AND l.id=s.id AND l.head_bytes IS NOT NULL
+             WHERE s.id=?1",
+            params![id,full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .context("未找到会话")?;
-        let mut s = serde_json::from_str(&body)?;
+        let mut s: Value = serde_json::from_str(&body)?;
+        if let Some(base) = base { s["_event_base"] = json!(base); }
         budget::recover_final(&mut s);
-        Ok(s)
+        Ok((version, s))
+    }
+    fn load(&self, id: &str) -> Result<Value> {
+        Ok(self.snapshot(id, false)?.1)
+    }
+    fn pause(&mut self, s: &mut Value, reason: String) -> Result<()> {
+        s["state"] = json!("Paused");
+        s["error"] = json!(reason);
+        self.save(s)?;
+        self.jobs.remove(text(&s["id"]));
+        Ok(())
     }
     fn save(&self, s: &Value) -> Result<()> {
-        self.db.execute(
-            "INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
-            params![text(&s["id"]), serde_json::to_string(s)?],
+        let tx = self.db.unchecked_transaction()?;
+        Self::persist(&tx, s)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn persist(db: &Connection, s: &Value) -> Result<()> {
+        let id = text(&s["id"]);
+        let count = event_count(s);
+        let broken = budget::broken_final(s);
+        let head_bytes = if count < 256 {
+            db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
+                params![id, serde_json::to_string(s)?])?;
+            None
+        } else {
+            // Emit the event array last. The byte boundary belongs only to this
+            // exact SQLite row and is never trusted across a restart or rollback.
+            let fields = s.as_object().context("会话结构无效")?.iter()
+                .filter(|(k,_)| !matches!(k.as_str(), "events" | "_event_base"))
+                .collect::<std::collections::BTreeMap<_,_>>();
+            let mut head = serde_json::to_string(&fields)?;
+            head.pop();
+            head.push_str(r#","events":"#);
+            let mut tail = serde_json::to_string(&s["events"])?;
+            tail.push('}');
+            if let Some(base) = s["_event_base"].as_u64() {
+                // Copy the previous array up to (but excluding) its closing ]}.
+                // BLOB slicing counts bytes, even for UTF-8 and escaped strings.
+                tail.replace_range(..1, if count > base as usize { "," } else { "" });
+                let changed = db.execute(
+                    "INSERT OR REPLACE INTO sessions(id,body)
+                     SELECT s.id, ?2 || substr(CAST(body AS BLOB),l.head_bytes+1,
+                         length(CAST(body AS BLOB))-l.head_bytes-2) || ?3
+                     FROM sessions s JOIN session_list l ON l.version=s.rowid AND l.id=s.id
+                     WHERE s.id=?1 AND l.head_bytes IS NOT NULL AND l.event_count=?4",
+                    params![id,head,tail,base],
+                )?;
+                ensure!(changed == 1, "会话记录已变化，请重新读取");
+            } else {
+                db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,? || ?)", params![id,head,tail])?;
+            }
+            (!broken).then_some(head.len())
+        };
+        let state = if broken { "Paused" } else { text(&s["state"]) };
+        let wait = (state == "WaitingEvent").then(|| s["wait"].to_string());
+        db.execute(
+            "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain,head_bytes,event_count,wait_json)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![db.last_insert_rowid(),id,text(&s["title"]),state,s["inflight"].is_object(),head_bytes,count,wait],
         )?;
         Ok(())
+    }
+
+    fn list(&self, req: &Value) -> Result<Value> {
+        let before = req["before"].as_i64().unwrap_or(i64::MAX);
+        let filter = if req["open"] == true {
+            "AND state NOT IN ('Completed','Cancelled','Failed')"
+        } else {
+            ""
+        };
+        let mut q = self.db.prepare(&format!(
+            "SELECT version,id,title,state,uncertain FROM session_list
+             WHERE version < ? {filter} ORDER BY version DESC LIMIT 201"
+        ))?;
+        let mut rows = q.query_map([before], |r| {
+            Ok(json!({"version":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,
+                "title":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"uncertain":r.get::<_,bool>(4)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = (rows.len() > 200).then(|| rows[199]["version"].clone());
+        rows.truncate(200);
+        Ok(json!({"sessions":rows,"next":next}))
     }
 }
 impl Runtime {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let mut db = Connection::open(path)?;
+        Self::from_connection(Connection::open(path)?)
+    }
+    fn from_connection(mut db: Connection) -> Result<Arc<Self>> {
         // Create/migrate the local store and recover interrupted operations atomically.
         let tx = db.transaction()?;
         continuity::init(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));
-        UPDATE sessions SET body=json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复') WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+        CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));")?;
+        // A panel connected before a restart still has the old rowid. Recovery
+        // must change the version too, otherwise polling reports "same" forever.
+        tx.execute_batch("INSERT OR REPLACE INTO sessions(id,body)
+            SELECT id,json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复')
+            FROM sessions WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
+        // The old partial index reparses the entire JSON on every replacement.
+        // Waiting conditions now use the same transactional list projection.
+        // Older releases recreate their index when opening this database.
+        tx.execute_batch("DROP INDEX IF EXISTS waiting_sessions;")?;
+        // Keep only compact summaries in this connection. Existing session JSON
+        // remains readable by older releases. Every save replaces its rowid.
+        tx.execute_batch("CREATE TEMP TABLE session_list(
+            version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER,
+            head_bytes INTEGER, event_count INTEGER, wait_json TEXT);
+            CREATE INDEX session_list_wait ON session_list(id) WHERE state='WaitingEvent';
+            CREATE INDEX session_list_open ON session_list(version)
+            WHERE state NOT IN ('Completed','Cancelled','Failed');
+            CREATE TEMP TABLE tool_page(version INTEGER,seq INTEGER,section TEXT,body TEXT);")?;
+        // Project interrupted legacy answers before filtering open sessions.
+        // Do not retain (or repeatedly parse) final responses in the list index.
+        {
+            let mut query = tx.prepare("SELECT rowid,id,coalesce(json_extract(body,'$.title'),''),
+                json_extract(body,'$.state'),json_type(body,'$.inflight') IS 'object',
+                CASE WHEN json_extract(body,'$.state')='Completed'
+                     AND json_type(body,'$.closing')='text'
+                     AND json_extract(body,'$.messages[#-1].role')='assistant'
+                     AND json_type(body,'$.messages[#-1].tool_calls') IS NOT 'array'
+                     AND json_type(body,'$.messages[#-1].content')='text'
+                     THEN json_extract(body,'$.messages[#-1].content') END,
+                CASE WHEN json_extract(body,'$.state')='WaitingEvent' THEN json_extract(body,'$.wait') END
+                FROM sessions")?;
+            let mut insert = tx.prepare("INSERT INTO session_list(version,id,title,state,uncertain,wait_json) VALUES(?,?,?,?,?,?)")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut state: String = row.get(3)?;
+                if row.get::<_, Option<String>>(5)?.is_some_and(|s| budget::malformed(&s)) {
+                    state = "Paused".to_owned();
+                }
+                insert.execute(params![row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?, state, row.get::<_, bool>(4)?, row.get::<_, Option<String>>(6)?])?;
+            }
+        }
         tx.commit()?;
         Ok(Arc::new(Self(Mutex::new(Inner {
             db,
@@ -166,26 +340,26 @@ impl Runtime {
         let op = text(&req["op"]);
         let mut id = text(&req["session"]).to_owned();
         if op == "list" {
-            let mut q=inner.db.prepare("SELECT id,json_extract(body,'$.title'),json_extract(body,'$.state'), CASE WHEN json_extract(body,'$.state')='Completed' AND json_extract(body,'$.closing') IS NOT NULL THEN json_extract(body,'$.messages[#-1].content') END FROM sessions ORDER BY rowid DESC LIMIT 200")?;
-            let rows = q
-                .query_map([], |r| {
-                    Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"state":if r.get::<_,Option<String>>(3)?.is_some_and(|s|budget::malformed(&s)){"Paused".to_owned()}else{r.get::<_,String>(2)?}}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok(json!({"sessions":rows}));
+            return inner.list(req);
         }
         if op.starts_with("memory-") {
             return continuity::manage(&inner.db, &config, req);
         }
-        let mut s = if id.is_empty() && op == "start" {
-            id = inner
-                .db
-                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-            json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
-        } else {
-            inner.load(&id)?
-        };
         if op == "get" {
+            let version = inner.version(&id)?;
+            let draft = inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("");
+            if req["known_version"] == version {
+                return Ok(json!({"id":id,"version":version,"same":true,"draft":draft}));
+            }
+            let draft = draft.to_owned();
+            let body: String = inner.db.query_row(
+                "SELECT body FROM sessions WHERE id=?", [&id], |r| r.get(0)
+            )?;
+            drop(inner);
+            let mut s = serde_json::from_str(&body)?;
+            budget::recover_final(&mut s);
+            let events = s["events"].as_array().context("会话事件缺失")?;
+            let after = req["after"].as_u64().filter(|n| *n <= events.len() as u64).unwrap_or(0) as usize;
             let mut activity = s["activity"].clone();
             if s["state"] == "WaitingEvent" {
                 if !activity.is_object() {
@@ -194,10 +368,29 @@ impl Runtime {
                 activity["tools"] = json!(count(&activity, "tools") + 1);
             }
             return Ok(
-                json!({"id":id,"events":s["events"],"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"phase":s["progress"]["phase"],"skills":s["skills"],"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("")}),
+                json!({"id":id,"events":&events[after..],"after":after,"version":version,"state":s["state"],"error":s["error"],"approval":s["approval"],"wait":s["wait"],"uncertain":s["inflight"],"budget":budget::report(&s),"phase":s["progress"]["phase"],"skills":s["skills"],"activity":activity,"ongoing":trace::ongoing(&s),"tracking":s["tracking"],"route":s["route"],"draft":draft}),
             );
         }
+        let mut s = if id.is_empty() && op == "start" {
+            id = inner
+                .db
+                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
+        } else {
+            inner.snapshot(&id, op == "tool-detail")?.1
+        };
         let active = inner.jobs.contains_key(&id);
+        // Closing a manually checked receipt must not open a new inference
+        // request, require credentials or expose history to a new profile.
+        if op == "resolve-stop" {
+            settle_receipt(&mut s, req, active)?;
+            actions::abandon(&mut s);
+            s["state"] = json!("Cancelled");
+            s["error"] = Value::Null;
+            event(&mut s, "status", &format!("已登记核对结果并停止：{}", input));
+            inner.save(&s)?;
+            return Ok(json!({"id":id}));
+        }
         if op == "stop" {
             ensure!(
                 active || matches!(text(&s["state"]), "Paused" | "WaitingUser" | "WaitingEvent"),
@@ -262,18 +455,7 @@ impl Runtime {
             "请先核对原操作，不能重放结果未知的写入"
         );
         if op == "resolve" {
-            ensure!(
-                !active
-                    && s["inflight"]["ticket"].is_string()
-                    && req["ticket"] == s["inflight"]["ticket"],
-                "操作已变化"
-            );
-            let note = text(&req["text"]).trim();
-            ensure!(!note.is_empty() && note.len() <= 4000, "请填写实际核对结果");
-            let result = json!({"user_verified":note});
-            let call = s["inflight"]["call"].clone();
-            actions::record(&mut s, &call, result);
-            s["inflight"] = Value::Null;
+            settle_receipt(&mut s, req, active)?;
         }
         if matches!(op, "approve" | "deny") {
             ensure!(
@@ -507,20 +689,15 @@ impl Runtime {
     ) -> Result<Vec<Value>> {
         let raw = s["messages"].as_array().context("会话历史缺失")?;
         let boundary = (count(s, "private_before") as usize).min(raw.len());
-        if boundary > 0 {
-            // Keep the user's instructions. Never summarize across a revoked boundary.
-            return Ok(raw
-                .iter()
-                .enumerate()
-                .filter(|(i, m)| *i == 0 || *i >= boundary || m["role"] == "user")
-                .map(|(_, m)| m.clone())
-                .collect());
-        }
-        let first = 2.min(raw.len());
+        // Preserve the user's pre-revocation instructions verbatim, but
+        // allow later completed turns to participate in a new summary.
+        let first = boundary.max(2).min(raw.len());
         let from = (count(&s["summary"], "until") as usize).clamp(first, raw.len());
         let until = (count(s, "turn_start") as usize).clamp(from, raw.len());
         let view = |end: usize, summary: &str| {
-            let mut v = raw[..first].to_vec();
+            let mut v = raw[..first].iter().enumerate()
+                .filter(|(i, m)| *i == 0 || *i >= boundary || m["role"] == "user")
+                .map(|(_, m)| m.clone()).collect::<Vec<_>>();
             if !summary.is_empty() {
                 v.push(json!({"role":"assistant","content":format!("历史摘要，仅供参考，需复核旧状态：{summary}")}))
             }
@@ -561,13 +738,6 @@ impl Runtime {
         // Do not include a partial turn in the summary input.
         source.truncate(boundary);
         let id = text(&s["id"]);
-        {
-            let g = self.lock()?;
-            check(cancel)?;
-            let mut live = g.load(id)?;
-            live["summaries"] = json!(1);
-            g.save(&live)?;
-        }
         let mut cfg = config.clone();
         cfg["max_tokens"] = json!(512.min(count(config, "max_tokens")));
         let prompt = [
@@ -575,8 +745,8 @@ impl Runtime {
             json!({"role":"user","content":source}),
         ];
         let out = self
-            .infer(id, &cfg, &prompt, &[], cancel, host, &mut |_| {})
-            .unwrap_or(Value::Null);
+            .infer(id, &cfg, &prompt, &[], cancel, host, None, &mut |_| {})
+            .ok().flatten().unwrap_or(Value::Null);
         let summary = text(&out["message"]["content"]).trim();
         let candidate = view(end, summary);
         let useful = out["finish_reason"] == "stop"
@@ -586,6 +756,8 @@ impl Runtime {
         let g = self.lock()?;
         check(cancel)?;
         let mut live = g.load(id)?;
+        // No available worker also counts as this turn's single summary attempt.
+        live["summaries"] = json!(1);
         if out.is_object() {
             budget::charge(&mut live, &out, &prompt, &[]);
         }
@@ -600,23 +772,18 @@ impl Runtime {
         Ok(if useful { candidate } else { current })
     }
     fn run(&self, id: &str, cancel: &AtomicBool, config: &Value, host: &dyn Host) -> Result<()> {
-        let mut tools = host.tools();
-        if config["events"] != true {
-            tools.retain(|t| t["function"]["name"] != "refresh_agent");
-        }
-        tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取长结果。继续时将上次的 next 直接作为 offset（从 0 开始），不要重读预览，不用字节数作偏移。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}}}));
-        continuity::add_tools(config, &mut tools);
+        let tools = inference_tools(config, host.tools());
         let window = config["window"].as_u64().unwrap_or(32768) as usize;
         let mut budget = window.saturating_sub(
-            context::estimate(&json!(tools)) + count(config, "max_tokens") as usize + 512,
+            request_overhead(&tools) + count(config, "max_tokens") as usize,
         );
         let mut retries = 0;
         loop {
             host.validate()?;
-            let mut s = {
+            let (version, mut s) = {
                 let g = self.lock()?;
                 check(cancel)?;
-                g.load(id)?
+                g.snapshot(id, false)?
             };
             if s["stopping"] == true {
                 let mut g = self.lock()?;
@@ -653,6 +820,8 @@ impl Runtime {
             let mut working = self.history(&s, config, budget, cancel, host)?;
             s["environment"] = host.environment();
             skills::inject(&s, &mut working, &tools);
+            // Environment facts belong to this prompt, never to the persisted history.
+            s.as_object_mut().unwrap().remove("environment");
             progress::guide(&s, &mut working);
             if config["memory"] == true {
                 let g = self.lock()?;
@@ -678,32 +847,7 @@ impl Runtime {
                 blocks.extend_from_slice(images);
                 messages.push(json!({"role":"user","content":blocks}));
             }
-            {
-                let mut g = self.lock()?;
-                check(cancel)?;
-                let mut current = g.load(id)?;
-                if current["events"] != s["events"] {
-                    continue;
-                }
-                current["messages"] = s["messages"].clone();
-                current["focus"] = s["focus"].clone();
-                current["skills"] = s["skills"].clone();
-                current["progress"] = s["progress"].clone();
-                current["pending"] = Value::Null;
-                for key in ["answer_only", "repair_answer", "closing"] {
-                    current[key] = s[key].clone();
-                }
-                current["state"] = json!("WaitingModel");
-                budget::check_turn(&current)?;
-                if prepared["compacted"] == true && current["compact_at"] != json!(messages.len()) {
-                    event(&mut current, "status", "上下文已精简，原始记录保留");
-                    current["compact_at"] = json!(messages.len());
-                }
-                current["checkpoint"] = json!({"through":current["messages"].as_array().unwrap().len(),"estimate":prepared["estimate"],"compacted":prepared["compacted"],"model":config["model"]});
-                g.save(&current)?;
-                g.jobs.get_mut(id).unwrap().draft.clear();
-            }
-            let response = self.infer(id, config, &messages, &tools, cancel, host, &mut |chunk| {
+            let response = self.infer(id, config, &messages, &tools, cancel, host, Some((version, s, prepared)), &mut |chunk| {
                 if let Ok(mut g) = self.lock() {
                     if !cancel.load(Ordering::Acquire) {
                         if let Some(job) = g.jobs.get_mut(id) {
@@ -713,7 +857,8 @@ impl Runtime {
                 }
             });
             let out = match response {
-                Ok(out) => out,
+                Ok(Some(out)) => out,
+                Ok(None) => continue, // An append invalidated the prepared prompt.
                 Err(e) if e.to_string().starts_with("retry:") && retries < 2 => {
                     retries += 1;
                     for _ in 0..10 * retries {
@@ -744,16 +889,18 @@ impl Runtime {
                 }
             };
             retries = 0;
-            host.validate()?;
+            let authorization = host.validate();
             let mut g = self.lock()?;
             check(cancel)?;
             let mut s = g.load(id)?;
             let closing = s["closing"].is_string();
             budget::charge(&mut s, &out, &messages, if closing { &[] } else { &tools });
-            // Even a truncated completion costs tokens. It must not run a partial tool.
+            // Keep the charge and pause atomic. No tool is accepted on either path.
+            if let Err(error) = authorization {
+                return g.pause(&mut s, error.to_string());
+            }
             if out["finish_reason"] == "length" {
-                g.save(&s)?;
-                bail!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens"))
+                return g.pause(&mut s, format!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens")));
             }
             let malformed = budget::malformed(text(&out["message"]["content"]));
             let unexpected = closing
@@ -783,32 +930,41 @@ impl Runtime {
                     g.save(&s)?;
                     continue;
                 }
-                g.save(&s)?;
-                bail!("模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。")
+                return g.pause(&mut s, "模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。".into());
             }
-            let mut message = out["message"].clone();
-            ensure!(message["role"] == "assistant", "无效的模型回复角色");
-            actions::assign_requests(&g.db, &mut message)?;
-            let msg = &message;
-            ensure!(
-                out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
-                "响应被截断或未正常完成，未执行工具"
-            );
-            let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
-            ensure!(
-                calls.is_some() || !text(&msg["content"]).trim().is_empty(),
-                "模型返回空内容"
-            );
-            if let Some(calls) = calls {
-                let mut ids = std::collections::HashSet::new();
+            // Validation failures must still settle provider usage. Avoid
+            // writing a second full snapshot on every successful response.
+            let validated = (|| -> Result<Value> {
+                let mut message = out["message"].clone();
+                ensure!(message["role"] == "assistant", "无效的模型回复角色");
+                actions::assign_requests(&g.db, &mut message)?;
+                let msg = &message;
                 ensure!(
-                    calls.len() <= 8
-                        && calls
-                            .iter()
-                            .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
-                    "工具调用编号异常或数量过多"
+                    out["finish_reason"] == "stop" || out["finish_reason"] == "tool_calls",
+                    "响应被截断或未正常完成，未执行工具"
                 );
-            }
+                let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
+                ensure!(
+                    calls.is_some() || !text(&msg["content"]).trim().is_empty(),
+                    "模型返回空内容"
+                );
+                if let Some(calls) = calls {
+                    let mut ids = std::collections::HashSet::new();
+                    ensure!(
+                        calls.len() <= 8
+                            && calls
+                                .iter()
+                                .all(|c| !text(&c["id"]).is_empty() && ids.insert(text(&c["id"]))),
+                        "工具调用编号异常或数量过多"
+                    );
+                }
+                Ok(message)
+            })();
+            let msg = match validated {
+                Ok(message) => message,
+                Err(error) => return g.pause(&mut s, error.to_string()),
+            };
+            let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
             s["calls"] = json!(count(&s, "calls") + 1);
             if s["repair_answer"] == true {
                 s["answer_only"] = Value::Null;

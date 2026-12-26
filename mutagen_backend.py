@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -43,13 +44,18 @@ def environment():
     root = Path.home() / '.cache' / 'wb-sync' / key
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     wrappers = root / 'bin';wrappers.mkdir(exist_ok=True)
+    paths = [entry for entry in os.get_exec_path() if Path(entry).resolve() != wrappers.resolve()]
+    ssh = shutil.which(bridge.SSH[0], path=os.pathsep.join(paths))
+    if not ssh or Path(ssh).resolve() == (wrappers/'ssh').resolve():
+        raise RuntimeError('无法定位 SSH 客户端，请检查 PATH')
+    client = [str(Path(ssh).absolute()), *bridge.SSH[1:]]
     agent = config['remote_agent']
     command = "env MUTAGEN_DATA_DIRECTORY=/root/.local/share/claude-workbench/mutagen/data " + shlex.quote(agent)
     script = ("#!/usr/bin/python3\nimport os,sys,re\nargs=sys.argv[1:]\n"
               "for i,arg in enumerate(args):\n"
               " if '.mutagen/agents/' in arg and 'mutagen-agent' in arg:\n"
               "  args[i]=re.sub(r'(?:[~./a-zA-Z0-9_-]*\\.mutagen/agents/[^ /]+/mutagen-agent)'," + repr(command) + ",arg)\n"
-              "ssh=" + repr(bridge.SSH) + "\nos.execv(ssh[0],ssh+args)\n")
+              "ssh=" + repr(client) + "\nos.execv(ssh[0],ssh+args)\n")
     for name, content in [('ssh', script), ('scp', '#!/bin/sh\nexec /usr/bin/scp "$@"\n')]:
         file = wrappers / name
         if not file.exists() or file.read_text() != content:file.write_text(content);file.chmod(0o700)

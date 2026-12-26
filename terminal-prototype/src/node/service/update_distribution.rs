@@ -176,6 +176,7 @@ impl Node{
             let latest=self.distribution_record(id)?;
             if latest["phase"]!="unknown"{return Ok(latest);}
             row=latest;
+            if receipt["not_admitted"]==true {row["not_admitted"]=json!(true);}
             self.distribution_phase(&mut row,phase,&message)?;
         }
         Ok(row)
@@ -240,7 +241,10 @@ impl Node{
                             }
                         }
                     }
-                    Some("error"|"expired")=>bail!("{}",receipt["message"].as_str().unwrap_or("目标安装失败。")),
+                    Some("error"|"expired")=>{
+                        if receipt["not_admitted"]==true {row["not_admitted"]=json!(true);}
+                        bail!("{}",receipt["message"].as_str().unwrap_or("目标安装失败。"));
+                    }
                     Some("prepared") if admitted.is_err()=>{
                         prepared_reads+=1;
                         if prepared_reads>=3{
@@ -345,7 +349,11 @@ impl Node{
                 let mut life=self.lifecycle.lock().unwrap();
                 let status=staged::status(&self.state,&request)?;
                 if matches!(status["phase"].as_str(),Some("installing"|"complete")){return Ok(json!({"accepted":true,"request_id":request.id}));}
-                self.idle(&mut life)?;
+                if let Err(error)=self.idle(&mut life) {
+                    drop(life);
+                    staged::reject_unadmitted(&self.state,&request,&error.to_string())?;
+                    return Err(error);
+                }
                 if let Some(child)=staged::admit(&self.app,&self.state,&request,self.workbench)?{
                     life.updater=Some(("install-staged".into(),child));
                 }

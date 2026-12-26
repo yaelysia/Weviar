@@ -75,7 +75,11 @@ impl Journal {
     }
 
     pub(crate) fn get(&self, id: &str) -> Result<Option<Value>> {
-        read(&self.path(id)?)
+        let Some(row)=read(&self.path(id)?)? else {return Ok(None)};
+        ensure!(request_id(&row["request"])? == id, "派单回执编号与文件名不符。");
+        issued_at(&row["request"])?;
+        ensure!(matches!(row["phase"].as_str(),Some("pending"|"accepted"|"rejected"|"unknown")), "派单回执状态无效。");
+        Ok(Some(row))
     }
 
     /// New intent is durable before returning true. Existing requests compare
@@ -111,20 +115,41 @@ impl Journal {
         }).map(drop)
     }
 
-    fn select(&self, keep: impl Fn(&str, &Value) -> Result<bool>) -> Result<Vec<Value>> {
-        let mut rows = Vec::new();
+    pub(crate) fn stamp(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(&self.dir).and_then(|m| m.modified()).ok()
+    }
+
+    pub(crate) fn remove_expired(&self, id: &str, row: &Value, now:i64) -> Result<bool> {
+        let req=&row["request"];
+        if issued_at(req)?.saturating_add(WINDOW + SKEW) >= now {return Ok(false)}
+        ensure!(request_id(req)? == id, "派单回执编号与文件名不符。");
+        fs::remove_file(self.path(id)?)?;
+        Ok(true)
+    }
+
+    pub(crate) fn visit(&self,mut visit:impl FnMut(&str,Result<Option<Value>>) -> Result<()>) -> Result<()> {
         for child in fs::read_dir(&self.dir)? {
             let child = child?;
             let name = child.file_name();
             let Some(id) = name.to_str().and_then(|s|s.strip_suffix(".json")).filter(|s|valid_id(s)) else {continue};
-            if let Some(row) = self.get(id)? {
-                if keep(id, &row)? { rows.push(row); }
-            }
+            visit(id,self.get(id))?;
         }
+        Ok(())
+    }
+
+    fn select(&self, keep: impl Fn(&str, &Value) -> Result<bool>) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        self.visit(|id,row|{
+            if let Some(row)=row? {
+                if keep(id,&row)? { rows.push(row); }
+            }
+            Ok(())
+        })?;
         rows.sort_by_key(|row|std::cmp::Reverse(row["request"]["issued_at"].as_i64().unwrap_or(0)));
         Ok(rows)
     }
 
+    #[cfg(test)]
     pub(crate) fn rows(&self) -> Result<Vec<Value>> {
         self.select(|_, _| Ok(true))
     }
@@ -133,14 +158,8 @@ impl Journal {
     /// a worker, even after removal of its completed receipt.
     pub(crate) fn prune(&self, now: i64, live: impl Fn(&Value)->bool) -> Result<Vec<Value>> {
         self.select(|id, row| {
-            let req = &row["request"];
-            if live(row) {
-                return Ok(true);
-            }
-            if issued_at(req)?.saturating_add(WINDOW + SKEW) < now {
-                ensure!(request_id(req)? == id, "派单回执编号与文件名不符。");
-                fs::remove_file(self.path(id)?)?;
-            }
+            if live(row) { return Ok(true); }
+            self.remove_expired(id,row,now)?;
             Ok(false)
         })
     }

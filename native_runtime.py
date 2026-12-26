@@ -1,5 +1,8 @@
 """Native runtime settings and extension controls. No model messages are generated."""
 import time
+import threading
+from functools import lru_cache
+from itertools import islice
 
 import activity
 from native_features import failed_workbench
@@ -106,6 +109,18 @@ def apply_running(route, values):
     except Exception as error:
         save(route, expected=expected, applied=None, settings_read_error=str(error), requested=values)
         raise ValueError('切换未确认；请刷新当前设置：' + str(error)) from error
+    error = (result.get('application') or {}).get('error')
+    model = values.get('model')
+    actual_model = value['applied'].get('model')
+    if not error and model and model != actual_model:
+        import model_catalog, sessions
+        aliases = model_catalog.status(sessions.project_id(route)).get('models', [])
+        if not actual_model or not any(row.get('value') == model and row.get('resolvedModel') == actual_model
+                                       for row in aliases):
+            error = f'执行端未确认所选模型 {model}，当前为 {actual_model or "未知"}，请刷新后核对'
+    if error:
+        save(route, expected=expected, settings_read_error=str(error), requested=values)
+        raise ValueError(str(error))
     actual=value['applied'].get('effort')
     if values.get('effort') is not None and actual!=values['effort']:
         message='思考强度未生效：请求 '+values['effort']+'，CLI 实际仍为 '+str(actual)+'。'
@@ -179,6 +194,17 @@ def extension_action(route, action, server=None):
     return {'runtime': extensions(route), 'message': '原生操作已完成'}
 
 
+_index_locks = [threading.Lock() for _ in range(16)]
+
+
+@lru_cache(maxsize=3)
+def _file_index(path, version):
+    data = wb().read(path, {})
+    files = [(name.casefold(), name) for name in data.get('files', ())]
+    files.sort(key=lambda item: (len(item[1]), item[0]))
+    return data.get('checked_at', 0), data.get('cwd'), tuple(files)
+
+
 def file_suggestions(route, query):
     w = wb()
     import sessions
@@ -197,12 +223,21 @@ def file_suggestions(route, query):
             cwd = native_features.validated_workspace(root,marker.get('cwd') or info.get('cwd') or root)
             options['cwd']=str(cwd)
             path=w.folder(route)/'file-suggestions.json'
-    data = w.read(path, {})
-    if time.time() - data.get('checked_at', 0) > 30 or data.get('cwd')!=options.get('cwd'):
-        value = w.rpc(project, 'project_files',**options)
-        data = {'checked_at': time.time(), 'files': value['files'],**options}
-        w.bridge.save(path, data)
+        elif cwd := sessions.native_workspace(route):
+            options['cwd'] = str(cwd)
+            path = w.folder(route) / 'file-suggestions.json'
+    with _index_locks[hash(path) % len(_index_locks)]:
+        try:
+            checked, cwd, files = _file_index(path, w.file_version(path))
+        except FileNotFoundError:
+            checked, cwd = 0, None
+        if time.time() - checked > 30 or cwd != options.get('cwd'):
+            value = w.rpc(project, 'project_files', **options)
+            w.bridge.save(path, {'checked_at': time.time(), 'files': value['files'], **options})
+            checked, cwd, files = _file_index(path, w.file_version(path))
     needle = query.casefold()
-    found = [p for p in data['files'] if needle in p.casefold()]
-    found.sort(key=lambda p: (not p.casefold().startswith(needle), len(p), p.casefold()))
-    return {'files': found[:40], 'more': len(found) > 40, 'checked_at': data['checked_at']}
+    found = list(islice((name for key, name in files if key.startswith(needle)), 41))
+    if needle and len(found) < 41:
+        found.extend(islice((name for key, name in files if needle in key and not key.startswith(needle)),
+                            41 - len(found)))
+    return {'files': found[:40], 'more': len(found) > 40, 'checked_at': checked}

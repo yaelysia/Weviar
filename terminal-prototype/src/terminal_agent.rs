@@ -133,7 +133,7 @@ fn run(cmd:&mut Command, out:&File, err:&File, timeout:Option<Duration>, cancel:
         }
     }
 }
-pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<Value> {
+pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str, live:bool)->Result<Value> {
     let size=file.metadata()?.len();
     ensure!(offset<=size,"输出位置超出已有内容");
     file.seek(SeekFrom::Start(offset))?;
@@ -141,14 +141,17 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
     file.take(limit.min(size-offset)).read_to_end(&mut bytes)?;
     // Keep complete UTF-8 sequences together when a text page ends inside
     // one. Binary output can always be paged at exact byte offsets in Base64.
-    if format=="text" && offset+(bytes.len() as u64)<size {
+    let at_end=offset+bytes.len() as u64==size;
+    let mut waiting=false;
+    if format=="text" && (!at_end || live) {
         let mut rest=bytes.as_slice();
         while let Err(error)=std::str::from_utf8(rest) {
             if let Some(invalid)=error.error_len() {
                 rest=&rest[error.valid_up_to()+invalid..];
             } else {
                 let end=bytes.len()-rest.len()+error.valid_up_to();
-                ensure!(end>0,"文本分页大小不足以容纳一个字符，请增大 limit 或选择 base64");
+                waiting=at_end;
+                ensure!(end>0 || waiting,"文本分页大小不足以容纳一个字符，请增大 limit 或选择 base64");
                 bytes.truncate(end);
                 break;
             }
@@ -161,7 +164,7 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
         _=>bail!("输出格式无效"),
     };
     Ok(json!({"data":data,"encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},
-        "offset":offset,"next_offset":next,"bytes":bytes.len(),"size":size,"more":next<size}))
+        "offset":offset,"next_offset":next,"bytes":bytes.len(),"size":size,"more":!waiting && next<size}))
 }
 /// Short commands keep their result this long. A reply lost on the way is
 /// fetched again under the same ID instead of running the command twice.
@@ -179,7 +182,7 @@ fn store(name:&str)->Result<PathBuf> {
     terminal::check_directory(&root)?;
     Ok(dunce::canonicalize(root)?)
 }
-fn job_dir(id:&str)->Result<PathBuf> {
+pub(crate) fn job_dir(id:&str)->Result<PathBuf> {
     ensure!(hex(id,32),"后台任务 ID 无效");
     Ok(root()?.join(id))
 }
@@ -416,34 +419,89 @@ pub fn worker(dir:&Path)->Result<()> {
     record["finished"]=now().into();
     node::write_json(&path,&record)
 }
+// SSH terminal-rpc uses a fresh process for every read. Share immutable
+// creation keys between readers. The filesystem alone supplies job IDs and
+// paths; neither live state nor command output is served from the index.
+#[derive(Default)]
+struct CommandIndex {
+    root:PathBuf,
+    stamp:Option<node::MetadataStamp>,
+    times:std::collections::HashMap<String,u64>,
+    ordered:Vec<PathBuf>,
+    pending:Vec<(PathBuf,Option<node::MetadataStamp>)>,
+}
+
+fn receipt_stamp(path:&Path)->Option<node::MetadataStamp> {
+    node::metadata_stamp(&fs::metadata(path).ok()?)
+}
+
+impl CommandIndex {
+    fn refresh(&mut self,root:&Path)->Result<()> {
+        let stamp=receipt_stamp(root);
+        if self.root==root && stamp.is_some() && self.stamp==stamp &&
+            self.pending.iter().all(|(p,old)|receipt_stamp(p)==*old) {
+            return Ok(());
+        }
+        let cache=root.with_file_name("command-created-v1.json");
+        if self.root!=root {
+            self.times=fs::read(&cache).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
+        }
+        let mut rows=Vec::with_capacity(self.times.len());
+        let mut current=std::collections::HashMap::with_capacity(self.times.len());
+        let mut pending=vec![];
+        for entry in fs::read_dir(root)? {
+            let entry=entry?;
+            let Some(id)=entry.file_name().to_str().filter(|id|hex(id,32)).map(str::to_owned) else {continue};
+            if !entry.file_type()?.is_dir() {continue;}
+            let dir=entry.path();
+            let created=match self.times.get(&id).copied().map(f64::from_bits).filter(|t|t.is_finite()) {
+                Some(time)=>time,
+                None=>{
+                    let path=dir.join("status.json");
+                    let before=receipt_stamp(&path);
+                    let time=record(&dir).ok().and_then(|r|r["created"].as_f64());
+                    let Some(time)=time else {
+                        // A refused start can leave an empty job directory.
+                        // Recheck just that receipt, not the entire history.
+                        pending.push((path,before));
+                        if before.is_none() {continue;}
+                        rows.push((dir,0.));
+                        continue;
+                    };
+                    time
+                }
+            };
+            current.insert(id,created.to_bits());
+            rows.push((dir,created));
+        }
+        rows.sort_unstable_by(|(a,ta),(b,tb)|tb.total_cmp(ta).then_with(||a.cmp(b)));
+        if self.times!=current {
+            let _=node::write_json(&cache,&json!(current));
+        }
+        self.ordered=rows.into_iter().map(|(dir,_)|dir).collect();
+        self.times=current;
+        self.root=root.to_owned();
+        self.stamp=stamp;
+        self.pending=pending;
+        Ok(())
+    }
+}
+
 fn list(v:&Value)->Result<Value> {
     let offset=number(v,"cursor",0,0,9_007_199_254_740_991)?;
     let limit=number(v,"limit",50,1,100)? as usize;
-    let mut rows=Vec::new();
-    for entry in fs::read_dir(root()?)? {
-        let entry=entry?;
-        let id=entry.file_name();
-        if !entry.file_type()?.is_dir() || !hex(&id.to_string_lossy(),32) {continue;}
-        let dir=entry.path();
-        if !dir.join("status.json").is_file(){continue;}
-        let row=record(&dir).unwrap_or_else(|e|json!({"id":id.to_string_lossy(),"phase":"unknown","message":e.to_string()}));
-        rows.push((dir,row));
-    }
-    rows.sort_by(|(_,a),(_,b)|b["created"].as_f64().unwrap_or(0.).total_cmp(&a["created"].as_f64().unwrap_or(0.))
-        .then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
-    let total=rows.len();
+    use std::sync::{LazyLock,Mutex};
+    static CREATED: LazyLock<Mutex<CommandIndex>> = LazyLock::new(Mutex::default);
+    let mut index=CREATED.lock().map_err(|_|anyhow::anyhow!("任务索引不可用"))?;
+    index.refresh(&root()?)?;
+    let total=index.ordered.len();
     let offset=offset.min(total as u64) as usize;
-    let mut page=Vec::new();
-    for (dir,mut row) in rows.into_iter().skip(offset).take(limit) {
-        if active(&row) {
-            // Resolve only the selected page against the persistent service.
-            row=status_at(&dir).unwrap_or_else(|e|json!({"id":row["id"],"phase":"unknown","message":e.to_string()}));
-        }else{
-            row.as_object_mut().unwrap().remove("worker_key");
-            row["cancel_requested"]=dir.join("cancel").exists().into();
-        }
-        page.push(row);
-    }
+    let selected=index.ordered[offset..total.min(offset+limit)].to_vec();
+    drop(index);
+    let page=selected.into_iter().map(|dir|{
+        status_at(&dir).unwrap_or_else(|e|json!({"id":dir.file_name().and_then(|id|id.to_str()),
+            "phase":"unknown","message":e.to_string()}))
+    }).collect::<Vec<_>>();
     Ok(json!({"jobs":page,"total":total,
         "next_cursor":(offset+limit<total).then_some(offset+limit)}))
 }
@@ -458,7 +516,7 @@ fn output(v:&Value)->Result<Value> {
     ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let path=dir.join(format!("{stream}.log"));
     let mut result=match File::open(path) {
-        Ok(mut file)=>page(&mut file,offset,limit,format)?,
+        Ok(mut file)=>page(&mut file,offset,limit,format,active(&status) || status["phase"]=="unknown")?,
         Err(e) if e.kind()==io::ErrorKind::NotFound && offset==0=>json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false}),
         Err(e)=>return Err(e.into()),
     };
@@ -472,7 +530,9 @@ fn terminal_op(v:&Value,op:&str)->Result<Value> {
     ensure!(op=="list" || create || hex(id,16),"终端会话 ID 无效");
     let payload=match op {
         "agent-new"|"agent-new-wsl"=>{
-            cwd(v)?;
+            if op!="agent-new-wsl" || !v["cwd"].as_str().is_some_and(|p|p.starts_with('/')) {
+                cwd(v)?;
+            }
             let mut options=json!({"cwd":v["cwd"],"rows":number(v,"rows",30,1,300)?,"cols":number(v,"cols",100,1,500)?});
             if op=="agent-new-wsl" {
                 let name=string(v,"wsl_distribution")?;
@@ -577,15 +637,59 @@ mod tests {
     fn text_pages_preserve_multibyte_boundaries_and_binary_offsets() {
         let mut log=tempfile::tempfile().unwrap();
         log.write_all("a中文".as_bytes()).unwrap();
-        let first=page(&mut log,0,3,"text").unwrap();
+        let first=page(&mut log,0,3,"text",false).unwrap();
         assert_eq!(first["data"],"a");
         assert_eq!(first["next_offset"],1);
-        let second=page(&mut log,1,4,"text").unwrap();
+        let second=page(&mut log,1,4,"text",false).unwrap();
         assert_eq!(second["data"],"中");
         assert_eq!(second["next_offset"],4);
-        assert_eq!(page(&mut log,4,3,"text").unwrap()["data"],"文");
-        assert!(page(&mut log,1,1,"text").is_err());
-        assert_eq!(page(&mut log,1,1,"base64").unwrap()["next_offset"],2);
+        assert_eq!(page(&mut log,4,3,"text",false).unwrap()["data"],"文");
+        assert!(page(&mut log,1,1,"text",false).is_err());
+        assert_eq!(page(&mut log,1,1,"base64",false).unwrap()["next_offset"],2);
+    }
+
+    #[test]
+    fn fresh_readers_reuse_creation_times_and_late_receipts_join_in_order()->Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let root=tmp.path().join("command-jobs");
+        let old=root.join("a".repeat(32));
+        let late=root.join("b".repeat(32));
+        fs::create_dir_all(&old)?;
+        fs::create_dir(&late)?;
+        let save=|dir:&Path,t:u64|node::write_json(&dir.join("status.json"),
+            &json!({"id":dir.file_name().unwrap().to_str(),"phase":"complete","created":t}));
+        save(&old,1)?;
+        let mut first=CommandIndex::default();
+        first.refresh(&root)?;
+        assert_eq!(first.ordered,vec![old.clone()]);
+        // Simulate an unreadable old body, then a new process and a
+        // receipt published after the parent directory was already scanned.
+        fs::write(old.join("status.json"),"{")?;
+        let mut second=CommandIndex::default();
+        second.refresh(&root)?;
+        assert_eq!(second.times,first.times);
+        assert!(status_at(&old).is_err());
+        save(&late,2)?;
+        second.refresh(&root)?;
+        assert_eq!(second.ordered,vec![late,old]);
+        Ok(())
+    }
+
+    #[test]
+    fn live_output_waits_for_complete_character_without_advancing() {
+        for ch in ["中","😀"] {
+            let bytes=ch.as_bytes();
+            let mut log=tempfile::tempfile().unwrap();
+            log.write_all(&bytes[..2]).unwrap();
+            let wait=page(&mut log,0,32,"text",true).unwrap();
+            assert_eq!(wait["data"],"");
+            assert_eq!(wait["next_offset"],0);
+            assert_eq!(wait["more"],false);
+            assert_eq!(page(&mut log,0,32,"base64",true).unwrap()["next_offset"],2);
+            assert_eq!(page(&mut log,0,32,"text",false).unwrap()["data"],"�");
+            log.write_all(&bytes[2..]).unwrap();
+            assert_eq!(page(&mut log,0,32,"text",true).unwrap()["data"],ch);
+        }
     }
 
     #[test]

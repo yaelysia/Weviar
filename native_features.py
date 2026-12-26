@@ -253,7 +253,11 @@ def session_operation(project, request):
                   if row.session_id == identifier), None)
     if owner is None:
         raise ValueError('此项目中没有找到原生会话')
-    directory = getattr(owner, 'cwd', None) or directory
+    cwd = getattr(owner, 'cwd', None)
+    location = {}
+    if cwd and os.environ.get('WEVIA_CLAUDE_STATE'):
+        location['cwd'] = str(validated_workspace(project, cwd))
+    directory = location.get('cwd') or cwd or directory
     if action in ('rename', 'fork') and not callable(getattr(api, action + '_session', None)):
         raise ValueError(f'当前 Claude Agent SDK 缺少 {action}_session 接口。')
     if action == 'rename':
@@ -267,14 +271,14 @@ def session_operation(project, request):
         if point:
             point = str(uuid.UUID(point))
         result = api.fork_session(identifier, directory=directory, up_to_message_id=point, title=request.get('title') or None)
-        return {'session_id': result.session_id}
+        return {'session_id': result.session_id, **location}
     if action in ('history', 'tool'):
         offset, limit = request.get('offset', 0), request.get('limit', 100)
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError('历史分页参数无效')
         if action == 'history':
             records = api.get_session_messages(identifier, directory=directory, offset=offset, limit=limit + 1)
-            return {'messages': [plain(row) for row in records[:limit]], 'offset': offset,
+            return {**location, 'messages': [plain(row) for row in records[:limit]], 'offset': offset,
                     'next_offset': offset + min(len(records), limit), 'more': len(records) > limit}
         tool = None
         for message in api.get_session_messages(identifier, directory=directory):

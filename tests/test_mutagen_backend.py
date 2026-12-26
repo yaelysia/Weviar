@@ -9,6 +9,19 @@ import mutagen_backend as backend
 class TransportProgressCheck(unittest.TestCase):
     def tearDown(self):backend.FLUSHES.clear();backend.COMPLETED.clear()
 
+    def test_wrapper_resolves_native_and_absolute_clients_before_execution(self):
+        import os, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root, patch.object(Path,'home',return_value=Path(root)), \
+                patch.object(backend,'settings',return_value={'remote_agent':'agent'}):
+            client = Path(root)/'ssh'
+            client.write_text('#!/bin/sh\necho "$@"\n')
+            client.chmod(0o700)
+            for name in ('ssh',str(client)):
+                with patch.dict(os.environ, PATH=root), patch.object(backend.bridge,'SSH',[name,'-C']):
+                    wrapper = Path(backend.environment()['MUTAGEN_SSH_PATH'])/'ssh'
+                    self.assertEqual(subprocess.check_output([wrapper,'-V']).strip(),b'-C -V')
+
     def test_large_transfer_is_polled_without_cancelling_or_restarting_flush(self):
         state={'name':'cache','status':'staging-beta','successfulCycles':1,
                'alpha':{'connected':True},'beta':{'connected':True,'stagingProgress':{'receivedSize':12,'expectedSize':100}}}

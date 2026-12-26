@@ -58,6 +58,11 @@ pub fn valid_slot(slot: &str, version: &str) -> bool {
 }
 
 pub(crate) fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<u8>> {
+    output_until(cmd, timeout, limit, || false)
+}
+
+pub(super) fn output_until(cmd: &mut Command, timeout: u64, limit: u64, cancelled: impl Fn() -> bool) -> Result<Vec<u8>> {
+    ensure!(!cancelled(), "外部程序已取消。");
     let mut file = tempfile::tempfile()?;
     #[cfg(windows)]
     {
@@ -75,9 +80,10 @@ pub(crate) fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<
             ensure!(status.success(), "外部程序退出（{status}）。");
             break;
         }
-        if Instant::now() >= deadline || file.metadata()?.len() > limit {
+        if cancelled() || Instant::now() >= deadline || file.metadata()?.len() > limit {
             let _ = child.kill();
             let _ = child.wait();
+            ensure!(!cancelled(), "外部程序已取消。");
             bail!("外部程序超时或输出超出上限。");
         }
         thread::sleep(Duration::from_millis(50));

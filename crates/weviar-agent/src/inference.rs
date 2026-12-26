@@ -9,8 +9,9 @@ impl Runtime {
         tools: &[Value],
         cancel: &AtomicBool,
         host: &dyn Host,
+        mut checkpoint: Option<(i64, Value, Value)>,
         emit: &mut dyn FnMut(&str),
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         let mut candidates = host.candidates();
         if config["remote_only"] == true {
             ensure!(
@@ -25,14 +26,32 @@ impl Runtime {
         let mut error = None;
         for worker in candidates {
             host.validate()?;
-            let (stamp, closing, repair) = {
+            let (stamp, closing, repair, version) = {
                 let mut inner = self.lock()?;
                 check(cancel)?;
-                let mut s = inner.load(id)?;
+                // Only the same snapshot may publish a prepared prompt. A
+                // concurrent append or a new summary requires rebuilding it.
+                let mut s = if let Some((version, mut s, prepared)) = checkpoint.take() {
+                    if inner.version(id)? != version {
+                        return Ok(None);
+                    }
+                    s["state"] = json!("WaitingModel");
+                    if prepared["compacted"] == true && s["compact_at"] != json!(messages.len()) {
+                        event(&mut s, "status", "上下文已精简，原始记录保留");
+                        s["compact_at"] = json!(messages.len());
+                    }
+                    s["checkpoint"] = json!({"through":s["messages"].as_array().unwrap().len(),
+                        "estimate":prepared["estimate"],"compacted":prepared["compacted"],"model":config["model"]});
+                    inner.jobs.get_mut(id).unwrap().draft.clear();
+                    s
+                } else {
+                    inner.load(id)?
+                };
                 budget::check_turn(&s)?;
                 let summary = tools.is_empty();
                 if summary {
                     ensure!(budget::can_summarize(&s, config), "保留最后的回答机会");
+                    s["summaries"] = json!(1);
                 }
                 let reason = if summary {
                     None
@@ -66,7 +85,7 @@ impl Runtime {
                 let stamp = json!({"session":id,"turn":s["turn"],"generation":s["generation"],"epoch":epoch,"attempt":s["attempts"],"input":s["checkpoint"]["through"]});
                 s["route"] = json!({"worker":worker,"epoch":epoch});
                 inner.save(&s)?;
-                (stamp, reason.is_some(), s["repair_answer"] == true)
+                (stamp, reason.is_some(), s["repair_answer"] == true, inner.version(id)?)
             };
             let prompt = closing.then(|| {
                 let mut p=budget::answer_prompt(messages);
@@ -100,12 +119,15 @@ impl Runtime {
             check(cancel)?;
             match result {
                 Ok(response) => {
-                    let s = self.lock()?.load(id)?;
-                    ensure!(
-                        s["epoch"] == stamp["epoch"] && s["generation"] == stamp["generation"],
-                        "旧代次结果已丢弃"
-                    );
-                    return Ok(response);
+                    let inner = self.lock()?;
+                    if inner.version(id)? != version {
+                        let s = inner.load(id)?;
+                        ensure!(
+                            s["epoch"] == stamp["epoch"] && s["generation"] == stamp["generation"],
+                            "旧代次结果已丢弃"
+                        );
+                    }
+                    return Ok(Some(response));
                 }
                 Err(e) if !worker.is_empty() || e.to_string().starts_with("retry:") => {
                     error = Some(e)

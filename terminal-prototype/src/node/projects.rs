@@ -460,7 +460,8 @@ pub(super) fn list(state: &Path, peers: &[Value], local_name: &str, selected: Op
         // The matching probe identifies the device for this enrollment.
         // Browsing and management check the live connection when invoked.
         json!({"platform":platform,"device_id":p.endpoint, "device_name":name, "member":p.member, "incarnation":p.incarnation,
-            "available":own || peer.is_some_and(|r| r["result"]["node"]["endpoint"] == p.endpoint.as_str())})
+            "available":own || peer.is_some_and(|r| r["confirmed_via"].is_string() ||
+                (!super::peers::stale(r,120) && r["result"]["node"]["endpoint"] == p.endpoint.as_str()))})
     };
     let devices: Vec<_> = active.iter().map(device).collect();
     let projects: Vec<_> = table.table.projects.iter().filter_map(|(id,p)| {

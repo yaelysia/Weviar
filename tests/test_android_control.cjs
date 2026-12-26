@@ -17,7 +17,7 @@ async function check() {
     await blocked.status();
     assert.match(blocked.message,/无障碍/);
     assert.equal(blocked.session,null);
-    const cancelled = new Controller(async () => ({state:'completed',result:{state:'cancelled',error:{message:'会话已结束'}}}));
+    const cancelled = new Controller(async () => ({original_request_id:'cancelled-input',state:'completed',result:{state:'cancelled',error:{message:'会话已结束'}}}));
     cancelled.select(target);
     cancelled.last={request_id:'cancelled-input'};
     await cancelled.receipt();
@@ -117,6 +117,37 @@ async function check() {
     receiptReply.resolve({state:'completed',result:{state:'system_completed'}});
     await readingReceipt;
     assert.equal(receipts.last.request_id,'newer-input','late receipt must not replace the current input query key');
+
+    const late = deferred(), persisted = memory();
+    const answers = [late.promise, {original_request_id:'input', state:'completed', result:{state:'system_completed'}},
+        {status:'error',error:{execution:'not_started',message:'offline'}},
+        {original_request_id:'different-input',state:'completed',result:{state:'not_started'}},
+        {original_request_id:'input',state:'not_found'}];
+    const order = new Controller(async () => answers.shift(), {storage:persisted});
+    order.select(target); order.last={request_id:'input',state:'unknown'};
+    const obsolete = order.receipt();
+    await order.receipt();
+    late.resolve({original_request_id:'input',state:'unknown'});
+    await obsolete;
+    assert.equal(order.last.state, 'system_completed');
+    await assert.rejects(order.receipt(), /核对失败/);
+    await assert.rejects(order.receipt(), /不符/);
+    await order.receipt();
+    order.select(target);
+    assert.deepEqual(order.last,{request_id:'input',state:'system_completed'});
+
+    let writes=0;
+    const typed = new Controller(async () => {writes++;return {state:'system_completed',observation};},
+        {makeId:()=>String(++count).padStart(32,'0')});
+    typed.select(target); typed.session='session'; typed.observation=observation;
+    for (const text of ['a'.repeat(16384), '中'.repeat(5461)+'a', '😀'.repeat(4096)]) {
+        await typed.execute({kind:'set_text',node_ref:'node',text});
+        const saved = typed.last;
+        await assert.rejects(typed.execute({kind:'set_text',node_ref:'node',text:text+'中'}), /16384/);
+        assert.equal(typed.last, saved);
+    }
+    await assert.rejects(typed.execute({kind:'set_text',node_ref:'node',text:'a\0b'}), /空字符/);
+    assert.equal(writes, 3);
 
     const replaced = deferred();
     const stale = new Controller(()=>replaced.promise,{makeId:()=>String(++count).padStart(32,'0')});

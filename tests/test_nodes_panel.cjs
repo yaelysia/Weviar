@@ -55,6 +55,12 @@ async function check() {
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
+    const disks = `[{path:'/',filesystem:'overlay',total:100,available:40},
+        {path:'/snap/pkg',filesystem:'squashfs',total:100,available:0},
+        {path:'/srv/data',filesystem:'xfs',total:100,available:5}]`;
+    assert.equal(run(`mainDisks({disks:${disks}}).map(d => d.path).join(',')`), '/,/srv/data');
+    assert.equal(run(`fullestDisk({disks:${disks}}).path`), '/srv/data');
+    assert.equal(run(`fullestDisk({disks:${disks}.slice(0,2)}).path`), '/');
     const code = 'wevia-join-v1.' + Buffer.from(JSON.stringify({profile: {name:'新设备',endpoint}})).toString('base64url');
     get('mesh-application').value = code;
     assert.equal(run('previewApplication().endpoint'), endpoint);
@@ -124,6 +130,14 @@ async function check() {
     reply = {...reply, local_resources: sampled, peers: [{...reply.peers[0], last_resources: sampled}]};
     await run('load()');
     assert.ok(words(get('resource-detail')).includes('Fixture CPU'));
+    assert.ok(words(get('resource-detail')).includes('未取得显卡信息'));
+    for (const [status, expected] of [['complete', '没有独立显卡'], ['unavailable', '未取得显卡信息'], ['partial', '未取得显卡信息']]) {
+        reply.peers[0].last_resources = {...sampled, gpu_status: status, gpu_sampled_at: sampled.sampled_at - 100};
+        await run('load()');
+        assert.ok(words(get('resource-detail')).includes(expected));
+    }
+    reply.peers[0].last_resources = sampled;
+    await run('load()');
     assert.ok(get('device-sample-time').textContent.includes('刚刚更新'), '过期设备的旧采样写明时间');
     assert.ok(words(get('device-disks')).includes('/data'));
     assert.equal(get('devices-all').hidden, true);
@@ -378,3 +392,110 @@ async function check() {
 }
 
 check().catch(error => { console.error(error); process.exitCode = 1; });
+
+// Exercise the production draft store with two independent tab snapshots.
+{
+    const source=fs.readFileSync('agents.js','utf8');
+    const body=source.slice(source.indexOf("const DRAFTS="),source.indexOf('const recoveries='));
+    const store=new Map(), warnings=[];
+    const storage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)};
+    const tab=Function("localStorage","WeviarUI","page","ui",body+"\nreturn {readDraft,draftKey,remember,files}");
+    const a={target:{device:'A'},provider:'codex',dir:'project',files:['a.txt']};
+    const b={...a,provider:'claude',files:[]};
+    const text={value:'x'.repeat(32000)+'🧶请勿提交'}, other={value:'另一个草稿'};
+    const open=(p,input)=>tab(storage,{toast:s=>warnings.push(s)},p,()=>input);
+    const x=open(a,text), y=open(b,other), key=x.draftKey(a);
+    assert.notEqual(key,x.draftKey({...a,dir:'other'}));
+    assert.notEqual(key,x.draftKey({...a,target:{device:'B'}}));
+    x.readDraft(key);y.readDraft(y.draftKey(b));
+    x.remember();y.remember();
+    assert.equal(x.files.get(x.draftKey(b)),undefined);
+    assert.equal(y.readDraft(key),text.value);
+    assert.equal(x.readDraft(x.draftKey(b)),other.value);
+    const z=open(a,other);
+    z.readDraft(key);text.value+='。';x.remember();z.remember();
+    assert.equal(warnings.length,1);
+    assert.equal(y.readDraft(key),text.value);
+    assert.equal(z.readDraft(key),other.value);
+}
+
+// An obsolete deep link must not read or redirect to another conversation.
+async function checkMessages(){
+    function el(){return {hidden:false,open:false,isConnected:true,scrollTop:0,scrollHeight:100,clientHeight:100,
+    classList:{toggle(){}},addEventListener(){},removeAttribute(){},getBoundingClientRect(){return {width:300,top:5,bottom:30}},
+    dataset:{},lastElementChild:{},querySelector:el,focus(){},setAttribute(){},toggleAttribute(){},append(){},replaceChildren(){}}}
+    const nodes=new Map(), routes=[], requests=[], buttons=new Map();
+    let olderReads=0, confirmed=false, releasePage, waitForPoll, releasePoll;
+    const ctx={
+    document:{getElementById(k){if(!nodes.has(k))nodes.set(k,el());return nodes.get(k)},hidden:false,addEventListener(){}},
+    WeviarUI:{make:el,icon:el,dev:el,when:()=>'',stamp:()=>'',thread:el},link:el,btn:el,create:el,button(label,click){buttons.set(label,click);return el()},setCurrent(){},innerHeight:800,ResizeObserver:class{observe(){}},MESSAGES:'messages',trail(page,path){routes.push(path)},setTimeout(){},clearTimeout(){}};
+    const createMessages=Function(...Object.keys(ctx),fs.readFileSync('messages.js','utf8')+';return createMessages;')(...Object.values(ctx));
+    const member={endpoint:'A',member:'current',incarnation:'new'};
+    const other={endpoint:'B',member:'other',incarnation:'new'};
+    const page=createMessages(async body=>{
+        if (body.before?.id==='old') {
+            await new Promise(resolve=>{releasePage=resolve;});
+            return {owner:{endpoint:'self'},messages:[{peer:member,id:'oldest',time:0,item:{kind:'text',text:'oldest'},
+                incoming:false,delivery:'received',read:true}]};
+        }
+        if (body.before) {
+            olderReads++;
+            assert.deepEqual(body.before,{time:10,id:'unread-A'});
+            return {owner:{endpoint:'self'},messages:[{peer:member,id:'old',time:1,item:{kind:'text',text:'old'},
+                incoming:false,delivery:confirmed?'received':'unknown',read:confirmed}]};
+        }
+        if (body.action==='messages-receipt') { assert.equal(body.request_id,'old'); confirmed=true; return {}; }
+        if (body.if_revision==='v1') {
+            if (waitForPoll) await new Promise(resolve=>{releasePoll=resolve;});
+            return {unchanged:true};
+        }
+        if (body.action==='messages-list') return {owner:{endpoint:'self'},enabled:true,revision:'v1',threads:[{peer:member,total:3,unread:1}],
+            peers:[{id:'A',connection:'fixture',name:'target',member},{id:'B',connection:'fixture',name:'other',member:other}],
+            messages:[{peer:member,id:'unread-A',time:10,item:{kind:'text',text:'hello'},incoming:true,read:false}]};
+        requests.push(body);
+        return {read:true};
+    });
+    page.visible(true);
+    page.visit(['removed']);
+    await new Promise(r=>setImmediate(r));
+    page.visit(['A','previous']);
+    await new Promise(r=>setImmediate(r));
+    assert.deepEqual(routes,[]);
+    assert.deepEqual(requests,[]);
+    assert.equal(nodes.get('messages-compose').hidden,true);
+    page.visit(['A']);
+    await new Promise(r=>setImmediate(r));
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].action,'messages-read');
+    const input=nodes.get('messages-input'),send=nodes.get('messages-send');
+    input.value='" '.repeat(23000);input.oninput();
+    assert.equal(send.disabled,true);
+    input.value='a'.repeat(40000);input.oninput();
+    assert.equal(send.disabled,false);
+    await buttons.get('查看更早的消息')();
+    const check=buttons.get('核对结果');
+    const deeper=buttons.get('查看更早的消息')();
+    buttons.clear();
+    await check();
+    assert.equal(olderReads,2);
+    assert.equal(buttons.has('核对结果'),false);
+    assert.equal(buttons.has('返回最新消息'),true);
+    // Refreshing a receipt on this page must not cancel the next page.
+    buttons.clear();
+    releasePage();
+    await deeper;
+    assert.equal(buttons.has('返回最新消息'),true);
+    assert.equal(buttons.has('查看更早的消息'),false);
+    // Selecting from the device page clears the previous DOM while a
+    // conditional poll can still be in flight. This fixture has no timers.
+    waitForPoll=true;
+    nodes.get('messages-refresh').onclick();
+    page.visible(false);
+    page.select(other);
+    page.visible(true);
+    releasePoll();
+    await new Promise(r=>setImmediate(r));
+    assert.equal(input.placeholder,'发给 other');
+    assert.equal(nodes.get('messages-compose').hidden,false);
+}
+checkMessages().catch(e=>{console.error(e);process.exitCode=1;});
