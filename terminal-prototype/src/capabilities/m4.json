@@ -10,9 +10,7 @@
     "profile": "github_receiver",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "github_receiver"
-    }
+    "schema": "github_receiver"
   },
   {
     "id": "event.github.receiver_start",
@@ -25,9 +23,7 @@
     "profile": "github_receiver",
     "read_only": false,
     "destructive": false,
-    "schema": {
-      "base": "github_receiver"
-    }
+    "schema": "github_receiver"
   },
   {
     "id": "event.github.watch",

@@ -22,6 +22,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "terminal_command",
       "properties": {
         "shell": {
           "type": "string",
@@ -58,15 +59,7 @@
           "maximum": 65536,
           "description": "各流字节上限，默认 32768"
         }
-      },
-      "required": [
-        "device",
-        "command"
-      ],
-      "optional": [
-        "connection",
-        "cwd"
-      ]
+      }
     }
   },
   {
@@ -90,9 +83,7 @@
     "read_only": true,
     "destructive": false,
     "schema": {
-      "required": [
-        "device"
-      ],
+      "base": "device",
       "optional": [
         "connection",
         "owner_account"
@@ -110,13 +101,13 @@
     "read_only": true,
     "destructive": false,
     "schema": {
+      "base": "device",
       "properties": {
         "connection": {
           "type": "string",
           "description": "远端可传当前代次，本机省略"
         }
-      },
-      "required": ["device"]
+      }
     }
   },
   {
@@ -133,6 +124,7 @@
     "read_only": false,
     "destructive": false,
     "schema": {
+      "base": "device",
       "properties": {
         "wsl_distribution": {
           "type": "string",
@@ -153,9 +145,6 @@
           "description": "列数，默认100。"
         }
       },
-      "required": [
-        "device"
-      ],
       "optional": [
         "connection",
         "cwd"
@@ -175,9 +164,7 @@
     "summary": "读当前终端屏幕、光标和修订号，不接管。",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "terminal_session"
-    }
+    "schema": "terminal_session"
   },
   {
     "id": "terminal.session.write",
@@ -256,9 +243,7 @@
     "summary": "关闭终端及 Shell，可能终止交互程序。",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "terminal_session"
-    }
+    "schema": "terminal_session"
   },
   {
     "id": "terminal.background.start",
@@ -282,6 +267,7 @@
     "read_only": false,
     "destructive": true,
     "schema": {
+      "base": "terminal_command",
       "properties": {
         "shell": {
           "type": "string",
@@ -318,13 +304,7 @@
         }
       },
       "required": [
-        "device",
-        "command",
         "request_id"
-      ],
-      "optional": [
-        "connection",
-        "cwd"
       ]
     }
   },

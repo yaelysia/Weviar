@@ -30,9 +30,7 @@
     ],
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "android_device"
-    },
+    "schema": "android_device",
     "profile": "android_control"
   },
   {

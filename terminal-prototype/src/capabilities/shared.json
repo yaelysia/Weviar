@@ -284,9 +284,89 @@
     "attachment": {
       "type": "string",
       "description": "附件 ID。"
+    },
+    "tool": {
+      "type": "string",
+      "description": "工具调用 ID。"
+    },
+    "index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "图片序号，默认0。"
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "输出或历史分页位置，默认0。"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "每次读取字节数，默认65536。"
     }
   },
   "inputs": {
+    "empty": {
+      "required": []
+    },
+    "device": {
+      "required": [
+        "device"
+      ]
+    },
+    "device_connection": {
+      "required": [
+        "device"
+      ],
+      "optional": [
+        "connection"
+      ]
+    },
+    "terminal_command": {
+      "required": [
+        "device",
+        "command"
+      ],
+      "optional": [
+        "connection",
+        "cwd"
+      ]
+    },
+    "transfer_access": {
+      "optional": [
+        "owner_member",
+        "owner_incarnation",
+        "connection"
+      ],
+      "properties": {
+        "owner_account": {
+          "type": "string",
+          "description": "原任务账户，携带成员身份时必填"
+        }
+      }
+    },
+    "project_agent": {
+      "required": [
+        "device",
+        "project_id"
+      ],
+      "optional": [
+        "connection"
+      ],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "织域项目 ID"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "原执行账户，恢复时原样传回"
+        }
+      }
+    },
     "storage_location": {
       "type": "object",
       "required": [

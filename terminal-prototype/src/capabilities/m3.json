@@ -16,9 +16,7 @@
     "destructive": false,
     "direct_tool": "list_codex_devices",
     "summary": "查公布接单能力的 Codex 设备与连接代次。",
-    "schema": {
-      "required": []
-    }
+    "schema": "empty"
   },
   {
     "id": "agent.codex.sessions",
@@ -68,9 +66,7 @@
     "required_capabilities": ["agent.codex.limits.v1"],
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "codex_device"
-    }
+    "schema": "codex_device"
   },
   {
     "id": "agent.codex.models",
@@ -94,19 +90,14 @@
     "direct_tool": "list_codex_models",
     "summary": "查模型、思考档位和输入类型，不启动任务。",
     "schema": {
+      "base": "device_connection",
       "properties": {
         "owner_account": {"type":"string"},
         "workspace": {
           "type": "string",
           "description": "可选执行节点实际绝对目录，使用该项目配置读取模型目录。"
         }
-      },
-      "required": [
-        "device"
-      ],
-      "optional": [
-        "connection"
-      ]
+      }
     }
   },
   {
@@ -472,9 +463,7 @@
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/connect"
@@ -486,9 +475,7 @@
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/stop"
@@ -506,16 +493,13 @@
         "tool": {
           "type": "string",
           "description": "原生工具调用 ID。"
-        },
-        "offset": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991,
-          "description": "输出或历史分页位置，默认0。"
         }
       },
       "required": [
         "tool"
+      ],
+      "optional": [
+        "offset"
       ]
     },
     "component": {
@@ -535,20 +519,11 @@
     "destructive": false,
     "schema": {
       "base": "claude_session",
-      "properties": {
-        "tool": {
-          "type": "string",
-          "description": "工具调用 ID。"
-        },
-        "index": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991,
-          "description": "图片序号，默认0。"
-        }
-      },
       "required": [
         "tool"
+      ],
+      "optional": [
+        "index"
       ]
     },
     "component": {
@@ -573,16 +548,13 @@
         "task": {
           "type": "string",
           "description": "原生任务 ID。"
-        },
-        "offset": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991,
-          "description": "输出或历史分页位置，默认0。"
         }
       },
       "required": [
         "task"
+      ],
+      "optional": [
+        "offset"
       ]
     },
     "component": {
@@ -701,22 +673,12 @@
     "destructive": false,
     "schema": {
       "base": "claude_session",
-      "properties": {
-        "offset": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991,
-          "description": "输出或历史分页位置，默认0。"
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65536,
-          "description": "每次读取字节数，默认65536。"
-        }
-      },
       "required": [
         "attachment"
+      ],
+      "optional": [
+        "offset",
+        "limit"
       ]
     },
     "component": {
@@ -810,9 +772,7 @@
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "claude_project"
-    },
+    "schema": "claude_project",
     "component": {
       "method": "GET",
       "path": "/api/settings"
@@ -878,9 +838,7 @@
     ],
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "claude_project"
-    },
+    "schema": "claude_project",
     "component": {
       "method": "GET",
       "path": "/api/models"
@@ -912,9 +870,7 @@
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/runtime-settings"
@@ -1019,9 +975,7 @@
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/context-usage"
@@ -1033,11 +987,7 @@
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    },
+    "schema": "device",
     "component": {
       "method": "GET",
       "path": "/api/token-usage"
@@ -1049,11 +999,7 @@
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    },
+    "schema": "device",
     "component": {
       "method": "POST",
       "path": "/api/token-usage"
@@ -1065,9 +1011,7 @@
     "profile": "claude_console",
     "read_only": true,
     "destructive": false,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/extensions"
@@ -1105,9 +1049,7 @@
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/extension-action",
@@ -1122,9 +1064,7 @@
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/extension-action",
@@ -1139,9 +1079,7 @@
     "profile": "claude_console",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "claude_session"
-    },
+    "schema": "claude_session",
     "component": {
       "method": "POST",
       "path": "/api/quota-cancel"
@@ -1170,15 +1108,8 @@
     "direct_tool": "list_project_agent_sessions",
     "summary": "列项目会话及所有者引用，不启动会话。",
     "schema": {
+      "base": "project_agent",
       "properties": {
-        "owner_account": {
-          "type": "string",
-          "description": "原执行账户，恢复时原样传回"
-        },
-        "project_id": {
-          "type": "string",
-          "description": "织域项目 ID"
-        },
         "agent": {
           "type": "string",
           "enum": [
@@ -1189,12 +1120,7 @@
         }
       },
       "required": [
-        "device",
-        "project_id",
         "agent"
-      ],
-      "optional": [
-        "connection"
       ]
     }
   },
@@ -1224,15 +1150,8 @@
     "direct_tool": "open_project_claude_session",
     "summary": "创建或恢复项目 Claude 草稿，不发消息，返回 session_ref。",
     "schema": {
+      "base": "project_agent",
       "properties": {
-        "owner_account": {
-          "type": "string",
-          "description": "原执行账户，恢复时原样传回"
-        },
-        "project_id": {
-          "type": "string",
-          "description": "织域项目 ID"
-        },
         "main_directory": {
           "type": "string",
           "description": "执行节点的主目录登记 ID"
@@ -1259,16 +1178,11 @@
         }
       },
       "required": [
-        "device",
-        "project_id",
         "main_directory",
         "working_directory",
         "member",
         "incarnation",
         "request_id"
-      ],
-      "optional": [
-        "connection"
       ]
     }
   },
@@ -1286,28 +1200,6 @@
     "schema": {
       "base": "claude_session",
       "properties": {
-        "tool": {
-          "type": "string",
-          "description": "工具调用 ID。"
-        },
-        "index": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991,
-          "description": "图片序号，默认0。"
-        },
-        "offset": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 9007199254740991,
-          "description": "输出或历史分页位置，默认0。"
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65536,
-          "description": "每次读取字节数，默认65536。"
-        },
         "revision": {
           "type": "string",
           "description": "续读使用首块返回的内容哈希；快照过期时从 offset=0 重新开始。"
@@ -1315,6 +1207,11 @@
       },
       "required": [
         "tool"
+      ],
+      "optional": [
+        "index",
+        "offset",
+        "limit"
       ]
     },
     "component": {
@@ -1355,9 +1252,7 @@
     "profile": "claude_console",
     "read_only": false,
     "destructive": false,
-    "schema": {
-      "base": "claude_project"
-    },
+    "schema": "claude_project",
     "component": {
       "method": "POST",
       "path": "/api/cli-update-check"

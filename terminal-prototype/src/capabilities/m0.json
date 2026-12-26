@@ -87,11 +87,7 @@
     "direct_tool": "get_device_status",
     "summary": "读取单台设备缓存的身份、能力、连接和资源。",
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device"
   },
   {
     "id": "system.resources.get",
@@ -121,11 +117,7 @@
     "direct_tool": "get_system_resources",
     "summary": "请求异步刷新，返回当前资源采样。",
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device"
   },
   {
     "id": "storage.source.list",
@@ -414,9 +406,7 @@
     "read_only": true,
     "direct_tool": "list_projects",
     "summary": "列项目、离线目录和登记所需的设备身份。",
-    "schema": {
-      "required": []
-    }
+    "schema": "empty"
   },
   {
     "id": "device.mesh.status",
@@ -434,8 +424,6 @@
     ],
     "scope": "access_node",
     "read_only": true,
-    "schema": {
-      "required": []
-    }
+    "schema": "empty"
   }
 ]

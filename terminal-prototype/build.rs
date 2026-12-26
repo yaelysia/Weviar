@@ -4,12 +4,16 @@ use std::{env, fs, path::PathBuf};
 fn catalog_file(name: &str) -> Value {
     let path = format!("src/capabilities/{name}.json");
     println!("cargo:rerun-if-changed={path}");
-    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap_or_else(|e| panic!("{path}: {e}"))
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
 // An input group owns a set of fields and a required prefix. Never let
 // a local definition silently replace a shared constraint (or vice versa).
 fn include_inputs(schema: &mut Value, shared: &Value, id: &str) {
+    if schema.is_string() {
+        *schema = json!({"base": schema.take()});
+    }
     let Some(name) = schema.as_object_mut().expect("schema object").remove("base") else {
         return;
     };
@@ -75,11 +79,13 @@ fn build_catalog() {
             let optional = schema.remove("optional").unwrap_or_else(|| json!([]));
             let mut fields = schema.remove("properties").unwrap_or_else(|| json!({}));
             let required = schema["required"].as_array().expect("required parameters");
+            let mut names = std::collections::BTreeSet::new();
             for field in required
                 .iter()
                 .chain(optional.as_array().expect("optional parameters"))
             {
                 let key = field.as_str().expect("parameter name");
+                assert!(names.insert(key), "{id}: repeated parameter {key}");
                 if fields.get(key).is_none() {
                     let parameter = &shared["parameters"][key];
                     assert!(parameter.is_object(), "{id}: unknown parameter {key}");

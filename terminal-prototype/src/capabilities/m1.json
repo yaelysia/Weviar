@@ -10,16 +10,14 @@
     "profile": "device_diagnostics",
     "read_only": true,
     "schema": {
+      "base": "device",
       "properties": {
         "distribution_request_id": {
           "type": "string",
           "pattern": "^[0-9a-f]{32}$",
           "description": "可选：查询指定提供节点持有的代下载分发任务；不填则返回节点状态及最近分发任务。"
         }
-      },
-      "required": [
-        "device"
-      ]
+      }
     }
   },
   {
@@ -31,11 +29,7 @@
     ],
     "profile": "managed_device",
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device"
   },
   {
     "id": "device.connection.network",
@@ -50,11 +44,7 @@
     ],
     "profile": "device_diagnostics",
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device"
   },
   {
     "id": "device.connection.probe",
@@ -163,9 +153,7 @@
     "profile": "local_management",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "required": []
-    }
+    "schema": "empty"
   },
   {
     "id": "device.lifecycle.rename",
@@ -201,9 +189,7 @@
     "profile": "local_management",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "required": []
-    }
+    "schema": "empty"
   },
   {
     "id": "device.update.catalog",
@@ -232,11 +218,7 @@
     ],
     "profile": "managed_device",
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device"
   },
   {
     "id": "device.update.install",
@@ -281,9 +263,7 @@
     "profile": "managed_device",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "managed_write"
-    }
+    "schema": "managed_write"
   },
   {
     "id": "device.update.launcher_register",
@@ -317,9 +297,7 @@
     "profile": "local_management",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "required": []
-    }
+    "schema": "empty"
   },
   {
     "id": "device.component.install_skill",
@@ -417,12 +395,7 @@
     "direct_tool": "list_agent_providers",
     "summary": "查询 Claude/Codex CLI、接单状态、Skill 和安装任务。",
     "read_only": true,
-    "schema": {
-      "optional": ["connection"],
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device_connection"
   },
   {
     "id": "agent.provider.refresh",
@@ -434,12 +407,7 @@
     ],
     "profile": "device_environment",
     "read_only": true,
-    "schema": {
-      "optional": ["connection"],
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device_connection"
   },
   {
     "id": "device.external_tools.list",
@@ -466,6 +434,7 @@
     ],
     "read_only": true,
     "schema": {
+      "base": "device_connection",
       "properties": {
         "query": {
           "type": "string",
@@ -482,13 +451,7 @@
           "minimum": 1,
           "maximum": 64
         }
-      },
-      "required": [
-        "device"
-      ],
-      "optional": [
-        "connection"
-      ]
+      }
     }
   },
   {
@@ -505,15 +468,13 @@
     "summary": "查开发环境与工具版本，可异步刷新。",
     "read_only": true,
     "schema": {
+      "base": "device",
       "properties": {
         "refresh": {
           "type": "boolean",
           "description": "异步刷新采样，默认 false"
         }
-      },
-      "required": [
-        "device"
-      ]
+      }
     }
   },
   {
@@ -530,6 +491,7 @@
     "summary": "按名称或 PID 查进程及启动身份。",
     "read_only": true,
     "schema": {
+      "base": "device",
       "properties": {
         "query": {
           "type": "string",
@@ -539,10 +501,7 @@
           "type": "boolean",
           "description": "异步刷新采样，默认 false"
         }
-      },
-      "required": [
-        "device"
-      ]
+      }
     }
   },
   {
@@ -585,11 +544,7 @@
     ],
     "profile": "managed_device",
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device"
   },
   {
     "id": "system.power.shutdown",
@@ -601,9 +556,7 @@
     "profile": "managed_device",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "managed_write"
-    }
+    "schema": "managed_write"
   },
   {
     "id": "system.power.reboot",
@@ -615,9 +568,7 @@
     "profile": "managed_device",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "managed_write"
-    }
+    "schema": "managed_write"
   },
   {
     "id": "system.power.suspend",
@@ -629,9 +580,7 @@
     "profile": "managed_device",
     "read_only": false,
     "destructive": true,
-    "schema": {
-      "base": "managed_write"
-    }
+    "schema": "managed_write"
   },
   {
     "id": "system.power.wake",
@@ -781,14 +730,7 @@
     "direct_tool": "list_transfers",
     "summary": "列所有者节点复制任务和进度。",
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ],
-      "optional": [
-        "connection"
-      ]
-    }
+    "schema": "device_connection"
   },
   {
     "id": "storage.transfer.results",
@@ -811,11 +753,8 @@
     "summary": "分页读逐文件结果，续页用 next。",
     "read_only": true,
     "schema": {
+      "base": "transfer_access",
       "properties": {
-        "owner_account": {
-          "type": "string",
-          "description": "原任务账户，携带成员身份时必填"
-        },
         "offset": {
           "type": "integer",
           "minimum": 0,
@@ -826,11 +765,6 @@
       "required": [
         "owner_device",
         "job"
-      ],
-      "optional": [
-        "owner_member",
-        "owner_incarnation",
-        "connection"
       ]
     }
   },
@@ -856,20 +790,10 @@
     "read_only": false,
     "destructive": true,
     "schema": {
-      "properties": {
-        "owner_account": {
-          "type": "string",
-          "description": "原任务账户，携带成员身份时必填"
-        }
-      },
+      "base": "transfer_access",
       "required": [
         "owner_device",
         "job"
-      ],
-      "optional": [
-        "owner_member",
-        "owner_incarnation",
-        "connection"
       ]
     }
   },
@@ -886,20 +810,10 @@
     "summary": "读取复制日志尾部，最多 32 KiB。",
     "read_only": true,
     "schema": {
-      "properties": {
-        "owner_account": {
-          "type": "string",
-          "description": "原任务账户，携带成员身份时必填"
-        }
-      },
+      "base": "transfer_access",
       "required": [
         "device",
         "job"
-      ],
-      "optional": [
-        "owner_member",
-        "owner_incarnation",
-        "connection"
       ]
     }
   },
@@ -916,11 +830,7 @@
     "profile": "device_storage",
     "requires_rclone": true,
     "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "schema": "device"
   },
   {
     "id": "storage.cloud.set_policy",
