@@ -21,9 +21,7 @@ import subprocess
 import sys
 import time
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, quote, urlparse
-from socketserver import TCPServer
 
 import wevia_capabilities as capabilities
 
@@ -46,6 +44,7 @@ import usage_ledger
 import local_rpc
 import ssh_exec
 import wevia_console
+from wevia_http import BoundedServer, JsonHandler, LoopbackServer, json_text
 
 ROOT = Path(__file__).resolve().parent
 if not wb.NODE_STATE and (ROOT/'sync_tasks.py').is_file():
@@ -382,9 +381,6 @@ def rpc_response(project_id, request):
         return answer({'resultType': 'complete', 'content': [{'type': 'text', 'text': str(exc)}], 'isError': True})
 
 
-json_text = json.JSONEncoder(ensure_ascii=False).encode
-
-
 def response_bytes(value):
     if value is None:
         return b''
@@ -393,19 +389,11 @@ def response_bytes(value):
     return (value if isinstance(value, str) else json_text(value)).encode()
 
 
-class HTTPHandler(BaseHTTPRequestHandler):
+class HTTPHandler(JsonHandler):
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, *args):
         pass
-
-    def begin_get(self):
-        lengths = self.headers.get_all('Content-Length', [])
-        if self.headers.get('Transfer-Encoding') or (lengths and lengths != ['0']):
-            self.close_connection = True
-            self.send_value(400, {'error': 'GET 请求不能携带正文'})
-            return False
-        return True
 
     def send_value(self, code, value=None, kind='application/json; charset=utf-8', conditional=False, filename=None):
         tag = None
@@ -445,42 +433,8 @@ class HTTPHandler(BaseHTTPRequestHandler):
         if code != 304:
             self.wfile.write(data)
 
-    def reject_post(self, code, reason):
-        # Respond before reading an unauthenticated body. Drain a small pending
-        # write so a TCP reset cannot truncate the JSON response on close.
-        self.close_connection = True
-        self.send_value(code, {'error':reason})
-        self.wfile.flush()
-        try:
-            size=int(self.headers.get('Content-Length',0))
-            if size>0:
-                self.connection.settimeout(1)
-                self.rfile.read1(min(size,65536))
-        except (OSError,ValueError):
-            pass
-
-    def body_length(self, allow_empty=False):
-        lengths = self.headers.get_all('Content-Length', [])
-        if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]+', lengths[0]):
-            self.close_connection = True
-            raise ValueError('请求长度无效')
-        try:
-            length = int(lengths[0])
-        except ValueError:
-            self.close_connection = True
-            raise ValueError('请求长度无效') from None
-        if not int(not allow_empty) <= length <= sys.maxsize:
-            self.close_connection = True
-            raise ValueError('请求长度无效')
-        return length
-
     def body(self):
-        length = self.body_length()
-        data = self.rfile.read(length)
-        if len(data) != length:
-            self.close_connection = True
-            raise ValueError('请求正文尚未完整接收')
-        value = json.loads(data)
+        value = self.read_json()
         if not isinstance(value, dict):
             raise ValueError('请求必须是 JSON 对象')
         return value
@@ -1066,12 +1020,6 @@ class Handler(HTTPHandler):
             self.send_value(500, {'error': str(exc)})
 
 
-class LoopbackServer(ThreadingHTTPServer):
-    def server_bind(self):
-        TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
-
-
 class OwnerServer(LoopbackServer):
     # HTTPServer's SO_REUSEADDR can share an occupied socket on Windows.
     allow_reuse_address = os.name != 'nt'
@@ -1093,25 +1041,14 @@ def bind_owner(port):
     return OwnerServer(('127.0.0.1', 0), OwnerHandler)
 
 
-class TLSConsoleServer(LoopbackServer):
+class TLSConsoleServer(BoundedServer):
     """Bound TLS handshakes to workers; one stalled peer cannot block accept()."""
     def __init__(self, address, identity):
         self.context = identity.context
         self.console_credential = identity.value['credential']
-        self.slots = threading.BoundedSemaphore(32)
         super().__init__(address, Handler)
 
-    def process_request(self, request, client_address):
-        if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self.slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
+    def serve_client(self, request, client_address):
         stream = request
         try:
             request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1126,7 +1063,6 @@ class TLSConsoleServer(LoopbackServer):
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(stream)
-            self.slots.release()
 
 
 def dashboard_health(timeout):

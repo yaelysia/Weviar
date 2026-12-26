@@ -141,6 +141,24 @@ class ConsoleAuthorizationTest(unittest.TestCase):
         self.assertEqual(replies[0][0], 400)
         self.assertEqual(replies[0][1]['Connection'], 'close')
 
+    def test_node_replies_before_discarding_a_bounded_part_of_a_rejected_post(self):
+        import workbench_node as wb
+        server = SimpleNamespace(node=Mock(csrf='test'))
+        headers = {'Origin': wb.ORIGIN, 'Content-Type': 'application/json'}
+        wire = Wire(request('/api/nodes', method='POST', headers=headers, body=b'x' * 100000))
+        pending = wire.input.read1
+
+        def read_after_response(limit):
+            self.assertIn(b' 403 ', wire.output)
+            self.assertEqual(wire.timeout, 1)
+            return pending(limit)
+
+        wire.input.read1 = Mock(side_effect=read_after_response)
+        with patch.object(wb, 'PORT', PORT), patch.object(wb.Handler, 'log_message'):
+            wb.Handler(wire, ('127.0.0.1', 30000), server)
+        wire.input.read1.assert_called_once_with(65536)
+        server.node.operate.assert_not_called()
+
     def test_origin_and_framing_are_checked_before_mutation(self):
         auth = {'X-Wevia-Console': CREDENTIAL, 'X-Workspace-Token': dashboard.CSRF}
         with patch.object(dashboard.wb, 'register', return_value={'accepted': True}) as register:

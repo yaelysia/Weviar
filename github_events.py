@@ -11,9 +11,10 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from socketserver import TCPServer
+
+from wevia_http import LoopbackServer as WebhookServer, json_text
 
 
 PREFIX = 'github_'
@@ -782,7 +783,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, error=None):
-        body = json.dumps({'error': error}, ensure_ascii=False).encode() if error else b''
+        body = json_text({'error': error}).encode() if error else b''
         self.send_response(status)
         self.send_header('Content-Length', str(len(body)))
         if body:
@@ -826,14 +827,6 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self.reply(400, 'GitHub Webhook 请求无效')
         except sqlite3.Error:
             self.reply(503, 'GitHub 事件暂时无法保存，请重投此事件')
-
-
-class WebhookServer(ThreadingHTTPServer):
-    def server_bind(self):
-        # A detached loopback service must not wait on reverse DNS. Use the
-        # same numeric-address binding as the dashboard's LoopbackServer.
-        TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
 
 
 def receiver(state, port=PORT):
