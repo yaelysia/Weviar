@@ -590,7 +590,8 @@ impl Runtime {
         let job = self.folder().join(row["id"].as_str().unwrap_or(""));
         if let Ok(mut file) = File::open(job.join("transfer.log")) {
             let len = file.seek(SeekFrom::End(0))?;
-            file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
+            let offset = row["progress_offset"].as_u64().unwrap_or_default().min(len);
+            file.seek(SeekFrom::Start(len.saturating_sub(32768).max(offset)))?;
             let mut bytes = Vec::new();
             file.take(32768).read_to_end(&mut bytes)?;
             for line in bytes.rsplit(|&b| b == b'\n') {
@@ -833,11 +834,20 @@ mod tests {
         fs::create_dir_all(&job)?;
         let mut row = json!({"mode":"native","owner_device":"this-device","attempt":2,
             "phase":"running","lifetime_version":1,"created":1,"attempt_started":now()});
+        let log=job.join("transfer.log");
+        let previous=br#"{"nativeStats":{"bytes":400}}"#;
+        fs::write(&log,previous)?;
+        row["progress_offset"]=json!(previous.len());
         let path = job.join("job.json");
         super::super::lifetime::persist(&path,&row)?;
         let status = rt.status()?;
         assert_eq!(status["jobs"][0]["phase"],"running");
         assert_eq!(status["jobs"][0]["task_scope"],"local");
+        assert!(status["jobs"][0]["bytes"].is_null());
+        let mut data=previous.to_vec();
+        data.extend_from_slice(br#"{"nativeStats":{"bytes":9}}"#);
+        fs::write(&log,data)?;
+        assert_eq!(rt.status()?["jobs"][0]["bytes"],9);
         row["attempt_started"] = json!(now()-16.0);
         super::super::lifetime::persist(&path,&row)?;
         assert_eq!(rt.status()?["jobs"][0]["failure"]["code"],"interrupted");

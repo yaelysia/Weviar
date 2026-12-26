@@ -206,6 +206,14 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
             "lifecycle":"active","created":created,"attempt":attempt,"attempt_started":clock,"source":req["source"],"destination":req["destination"],
             "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
             "native_request":request,"owner_device":owner_device});
+        // Accounting needs the full log. Live progress only belongs to this launch.
+        if latest.is_some() {
+            match fs::metadata(job.join("transfer.log")) {
+                Ok(meta)=>row["progress_offset"]=json!(meta.len()),
+                Err(err) if err.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(err)=>return Err(err.into()),
+            }
+        }
         if remote {row["cloud_source"]=source_stat.clone();}
         if !cloud_scopes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(clock as i64,0).unwrap().format("%Y-%m").to_string());}
         let plan=json!({"state":rt.state,"member":member,"direction":if source_member.is_some(){"pull"}else{"push"},
@@ -218,7 +226,9 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         let launch=(||->Result<()> {
             let launcher=rt.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
             let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
-            cmd.arg("__storage-transfer").arg(&job).envs(&env).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            cmd.arg("__storage-transfer").arg(&job).envs(&env)
+                .env("RCLONE_LOG_FILE","").env("RCLONE_SYSLOG","false").env("RCLONE_LOG_SYSTEMD","false")
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
             crate::node::detached(&mut cmd);
             let mut child=cmd.spawn()?;
             // The worker takes this lock before reading stdin. Release it
@@ -561,7 +571,7 @@ fn stage_stamp(root:&Path, cancel:&Path)->Result<String> {
         let meta=fs::symlink_metadata(&path)?;
         ensure!(meta.is_dir() || meta.is_file(),"云盘暂存中存在链接或特殊文件。");
         let relative=path.strip_prefix(root)?.to_str().context("云盘路径编码无效。")?;
-        digest.update(serde_json::to_vec(&json!([relative,meta.is_dir(),meta.len(),modified(&meta)]))?);
+        digest.update(serde_json::to_vec(&json!([relative,meta.is_dir(),rclone::stamp(&path)?]))?);
         if meta.is_dir(){
             let start=paths.len();
             for entry in fs::read_dir(path)? {paths.push(entry?.path());}
@@ -587,7 +597,15 @@ fn prepare_cloud(plan:&Value, folder:&Path, destination:&Path, log:&File)->Resul
     // materialized before a partial directory download failed.
     for arg in &mut args { if *arg=="--ignore-times" {*arg="--ignore-times=false";} }
     args.extend(flags.iter().filter_map(Value::as_str));
-    let command=rclone::cli(&exe,if directory{"copy"}else{"copyto"},
+    // An interrupted staging tree can contain obsolete objects or rclone
+    // temporary files. Reconcile only this job's private download directory.
+    let operation=if !directory {"copyto"} else if destination.try_exists()? {
+        let stage=folder.join("cloud-source");
+        ensure!(destination.parent()==Some(stage.as_path()) && fs::symlink_metadata(&stage)?.is_dir()
+            && fs::symlink_metadata(destination)?.is_dir(),"云盘暂存目录无效。");
+        "sync"
+    } else {"copy"};
+    let command=rclone::cli(&exe,operation,
         &[plan["argument"].as_str().context("缺少云盘来源。")?,destination.to_str().context("暂存路径无效。")?],&args);
     let mut stream=log;
     writeln!(stream,"\n{}",json!({"weviaCloudAttempt":plan["attempt"]}))?;
@@ -626,7 +644,6 @@ pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
         }else{worker.push_tree(source,plan["object"].clone(),plan["directory"]==true).await};
         worker.client.close_control().await;result
     })?;
-    if folder.join("cloud-source").exists(){fs::remove_dir_all(folder.join("cloud-source"))?;}
     Ok("complete")
 }
 
@@ -642,7 +659,8 @@ mod tests {
             let folder=tmp.path();
             let log=fs::OpenOptions::new().create(true).append(true).open(folder.join("transfer.log"))?;
             let source=folder.join("input");
-            let destination=folder.join("output");
+            fs::create_dir(folder.join("cloud-source"))?;
+            let destination=folder.join("cloud-source/output");
             let config=folder.join("rclone.conf");
             fs::write(&config,"[fixture]\ntype = local\n")?;
             if directory {fs::create_dir(&source)?;} else {fs::write(&source,b"abcd")?;}
@@ -653,8 +671,17 @@ mod tests {
             if directory {assert!(destination.is_dir());} else {assert_eq!(fs::read(&destination)?,b"abcd");}
             // Simulate interruption before the ready marker was committed.
             fs::remove_file(folder.join("cloud-ready.json"))?;
+            if directory {
+                fs::write(destination.join("obsolete"),b"do not deliver")?;
+                fs::write(source.join("current"),b"abcd")?;
+                assert!(prepare_cloud(&plan,folder,&source,&log).is_err());
+            }
             plan["attempt"]=json!(2);
             assert_eq!(prepare_cloud(&plan,folder,&destination,&log)?,"complete");
+            if directory {
+                assert!(!destination.join("obsolete").exists());
+                assert_eq!(fs::read(destination.join("current"))?,b"abcd");
+            }
             plan["saved_stage"]=crate::node::json_file(&folder.join("cloud-ready.json"))?;
             plan["rclone"]=Value::Null;
             assert_eq!(prepare_cloud(&plan,folder,&destination,&log)?,"complete");
@@ -682,6 +709,13 @@ mod tests {
             assert!(prepare_cloud(&plan,folder,&destination,&log).is_err());
             fs::remove_file(destination.join("b"))?;
         }
+        let original=destination.join("a");
+        let replacement=folder.join("replacement");
+        let stamp=stage_stamp(&original,&folder.join("cancel"))?;
+        fs::write(&replacement,b"diff")?;
+        File::options().write(true).open(&replacement)?.set_modified(fs::metadata(&original)?.modified()?)?;
+        fs::rename(&replacement,&original)?;
+        assert_ne!(stamp,stage_stamp(&original,&folder.join("cancel"))?);
         Ok(())
     }
 

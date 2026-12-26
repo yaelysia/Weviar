@@ -1258,11 +1258,13 @@ class Storage:
             for row in rows:
                 if row['phase'] == 'running':
                     folder = self.node.state / 'storage-transfers' / row['id']
-                    data = log_tail(folder)
+                    data = log_tail(folder, row.get('progress_offset', 0))
                     for line in reversed(data.splitlines()):
                         try:
                             event = json.loads(line)
-                            stats = event.get('stats')
+                            stats = event.get('nativeStats') if row.get('mode') == 'native' else None
+                            if not isinstance(stats, dict):
+                                stats = event.get('stats')
                         except (ValueError, AttributeError):
                             continue
                         if isinstance(stats, dict):
@@ -1294,10 +1296,11 @@ class Storage:
         self.browse_pool.close()
 
 
-def log_tail(folder):
+def log_tail(folder, offset=0):
     try:
         with (folder / 'transfer.log').open('rb') as stream:
-            stream.seek(max(0, stream.seek(0, os.SEEK_END) - 32768))
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 32768, min(offset, size) if type(offset) is int else 0))
             return stream.read()
     except FileNotFoundError:
         return b''

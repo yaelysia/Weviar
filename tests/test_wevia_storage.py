@@ -471,6 +471,11 @@ class CloudManagementTest(unittest.TestCase):
                     scanner.read(path, 10, 20)
             self.assertEqual(scanner.count, 160)
             self.assertEqual(sum(scanner.buckets.values()), 160)
+            offset = path.stat().st_size
+            self.assertEqual(storage.log_tail(path.parent, offset), b'')
+            with path.open('ab') as f:
+                f.write(b'{"nativeStats":{"bytes":9}}')
+            self.assertEqual(json.loads(storage.log_tail(path.parent, offset))['nativeStats']['bytes'], 9)
 
     def test_server_side_and_partial_stats_and_unknown_capacity(self):
         import wevia_cloud as cloud

@@ -323,7 +323,13 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             .and_then(|r| r.count);
         row["cloud_bytes"] = json!(count);
     }
-    super::lifetime::persist(&path, &row)
+    super::lifetime::persist(&path, &row)?;
+    // Until completion is durable a late cancellation can still require
+    // this snapshot on resume. Cleanup must not invalidate a delivered job.
+    if row["mode"] == "native" && row["phase"] == "complete" && row["cloud_source"].is_object() {
+        let _ = std::fs::remove_dir_all(folder.join("cloud-source"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
