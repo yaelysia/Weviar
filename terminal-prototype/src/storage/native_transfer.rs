@@ -623,6 +623,35 @@ pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires WEVIA_TEST_PAIRED_RCLONE"]
+    fn staged_cloud_resume_with_local_rclone() -> Result<()> {
+        let exe=std::env::var("WEVIA_TEST_PAIRED_RCLONE")?;
+        for directory in [false,true] {
+            let tmp=tempfile::tempdir()?;
+            let folder=tmp.path();
+            let log=fs::OpenOptions::new().create(true).append(true).open(folder.join("transfer.log"))?;
+            let source=folder.join("input");
+            let destination=folder.join("output");
+            let config=folder.join("rclone.conf");
+            fs::write(&config,"[fixture]\ntype = local\n")?;
+            if directory {fs::create_dir(&source)?;} else {fs::write(&source,b"abcd")?;}
+            let mut plan=json!({"source_stat":{"name":"input","size":4},"directory":directory,
+                "argument":format!("fixture:{}",source.display()),"rclone":exe,
+                "cloud_flags":[format!("--config={}",config.display())],"attempt":1});
+            assert_eq!(prepare_cloud(&plan,folder,&destination,&log)?,"complete");
+            if directory {assert!(destination.is_dir());} else {assert_eq!(fs::read(&destination)?,b"abcd");}
+            // Simulate interruption before the ready marker was committed.
+            fs::remove_file(folder.join("cloud-ready.json"))?;
+            plan["attempt"]=json!(2);
+            assert_eq!(prepare_cloud(&plan,folder,&destination,&log)?,"complete");
+            plan["saved_stage"]=crate::node::json_file(&folder.join("cloud-ready.json"))?;
+            plan["rclone"]=Value::Null;
+            assert_eq!(prepare_cloud(&plan,folder,&destination,&log)?,"complete");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn staged_cloud_retry_reuses_snapshot_without_starting_rclone() -> Result<()> {
         let tmp=tempfile::tempdir()?;
         let folder=tmp.path();
