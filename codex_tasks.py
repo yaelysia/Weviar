@@ -270,7 +270,10 @@ def status(route, task_id):
         return codex_owned.status(target)
     if (lib := native_tasks.library()) is not None:
         return native_tasks.run(lib, route, 'status', task_id)
-    target = path(route, task_id)
+    return local_status(target)
+
+
+def local_status(target, creation=False):
     value = wb.read(target / 'status.json')
     if value['status'] == 'working':
         with wb.job_lock(target, blocking=False) as lock:
@@ -278,28 +281,29 @@ def status(route, task_id):
                 if value.get('manager') == 'wevia':
                     import wevia_process
                     if wevia_process.call('process-status', target)['running']:
-                        return wb.task_response(value)
+                        return wb.task_response(value, creation=creation)
                 value = wb.read(target / 'status.json')
                 if value['status'] == 'working':
                     value.update(status='failed', stage='结束', error='Codex 派单执行器已退出，未取得完整结果。')
                     bridge.save(target / 'status.json', value)
-    return wb.task_response(value)
+    return wb.task_response(value, creation=creation)
 
 
-def answer(route, task_id, identifier, answers):
+def answer(route, task_id, identifier, answers, *, mcp=False):
     target = path(route, task_id)
     if codex_owned.pointer(target):
-        codex_owned.respond(target, identifier, answers)
+        codex_owned.respond(target, identifier, answers, mcp_ticket=mcp)
+    elif (lib := native_tasks.library()) is not None:
+        result = native_tasks.run(lib, route, 'answer_tool' if mcp else 'answer', task_id,
+                                  request_id=identifier, answers=answers)
         wb.live.notify(route)
-        return
-    if (lib := native_tasks.library()) is not None:
-        native_tasks.run(lib, route, 'answer', task_id, request_id=identifier, answers=answers)
-        wb.live.notify(route)
-        return
-    target = path(route, task_id)
-    if status(route, task_id)['status'] != 'working' or not codex_questions.answer(target, identifier, answers):
-        raise ValueError('该问题已回答、取消或结束，请查看最新状态')
+        return result
+    elif ((not mcp and local_status(target)['status'] != 'working')
+          or not codex_questions.answer(target, identifier, answers, mcp=mcp)):
+        raise ValueError('该提问已过期或已有其他回答，请查看最新状态' if mcp else '该问题已回答、取消或结束，请查看最新状态')
     wb.live.notify(route)
+    if mcp:
+        return ticket_status(route, target.name + '_' + identifier, creation=True)
 
 
 def ticket_path(route, ticket):
@@ -321,55 +325,13 @@ def ticket_status(route, ticket, *, creation=False):
         return codex_owned.ticket(target, stage, ticket, creation)
     if (lib := native_tasks.library()) is not None:
         return native_tasks.run(lib, route, 'ticket', ticket, creation=creation)
-    target, stage = ticket_path(route, ticket)
-    result = status(route, target.name)
-    result.update(taskId=ticket, resultType='task' if creation else 'complete')
-    with codex_questions.locked(target):
-        marker = target / ('handoff-' + stage + '.json')
-        question = wb.read(marker)
-        if question is None and result['status'] == 'working' and not creation:
-            pending = codex_questions.pending(target)
-            question = next((item for item in pending if not codex_questions.dashboard_only(item)), None)
-            if question:
-                bridge.save(target / ('issued-' + question['id'] + '.json'), {'id': question['id']})
-                bridge.save(marker, question)
-            elif pending:
-                result['statusMessage'] = 'Codex 有待回答的问题，请在协作台的当前会话查看'
-        if question:
-            payload = {'state': 'question', 'task_id': target.name, 'request_id': question['id'],
-                       'questions': question['questions']}
-            result.pop('error', None)
-            result.update(status='completed', statusMessage='Codex 已提出问题',
-                          result={'resultType': 'complete', 'isError': False, 'content': [
-                              {'type': 'text', 'text': json.dumps(payload, ensure_ascii=False)}]})
-    return result
+    return codex_questions.handoff(target, stage, ticket, local_status(target, creation))
 
 
 def answer_tool(route, arguments):
     if not isinstance(arguments, dict) or set(arguments) != {'task_id', 'request_id', 'answers'}:
         raise ValueError('answer_codex_question 需要 task_id、request_id 和 answers')
-    target = path(route, arguments['task_id'])
-    if codex_owned.pointer(target):
-        identifier = arguments['request_id']
-        codex_owned.respond(target, identifier, arguments['answers'], mcp_ticket=True)
-        wb.live.notify(route)
-        return ticket_status(route, target.name + '_' + identifier, creation=True)
-    if (lib := native_tasks.library()) is not None:
-        response = native_tasks.run(lib, route, 'answer_tool', arguments['task_id'],
-                                    request_id=arguments['request_id'], answers=arguments['answers'])
-        wb.live.notify(route)
-        return response
-    target = path(route, arguments['task_id'])
-    identifier = arguments['request_id']
-    ticket = target.name + '_' + str(identifier)
-    ticket_path(route, ticket)
-    answers = arguments['answers']
-    if not codex_questions.answer(target, identifier, answers, mcp=True):
-        issued = wb.read(target / ('issued-' + identifier + '.json'), {})
-        if issued.get('answer_key') != codex_questions.answer_key(answers):
-            raise ValueError('该提问已过期或已有其他回答，请查看最新状态')
-    wb.live.notify(route)
-    return ticket_status(route, ticket, creation=True)
+    return answer(route, arguments['task_id'], arguments['request_id'], arguments['answers'], mcp=True)
 
 
 def questions_for(route):
@@ -386,10 +348,7 @@ def questions_for(route):
         if not items or value.get('caller_session_id') != session_id:
             continue
         if status(route, target.name)['status'] == 'working':
-            questions.extend({'id': item['id'], 'task_id': target.name, 'questions': item['questions'],
-                              'blocking': item['blocking'], **({'approval_details': item['details']} if 'approval' in item else {}),
-                              'device': (value.get('execution_device') or {}).get('name')}
-                             for item in items)
+            questions.extend(codex_questions.dashboard_rows(target, value, items))
     return questions + owned
 
 
@@ -399,7 +358,6 @@ def cancel(route, task_id):
         return codex_owned.cancel(target)
     if (lib := native_tasks.library()) is not None:
         return native_tasks.run(lib, route, 'cancel', task_id)
-    target, _ = ticket_path(route, task_id)
     if wb.read(target / 'status.json')['status'] == 'working':
         (target / 'cancel').touch()
 

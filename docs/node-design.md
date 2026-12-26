@@ -38,6 +38,8 @@
 
 桌面 `agents.js` 按所选设备的实际能力展示对话。Claude Code 通过 `capabilities/catalog.rs` 的限定操作和已绑定的组件调用现有项目索引与消息分页。Codex 原生查询由 `agent/native.rs` 处理，支持 `agent.codex.control.v1` 的远端复用管理连接。`agent/owned.rs` 为派单和项目会话共用终态摘要索引，执行结果仍取自原任务。
 
+协作台对同一阶段重复查询时返回第一次交接的问题，私密题与审批留在协作台。已发给 MCP 的问题先在 `answers.lock` 内固定回答摘要，再把回答文件交给工作进程。若两次写入间中断，只能用原回答补齐。原回答已被消费后，MCP 重试返回原票号，协作台拒绝重复提交。执行节点持有的任务由原账户确认回答后再记本机会话收据，离线时不改用本机任务文件。
+
 - 项目登记在有效成员间同步，按成员身份区分重新入域。远端目录选择核对成员代次、已核验的探测设备 ID 和当前存储连接。项目文件和 Agent 会话各自归所属节点和执行账户。每轮解析最新目录，成员确认退出或更换身份后清除旧上下文。
 - 项目 MCP 通过 `Node::operate` 和现有同步实现登记写入，保留离线登记。绑定 Agent 时，执行节点核对当前项目、主目录和成员代次。普通派单保留只读默认、完整参数及原 `request_id` 收据。项目新协议 `project.agent.mcp.v1` 保留项目绑定。Claude 原生 ID、会话与织域 `project_id` 分开，查询及操作保留实际 `owner_account`。
 - 通用工作进程在 `agent/`。Agent 共用节点 MCP，能力目录在 `terminal-prototype/src/capabilities/`，执行适配在 `node/service/mcp/`，按需用法在 `skills/weviar/`。任务记录归设备和 OS 账户，远端写入核对连接代次。受管 Claude 会话保留 Tasks 协商与票据。验证用合成 Agent 或协议夹具。Git 与同步沿用授权、状态和冲突语义。
