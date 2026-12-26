@@ -870,6 +870,16 @@ async function exerciseSelection() {
     storageView.receiveStatus({jobs: jobs.map(item => ({...item}))});
     await tick(50);
     check(copies.length === 6 && !button(side, '再试一次'), 'An unknown submission was sent again');
+
+    click('c.txt');
+    click('d.txt', {shiftKey: true});
+    byId('crossCopy').click();
+    await waitFor(() => copies.length === 7 && job('c.txt', '传输中'), 'Second group did not start');
+    jobs.shift();
+    storageView.receiveStatus({jobs: jobs.map(item => ({...item})), dispatch_warning: '另一台设备的回执损坏'}, true);
+    await waitFor(() => copies.length === 8 && job('d.txt', '传输中'), 'A remote receipt warning blocked local submissions');
+    check(copies[7].source.path.endsWith('d.txt'), 'A missing job was submitted twice');
+    await settle();
 }
 
 function browserCheckExplorer(t, narrow = false, exercise = exerciseExplorer) {
@@ -924,6 +934,8 @@ test('phone transfer controls follow the local attempt and Shift tracks refreshe
     assert.equal(view.latestAttempt(next, old), next);
     const completed = {...next, phase:'complete'};
     assert.equal(view.latestAttempt(completed, next), completed);
+    const discarded = {...old, checkpoint_discarded:true};
+    assert.equal(view.latestAttempt(discarded, old), discarded);
     assert.equal(view.latestAttempt({...remote,phase:'unknown'}, remote),remote);
     const pane = {mark:199, anchor:199, selected:new Set([199])};
     const longer = {entries:Array.from({length:200}, (_,path)=>({path}))};

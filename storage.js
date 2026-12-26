@@ -67,6 +67,7 @@ const storageView = (() => {
         if (!old) return job;
         const delta = (job.attempt || 0) - (old.attempt || 0);
         if (delta) return delta > 0 ? job : old;
+        if (old.checkpoint_discarded && !job.checkpoint_discarded) return old;
         return job.phase === 'running' && ['complete', 'cancelled', 'error'].includes(old.phase) ? old : job;
     };
     const jobKey = job => {
@@ -1860,7 +1861,7 @@ const storageView = (() => {
                 if (!next.has(key) && isDispatch(old)) next.set(key, old);
             }
         }
-        if (statusStream && !readback && !warning) {
+        if (statusStream && !readback) {
             const expected = [...submittedJobs.keys(), ...readbackIds];
             if (detail) expected.push(detail.key);
             if (expected.some(key => !next.has(key))) {
@@ -1900,9 +1901,11 @@ const storageView = (() => {
                 else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
             }
         }
-        if (readback && !warning) {
+        if (readback) {
             // A fresh read after submission can also find that history was pruned
             // while disconnected. A buffered SSE frame can predate the submission.
+            // Remote rows affected by a warning were retained above. Missing
+            // submissions must settle as unknown so unrelated copies can proceed.
             for (const [key, old] of previous) {
                 if (old.phase !== 'running' || jobs.has(key)) continue;
                 invalidateDestination(old.destination || submittedJobs.get(key)?.destination, old);
