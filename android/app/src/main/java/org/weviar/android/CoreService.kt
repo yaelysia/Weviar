@@ -683,6 +683,7 @@ class CoreService : Service() {
                 networkState?.optBoolean("blocked") == true -> "系统已限制联网，请检查后台网络权限。"
                 networkState?.optBoolean("suspended") == true -> "网络已暂停，恢复后自动重新连接。"
                 networkState?.optBoolean("available") == false -> "等待网络，成员身份已保留。"
+                lastCore.optJSONObject("admission")?.optString("state") == "conflicted" -> "本机身份冲突，请在其他成员设备解决后刷新。"
                 lastCore.optJSONObject("admission")?.optString("state") == "retired" -> "本机已退役，业务访问已停止。"
                 lastCore.optString("membership") == "active" -> "节点运行中，可接收已授权成员的请求。"
                 lastCore.optJSONObject("admission")?.optString("state") == "pending" -> "等待现有成员接纳入域。"
