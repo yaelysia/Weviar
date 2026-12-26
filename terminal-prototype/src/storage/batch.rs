@@ -61,19 +61,7 @@ pub fn portable_name(name: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches(' ')
         .to_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return false;
-    }
-    let port = stem
-        .strip_prefix("LPT")
-        .or_else(|| stem.strip_prefix("COM"));
-    !matches!(
-        port,
-        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-    )
+    !super::path_names::windows_device(&stem)
 }
 
 pub(crate) fn ordinary(metadata: &fs::Metadata) -> bool {

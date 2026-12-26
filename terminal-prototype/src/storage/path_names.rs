@@ -7,6 +7,21 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
+// The archive, mkdir and encoding paths have different case and whitespace
+// rules. Each supplies its own uppercase stem without the extension.
+pub(super) fn windows_device(stem: &str) -> bool {
+    matches!(stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || matches!(
+            stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+}
+
+pub(super) fn single_name(name: &OsStr) -> bool {
+    let mut parts = Path::new(name).components();
+    parts.next() == Some(Component::Normal(name)) && parts.next().is_none()
+}
+
 pub(super) fn stable_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| {
         !s.starts_with(['.', ' '])
@@ -90,13 +105,8 @@ pub(super) fn encoding(exe: &Path, backend: &str) -> Option<Option<String>> {
 }
 
 pub(super) fn local(exe: &Path, path: &Path, backend: &str) -> Option<PathBuf> {
-    for part in path.components() {
-        if let Component::Normal(name) = part {
-            let mut single = Path::new(name).components();
-            if single.next() != Some(Component::Normal(name)) || single.next().is_some() {
-                return None;
-            }
-        }
+    if path.components().any(|p| matches!(p, Component::Normal(n) if !single_name(n))) {
+        return None;
     }
     if stable_path(path) {
         return Some(path.into());
@@ -155,6 +165,20 @@ pub(super) fn cached_mapping<E>(
     Ok(result)
 }
 
+pub(super) fn probe_command(exe: &Path, dir: &Path, args: &[&str], encoding: Option<&str>) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(dir)
+        .env_remove("RCLONE_LOCAL_ENCODING")
+        .env_remove("RCLONE_CONFIG_LOCAL_ENCODING")
+        .args(args)
+        .args(["--config", if cfg!(windows) { "NUL" } else { "/dev/null" }]);
+    if let Some(value) = encoding {
+        cmd.args(["--local-encoding", value]);
+    }
+    cmd.arg("--");
+    cmd
+}
+
 pub(super) fn local_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Option<PathBuf> {
     let plain = |name: &OsStr| {
         if encoding.is_none() { native::plain_local_path(Path::new(name)) }
@@ -164,25 +188,14 @@ pub(super) fn local_with_encoding(exe: &Path, path: &Path, encoding: Option<Stri
         return Some(path.into());
     }
     cached_mapping(exe, path, &encoding, false, || {
-        decode_with_encoding(exe, path, encoding.clone()).ok_or(())
+        decode_with_encoding(exe, path, encoding.as_deref(), plain).ok_or(())
     }).ok()
 }
 
-fn decode_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Option<PathBuf> {
-    let plain = |name: &OsStr| {
-        if encoding.is_none() {
-            native::plain_local_path(Path::new(name))
-        } else {
-            stable_name(name)
-        }
-    };
-    if path
-        .components()
-        .all(|p| !matches!(p, Component::Normal(n) if !plain(n)))
-    {
-        return Some(path.into());
-    }
-
+fn decode_with_encoding(
+    exe: &Path, path: &Path, encoding: Option<&str>, plain: impl Fn(&OsStr) -> bool,
+) -> Option<PathBuf> {
+    let has = |flag| encoding.is_none_or(|s| s.split(',').any(|v| v.trim() == flag));
     let mut probe = PathBuf::from("probe");
     for part in path.components() {
         let Component::Normal(name) = part else {
@@ -192,11 +205,6 @@ fn decode_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Op
             continue;
         }
         let name = name.to_str()?;
-        let has = |flag| {
-            encoding
-                .as_ref()
-                .is_none_or(|s| s.split(',').any(|v| v.trim() == flag))
-        };
         // Never let a custom encoder turn one component into a directory
         // separator or a traversal; no such name is handed to the probe.
         if name.contains(['/', '\0'])
@@ -208,42 +216,15 @@ fn decode_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Op
         #[cfg(windows)]
         {
             let stem = name.split('.').next()?.trim_end().to_ascii_uppercase();
-            if name.contains([':', '\\'])
-                || matches!(
-                    stem.as_str(),
-                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                )
-                || ["COM", "LPT"].iter().any(|p| {
-                    stem.strip_prefix(p).is_some_and(|n| {
-                        matches!(
-                            n,
-                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                        )
-                    })
-                })
-            {
+            if name.contains([':', '\\']) || windows_device(&stem) {
                 return None;
             }
         }
         probe.push(name);
     }
     let temp = tempfile::tempdir().ok()?;
-    let mut command = Command::new(exe);
-    command
-        .current_dir(temp.path())
-        .env_remove("RCLONE_LOCAL_ENCODING")
-        .env_remove("RCLONE_CONFIG_LOCAL_ENCODING")
-        .args([
-            "mkdir",
-            "--config",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-            "--dry-run=false",
-        ]);
-    if let Some(value) = &encoding {
-        command.args(["--local-encoding", value]);
-    }
-    command.arg("--").arg(&probe);
-    crate::node::update::output(&mut command, 5, 4096).ok()?;
+    let mut command = probe_command(exe, temp.path(), &["mkdir", "--dry-run=false"], encoding);
+    crate::node::update::output(command.arg(&probe), 5, 4096).ok()?;
 
     let mut parent = temp.path().join("probe");
     let mut physical = PathBuf::new();
@@ -270,6 +251,18 @@ fn decode_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Op
 #[cfg(test)]
 mod mapping_tests {
     use super::*;
+
+    #[test]
+    fn windows_devices_with_suffixes_are_rejected_by_mkdir_and_archive() {
+        for (name, allowed) in [
+            ("con .log",false), ("conın$",false), ("CoM¹.txt",false), ("LPT9",false),
+            ("COM10.txt",true), ("lpt0",true), ("conference",true),
+        ] {
+            assert_eq!(super::super::child_name(name, true).is_ok(), allowed, "{name}");
+            assert_eq!(batch::portable_name(name), allowed, "{name}");
+        }
+        assert!(super::super::child_name("CoM¹.txt", false).is_ok());
+    }
 
     #[test]
     fn concurrent_cold_mapping_runs_one_probe() {
