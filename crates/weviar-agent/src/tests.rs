@@ -226,8 +226,12 @@ fn parallel_read_panics_are_reported_for_each_call() {
     }
 }
 
+fn fixture_in(state: &str) -> Value {
+    json!({"id":"a","title":"测试","state":state,"messages":[{"role":"user","content":"query"}],"events":[]})
+}
+
 fn fixture() -> Value {
-    json!({"id":"a","title":"测试","state":"WaitingModel","messages":[{"role":"user","content":"query"}],"events":[]})
+    fixture_in("WaitingModel")
 }
 
 #[test]
@@ -434,21 +438,8 @@ fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
     assert_eq!(actions::label(&host, &message["tool_calls"][0]), "terminal.background.start");
     assert_eq!(actions::label(&host, &message["tool_calls"][1]), "terminal.background.start");
     for call in message["tool_calls"].as_array().unwrap() {
-        let mut s = fixture();
-        let calls = vec![call.clone()];
-        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
-        rt.lock().unwrap().save(&s).unwrap();
-        rt.tool_round(
-            "a",
-            &AtomicBool::new(false),
-            &json!({"revision":"r"}),
-            &host,
-            &host.tools(),
-            &calls,
-            10000,
-        )
-        .unwrap();
-        let s = rt.lock().unwrap().load("a").unwrap();
+        let calls = std::slice::from_ref(call);
+        let s = run_calls(&rt, &host, fixture(), &json!({"revision":"r"}), 10_000, calls, 1);
         let last = s["messages"].as_array().unwrap().last().unwrap();
         let receipt: Value = serde_json::from_str(text(&last["content"])).unwrap();
         assert_eq!(receipt["recovered"], "terminal.background.start");
@@ -679,8 +670,7 @@ fn tool_details_match_repeated_calls_and_redact_media_and_secrets() {
 fn older_mislabeled_dsml_completion_is_recoverable_without_replay() {
     let rt = memory_runtime();
     let frame = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"call_capability\">";
-    let mut s = fixture();
-    s["state"] = json!("Completed");
+    let mut s = fixture_in("Completed");
     s["closing"] = json!("tokens");
     s["calls"] = json!(36);
     push(&mut s, json!({"role":"assistant","content":frame}));
@@ -707,8 +697,7 @@ fn older_mislabeled_dsml_completion_is_recoverable_without_replay() {
 
 #[test]
 fn old_stopped_turn_can_answer_without_restarting_work() {
-    let mut s = fixture();
-    s["state"] = json!("Cancelled");
+    let mut s = fixture_in("Cancelled");
     s["tokens"] = json!(253297);
     s["attempts"] = json!(22);
     s["calls"] = json!(22);
@@ -1285,6 +1274,18 @@ fn wait_entry(ticket: &str, revision: &str, authority: &str, condition: Value) -
     json!({"ticket":ticket,"revision":revision,"authority":authority,
         "condition":condition,"detail":"测试等待","notice":null,"problem":null})
 }
+
+fn session_with_wait(state: &str, condition: Value) -> Value {
+    let mut s = fixture_in(state);
+    s["waits"] = json!([wait_entry("t1", "r", "auth", condition)]);
+    s
+}
+
+#[track_caller]
+fn wake_notices(session: &Value) -> impl Iterator<Item = &Value> {
+    session["messages"].as_array().expect("missing messages").iter().filter(|m| m["notice"] == true)
+}
+
 fn temp_db(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
         "wv-ai-{}-{}-{}.sqlite",
@@ -1337,6 +1338,15 @@ impl ScriptHost {
             grant: Some((operation, Access::Write)),
             ..Self::with_tool(tool)
         }
+    }
+
+    fn ready(ready: Value, replies: &[&str]) -> Arc<Self> {
+        let mut host = Self::new();
+        host.ready = Some(ready);
+        for reply in replies {
+            host.reply(stop_reply(reply));
+        }
+        Arc::new(host)
     }
 
     fn reply(&self, value: Value) {
@@ -1430,6 +1440,13 @@ impl Host for ScriptHost {
         Ok(reply)
     }
 }
+fn wake_first(rt: &Arc<Runtime>, host: &Arc<ScriptHost>) -> Value {
+    let waits = rt.waiting().unwrap();
+    assert_eq!(waits[0].0, "a");
+    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
+    wait_session_done(rt, "a", host, 1)
+}
+
 fn wait_session_done(rt: &Runtime, id: &str, host: &ScriptHost, requests: usize) -> Value {
     let state = wait_state(rt, id, "Completed");
     // A finished session has no worker left to issue more requests.
@@ -1507,23 +1524,23 @@ fn watch_session_registers_wait_without_pausing_or_tracking_field() {
         &host
     )
     .is_err());
-    let calls = vec![json!({
-        "id":"w","function":{"name":"watch_session",
-            "arguments":json!({"target":"s1-1"}).to_string()}
-    })];
-    push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+    let calls = [tool_call("w", "watch_session", json!({"target":"s1-1"}))];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round(
-        "a",
-        &AtomicBool::new(false),
-        &wake_cfg("r"),
-        &host,
-        &[tool_def("watch_session")],
-        &calls,
-        30000,
-    )
-    .unwrap();
-    let s = rt.lock().unwrap().load("a").unwrap();
+    let register = || {
+        rt.tool_round(
+            "a",
+            &AtomicBool::new(false),
+            &wake_cfg("r"),
+            &host,
+            &[tool_def("watch_session")],
+            &calls,
+            30_000,
+        )
+        .unwrap();
+        rt.lock().unwrap().load("a").unwrap()
+    };
+    let s = register();
     assert!(s.get("tracking").is_none());
     assert_eq!(s["waits"].as_array().unwrap().len(), 1);
     assert_eq!(s["waits"][0]["condition"]["kind"], "session");
@@ -1535,17 +1552,7 @@ fn watch_session_registers_wait_without_pausing_or_tracking_field() {
         .request(&json!({"op":"get","session":"a"}), Arc::new(Dummy), Value::Null)
         .unwrap();
     assert!(view.get("tracking").is_none());
-    rt.tool_round(
-        "a",
-        &AtomicBool::new(false),
-        &wake_cfg("r"),
-        &host,
-        &[tool_def("watch_session")],
-        &calls,
-        30000,
-    )
-    .unwrap();
-    let s = rt.lock().unwrap().load("a").unwrap();
+    let s = register();
     let last = s["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(last["role"], "tool");
     let ack: Value = serde_json::from_str(text(&last["content"])).unwrap();
@@ -1560,8 +1567,7 @@ fn wake_waits_for_condition_restart_then_fires_once_and_preserves_budget() {
     {
         let host = Arc::new(ScriptHost::new());
         let rt = Runtime::open(&path).unwrap();
-        let mut s = fixture();
-        s["state"] = json!("Completed");
+        let mut s = fixture_in("Completed");
         s["calls"] = json!(5);
         s["attempts"] = json!(4);
         s["tokens"] = json!(123);
@@ -1581,10 +1587,7 @@ fn wake_waits_for_condition_restart_then_fires_once_and_preserves_budget() {
     }
     let old_wait;
     {
-        let mut host = ScriptHost::new();
-        host.ready = Some(json!({"ready":true}));
-        host.reply(stop_reply("收到通知"));
-        let host = Arc::new(host);
+        let host = ScriptHost::ready(json!({"ready":true}), &["收到通知"]);
         let rt = Runtime::open(&path).unwrap();
         let waits = rt.waiting().unwrap();
         assert_eq!(waits.len(), 1);
@@ -1599,12 +1602,7 @@ fn wake_waits_for_condition_restart_then_fires_once_and_preserves_budget() {
             done["limits"],
             json!({"calls":10,"attempts":20,"tokens":1000})
         );
-        let notices: Vec<_> = done["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["notice"] == true)
-            .collect();
+        let notices: Vec<_> = wake_notices(&done).collect();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0]["role"], "user");
         assert!(notices[0].get("context").is_none());
@@ -1627,58 +1625,33 @@ fn wake_waits_for_condition_restart_then_fires_once_and_preserves_budget() {
         rt.wake(id, &old_wait, host.clone(), wake_cfg("r")).unwrap();
         assert!(host.requests.lock().unwrap().is_empty());
         let s = rt.lock().unwrap().load(id).unwrap();
-        assert_eq!(
-            s["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|m| m["notice"] == true)
-                .count(),
-            1
-        );
+        assert_eq!(wake_notices(&s).count(), 1);
     }
     std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn two_ready_waits_are_processed_in_order() {
-    let mut host = ScriptHost::new();
-    host.ready = Some(json!({"ready":true}));
-    host.reply(stop_reply("第一条完成"));
-    host.reply(stop_reply("第二条完成"));
-    let host = Arc::new(host);
+    let host = ScriptHost::ready(json!({"ready":true}), &["第一条完成", "第二条完成"]);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
+    let mut s = fixture_in("Completed");
     let mut first = wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}));
     first["detail"] = json!("第一条等待");
     let mut second = wait_entry("t2", "r", "auth", json!({"kind":"online","device":"d"}));
     second["detail"] = json!("第二条等待");
     s["waits"] = json!([first, second]);
     rt.lock().unwrap().save(&s).unwrap();
-    let waits = rt.waiting().unwrap();
-    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
-    let first_done = wait_session_done(&rt, "a", &host, 1);
+    let first_done = wake_first(&rt, &host);
     assert_eq!(first_done["waits"].as_array().unwrap().len(), 1);
     assert_eq!(first_done["waits"][0]["ticket"], "t2");
-    let notice = first_done["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["notice"] == true)
-        .unwrap();
+    let notice = wake_notices(&first_done).next().expect("missing wake notice");
     assert!(text(&notice["content"]).contains("第一条等待"));
     let waits = rt.waiting().unwrap();
     assert_eq!(waits.len(), 1);
     rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
     let second_done = wait_session_done(&rt, "a", &host, 2);
     assert!(second_done["waits"].as_array().unwrap().is_empty());
-    let notices: Vec<_> = second_done["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m["notice"] == true)
-        .collect();
+    let notices: Vec<_> = wake_notices(&second_done).collect();
     assert_eq!(notices.len(), 2);
     assert!(text(&notices[1]["content"]).contains("第二条等待"));
     rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
@@ -1687,13 +1660,9 @@ fn two_ready_waits_are_processed_in_order() {
 
 #[test]
 fn revision_change_blocks_wake_until_rearm() {
-    let mut host = ScriptHost::new();
-    host.ready = Some(json!({"ready":true}));
-    host.reply(stop_reply("恢复后完成"));
-    let host = Arc::new(host);
+    let host = ScriptHost::ready(json!({"ready":true}), &["恢复后完成"]);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
+    let mut s = fixture_in("Completed");
     s["waits"] = json!([
         wait_entry("t1", "old", "auth", json!({"kind":"online","device":"d"})),
         wait_entry("t2", "old", "auth", json!({"kind":"online","device":"d"}))
@@ -1719,19 +1688,11 @@ fn revision_change_blocks_wake_until_rearm() {
     assert_eq!(done["waits"][0]["ticket"], "t2");
 }
 
-#[test]
-fn stop_keeps_wait_and_cancelled_session_can_wake() {
-    let mut host = ScriptHost::new();
-    host.ready = Some(json!({"ready":true}));
-    host.reply(stop_reply("继续完成"));
-    let host = Arc::new(host);
-    let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Running");
-    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
-    rt.lock().unwrap().save(&s).unwrap();
+// 模拟在运行任务上收到 stop。是否仍有未确认写入由各用例自己设置。
+fn stop_active(rt: &Arc<Runtime>, host: Arc<dyn Host>, s: &Value) -> Value {
     {
         let mut g = rt.lock().unwrap();
+        g.save(s).unwrap();
         g.jobs.insert(
             "a".to_owned(),
             Active {
@@ -1740,35 +1701,28 @@ fn stop_keeps_wait_and_cancelled_session_can_wake() {
             },
         );
     }
-    rt.request(
-        &json!({"op":"stop","session":"a"}),
-        host.clone(),
-        Value::Null,
-    )
-    .unwrap();
-    let stopped = rt.lock().unwrap().load("a").unwrap();
+    rt.request(&json!({"op":"stop","session":"a"}), host, Value::Null)
+        .unwrap();
+    rt.lock().unwrap().load("a").unwrap()
+}
+
+#[test]
+fn stop_keeps_wait_and_cancelled_session_can_wake() {
+    let host = ScriptHost::ready(json!({"ready":true}), &["继续完成"]);
+    let rt = memory_runtime();
+    let s = session_with_wait("Running", json!({"kind":"online","device":"d"}));
+    let stopped = stop_active(&rt, host.clone(), &s);
     assert_eq!(stopped["state"], "Cancelled");
     assert_eq!(stopped["waits"].as_array().unwrap().len(), 1);
-    let waits = rt.waiting().unwrap();
-    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
-    let done = wait_session_done(&rt, "a", &host, 1);
+    let done = wake_first(&rt, &host);
     assert!(done["waits"].as_array().unwrap().is_empty());
-    assert_eq!(
-        done["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["notice"] == true)
-            .count(),
-        1
-    );
+    assert_eq!(wake_notices(&done).count(), 1);
 }
 
 #[test]
 fn unwait_and_manual_continue_only_consume_their_own_current_ticket() {
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
+    let mut s = fixture_in("Completed");
     s["waits"] = json!([
         wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"})),
         wait_entry("t2", "r", "auth", json!({"kind":"online","device":"d"}))
@@ -1800,60 +1754,41 @@ fn unwait_and_manual_continue_only_consume_their_own_current_ticket() {
     assert_eq!(host.requests.lock().unwrap().len(), 1);
 }
 
-#[test]
-fn expired_wait_wakes_once_with_expiry_notice() {
+// 两种计时条件都要产生通知与事件。重复交付旧票据不能重复请求模型。
+fn elapsed_notice(condition: Value, expected_event: &str) -> String {
     let host = Arc::new(ScriptHost::new());
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
-    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d","until":0}))]);
+    let s = session_with_wait("Completed", condition);
     rt.lock().unwrap().save(&s).unwrap();
     let waits = rt.waiting().unwrap();
     rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
     let done = wait_session_done(&rt, "a", &host, 1);
     assert!(done["waits"].as_array().unwrap().is_empty());
-    let notice = done["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["notice"] == true)
-        .unwrap();
-    assert!(text(&notice["content"]).contains("等待已到期"), "{}", notice["content"]);
+    let notice = wake_notices(&done).next().expect("missing wake notice");
     assert!(done["events"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["text"] == "等待已到期，继续执行"));
+        .any(|e| e["text"] == expected_event));
     rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
     assert_eq!(host.requests.lock().unwrap().len(), 1);
+    text(&notice["content"]).to_owned()
+}
+
+#[test]
+fn expired_wait_wakes_once_with_expiry_notice() {
+    let content = elapsed_notice(
+        json!({"kind":"online","device":"d","until":0}),
+        "等待已到期，继续执行",
+    );
+    assert!(content.contains("等待已到期"), "{content}");
 }
 
 #[test]
 fn delay_wait_wakes_with_time_reached_notice() {
-    let host = Arc::new(ScriptHost::new());
-    let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
-    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"delay","until":0}))]);
-    rt.lock().unwrap().save(&s).unwrap();
-    let waits = rt.waiting().unwrap();
-    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
-    let done = wait_session_done(&rt, "a", &host, 1);
-    assert!(done["waits"].as_array().unwrap().is_empty());
-    let notice = done["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["notice"] == true)
-        .unwrap();
-    let content = text(&notice["content"]);
+    let content = elapsed_notice(json!({"kind":"delay","until":0}), "时间已到，继续执行");
     assert!(content.contains("时间已到"), "{content}");
     assert!(!content.contains("到期"), "{content}");
-    assert!(done["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["text"] == "时间已到，继续执行"));
 }
 
 #[test]
@@ -1867,24 +1802,12 @@ fn task_wait_notice_includes_capped_result() {
     host.reply(stop_reply("已看到结果"));
     let host = Arc::new(host);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
-    s["waits"] = json!([wait_entry(
-        "t1",
-        "r",
-        "auth",
-        json!({"kind":"task","task":{"kind":"command","id":"job","owner_device":"d","owner_account":"a"}})
-    )]);
+    let s = session_with_wait("Completed", json!({
+        "kind":"task","task":{"kind":"command","id":"job","owner_device":"d","owner_account":"a"}
+    }));
     rt.lock().unwrap().save(&s).unwrap();
-    let waits = rt.waiting().unwrap();
-    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
-    let done = wait_session_done(&rt, "a", &host, 1);
-    let notice = done["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["notice"] == true)
-        .unwrap();
+    let done = wake_first(&rt, &host);
+    let notice = wake_notices(&done).next().expect("missing wake notice");
     let content = text(&notice["content"]);
     assert!(content.contains("已省略"), "{content}");
     assert!(
@@ -1903,9 +1826,7 @@ fn automatic_wake_does_not_bypass_approval() {
     host.reply(calls_reply(&[("d1", "danger", json!({}))]));
     let host = Arc::new(host);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
-    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    let s = session_with_wait("Completed", json!({"kind":"online","device":"d"}));
     rt.lock().unwrap().save(&s).unwrap();
     let waits = rt.waiting().unwrap();
     rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
@@ -1917,34 +1838,28 @@ fn automatic_wake_does_not_bypass_approval() {
     assert!(waiting["waits"].as_array().unwrap().is_empty());
 }
 
-// Persist one assistant call. Re-entering tool_round on the same call exercises
-// the two-stage wait registration and must not add a second assistant message.
-fn run_tool(
+fn tool_call(id: &str, name: &str, args: Value) -> Value {
+    json!({"id":id, "function":{"name":name,"arguments":args.to_string()}})
+}
+
+// 一条助手消息可包含多个调用。重入同一批次时只重新读取会话，不能重复写入消息。
+fn run_calls(
     rt: &Runtime,
     host: &dyn Host,
     mut state: Value,
     config: &Value,
     budget: usize,
-    (id, name, args): (&str, &str, Value),
+    calls: &[Value],
     rounds: usize,
 ) -> Value {
-    let call = json!({"id":id,"function":{"name":name,"arguments":args.to_string()}});
-    push(&mut state, json!({"role":"assistant","tool_calls":[call]}));
+    push(&mut state, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&state).unwrap();
     let tools = host.tools();
     let session = text(&state["id"]);
     let flag = AtomicBool::new(false);
     for _ in 0..rounds {
-        rt.tool_round(
-            session,
-            &flag,
-            config,
-            host,
-            &tools,
-            std::slice::from_ref(&call),
-            budget,
-        )
-        .unwrap();
+        rt.tool_round(session, &flag, config, host, &tools, calls, budget)
+            .unwrap();
     }
     rt.lock().unwrap().load(session).unwrap()
 }
@@ -1953,10 +1868,11 @@ fn run_wait_tool(
     rt: &Runtime,
     host: &dyn Host,
     state: Value,
-    call: (&str, &str, Value),
+    (id, name, args): (&str, &str, Value),
     rounds: usize,
 ) -> Value {
-    run_tool(rt, host, state, &wake_cfg("r"), 100_000, call, rounds)
+    let calls = [tool_call(id, name, args)];
+    run_calls(rt, host, state, &wake_cfg("r"), 100_000, &calls, rounds)
 }
 
 fn tool_answer(s: &Value, id: &str) -> Value {
@@ -2084,8 +2000,7 @@ fn task_follow_deduplicates_and_reports_full_wait_list() {
     assert!(answer.get("wait_error").is_none());
 
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Running");
+    let mut s = fixture_in("Running");
     s["waits"] = full_wait_list();
     let s = run_wait_tool(
         &rt,
@@ -2170,8 +2085,7 @@ fn refresh_agent_registers_agent_ready_wait() {
 fn wait_for_event_rejects_registration_when_sixteen_waits_exist() {
     let host = ScriptHost::with_tool("wait_for_event");
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Running");
+    let mut s = fixture_in("Running");
     s["waits"] = full_wait_list();
     let s = run_wait_tool(
         &rt,
@@ -2194,14 +2108,7 @@ fn authority_change_marks_problem_and_rearm_clears_it() {
     host.reply(stop_reply("恢复后完成"));
     let host = Arc::new(host);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
-    s["waits"] = json!([wait_entry(
-        "t1",
-        "r",
-        "auth",
-        json!({"kind":"online","device":"d","identity":"id"})
-    )]);
+    let s = session_with_wait("Completed", json!({"kind":"online","device":"d","identity":"id"}));
     rt.lock().unwrap().save(&s).unwrap();
     let waits = rt.waiting().unwrap();
     rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r")).unwrap();
@@ -2222,10 +2129,7 @@ fn authority_change_marks_problem_and_rearm_clears_it() {
     rt.wake("a", &rearmed["waits"][0], host.clone(), wake_cfg("r")).unwrap();
     let done = wait_session_done(&rt, "a", &host, 1);
     assert!(done["waits"].as_array().unwrap().is_empty());
-    assert_eq!(
-        done["messages"].as_array().unwrap().iter().filter(|m| m["notice"] == true).count(),
-        1
-    );
+    assert_eq!(wake_notices(&done).count(), 1);
 }
 
 fn seed_db(path: &Path, rows: &[(&str, Value)]) {
@@ -2411,12 +2315,7 @@ fn open_migrates_legacy_waits_idempotently_and_keeps_them_wakeable() {
     let done = wait_session_done(&rt, "stopped", &host, 1);
     assert_eq!(done["state"], "Completed");
     assert!(done["waits"].as_array().unwrap().is_empty());
-    let notice = done["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["notice"] == true)
-        .unwrap();
+    let notice = wake_notices(&done).next().expect("missing wake notice");
     assert!(text(&notice["content"]).contains("时间已到"));
     drop(rt);
     std::fs::remove_file(path).unwrap();
@@ -2456,33 +2355,11 @@ fn migration_failure_rolls_back_every_session() {
 
 #[test]
 fn stop_during_submission_clears_stopping_and_keeps_wait_wakeable() {
-    let mut host = ScriptHost::new();
-    host.ready = Some(json!({"online":true,"device":"d"}));
-    host.reply(stop_reply("继续完成"));
-    let host = Arc::new(host);
+    let host = ScriptHost::ready(json!({"online":true,"device":"d"}), &["继续完成"]);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Running");
+    let mut s = session_with_wait("Running", json!({"kind":"online","device":"d"}));
     s["inflight"] = json!({"ticket":"op","operation":"agent.codex.submit","revision":"r"});
-    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
-    rt.lock().unwrap().save(&s).unwrap();
-    {
-        let mut g = rt.lock().unwrap();
-        g.jobs.insert(
-            "a".to_owned(),
-            Active {
-                cancel: Arc::new(AtomicBool::new(false)),
-                draft: String::new(),
-            },
-        );
-    }
-    rt.request(
-        &json!({"op":"stop","session":"a"}),
-        host.clone(),
-        Value::Null,
-    )
-    .unwrap();
-    let stopping = rt.lock().unwrap().load("a").unwrap();
+    let stopping = stop_active(&rt, host.clone(), &s);
     assert_eq!(stopping["state"], "Running");
     assert_eq!(stopping["stopping"], true);
     {
@@ -2497,10 +2374,7 @@ fn stop_during_submission_clears_stopping_and_keeps_wait_wakeable() {
     assert_eq!(stopped["state"], "Cancelled");
     assert_eq!(stopped["stopping"], false);
     assert_eq!(stopped["waits"].as_array().unwrap().len(), 1);
-    let waits = rt.waiting().unwrap();
-    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
-        .unwrap();
-    let done = wait_session_done(&rt, "a", &host, 1);
+    let done = wake_first(&rt, &host);
     assert!(done["waits"].as_array().unwrap().is_empty());
 }
 
@@ -2556,8 +2430,7 @@ fn pending_during_registration_keeps_follow_and_stopping_reports_wait_error() {
                 runtime: inject.then(|| rt.clone()),
                 result,
             };
-            let mut s = fixture();
-            s["state"] = json!("Running");
+            let mut s = fixture_in("Running");
             if stopping {
                 s["stopping"] = json!(true);
             }
@@ -2641,14 +2514,9 @@ fn notice_messages_are_trimmed_when_user_originals_fit_small_window() {
 
 #[test]
 fn wake_save_failure_leaves_no_running_job_and_can_retry() {
-    let mut host = ScriptHost::new();
-    host.ready = Some(json!({"online":true,"device":"d"}));
-    host.reply(stop_reply("重试成功"));
-    let host = Arc::new(host);
+    let host = ScriptHost::ready(json!({"online":true,"device":"d"}), &["重试成功"]);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
-    s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
+    let s = session_with_wait("Completed", json!({"kind":"online","device":"d"}));
     {
         let g = rt.lock().unwrap();
         g.save(&s).unwrap();
@@ -2702,19 +2570,14 @@ fn waiting_idle_skips_busy_sessions() {
 #[test]
 fn task_follow_skips_terminal_receipts_removes_seen_waits_and_reuses_wait() {
     let task = task_ref("codex", "codex_1");
+    let already_following = || {
+        session_with_wait("Running", json!({"kind":"task","task":task,"identity":"id"}))
+    };
     {
         let mut host = ScriptHost::submitter("start_codex", "agent.codex.submit");
         host.call_result = json!({"task":task,"phase":"complete"});
-        let rt = memory_runtime();
-        let mut s = fixture();
-        s["state"] = json!("Running");
-        let s = run_wait_tool(
-            &rt,
-            &host,
-            s,
-            ("c", "start_codex", json!({"device":"d"})),
-            1,
-        );
+        let call = ("c", "start_codex", json!({"device":"d"}));
+        let s = run_wait_tool(&memory_runtime(), &host, fixture_in("Running"), call, 1);
         let answer = tool_answer(&s, "c");
         assert!(answer.get("following").is_none(), "{answer}");
         assert!(answer.get("wait_error").is_none(), "{answer}");
@@ -2724,43 +2587,15 @@ fn task_follow_skips_terminal_receipts_removes_seen_waits_and_reuses_wait() {
         let mut host = ScriptHost::with_tool("task.record.get");
         host.grant = Some(("task.record.get", Access::Read));
         host.call_result = json!({"task":task,"phase":"complete","record":{}});
-        let rt = memory_runtime();
-        let mut s = fixture();
-        s["state"] = json!("Running");
-        s["waits"] = json!([wait_entry(
-            "t1",
-            "r",
-            "auth",
-            json!({"kind":"task","task":task,"identity":"id"})
-        )]);
-        let s = run_wait_tool(
-            &rt,
-            &host,
-            s,
-            ("c", "task.record.get", json!({"task":task})),
-            1,
-        );
+        let call = ("c", "task.record.get", json!({"task":task}));
+        let s = run_wait_tool(&memory_runtime(), &host, already_following(), call, 1);
         assert_eq!(s["waits"].as_array().map_or(0, Vec::len), 0, "{s}");
         assert_eq!(tool_answer(&s, "c")["phase"], "complete");
     }
     {
         let host = ScriptHost::with_tool("wait_for_event");
-        let rt = memory_runtime();
-        let mut s = fixture();
-        s["state"] = json!("Running");
-        s["waits"] = json!([wait_entry(
-            "t1",
-            "r",
-            "auth",
-            json!({"kind":"task","task":task,"identity":"id"})
-        )]);
-        let s = run_wait_tool(
-            &rt,
-            &host,
-            s,
-            ("c", "wait_for_event", json!({"kind":"task","task":task})),
-            1,
-        );
+        let call = ("c", "wait_for_event", json!({"kind":"task","task":task}));
+        let s = run_wait_tool(&memory_runtime(), &host, already_following(), call, 1);
         assert_eq!(s["waits"].as_array().unwrap().len(), 1);
         let answer = tool_answer(&s, "c");
         assert_eq!(answer["registered"], true);
@@ -2773,16 +2608,8 @@ fn task_record_respond_auto_follows() {
     let task = task_ref("codex", "codex_1");
     let mut host = ScriptHost::submitter("task.record.respond", "task.record.respond");
     host.call_result = json!({"task":task,"accepted":true});
-    let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Running");
-    let s = run_wait_tool(
-        &rt,
-        &host,
-        s,
-        ("c", "task.record.respond", json!({"task":task})),
-        1,
-    );
+    let call = ("c", "task.record.respond", json!({"task":task}));
+    let s = run_wait_tool(&memory_runtime(), &host, fixture_in("Running"), call, 1);
     let waits = s["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0]["condition"]["task"], task);
@@ -2794,8 +2621,7 @@ fn wake_prepares_session_and_marks_problem_without_consuming_wait() {
     {
         let host = Arc::new(ScriptHost::new());
         let rt = memory_runtime();
-        let mut s = fixture();
-        s["state"] = json!("Completed");
+        let mut s = fixture_in("Completed");
         s["binding"] = json!(["https://old.example/v1","old",null]);
         s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
         rt.lock().unwrap().save(&s).unwrap();
@@ -2809,14 +2635,10 @@ fn wake_prepares_session_and_marks_problem_without_consuming_wait() {
         assert_eq!(blocked["state"], "Completed");
     }
     {
-        let mut host = ScriptHost::new();
-        host.ready = Some(json!({"online":true,"device":"d"}));
-        host.reply(stop_reply("完成"));
-        let host = Arc::new(host);
+        let host = ScriptHost::ready(json!({"online":true,"device":"d"}), &["完成"]);
         let rt = memory_runtime();
-        let mut s = fixture();
+        let mut s = fixture_in("Completed");
         s["id"] = json!("b");
-        s["state"] = json!("Completed");
         s["messages"] = json!([
             {"role":"system","content":"旧固定提示"},
             {"role":"user","content":"要求"},
@@ -2845,9 +2667,7 @@ fn wait_descriptions_include_device_object_note_and_redaction() {
         host.device_names.insert("d".into(), "开发机".into());
         host.call_result = result;
         let rt = memory_runtime();
-        let mut s = fixture();
-        s["state"] = json!("Running");
-        let s = run_wait_tool(&rt, &host, s, ("c", tool, args), 1);
+        let s = run_wait_tool(&rt, &host, fixture_in("Running"), ("c", tool, args), 1);
         (tool_answer(&s, "c"), s)
     }
     let (answer, s) = submit_case(
@@ -2903,8 +2723,7 @@ fn wait_descriptions_include_device_object_note_and_redaction() {
         let mut host = ScriptHost::with_tool("watch_session");
         host.device_names.insert("d".into(), "开发机".into());
         let rt = memory_runtime();
-        let mut s = fixture();
-        s["state"] = json!("Running");
+        let mut s = fixture_in("Running");
         s["targets"] = json!([{
             "target":"s1-1","device":"d","identity":["d","m","i","owner"],
             "provider":"claude","project":"演示项目","watchable":true
@@ -2929,12 +2748,10 @@ fn wait_descriptions_include_device_object_note_and_redaction() {
         host.tools = vec![tool_def("wait_for_event")];
         let host = Arc::new(host);
         let rt = memory_runtime();
-        let mut s = fixture();
-        s["state"] = json!("Running");
         let s = run_wait_tool(
             &rt,
             host.as_ref(),
-            s,
+            fixture_in("Running"),
             (
                 "w1",
                 "wait_for_event",
@@ -2967,16 +2784,8 @@ fn wait_descriptions_include_device_object_note_and_redaction() {
         assert_eq!(s["waits"].as_array().unwrap().len(), 1);
         s["state"] = json!("Completed");
         rt.lock().unwrap().save(&s).unwrap();
-        let waits = rt.waiting().unwrap();
-        rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
-            .unwrap();
-        let done = wait_session_done(&rt, "a", &host, 1);
-        let notice = done["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["notice"] == true)
-            .unwrap();
+        let done = wake_first(&rt, &host);
+        let notice = wake_notices(&done).next().expect("missing wake notice");
         let content = text(&notice["content"]);
         assert!(content.contains("等待条件已满足"), "{content}");
         assert!(content.contains("开发机") && content.contains("已隐藏"), "{content}");
@@ -2986,13 +2795,9 @@ fn wait_descriptions_include_device_object_note_and_redaction() {
 
 #[test]
 fn wake_sets_turn_start_to_notice_and_preserves_usage_and_events() {
-    let mut host = ScriptHost::new();
-    host.ready = Some(json!({"online":true,"device":"d"}));
-    host.reply(stop_reply("收到"));
-    let host = Arc::new(host);
+    let host = ScriptHost::ready(json!({"online":true,"device":"d"}), &["收到"]);
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
+    let mut s = fixture_in("Completed");
     s["messages"] = json!([
         {"role":"system","content":SYSTEM},
         {"role":"user","content":"旧要求"},
@@ -3005,10 +2810,7 @@ fn wake_sets_turn_start_to_notice_and_preserves_usage_and_events() {
     s["limits"] = json!({"calls":10,"attempts":20,"tokens":1000});
     s["waits"] = json!([wait_entry("t1", "r", "auth", json!({"kind":"online","device":"d"}))]);
     rt.lock().unwrap().save(&s).unwrap();
-    let waits = rt.waiting().unwrap();
-    rt.wake("a", &waits[0].1, host.clone(), wake_cfg("r"))
-        .unwrap();
-    let done = wait_session_done(&rt, "a", &host, 1);
+    let done = wake_first(&rt, &host);
     let notice_at = done["messages"]
         .as_array()
         .unwrap()
@@ -3074,8 +2876,7 @@ fn waiting_index_serves_the_wait_scan_query() {
 #[test]
 fn list_marks_waiting_problem_for_problem_or_stale_revision() {
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Completed");
+    let mut s = fixture_in("Completed");
     s["waits"] = json!([wait_entry("t1", "old", "auth", json!({"kind":"online","device":"d"}))]);
     rt.lock().unwrap().save(&s).unwrap();
     let list = |revision: &str| -> Value {
@@ -3233,26 +3034,12 @@ fn old_memories_merge_in_one_transaction_and_are_idempotent() {
     let cfg = json!({"memory": true});
     {
         let g = rt.lock().unwrap();
-        let kept = continuity::learn(
-            &g.db,
-            &host,
-            &cfg,
-            "sess",
-            &json!({"name":"user-kept","value":"自动覆盖","kind":"fact"}),
-        )
-        .unwrap();
-        assert_eq!(kept["saved"], false);
-        assert_eq!(kept["user_override"], true);
-        let deleted = continuity::learn(
-            &g.db,
-            &host,
-            &cfg,
-            "sess",
-            &json!({"name":"deleted","value":"自动回来","kind":"fact"}),
-        )
-        .unwrap();
-        assert_eq!(deleted["saved"], false);
-        assert_eq!(deleted["user_override"], true);
+        for (name, value) in [("user-kept", "自动覆盖"), ("deleted", "自动回来")] {
+            let args = json!({"name":name,"value":value,"kind":"fact"});
+            let result = continuity::learn(&g.db, &host, &cfg, "sess", &args).unwrap();
+            assert_eq!(result["saved"], false, "{name}");
+            assert_eq!(result["user_override"], true, "{name}");
+        }
         assert_eq!(continuity::snapshot(&g.db, &json!({"memory":true})).unwrap(), snapshot);
     }
     drop(rt);
@@ -3458,11 +3245,11 @@ fn remember_tool_rejects_secrets_resolves_devices_and_keeps_one_row_per_name() {
     host.device_ids.insert("local".into(), "dev-local".into());
     let cfg = json!({"memory":true,"model":"mock","url":"http://localhost"});
     let attempt = |session: &str, call_id: &str, args: Value| -> Value {
-        let mut s = fixture();
+        let mut s = fixture_in("Completed");
         s["id"] = json!(session);
-        s["state"] = json!("Completed");
         rt.lock().unwrap().save(&s).unwrap();
-        let s = run_tool(&rt, &host, s, &cfg, 10_000, (call_id, "remember", args), 1);
+        let calls = [tool_call(call_id, "remember", args)];
+        let s = run_calls(&rt, &host, s, &cfg, 10_000, &calls, 1);
         tool_answer(&s, call_id)
     };
     let secret = attempt(
@@ -3549,18 +3336,10 @@ fn recall_tool_is_read_only_and_memory_tools_follow_the_toggle() {
     }
     let host = ScriptHost::with_tool("recall");
     let cfg = json!({"memory":true,"model":"mock","url":"http://localhost"});
-    let mut s = fixture();
+    let mut s = fixture_in("Completed");
     s["id"] = json!("r");
-    s["state"] = json!("Completed");
-    let s = run_tool(
-        &rt,
-        &host,
-        s,
-        &cfg,
-        10_000,
-        ("q1", "recall", json!({"query":"rustup"})),
-        1,
-    );
+    let calls = [tool_call("q1", "recall", json!({"query":"rustup"}))];
+    let s = run_calls(&rt, &host, s, &cfg, 10_000, &calls, 1);
     let out = tool_answer(&s, "q1");
     assert_eq!(out["total"], 1);
     assert_eq!(out["matches"][0]["detail"], "运行 rustup update");
@@ -3645,8 +3424,7 @@ fn memories_are_shared_across_models_and_context_delta_reports_changes() {
             continuity::manage(&g.db, &cfg2, &Dummy, &json!({"op":"memory-list"})).unwrap();
         assert_eq!(list["memories"].as_array().unwrap().len(), 2);
     }
-    let mut s = fixture();
-    s["state"] = json!("Completed");
+    let mut s = fixture_in("Completed");
     s["messages"] = json!([{"role":"system","content":SYSTEM},{"role":"user","content":"起点"}]);
     {
         let mut g = rt.lock().unwrap();
@@ -3754,34 +3532,20 @@ fn recall_runs_in_mixed_read_batches_without_host_call() {
     };
     let cases = [
         vec![
-            json!({"id":"c1","function":{"name":"list_devices","arguments":"{}"}}),
-            json!({"id":"c2","function":{"name":"recall","arguments":json!({"query":"rustup"}).to_string()}}),
+            tool_call("c1", "list_devices", json!({})),
+            tool_call("c2", "recall", json!({"query":"rustup"})),
         ],
         vec![
-            json!({"id":"c1","function":{"name":"recall","arguments":json!({"query":"rustup"}).to_string()}}),
-            json!({"id":"c2","function":{"name":"list_devices","arguments":"{}"}}),
-            json!({"id":"c3","function":{"name":"recall","arguments":json!({"query":"日志"}).to_string()}}),
-            json!({"id":"c4","function":{"name":"list_devices","arguments":json!({"bad":true}).to_string()}}),
+            tool_call("c1", "recall", json!({"query":"rustup"})),
+            tool_call("c2", "list_devices", json!({})),
+            tool_call("c3", "recall", json!({"query":"日志"})),
+            tool_call("c4", "list_devices", json!({"bad":true})),
         ],
     ];
     for (index, calls) in cases.into_iter().enumerate() {
-        let id = format!("s{index}");
-        let mut s = fixture();
-        s["id"] = json!(id);
-        s["state"] = json!("Completed");
-        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
-        rt.lock().unwrap().save(&s).unwrap();
-        rt.tool_round(
-            &id,
-            &AtomicBool::new(false),
-            &cfg,
-            &host,
-            &host.tools(),
-            &calls,
-            100000,
-        )
-        .unwrap();
-        let s = rt.lock().unwrap().load(&id).unwrap();
+        let mut s = fixture_in("Completed");
+        s["id"] = json!(format!("s{index}"));
+        let s = run_calls(&rt, &host, s, &cfg, 100_000, &calls, 1);
         let answers: Vec<Value> = calls
             .iter()
             .map(|call| tool_answer(&s, text(&call["id"])))
@@ -3812,8 +3576,7 @@ fn wait_for_event_task_note_updates_existing_auto_wait_detail() {
     let mut host = ScriptHost::with_tool("wait_for_event");
     host.device_names.insert("d".into(), "HY".into());
     let rt = memory_runtime();
-    let mut s = fixture();
-    s["state"] = json!("Running");
+    let mut s = fixture_in("Running");
     let auto =
         continuity::push_task_wait(&mut s, &host, &cfg, &json!({"ticket":"t1"}), &task, Some("echo hi"))
             .unwrap();
@@ -4045,8 +3808,7 @@ fn minimum_input_fits_first_request_with_runtime_tools() {
 #[test]
 fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     let rt = Runtime::open(Path::new(":memory:"))?;
-    let mut s = fixture();
-    s["state"] = json!("WaitingUser");
+    let mut s = fixture_in("WaitingUser");
     s["title"] = json!("会话\n\"}, 🦀");
     for _ in 0..10_000 { event(&mut s, "status", "进展"); }
     s["events"][17]["text"] = json!("转义\n ]} \" 🦀");
