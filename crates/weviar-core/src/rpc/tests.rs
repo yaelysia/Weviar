@@ -89,7 +89,12 @@ async fn readiness_failure_or_timeout_does_not_submit() {
         let next = client.call(request);
         tokio::pin!(next);
         assert!(std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await.is_pending());
-        if close { abort.abort(); }
+        if close {
+            abort.abort();
+        } else {
+            // A runnable HTTP driver can prevent paused time from auto-advancing.
+            tokio::time::advance(budget).await;
+        }
         let error = next.await.unwrap_err();
         assert_eq!(error.execution, ExecutionState::NotStarted);
         assert_eq!(error.code, if close { ErrorCode::ConnectionClosed } else { ErrorCode::DeadlineExceeded });
