@@ -32,8 +32,9 @@ struct Schedule {
     sync_errors: BTreeMap<String,String>,
     // Track acknowledged retirement notices independently of normal roster
     // progress. A re-enrollment invalidates exactly that recipient.
-    retired: BTreeMap<String,(String,String)>,
-    notified: BTreeMap<String,(String,String)>,
+    notice_domain: String,
+    retired: mesh::Retirements,
+    notified: mesh::Retirements,
     native: BTreeSet<String>,
     next: Instant,
     due: BTreeMap<String,(Instant,u32)>,
@@ -88,6 +89,27 @@ impl Drop for ProjectTransfer {
     fn drop(&mut self) {self.finish("error",Some("项目交换中断，等待重试。".into()));}
 }
 impl Schedule {
+    fn update_notices(&mut self,state:&Path,domain:&str,retired:mesh::Retirements) {
+        if self.notice_domain!=domain {
+            self.notice_domain=domain.to_owned();
+            // Only an acknowledgement of this exact domain and enrollment
+            // suppresses delivery. Lost or damaged acknowledgements can retry.
+            self.notified=json_file(&state.join("mesh/retirement-acks.json")).ok()
+                .filter(|saved|saved["domain"]==domain)
+                .and_then(|saved|serde_json::from_value(saved["notified"].clone()).ok())
+                .unwrap_or_default();
+        }
+        self.notified.retain(|id,key|retired.get(id)==Some(key));
+        self.due.retain(|id,_|retired.contains_key(id) && self.retired.get(id)==retired.get(id));
+        self.retired=retired;
+    }
+
+    fn acknowledge_notice(&mut self,state:&Path,id:&str,key:(String,String))->Result<()> {
+        self.notified.insert(id.to_owned(),key);
+        let data=json!({"domain":self.notice_domain,"notified":self.notified});
+        mesh::durable_replace(&state.join("mesh/retirement-acks.json"),&serde_json::to_vec(&data)?)
+    }
+
     fn candidate(&self, tasks:&BTreeSet<String>, now:Instant)->Option<String> {
         tasks.iter().filter(|id| !self.busy.contains(*id)).filter(|id| {
             self.due.get(*id).is_none_or(|(t,_)|*t<=now) ||
@@ -151,7 +173,7 @@ impl Runtime {
             inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {projects_revision:0,project_sequence:0,project_busy:Default::default(),
                 project_due:Default::default(),project_status:Default::default(),busy:Default::default(),sync_errors:Default::default(),
-                retired:Default::default(),notified:Default::default(),native:Default::default(),next:Instant::now(),due:BTreeMap::new(),
+                notice_domain:String::new(),retired:Default::default(),notified:Default::default(),native:Default::default(),next:Instant::now(),due:BTreeMap::new(),
                 migration_errors:BTreeMap::new(),signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
 }
@@ -349,7 +371,7 @@ impl Node {
     }
     fn apply_mesh_inner(&self, reuse: bool)->Result<()> {
         let mut applied=self.fabric.projection.lock().unwrap();
-        let (domain, active, history, conflicts, revision) = match mesh::roster_revision(&self.state) {
+        let (domain, active, history, conflicts, revision, mut retired) = match mesh::roster_revision(&self.state) {
             Ok(Some(roster)) => roster,
             Ok(None) => {
                 *applied = None;
@@ -479,23 +501,14 @@ impl Node {
         let mut signature: Vec<_> = active.iter().map(|p|(p.endpoint.clone(),p.member.clone(),p.incarnation.clone(),p.ssh_access.as_ref().map(|ssh|ssh.control_port))).collect();
         signature.sort();
         let native=active.iter().filter(|p|p.native_access.is_some()).map(|p|p.endpoint.clone()).collect();
-        let mut retired=BTreeMap::new();
-        if enrolled {
-            for id in &known {
-                if active.iter().chain(&conflicts).any(|p| &p.endpoint==id) { continue; }
-                if let Some(p)=mesh::last_profile(&self.state,id)? {
-                    retired.insert(id.clone(),(p.member,p.incarnation));
-                }
-            }
-        }
+        if !enrolled {retired.clear();}
+        for p in active.iter().chain(&conflicts) {retired.remove(&p.endpoint);}
         let mut schedule = self.fabric.schedule.lock().unwrap();
-        if schedule.signature != signature || schedule.native!=native || schedule.retired!=retired {
+        if schedule.notice_domain!=domain || schedule.signature != signature || schedule.native!=native || schedule.retired!=retired {
             schedule.native=native;
-            schedule.notified.retain(|id,key|retired.get(id)==Some(key));
-            schedule.retired=retired;
+            schedule.update_notices(&self.state,&domain,retired);
             schedule.signature = signature;
             schedule.confirmed.clear();
-            schedule.due.clear();
             schedule.project_due.clear();
             schedule.project_status.clear();
             schedule.next = Instant::now();
@@ -636,6 +649,7 @@ impl Node {
             }) else {break};
             let before=plan.signature.clone();
             let native=plan.native.clone();
+            let domain=plan.notice_domain.clone();
             let retired=plan.retired.get(&id).cloned();
             let node=self.this.upgrade().context("节点已关闭。")?;
             let departure=outbox.get(&id).cloned();
@@ -652,7 +666,8 @@ impl Node {
             let now=Instant::now();
             let mut plan=node.fabric.schedule.lock().unwrap();
             plan.busy.remove(&id);
-            if before != plan.signature || native!=plan.native || retired.as_ref()!=plan.retired.get(&id) { return; }
+            if domain!=plan.notice_domain || retired.as_ref()!=plan.retired.get(&id)
+                || (retired.is_none() && (before!=plan.signature || native!=plan.native)) {return;}
             if migrating {
                 if let Err(error) = &result {
                     plan.migration_errors.insert(id.clone(), format!("{error:#}"));
@@ -664,7 +679,11 @@ impl Node {
                 match &result {
                     Ok(()) => {
                         plan.sync_errors.remove(&id);
-                        if let Some(key)=retired {plan.notified.insert(id.clone(),key);}
+                        if let Some(key)=retired {
+                            if let Err(error)=plan.acknowledge_notice(&node.state,&id,key) {
+                                eprintln!("无法保存退役通知回执：{error}");
+                            }
+                        }
                         else {plan.confirmed.insert(id.clone());}
                     }
                     Err(e) => {plan.sync_errors.insert(id.clone(),format!("{e:#}"));}
@@ -705,6 +724,31 @@ mod project_schedule_tests {
         assert_eq!(schedule.project_due["offline"], (retry, 2));
         assert_eq!(schedule.project_due["old"], (retry, 1));
         assert_eq!(schedule.project_due["overdue"], (earlier, 0));
+    }
+
+    #[test]
+    fn retirement_ack_survives_restart_but_not_a_new_enrollment_or_domain() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let state=temp.path();
+        fs::create_dir(state.join("mesh"))?;
+        let old=("member".to_owned(),"old".to_owned());
+        let mut retired=BTreeMap::from([("peer".to_owned(),old.clone())]);
+        let runtime=Runtime::new();
+        let mut plan=runtime.schedule.lock().unwrap();
+        plan.update_notices(state,"first",retired.clone());
+        plan.acknowledge_notice(state,"peer",old.clone())?;
+        drop(plan);
+        let next=Runtime::new();
+        let mut plan=next.schedule.lock().unwrap();
+        plan.update_notices(state,"first",retired.clone());
+        assert_eq!(plan.notified.get("peer"),Some(&old));
+        retired.insert("peer".to_owned(),("member".to_owned(),"new".to_owned()));
+        plan.update_notices(state,"first",retired.clone());
+        assert!(plan.notified.is_empty());
+        retired.insert("peer".to_owned(),old);
+        plan.update_notices(state,"second",retired);
+        assert!(plan.notified.is_empty());
+        Ok(())
     }
 
     #[test]
