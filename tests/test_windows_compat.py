@@ -10,14 +10,9 @@ import unittest
 import zipfile
 
 from tests.ports import free_port
-from tests.test_wevia_update import LEGACY_VERSION, WINDOWS_NODE
+from tests.test_wevia_update import WINDOWS_RELEASE, check_powershell, legacy_windows_slot
 import wevia_update as update
 from wevia_platform import ARCH
-
-
-def powershell(script, environment, timeout=30):
-    return subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-File', str(script)],
-                          env={**os.environ, **environment}, capture_output=True, timeout=timeout)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell and native account APIs')
@@ -48,11 +43,7 @@ $process=[pscustomobject]@{HasExited=$false;Id=12345}
 if (!(Wait-WeviaUpdatedNode $process 'fixture.pid' '9.0.0' ('a'*64))) { throw 'Complete PID was rejected' }
 if ($pidReads -ne 4 -or $healthReads -ne 1) { throw 'Incomplete PID reached the health check' }
 '''
-        with tempfile.TemporaryDirectory(prefix='wevia-compat-') as temporary:
-            script = Path(temporary) / 'pid-wait.ps1'
-            script.write_text(code, encoding='utf-8-sig')
-            result = powershell(script, {'WEVIA_TEST_ROOT': str(update.ROOT)})
-            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        check_powershell(self, code)
 
     def test_loopback_guard_checks_real_client_tuple_and_sid(self):
         code = r'''
@@ -100,11 +91,7 @@ try {
     $client.Dispose(); $listener.Stop()
 }
 '''
-        with tempfile.TemporaryDirectory(prefix='wevia-compat-') as temporary:
-            script = Path(temporary) / 'guard.ps1'
-            script.write_text(code, encoding='utf-8-sig')
-            result = powershell(script, {'WEVIA_TEST_ROOT': str(update.ROOT)})
-            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        check_powershell(self, code)
 
     def test_ps_migrates_native_slot_and_restores_on_bad_identity(self):
         native = update.ROOT / 'terminal-prototype/target/release/wevia.exe'
@@ -118,8 +105,8 @@ try {
             for fault in ('', 'identity', 'pid'):
                 with self.subTest(fault=fault):
                     trial = root / ('trial ' + (fault or 'success') + ' 中文')
-                    old, state = trial/'old', trial/'state 中文'
-                    old.mkdir(parents=True)
+                    old = legacy_windows_slot(trial)
+                    state = trial/'state 中文'
                     state.mkdir()
                     # Exercise the real legacy wrapper in a stable installation,
                     # not against the native Alpha checkout's manifest.
@@ -129,11 +116,7 @@ try {
                                  'wevia-update.ps1', 'wevia-loopback.ps1',
                                  'wevia-capabilities.json', 'wevia-mcp-tools.json'):
                         shutil.copyfile(update.ROOT/name, compat/name)
-                    (compat/'wevia-release.json').write_text(json.dumps({
-                        **update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
-                    (old/'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
-                    shutil.copyfile(update.ROOT/'wevia-update.ps1', old/'wevia-update.ps1')
-                    (old/'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
+                    shutil.copyfile(old/'wevia-release.json', compat/'wevia-release.json')
                     shutil.copy2(fixture, state/'pigeons.exe')
                     (state/'ssh_ed25519').write_text('fixture')
                     (state/'receiver.json').write_text(json.dumps({'port':22, 'enabled':False, 'member_gateway':True}))
@@ -148,31 +131,17 @@ try {
                              'size':archive.stat().st_size, 'digest':'sha256:'+hashlib.sha256(archive.read_bytes()).hexdigest()}
                     (trial/'release.json').write_text(json.dumps({'tag_name':'v9.0.0', 'assets':[asset]}))
                     port = free_port()
-                    script = trial/'migrate.ps1'
-                    script.write_text(MIGRATE, encoding='utf-8-sig')
                     environment = {'WEVIA_TEST_ROOT':str(trial), 'WEVIA_TEST_FIXTURES':str(trial),
                                    'WEVIA_TEST_NATIVE':str(native), 'WEVIA_TEST_COMPAT_NODE':str(compat/'workbench-node.ps1'),
                                    'WEVIA_TEST_FIXTURE':str(fixture), 'WEVIA_TEST_TRIAL_FAILURE':fault,
                                    'WEVIA_TEST_HEALTH_VERSION':'9.0.0',
                                    'WEVIA_TEST_ORIGIN':f'http://127.0.0.1:{port}', 'WEVIA_LOOPBACK_PORT':str(port),
                                    'WORKBENCH_TERMINAL_HOME':str(trial/'terminal'), 'LOCALAPPDATA':str(trial)}
-                    result = powershell(script, environment, timeout=120)
-                    self.assertEqual(result.returncode, 0, (result.stdout+result.stderr).decode(errors='replace'))
+                    check_powershell(self, MIGRATE, environment, timeout=120)
 
 
-MIGRATE = r'''
-$ErrorActionPreference='Stop'
-$root=$env:WEVIA_TEST_ROOT
+MIGRATE = WINDOWS_RELEASE + r'''
 $state=Join-Path $root 'state 中文'
-$oldRoot=Join-Path $root 'old'
-. (Join-Path $oldRoot 'wevia-update.ps1')
-$script:originalHealth=${function:Get-WeviaUpdateHealth}
-function Get-WeviaUpdateHealth { & $script:originalHealth $env:WEVIA_TEST_ORIGIN }
-function Get-WeviaUpdateGitHubCli { 'fixture' }
-function Invoke-WeviaUpdateGitHub($program,$arguments,$timeout) {
-    if ($arguments.StartsWith('api ')) { return Get-Content -LiteralPath (Join-Path $root 'release.json') -Raw }
-    if ($arguments -match '--output "([^"]+)"$') { Copy-Item -LiteralPath (Join-Path $root 'fixture.zip') -Destination $Matches[1] }
-}
 $identity=Invoke-WeviaNativeCommand $env:WEVIA_TEST_NATIVE @('__state-id',$state) 10
 if ($identity.exit_code -ne 0) { throw 'Native state identity helper failed' }
 [IO.File]::WriteAllText((Join-Path $root 'state-id.txt'),$identity.output.Trim())

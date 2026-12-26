@@ -74,19 +74,21 @@ try {
     }
 } finally { $listener.Close() }
 '''
-WINDOWS_DRIVER = r'''
+WINDOWS_RELEASE = r'''
 $ErrorActionPreference='Stop'
 $root=$env:WEVIA_TEST_ROOT
-$state=Join-Path $root 'state'
 $oldRoot=Join-Path $root 'old'
 . (Join-Path $oldRoot 'wevia-update.ps1')
-$nativeHealth = ${function:Get-WeviaUpdateHealth}
-function Get-WeviaUpdateHealth { & $nativeHealth $env:WEVIA_TEST_ORIGIN }
+$script:originalHealth=${function:Get-WeviaUpdateHealth}
+function Get-WeviaUpdateHealth { & $script:originalHealth $env:WEVIA_TEST_ORIGIN }
 function Get-WeviaUpdateGitHubCli { 'fixture' }
 function Invoke-WeviaUpdateGitHub($program,$arguments,$timeout) {
     if ($arguments.StartsWith('api ')) { return Get-Content -LiteralPath (Join-Path $root 'release.json') -Raw }
     if ($arguments -match '--output "([^"]+)"$') { Copy-Item -LiteralPath (Join-Path $root 'fixture.zip') -Destination $Matches[1] }
 }
+'''
+WINDOWS_DRIVER = WINDOWS_RELEASE + r'''
+$state=Join-Path $root 'state'
 $old = Start-WeviaUpdatedNode $oldRoot $state $false
 try {
     for ($i=0; $i -lt 40 -and !(Get-WeviaUpdateHealth); $i++) { Start-Sleep -Milliseconds 100 }
@@ -127,6 +129,26 @@ try {
     }
 }
 '''
+
+
+def legacy_windows_slot(root):
+    old = root / 'old'
+    old.mkdir(parents=True)
+    (old / 'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
+    shutil.copyfile(update.ROOT / 'wevia-update.ps1', old / 'wevia-update.ps1')
+    manifest = {**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}
+    (old / 'wevia-release.json').write_text(json.dumps(manifest))
+    return old
+
+
+def check_powershell(test, source, environment=None, timeout=30):
+    with tempfile.TemporaryDirectory(prefix='wevia-compat-') as folder:
+        script = Path(folder) / 'verify.ps1'
+        script.write_text(source, encoding='utf-8-sig')
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-File', str(script)],
+                                env={**os.environ, 'WEVIA_TEST_ROOT': str(update.ROOT), **(environment or {})},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        test.assertEqual(result.returncode, 0, result.stdout.decode(errors='replace'))
 
 
 def release_fixture(root, arch, fail=False):
@@ -527,18 +549,13 @@ class WeviaUpdateTest(unittest.TestCase):
             root = Path(directory)
             output = root / 'emit.py'
             output.write_text('import sys\nsys.stdout.buffer.write(bytes.fromhex("e7bb87e59f9f"))\n')
-            runner = root / 'verify.ps1'
-            runner.write_text(r'''
+            check_powershell(self, r'''
 $ErrorActionPreference='Stop'
 . $env:WEVIA_UPDATE_SCRIPT
 $result=Invoke-WeviaUpdateGitHub $env:WEVIA_TEST_PYTHON ('"' + $env:WEVIA_TEST_EMIT + '"') 10
 if ($result -cne '织域') { throw 'Unexpected UTF-8 decoding' }
-''', encoding='utf-8-sig')
-            env = {**os.environ, 'WEVIA_UPDATE_SCRIPT':str(update.ROOT / 'wevia-update.ps1'),
-                   'WEVIA_TEST_PYTHON':sys.executable, 'WEVIA_TEST_EMIT':str(output)}
-            result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',str(runner)],
-                                    env=env, capture_output=True, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+''', {'WEVIA_UPDATE_SCRIPT': str(update.ROOT / 'wevia-update.ps1'),
+      'WEVIA_TEST_PYTHON': sys.executable, 'WEVIA_TEST_EMIT': str(output)}, timeout=20)
 
     @unittest.skipUnless(os.name == 'nt', '验证 Windows HttpListener 连接中断')
     def test_windows_disconnected_response_does_not_abort_node(self):
@@ -557,31 +574,20 @@ $response | Add-Member ScriptMethod Close { $this.closed=$true }
 Send $response 200 'application/json' '{}'
 if (!$response.closed) { throw 'Disconnected response was not closed' }
 '''
-        env = {**os.environ, 'WEVIA_TEST_NODE': str(update.ROOT / 'workbench-node.ps1')}
-        result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',code],
-                                env=env, capture_output=True, timeout=20)
-        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        check_powershell(self, code, {'WEVIA_TEST_NODE': str(update.ROOT / 'workbench-node.ps1')}, timeout=20)
 
     @unittest.skipUnless(os.name == 'nt', '原生 Windows 进程切换')
     def test_windows_switch_and_rollback(self):
         for fail in (False, True):
             with self.subTest(fail=fail), tempfile.TemporaryDirectory(prefix='wevia-update-check-') as directory:
                 root = Path(directory).resolve()
-                old = root / 'old'
-                old.mkdir()
+                legacy_windows_slot(root)
                 (root / 'state').mkdir()
-                (old / 'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
-                shutil.copyfile(update.ROOT / 'wevia-update.ps1', old / 'wevia-update.ps1')
-                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
                 _, release = release_fixture(root, 'windows-x86_64', fail)
                 (root / 'release.json').write_text(json.dumps(release))
-                driver = root / 'verify.ps1'
-                driver.write_text(WINDOWS_DRIVER, encoding='utf-8-sig')
-                env = {**os.environ, 'WEVIA_TEST_ROOT':str(root), 'WEVIA_TEST_ORIGIN':f'http://127.0.0.1:{free_port()}',
-                       'WEVIA_TEST_PHASE':'error' if fail else 'complete'}
-                result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',str(driver)],
-                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stdout.decode(errors='replace'))
+                check_powershell(self, WINDOWS_DRIVER, {
+                    'WEVIA_TEST_ROOT': str(root), 'WEVIA_TEST_ORIGIN': f'http://127.0.0.1:{free_port()}',
+                    'WEVIA_TEST_PHASE': 'error' if fail else 'complete'}, timeout=60)
 
 
 class NativeSlotTest(unittest.TestCase):
