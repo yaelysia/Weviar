@@ -135,12 +135,11 @@ impl Target {
     }
 }
 pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
-    let local=node.local()?;
-    let own=identity(node,&local);
+    let own=identity(node);
     let id=args[key].as_str().context("缺少目标设备")?;
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端连接代次");
-        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),
+        Target{id:own,account:node.owner.clone(),connection:None,platform:super::super::platform().into(),
             task_access:true,transfer_ref:true,structured_terminal:true,command_v2:true,wsl_terminal:cfg!(windows),project_agent_mcp:true,codex_control:false}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
@@ -174,10 +173,20 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     Ok(target)
 }
 pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Value {
-    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) || (kind=="command" && row["short"]==true) {json!(["get","output"])}
-        else if kind=="codex" {json!(["get","output","cancel","respond"])}
-        else{json!(["get","output","cancel"])};
-    let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"github"=>json!(["events"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
+    let ops: &[&str] = match kind {
+        "management" => &["get","output"],
+        "transfer" if !target.task_access => &["get","output"],
+        "command" if row["short"]==true => &["get","output"],
+        "codex" => &["get","output","cancel","respond"],
+        _ => &["get","output","cancel"],
+    };
+    let streams: &[&str] = match kind {
+        "command" => &["stdout","stderr"],
+        "codex" => &["result","events","stderr"],
+        "github" => &["events"],
+        "transfer" if target.task_access => &["results","log"],
+        _ => &["log"],
+    };
     let mut task=target.reference(kind,&row["id"],category);
     if kind=="transfer"&&row["task_owner"].is_object(){
         let owner=&row["task_owner"];
@@ -186,7 +195,10 @@ pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Va
         task["owner_member"]=owner["member"].clone();
         task["owner_incarnation"]=owner["incarnation"].clone();
     }
-    json!({"task":task,"phase":row["phase"],"record":row,"operations":ops,"streams":streams})
+    let mut result=json!({"phase":row["phase"],"operations":ops,"streams":streams});
+    result["task"]=task;
+    result["record"]=row;
+    result
 }
 fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
     let (op,write)=match id {
@@ -292,32 +304,51 @@ fn management_row(node:&Node,target:&Target,id:&Value,category:&str)->Result<Val
 fn task_list(node:&Node,a:&Value)->Result<Value> {
     let target=select(node,a,"owner_device",false)?;
     let kind=a["kind"].as_str().context("缺少任务类型")?;
-    if matches!(kind,"command"|"codex") {
-        let mut r=target.terminal(node,if kind=="command"{"background-list"}else{"codex-list"},&json!({
-            "limit":a["limit"].as_u64().unwrap_or(50),"cursor":a["cursor"].as_u64().unwrap_or(0)}))?;
-        let rows=r.as_object_mut().context("任务列表响应无效")?.remove("jobs").context("任务列表缺少 jobs")?;
-        r["tasks"]=json!(rows.as_array().context("后台命令列表无效")?.iter().cloned().map(|row|wrap(&target,kind,row,None)).collect::<Vec<_>>());
-        return Ok(r);
+    let cursor=a["cursor"].as_u64().unwrap_or(0);
+    let limit=a["limit"].as_u64().unwrap_or(50);
+    // The owner has already paged command, Codex and GitHub records.
+    if matches!(kind,"command"|"codex"|"github") {
+        let params=json!({"limit":limit,"cursor":cursor});
+        let github=kind=="github";
+        let mut page=match kind {
+            "github"=>target.owner_management(node,"list",&params)?,
+            "codex"=>target.terminal(node,"codex-list",&params)?,
+            _=>target.terminal(node,"background-list",&params)?,
+        };
+        let fields=page.as_object_mut().context(if github {"监听任务列表无效"} else {"任务列表响应无效"})?;
+        let jobs=fields.remove("jobs").context(if github {"缺少监听任务列表"} else {"任务列表缺少 jobs"})?;
+        let Value::Array(rows)=jobs else {bail!(if github {"监听任务列表无效"} else {"后台命令列表无效"})};
+        page["tasks"]=Value::Array(rows.into_iter().map(|row|wrap(&target,kind,row,None)).collect());
+        return Ok(page);
     }
-    let r=match kind {
-        "transfer"=>manage_read(node,&target.args(),"transfer-list",&json!({}))?,
-        "management"=>manage_read(node,&target.args(),"task-management-list",&json!({}))?,
+    let op=match kind {
+        "transfer"=>"transfer-list",
+        "management"=>"task-management-list",
         _=>bail!("未知任务类型"),
     };
-    let rows=r["jobs"].as_array().context("任务列表无效")?;
-    let total=rows.len();
-    let cursor=a["cursor"].as_u64().unwrap_or(0).min(total as u64) as usize;
-    let limit=a["limit"].as_u64().unwrap_or(50) as usize;
-    let tasks:Vec<_>=rows.iter().skip(cursor).take(limit).map(|row|
-        wrap(&target,kind,row.clone(),row["category"].as_str())).collect();
-    Ok(json!({"tasks":tasks,"total":total,"next_cursor":(cursor+limit<total).then_some(cursor+limit)}))
+    let mut all=manage_read(node,&target.args(),op,&json!({}))?;
+    let rows=all.get_mut("jobs").and_then(Value::as_array_mut).context("任务列表无效")?;
+    let (mut page, rows)=crate::node::offset_page(std::mem::take(rows),cursor,limit as usize);
+    page["tasks"]=Value::Array(rows.map(|row| {
+        let category=row["category"].as_str().map(str::to_owned);
+        wrap(&target,kind,row,category.as_deref())
+    }).collect());
+    Ok(page)
 }
 fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     let task=&a["task"];
     let kind=task["kind"].as_str().context("缺少任务类型")?;
-    let job=task["id"].as_str().context("缺少任务 ID")?;
-    let raw=if kind=="codex"{job.strip_prefix("codex_").context("Codex 任务 ID 无效")?}else{job};
-    ensure!(weviar_core::identity::hex_id(raw, if kind=="codex" {24} else {32}), "任务 ID 无效");
+    let job=if kind=="github" {
+        ensure!(task["owner_account"].is_string() && task["category"].is_null(),"请选择原 GitHub 监听任务及执行账户");
+        let id=task["id"].as_str().context("缺少监听 ID")?;
+        ensure!(id.strip_prefix("github_").is_some_and(|v|weviar_core::identity::hex_id(v,32)),"监听 ID 无效");
+        id
+    } else {
+        let id=task["id"].as_str().context("缺少任务 ID")?;
+        let raw=if kind=="codex"{id.strip_prefix("codex_").context("Codex 任务 ID 无效")?}else{id};
+        ensure!(weviar_core::identity::hex_id(raw, if kind=="codex" {24} else {32}), "任务 ID 无效");
+        id
+    };
     let cancel=id=="task.record.cancel";
     let mut selected=task.clone();
     if cancel {selected["connection"]=a["connection"].clone();}
@@ -326,7 +357,7 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     let category=task["category"].as_str();
     if kind=="management" {ensure!(category.is_some(),"管理任务须携带类别");}
     else {ensure!(category.is_none(),"此任务不应携带管理类别");}
-    let mut reference=target.reference(kind,&json!(job),category);
+    let mut reference=target.reference(kind,&task["id"],category);
     let mut transfer_params=json!({"job":job});
     if kind=="transfer"{
         transfer_binding(&target,task,&mut reference,&mut transfer_params)?;
@@ -336,14 +367,18 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
             "command"=>target.terminal(node,"background-cancel",&json!({"id":job}))?,
             "codex"=>target.terminal(node,"codex-cancel",&json!({"id":job}))?,
             "transfer"=>manage_write(node,&target.args(),"transfer-cancel",&transfer_params)?,
+            "github"=>target.owner_management(node,"cancel",&json!({"task_id":job}))?,
             _=>bail!("此类型任务没有取消接口"),
         };
-        return Ok(json!({"task":reference,"accepted":result["accepted"],"record":result}));
+        let mut response=json!({"task":reference,"accepted":result["accepted"]});
+        response["record"]=if kind=="github" {result["record"].clone()} else {result};
+        return Ok(response);
     }
     if id=="task.record.get" {
         let row=match kind {
             "command"=>target.terminal(node,"background-get",&json!({"id":job}))?,
             "codex"=>target.terminal(node,"codex-get",&json!({"id":job}))?,
+            "github"=>target.owner_management(node,"get",&json!({"task_id":job}))?,
             "transfer" if target.transfer_ref=>manage_read(node,&target.args(),"transfer-get",&transfer_params)?,
             "transfer"=>{
                 let r=manage_read(node,&target.args(),"transfer-list",&json!({}))?;
@@ -355,11 +390,18 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
         return Ok(wrap(&target,kind,row,category));
     }
     if id!="task.record.output" {bail!("未知任务操作");}
-    let stream=a["stream"].as_str().unwrap_or(match kind {"command"=>"stdout","codex"=>"result","transfer" if target.task_access=>"results",_=>"log"});
+    let stream=a["stream"].as_str().unwrap_or(match kind {"command"=>"stdout","codex"=>"result","github"=>"events","transfer" if target.task_access=>"results",_=>"log"});
     let offset=a["offset"].as_u64().unwrap_or(0);
     let mut result=match kind {
         "command"|"codex"=>target.terminal(node,if kind=="command"{"background-output"}else{"codex-output"},&json!({"id":job,"stream":stream,"offset":offset,
             "limit":a["limit"].as_u64().unwrap_or(if kind=="codex"{16000}else{65536}),"format":a["format"].as_str().unwrap_or("text")}))?,
+        "github"=>{
+            ensure!(a.get("format").is_none() && stream=="events",
+                "GitHub 监听输出为结构化 events，不使用文本或 Base64");
+            let limit=a["limit"].as_u64().unwrap_or(50);
+            ensure!((1..=100).contains(&limit),"每页 GitHub 事件数量必须为 1—100");
+            target.owner_management(node,"events",&json!({"task_id":job,"offset":offset,"limit":limit}))?
+        }
         "transfer"=>{
             ensure!(a.get("format").is_none()&&a.get("limit").is_none(),"复制结果沿用原有分页大小和格式");
             match stream {

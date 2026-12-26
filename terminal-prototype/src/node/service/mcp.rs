@@ -13,11 +13,14 @@ pub(super) use m2::COMMAND_V2;
 mod m3;
 mod m4;
 
-fn identity(node: &Node, local: &Value) -> String {
-    let device = node.device();
-    local["endpoint"].as_str().filter(|s| !s.is_empty())
-        .or_else(|| device["endpoint"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("local").to_owned()
+fn stored_identity(node: &Node) -> String {
+    node.device()["endpoint"].as_str().filter(|s| !s.is_empty()).unwrap_or("local").to_owned()
+}
+
+// Resolving a TaskRef needs no capability scan or SSH key read.
+fn identity(node: &Node) -> String {
+    let live = node.lifecycle.lock().unwrap().endpoint.clone();
+    if live.is_empty() { stored_identity(node) } else { live }
 }
 
 fn membership(mesh: &Value) -> &'static str {
@@ -58,7 +61,8 @@ fn mesh_status(mesh: &Value) -> Value {
 
 pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
     let local = node.local()?;
-    let local_id = identity(node,&local);
+    let local_id = local["endpoint"].as_str().filter(|s|!s.is_empty())
+        .map(str::to_owned).unwrap_or_else(||stored_identity(node));
     let directory: BTreeMap<String,Value> = node.peers.directory(&local,None)?.0
         .into_iter().filter_map(|v| {
             let id = v["id"].as_str()?.to_owned();
@@ -356,12 +360,10 @@ fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
     rows.retain(|row| (!paired || row["paired"] == true || row["local"] == true)
         && args["requires"].as_array().is_none_or(|requires| requires.iter().all(|cap|
             row["capabilities"].as_array().is_some_and(|caps| caps.contains(cap)))));
-    let total = rows.len();
-    let cursor = args["cursor"].as_u64().unwrap_or(0).min(total as u64) as usize;
-    let limit = args["limit"].as_u64().unwrap_or(50) as usize;
-    let next = cursor.saturating_add(limit);
+    let (mut result, rows) = crate::node::offset_page(rows, args["cursor"].as_u64().unwrap_or(0),
+        args["limit"].as_u64().unwrap_or(50) as usize);
     let brief = args["detail"] == "brief";
-    let page = rows.into_iter().skip(cursor).take(limit).map(|mut row| {
+    let page = rows.map(|mut row| {
         if let Some(fields) = row.as_object_mut() {
             if brief {
                 fields.retain(|field,_| matches!(field.as_str(),
@@ -379,7 +381,6 @@ fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
         }
         row
     }).collect::<Vec<_>>();
-    let mut result = json!({"total":total,"next_cursor":(next < total).then_some(next)});
     result["devices"] = Value::Array(page);
     result
 }
@@ -396,8 +397,7 @@ fn brief_directory(result:&mut Value) {
     }
 }
 fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> Result<Value> {
-    let local = node.local()?;
-    let local_id = identity(node,&local);
+    let local_id = identity(node);
     let id = args["device"].as_str().context("缺少目标设备")?;
     let (target,connection) = if id == "local" || id == local_id {
         if !args["connection"].is_null() {
@@ -586,7 +586,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
         "device.directory.list" => devices(node,args),
         "device.mesh.status" => {
             let mut result = mesh_status(&node.mesh_panel());
-            result["access_device"] = identity(node, &node.local()?).into();
+            result["access_device"] = identity(node).into();
             Ok(result)
         }
         "device.directory.get" => {
@@ -604,7 +604,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
             if let Some(fields) = req.as_object_mut() { fields.remove("detail"); }
             req["action"] = json!(if id == "storage.source.list" {"storage-sources"}else{"storage-browse"});
             let mut result = node.operate(&req)?;
-            result["access_device"] = json!(identity(node,&node.local()?));
+            result["access_device"] = json!(identity(node));
             if id == "storage.directory.browse" {
                 result["source"] = args["location"]["source"].clone();
                 if args["detail"] == "brief" { brief_directory(&mut result); }
@@ -616,8 +616,8 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
             request["action"] = json!(if id == "storage.file.info" { "storage-file-info" } else { "storage-file-read" });
             node.operate(&request)
         }
-        _ if id.starts_with("event.github.") ||
-            (id.starts_with("task.record.") && (args["kind"]=="github" || args["task"]["kind"]=="github")) => m4::invoke(node,id,args),
+        _ if id.starts_with("event.github.") => m4::invoke(node,id,args),
+        "task.record.respond" if args["task"]["kind"]=="github" => bail!("未知 GitHub 监听操作"),
         _ if id.starts_with("agent.codex.") || matches!(id,"task.record.respond"|"project.agent.sessions"|"agent.claude.project_open") => m3::invoke(node,id,args),
         _ if id.starts_with("terminal.") || id.starts_with("task.") => m2::invoke(node,id,args),
         _ => m1::invoke(node,id,args),

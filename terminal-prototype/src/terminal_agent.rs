@@ -166,7 +166,7 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
 const RUN_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 const TAIL: u64 = 2048;
 fn root()->Result<PathBuf> { store("command-jobs") }
-fn store(name:&str)->Result<PathBuf> {
+pub(crate) fn store(name:&str)->Result<PathBuf> {
     let home=terminal::home()?;
     node::private_directory(&home)?;
     #[cfg(unix)]
@@ -427,10 +427,8 @@ fn list(v:&Value)->Result<Value> {
     }
     rows.sort_by(|(_,a),(_,b)|b["created"].as_f64().unwrap_or(0.).total_cmp(&a["created"].as_f64().unwrap_or(0.))
         .then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
-    let total=rows.len();
-    let offset=offset.min(total as u64) as usize;
-    let mut page=Vec::new();
-    for (dir,mut row) in rows.into_iter().skip(offset).take(limit) {
+    let (mut result, page) = node::offset_page(rows, offset, limit);
+    result["jobs"] = Value::Array(page.map(|(dir,mut row)| {
         if active(&row) {
             // Resolve only the selected page against the persistent service.
             row=status_at(&dir).unwrap_or_else(|e|json!({"id":row["id"],"phase":"unknown","message":e.to_string()}));
@@ -438,10 +436,9 @@ fn list(v:&Value)->Result<Value> {
             row.as_object_mut().unwrap().remove("worker_key");
             row["cancel_requested"]=dir.join("cancel").exists().into();
         }
-        page.push(row);
-    }
-    Ok(json!({"jobs":page,"total":total,
-        "next_cursor":(offset+limit<total).then_some(offset+limit)}))
+        row
+    }).collect());
+    Ok(result)
 }
 fn output(v:&Value)->Result<Value> {
     let dir=find_job(string(v,"id")?)?;

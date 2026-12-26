@@ -37,7 +37,7 @@
 
 ## 项目与 Agent
 
-桌面 `agents.js` 按所选设备的实际能力展示对话。Claude Code 通过 `capabilities/catalog.rs` 的限定操作和已绑定的组件调用现有项目索引与消息分页。Codex 原生查询由 `agent/native.rs` 处理，支持 `agent.codex.control.v1` 的远端复用管理连接。`agent/owned.rs` 为派单和项目会话共用终态摘要索引，执行结果仍取自原任务。
+桌面 `agents.js` 按所选设备的实际能力展示对话。Claude Code 通过 `capabilities/catalog.rs` 的限定操作和已绑定的组件调用现有项目索引与消息分页。Codex 原生查询由 `agent/native.rs` 处理，支持 `agent.codex.control.v1` 的远端复用管理连接。`agent/owned.rs` 为派单和项目会话共用终态摘要索引，执行结果仍取自原任务。索引只复用终态记录，按引用排序后再复制当前页。执行端与接入端用 `node::offset_page` 对已排序结果分页，过滤和权限校验保留在各入口。
 
 协作台对同一阶段重复查询时返回第一次交接的问题，私密题与审批留在协作台。已发给 MCP 的问题先在 `answers.lock` 内固定回答摘要，再把回答文件交给工作进程。若两次写入间中断，只能用原回答补齐。原回答已被消费后，MCP 重试返回原票号，协作台拒绝重复提交。执行节点持有的任务由原账户确认回答后再记本机会话收据，离线时不改用本机任务文件。
 

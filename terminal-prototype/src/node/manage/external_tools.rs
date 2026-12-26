@@ -127,18 +127,18 @@ pub(super) fn execute(state: &Path, action: &str, p: &Value) -> Result<Value> {
             let limit = p["limit"].as_u64().filter(|n| (1..=MAX_TOOLS as u64).contains(n))
                 .context("外部工具分页大小无效。")? as usize;
             let cursor = p["cursor"].as_u64().filter(|n| *n <= MAX_TOOLS as u64)
-                .context("外部工具分页位置无效。")? as usize;
+                .context("外部工具分页位置无效。")?;
             registry.tools.sort_by(|a,b| a.tool.id.cmp(&b.tool.id));
             let matching: Vec<_> = registry.tools.iter().filter(|entry| {
                 let t = &entry.tool;
                 query.is_empty() || [&t.id, &t.name, &t.description].iter()
                     .any(|value| value.to_lowercase().contains(&query))
             }).collect();
-            let total = matching.len();
-            let page: Vec<_> = matching.into_iter().skip(cursor).take(limit).collect();
-            let next = cursor.saturating_add(page.len());
-            Ok(json!({"revision":registry.revision,"tools":page,"total":total,
-                "next_cursor":(next < total).then_some(next),"availability_source":"manual_registration"}))
+            let (mut result, page) = crate::node::offset_page(matching, cursor, limit);
+            result["revision"] = registry.revision.into();
+            result["availability_source"] = "manual_registration".into();
+            result["tools"] = Value::Array(page.map(|entry| json!(entry)).collect());
+            Ok(result)
         }
         "external-tools-put" => {
             exact_fields(p, &["revision", "tool"])?;

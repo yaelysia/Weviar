@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 
 fn access(node: &Node, action: &str, mut params: Value) -> Result<Value> {
-    let local = identity(node, &node.local()?);
+    let local = identity(node);
     params["action"] = action.into();
     let mut result = node.operate(&params)?;
     result["access_device"] = local.into();
@@ -112,7 +112,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
                         "跨设备或跨节点云盘复制必须保留选定来源的 connection");
                 }
             }
-            let owner=identity(node,&node.local()?);
+            let owner=identity(node);
             let mut request=json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]});
             for key in ["request_id","issued_at","executor_device","executor_connection","resume"]{if let Some(value)=a.get(key){request[key]=value.clone();}}
             let notice=notices::requested(node,a)?;

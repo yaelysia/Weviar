@@ -132,6 +132,16 @@ pub fn arch() -> String {
     format!("{os}-{cpu}")
 }
 
+/// Slice a sorted result before rendering it. The caller validates its own
+/// cursor and limit and attaches the rows under the protocol-specific field.
+pub(crate) fn offset_page<T>(rows: Vec<T>, cursor: u64, limit: usize) -> (Value, impl Iterator<Item = T>) {
+    let total = rows.len();
+    let start = cursor.min(total as u64) as usize;
+    let next = start.saturating_add(limit);
+    let result = json!({"total":total, "next_cursor":(next < total).then_some(next)});
+    (result, rows.into_iter().skip(start).take(limit))
+}
+
 pub fn json_file(path: &Path) -> Result<Value> {
     let bytes = fs::read(path)?;
     Ok(serde_json::from_slice(

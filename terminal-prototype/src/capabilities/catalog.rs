@@ -358,14 +358,12 @@ fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Op
     if !q.is_empty() {
         items.sort_by_key(|(score,primary,..)| std::cmp::Reverse((*score,*primary)));
     }
-    let total = items.len();
-    let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0).min(total as u64) as usize;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-    let next = cursor.saturating_add(limit);
+    let (mut result, page) = crate::node::offset_page(items, args["cursor"].as_u64().unwrap_or(0),
+        args["limit"].as_u64().unwrap_or(20) as usize);
     // Sort references and materialize only the requested page. A one-row
     // schema lookup must not clone every matching operation or device report.
     let detail = filter("detail");
-    let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,_,op,effective)| {
+    let matches: Vec<_> = page.map(|(_,_,op,effective)| {
         let mut row = if detail == Some("brief") { op.brief() } else { op.entry(detail == Some("schema")) };
         if let Some(device) = effective {
             row["availability"] = if detail == Some("brief") {
@@ -375,7 +373,6 @@ fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Op
         }
         row
     }).collect();
-    let mut result = json!({"total":total,"next_cursor":(next < total).then_some(next)});
     result["matches"] = Value::Array(matches);
     if detail == Some("brief") && selected.is_some() {
         result["availability_note"] = "Cached support only. raw_ssh does not imply helper access.".into();

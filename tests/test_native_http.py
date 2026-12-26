@@ -1202,7 +1202,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(task['owner_device'],target_id)
         self.assertEqual(created['phase'],'waiting_event')
         self.assertEqual(self.mcp('wait_for_github_event',watch_args)['task'],task)
-        self.assertEqual(self.mcp('list_tasks',{'owner_device':target_id,'kind':'github'})['total'],1)
+        for kind in ('transfer', 'github'):
+            end = self.mcp('list_tasks', {'owner_device': target_id, 'kind': kind, 'cursor': 1})
+            self.assertEqual((end['total'], end['tasks'], end['next_cursor']), (1, [], None))
+        self.assertIn('error', self.mcp('get_task', {'task': {**task, 'owner_account': 'wrong'}}, error=True))
         self.assertEqual(self.mcp('get_task',{'task':task})['record']['matched'],0)
         import uuid
         delivery=str(uuid.uuid4())
