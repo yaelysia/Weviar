@@ -9,17 +9,16 @@ use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::{rand::SystemRandom, signature::{Ed25519KeyPair, KeyPair}};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use weviar_core::membership;
 use std::{
     collections::{BTreeMap, BTreeSet}, fs::{self, File}, io::{BufReader, Write},
     path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, OnceLock},
 };
 
-const NORMAL_PROOF_BYTES: usize = 4 << 20;
-// The gateway frame is 8 MiB. Reserve room for removals, including their
-// causal parents, without exhausting the frame used by existing peers.
-const PROOF_LIMIT: usize = 7 << 20;
-use weviar_core::identity::{hash, hex, hex_id, key_line, payload, verify_prefixed, AUTH_CONTEXT, MIGRATION_CONTEXT};
+use ledger::{ReserveCheck, NORMAL_PROOF_BYTES, STORED_PROOF_BYTES as PROOF_LIMIT};
+use weviar_core::identity::{hex, hex_id, key_line, payload, verify_prefixed, AUTH_CONTEXT, MIGRATION_CONTEXT};
+#[cfg(test)]
+use weviar_core::identity::hash;
 pub use weviar_core::identity::{MemberRef, NativeAccess, Profile, SshAccess};
 const ENDED_CONTEXT: &[u8] = b"Weviar/admission-ended/v1\0";
 
@@ -108,9 +107,7 @@ fn sign_prefixed(state: &Path, context: &[u8], message: &[u8]) -> Result<String>
     Ok(STANDARD.encode(keys(state)?.sign(&payload(context,message)).as_ref()))
 }
 pub fn sign(state: &Path, data: &[u8]) -> Result<String> { sign_prefixed(state, AUTH_CONTEXT, data) }
-pub fn verify(member: &str, data: &[u8], signature: &str) -> Result<()> {
-    verify_prefixed(member, AUTH_CONTEXT, data, signature)
-}
+pub use weviar_core::identity::verify;
 
 fn end_path(state:&Path,endpoint:&str,member:&str,incarnation:&str)->Result<PathBuf> {
     ensure!(hex_id(endpoint,64) && hex_id(member,64) && hex_id(incarnation,32), "退域回执身份无效。");
@@ -273,14 +270,17 @@ pub(crate) struct WireSnapshot {
     pub digest: String,
 }
 impl Snapshot {
+    fn new(proof: Proof, view: View) -> Self {
+        Self { proof, view: Arc::new(view), wire: OnceLock::new(), history: OnceLock::new() }
+    }
+
     fn wire(&self) -> Result<WireSnapshot> {
         self.wire.get_or_init(|| {
             // Serialize and hash exactly once, including simultaneous first
             // handshakes. Preserve the original v1 JSON Value wire format.
             let value = serde_json::to_value(&self.proof).map_err(|e| e.to_string())?;
-            let mut hasher = Sha256::new();
-            serde_json::to_writer(&mut hasher, &value).map_err(|e| e.to_string())?;
-            Ok(WireSnapshot {value: Arc::new(value), view:Arc::clone(&self.view), digest:hex(&hasher.finalize())})
+            let digest = membership::digest(&value).map_err(|e| e.to_string())?;
+            Ok(WireSnapshot {value: Arc::new(value), view:Arc::clone(&self.view), digest})
         }).as_ref().cloned().map_err(|error| anyhow!("{error}"))
     }
 }
@@ -288,25 +288,9 @@ struct Cached { path: PathBuf, stamp: super::FileStamp, data:Arc<Snapshot> }
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
 
-fn verified_view(proof:&Proof)->Result<View> {
-    let view=proof.verify()?;
-    let bytes=serde_json::to_vec(proof)?.len();
-    if bytes>NORMAL_PROOF_BYTES || proof.entries.len()>ledger::CHANGE_LIMIT {
-        // Independently generated branches cannot consume the reserve by
-        // arriving in separate packets or by retiring the same identity twice.
-        // A withdrawal entry has at most 558 fixed bytes plus 67 per parent.
-        // The first local retirement may span every head, each next has one.
-        let remaining=view.members.keys().filter(|k|!view.removed.contains(*k)).count();
-        let reserve=if remaining==0 {0} else {768*remaining + 67*proof.heads().len()};
-        ensure!(proof.entries.len()+remaining<=ledger::LIMIT && bytes+reserve<=PROOF_LIMIT,
-            "织域没有足够空间保存所有现有身份的撤权记录。");
-    }
-    Ok(view)
-}
-
 fn checked(proof: Proof) -> Result<Snapshot> {
-    let view=Arc::new(verified_view(&proof)?);
-    Ok(Snapshot {proof,view,wire:OnceLock::new(),history:OnceLock::new()})
+    let view = proof.verify_with_reserve()?;
+    Ok(Snapshot::new(proof, view))
 }
 
 // The privileged Windows helper must never persist anything through the
@@ -469,8 +453,8 @@ pub fn known(state:&Path,endpoint:&str)->Result<bool>{
     Ok(load(state)?.is_some_and(|s|history_of(&s).iter().any(|p|p.endpoint==endpoint)))
 }
 pub fn last_profile(state:&Path,endpoint:&str)->Result<Option<Profile>>{
-    if let Some(p)=active(state)?.into_iter().find(|p|p.endpoint==endpoint){return Ok(Some(p));}
-    Ok(load(state)?.and_then(|s|s.view.latest.get(endpoint).cloned()))
+    Ok(load(state)?.and_then(|s| s.view.iter_active().find(|p|p.endpoint==endpoint)
+        .or_else(|| s.view.latest.get(endpoint)).cloned()))
 }
 
 fn signed(state:&Path, c: Checkpoint) -> Result<Signed> {
@@ -486,31 +470,31 @@ fn create_inner(state:&Path, local:&Profile, automatic:bool)->Result<()> {
     let _lock=lock(state)?;
     ensure!(current_profile(state)?.as_ref()==Some(local),"入域资料与本机不匹配。");
     if let Some(old)=load(state)? {
-        if old.view.active().iter().any(|p|p==local){return Ok(());}
+        if old.view.iter_active().any(|p|p==local){return Ok(());}
         ensure!(!automatic,"旧网络不能自动重新加入已退出的织域。");
-        ensure!(!old.view.active().iter().any(|p|p.member==local.member),"本机已加入织域。");
+        ensure!(!old.view.iter_active().any(|p|p.member==local.member),"本机已加入织域。");
         ensure!(!old.view.removed.contains(&Instance::from(local)), "请为重新入域生成新的身份。");
     }
     let event=signed(state,Checkpoint{domain:String::new(),parents:BTreeSet::new(),actor:Instance::from(local),
         change:if automatic {Change::Migrate(local.clone())} else {Change::Create(local.clone())}})?;
     let domain=event.id()?;
     let proof=Proof{version:local.wire_version(),domain:domain.clone(),entries:BTreeMap::from([(domain,event)])};
-    verified_view(&proof)?;
+    proof.verify_with_reserve()?;
     save(state,&proof)
 }
 
 fn with_change(state:&Path, s:&Snapshot, change:Change)->Result<Proof> {
     let normal = !matches!(change,Change::Remove(_));
     let actor=local_member(state)?;
-    let p=s.view.active().into_iter().find(|p|p.member==actor).context("本机已退出或不属于该织域。")?;
-    let event=signed(state,Checkpoint{domain:s.proof.domain.clone(),parents:s.proof.heads(),actor:Instance::from(&p),change})?;
+    let p=s.view.iter_active().find(|p|p.member==actor).context("本机已退出或不属于该织域。")?;
+    let event=signed(state,Checkpoint{domain:s.proof.domain.clone(),parents:s.proof.heads(),actor:Instance::from(p),change})?;
     let mut proof=s.proof.clone();
     proof.version=proof.version.max(event.checkpoint.change.required_version());
     proof.entries.insert(event.id()?,event);
     if normal {
         ensure!(ordinary_write_fits(&proof)?, "织域普通变更历史已满，保留空间只用于撤权。");
     }
-    verified_view(&proof)?;
+    proof.verify_with_reserve()?;
     Ok(proof)
 }
 
@@ -529,11 +513,11 @@ pub fn admission_offer(state:&Path, local:&Profile, applicant:&Profile)->Result<
     applicant.validate()?;
     let _lock=lock(state)?;
     let data=load(state)?.context("本机尚未加入织域。")?;
-    let active=data.view.active();
-    ensure!(local.member==local_member(state)? && active.iter().any(|p|p.same_enrollment(local)),
+    let active=||data.view.iter_active();
+    ensure!(local.member==local_member(state)? && active().any(|p|p.same_enrollment(local)),
         "接纳期间本机入域身份已变化。");
-    if active.iter().any(|p|p.same_enrollment(applicant)) {
-        ensure!(active.iter().any(|p|p==applicant),"入域资料与已有成员不一致。");
+    if active().any(|p|p.same_enrollment(applicant)) {
+        ensure!(active().any(|p|p==applicant),"入域资料与已有成员不一致。");
         return Ok(serde_json::to_value(&data.proof)?);
     }
     ensure!(!history_of(&data).iter().any(|p|!p.same_enrollment(applicant) &&
@@ -558,7 +542,7 @@ pub fn update_control_port(state:&Path, port:u16)->Result<bool> {
     let data=load(state)?.context("织域名册已变化。")?;
     if let Some(current)=current_profile(state)? {cleanup_rotated_keys(state,&current)?;}
     let local=local_member(state)?;
-    let Some(p)=data.view.active().into_iter().find(|p|p.member==local) else {return Ok(false);};
+    let Some(p)=data.view.iter_active().find(|p|p.member==local) else {return Ok(false);};
     if p.ssh_access.as_ref().is_none_or(|ssh|ssh.control_port==port) {return Ok(false);}
     append(state,&data,Change::ControlPort(port))?;
     Ok(true)
@@ -572,7 +556,7 @@ pub fn publish_native_access(state:&Path, access:&NativeAccess)->Result<bool> {
     let _guard=lock(state)?;
     let data=load(state)?.context("本机尚未加入织域。")?;
     let member=local_member(state)?;
-    let profile=data.view.active().into_iter().find(|p|p.member==member).context("本机已退出织域。")?;
+    let profile=data.view.iter_active().find(|p|p.member==member).context("本机已退出织域。")?;
     if let Some(current)=&profile.native_access {
         ensure!(current==access,"同一入域代次不能更换原生 CA。");
         return Ok(false);
@@ -597,41 +581,17 @@ pub fn retire_with_member(state:&Path,endpoint:&str,incarnation:&str,member:Opti
     append(state,&data,Change::Remove(key))
 }
 
-fn combined(local:&Snapshot, remote:Proof)->Result<(Snapshot,bool)>{
-    ensure!(remote.canonical()? == remote.domain, "远端织域标识无效。");
-    let mut proof=local.proof.clone();
-    let changed=proof.union(&remote)?;
-    let mut merged=checked(proof)?;
-    let mut allowed=local.proof.roots();
-    let roots=merged.proof.roots();
-    while allowed.len()<roots.len() {
-        let before=allowed.len();
-        for (a,b) in &merged.view.witnessed_unions {
-            if allowed.contains(a) || allowed.contains(b) {
-                allowed.insert(a.clone());
-                allowed.insert(b.clone());
-            }
-        }
-        if allowed.len()==before {break;}
-    }
-    let mut changed=changed;
-    if allowed.len()!=roots.len() {
-        // Already committed domain unions are permanent. A late proposal from
-        // a retired migration signer cannot bring in an unfamiliar root until
-        // a prior member confirms it. Independent withdrawals still converge.
-        merged.proof.retain_roots(&allowed)?;
-        changed=merged.proof.entries.len()!=local.proof.entries.len();
-        merged=checked(merged.proof)?;
-    }
-    ensure!(local.view.removed.is_subset(&merged.view.removed),"名册更新试图恢复已退役身份。");
-    Ok((merged,changed))
+fn combined(local: &Snapshot, remote: Proof) -> Result<(Snapshot, bool)> {
+    let (proof, view, changed) = local.proof.merge_anchored(&local.view, &remote, ReserveCheck::OnMerge)?;
+    Ok((Snapshot::new(proof, view), changed))
 }
+
 fn save_confirmed(state:&Path, snapshot:Snapshot)->Result<()> {
     let local=local_member(state)?;
-    let Some(actor)=snapshot.view.active().iter().find(|p|p.member==local).map(Instance::from) else {
+    let Some(actor)=snapshot.view.iter_active().find(|p|p.member==local).map(Instance::from) else {
         return save(state,&snapshot.proof);
     };
-    let members:BTreeSet<_>=snapshot.view.active().iter().map(Instance::from).collect();
+    let members:BTreeSet<_>=snapshot.view.iter_active().map(Instance::from).collect();
     let mut proof=snapshot.proof;
     let mut seen=BTreeSet::new();
     let mut pending:Vec<_>=proof.entries.iter().filter_map(|(id,e)| {
@@ -653,7 +613,7 @@ fn save_confirmed(state:&Path, snapshot:Snapshot)->Result<()> {
         let id=event.id()?;
         proof.entries.insert(id.clone(),event);
         if ordinary_write_fits(&proof)? {
-            verified_view(&proof)?;
+            proof.verify_with_reserve()?;
         } else {
             // This receipt is optional. A nearly full roster still accepts
             // the mandatory signed changes, particularly withdrawals.
@@ -694,12 +654,12 @@ pub fn adopt(state:&Path, remote:&Value, local:&Profile)->Result<()> {
     let next=match load(state)? {
         Some(old) if old.proof.domain==remote.domain => combined(&old,remote)?.0,
         Some(old) => {
-            ensure!(!old.view.active().iter().any(|p|p.member==local.member),"本机已加入其他织域。");
+            ensure!(!old.view.iter_active().any(|p|p.member==local.member),"本机已加入其他织域。");
             checked(remote)?
         }
         None=>checked(remote)?,
     };
-    ensure!(next.view.active().iter().any(|p|p==local),"织域名册没有包含本次入域身份。");
+    ensure!(next.view.iter_active().any(|p|p==local),"织域名册没有包含本次入域身份。");
     save_confirmed(state,next)
 }
 
@@ -715,23 +675,8 @@ pub fn self_departure_proof(state:&Path, profile:&Profile)->Result<Option<Value>
 
 fn departure_proof(state:&Path, profile:&Profile, self_only:bool)->Result<Option<Value>> {
     let Some(s)=load(state)? else {return Ok(None);};
-    let instance=Instance::from(profile);
-    if !s.view.removed.contains(&instance){return Ok(None);}
-    let Some((id,_))=s.proof.entries.iter().find(|(_,e)|
-        (!self_only || e.checkpoint.actor==instance) && matches!(&e.checkpoint.change,Change::Remove(key) if key==&instance))
-        else{return Ok(None);};
-    let mut pending=vec![id.as_str()];
-    let mut entries=BTreeMap::new();
-    while let Some(h)=pending.pop(){
-        if entries.contains_key(h){continue;}
-        let entry=&s.proof.entries[h];
-        pending.extend(entry.checkpoint.parents.iter().map(String::as_str));
-        entries.insert(h.to_owned(),entry.clone());
-    }
-    let mut result=Proof{version:1,domain:String::new(),entries};
-    result.version=result.required_version();
-    result.domain=result.canonical()?;
-    Ok(Some(serde_json::to_value(result)?))
+    let proof = membership::removal_from_view(&s.proof, &s.view, profile, self_only)?;
+    Ok(proof.map(serde_json::to_value).transpose()?)
 }
 
 #[cfg(test)]
@@ -741,24 +686,16 @@ pub fn standalone_active(remote:&Value)->Result<Vec<Profile>> {
     Ok(checked(decode(remote)?)?.view.active())
 }
 
-pub fn verify_removal(remote:&Value, profile:&Profile)->Result<bool> {
-    verify_departure(remote,profile,false)
+pub fn verify_removal(remote: &Value, profile: &Profile) -> Result<bool> {
+    verify_departure(remote, &[profile], false)
 }
 
-pub fn verify_self_departure(remote:&Value,profile:&Profile)->Result<bool> {
-    verify_departure(remote,profile,true)
+pub fn verify_self_departure(remote: &Value, profile: &Profile) -> Result<bool> {
+    verify_departure(remote, &[profile], true)
 }
 
-fn verify_departure(remote:&Value, profile:&Profile,self_only:bool)->Result<bool> {
-    let p=decode(remote)?;
-    let view=verified_view(&p)?;
-    let key=Instance::from(profile);
-    let heads=p.heads();
-    Ok(view.members.get(&key).is_some_and(|p|p.same_enrollment(profile)) &&
-        view.removed.contains(&key) && heads.len()==1 && heads.first().is_some_and(|id| {
-            let event=&p.entries[id].checkpoint;
-            (!self_only || event.actor==key) && matches!(&event.change,Change::Remove(t) if t==&key)
-        }))
+pub(super) fn verify_departure(remote: &Value, candidates: &[&Profile], self_only: bool) -> Result<bool> {
+    membership::verify_removal_for(&decode(remote)?, candidates, self_only, ReserveCheck::OnMerge)
 }
 
 // Invoked only over the old verified owner-account management transport.
@@ -767,9 +704,9 @@ pub fn migration_consent(state:&Path, target:&str)->Result<Value>{
     ensure!(hex_id(target,64),"迁入目标织域无效。");
     let data=load(state)?.context("尚未建立织域。")?;
     let local=local_member(state)?;
-    let p=data.view.active().into_iter().find(|p|p.member==local).context("本机已退役。")?;
+    let p=data.view.iter_active().find(|p|p.member==local).context("本机已退役。")?;
     ensure!(data.proof.domain!=target,"织域已经一致。");
-    let mut c=Consent{domain:data.proof.domain.clone(),target:target.into(),actor:Instance::from(&p),
+    let mut c=Consent{domain:data.proof.domain.clone(),target:target.into(),actor:Instance::from(p),
         heads:data.proof.heads(),signature:String::new()};
     c.signature=sign_prefixed(state,MIGRATION_CONTEXT,&c.message()?)?;
     Ok(serde_json::json!({"proof":data.proof,"consent":c}))
@@ -780,8 +717,8 @@ pub fn unify_migration(state:&Path, remote:&Value, expected_endpoint:&str)->Resu
     let local=load(state)?.context("尚未建立织域。")?;
     let other=checked(decode(&remote["proof"])?)?;
     let consent:Consent=serde_json::from_value(remote["consent"].clone())?;
-    let peer=other.view.active().into_iter().find(|p|p.endpoint==expected_endpoint &&
-        Instance::from(p)==consent.actor).context("迁入签名设备与原连接不一致。")?;
+    let peer=other.view.iter_active().find(|p|p.endpoint==expected_endpoint &&
+        Instance::from(*p)==consent.actor).context("迁入签名设备与原连接不一致。")?;
     let has_identity = |snapshot:&Snapshot, profile:&Profile| {
         snapshot.proof.entries.values().any(|entry| match &entry.checkpoint.change {
             Change::Create(p) | Change::Migrate(p) | Change::Include(p) =>
@@ -789,21 +726,21 @@ pub fn unify_migration(state:&Path, remote:&Value, expected_endpoint:&str)->Resu
             _=>false,
         })
     };
-    ensure!(!has_identity(&local,&peer) || local.view.active().contains(&peer),
+    ensure!(!has_identity(&local,peer) || local.view.iter_active().any(|p|p==peer),
         "旧连接不能替换或恢复已退役的成员。");
     let member=local_member(state)?;
-    let own=local.view.active().into_iter().find(|p|p.member==member).context("本机已退役。")?;
-    ensure!(!has_identity(&other,&own) || other.view.active().contains(&own), "本机已在对端织域退役或更换身份。");
+    let own=local.view.iter_active().find(|p|p.member==member).context("本机已退役。")?;
+    ensure!(!has_identity(&other,own) || other.view.iter_active().any(|p|p==own), "本机已在对端织域退役或更换身份。");
     ensure!(consent.target==local.proof.domain && consent.domain==other.proof.domain
         && consent.heads==other.proof.heads(),"迁入签名与织域版本不匹配。");
     let lh=local.proof.heads();
     let parents=lh.union(&consent.heads).cloned().collect();
-    let event=signed(state,Checkpoint {domain:local.proof.domain.clone(), parents, actor:Instance::from(&own),
+    let event=signed(state,Checkpoint {domain:local.proof.domain.clone(), parents, actor:Instance::from(own),
         change:Change::Unify {local_heads:lh, remote:consent}})?;
     let mut proof=local.proof.clone();
     proof.union(&other.proof)?;
     proof.entries.insert(event.id()?,event);
     ensure!(ordinary_write_fits(&proof)?, "织域普通变更历史已满，保留空间只用于撤权。");
-    verified_view(&proof)?;
+    proof.verify_with_reserve()?;
     save(state,&proof)
 }

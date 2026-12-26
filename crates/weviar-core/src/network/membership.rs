@@ -2,7 +2,7 @@
 //! This runs before native mTLS is available; it never serves business RPC.
 use super::{persist, read, unix_ms, Inner, RosterState, OVERSIZE};
 use crate::{identity::{self, MemberRef, Profile}, iroh_transport::{self, DialHint},
-    ledger::{Instance, Proof, View}, membership::{self as wire, *}, tls::NativeTrust, tunnel};
+    ledger::{Instance, Proof, ReserveCheck, View, NORMAL_PROOF_BYTES, STORED_PROOF_BYTES}, membership::{self as wire, *}, tls::NativeTrust, tunnel};
 use anyhow::{anyhow, ensure, Context, Result};
 use crate::iroh_transport::Dialer;
 use serde::{Deserialize, Serialize};
@@ -167,32 +167,9 @@ fn snapshot(inner: &Inner) -> Result<(Proof, View)> {
     Ok((roster.proof.clone().context("本机尚未加入织域。")?, roster.view.clone()))
 }
 
-fn combined(local: &Proof, local_view: &View, remote: &Proof) -> Result<(Proof, View)> {
-    ensure!(remote.canonical()? == remote.domain, "远端织域标识无效。");
-    let mut next = local.clone();
-    next.union(remote)?;
-    let mut view = next.verify()?;
-    // Match desktop mesh::combined: an offline legacy-domain union can add
-    // roots only after a prior member witnessed it. Independent removals still
-    // converge, and no merge is allowed to undo a known withdrawal.
-    let mut allowed = local.roots();
-    let roots = next.roots();
-    while allowed.len() < roots.len() {
-        let before = allowed.len();
-        for (left, right) in &view.witnessed_unions {
-            if allowed.contains(left) || allowed.contains(right) {
-                allowed.insert(left.clone());
-                allowed.insert(right.clone());
-            }
-        }
-        if allowed.len() == before { break; }
-    }
-    if allowed.len() != roots.len() {
-        next.retain_roots(&allowed)?;
-        view = next.verify()?;
-    }
-    ensure!(local_view.removed.is_subset(&view.removed), "名册更新试图恢复已退役身份。");
-    Ok((next, view))
+fn combined(local: &Proof, current: &View, remote: &Proof) -> Result<(Proof, View)> {
+    let (proof, view, _) = local.merge_anchored(current, remote, ReserveCheck::OnCommit)?;
+    Ok((proof, view))
 }
 
 /// Called under the same roster lock for adoption and ordinary anchored sync.
@@ -202,27 +179,20 @@ fn commit(inner: &Inner, incoming: Proof, first_adoption: bool, sender: Option<&
         else {
             ensure!(first_adoption, "普通同步不能建立新的织域信任。");
             let view = incoming.verify()?;
-            ensure!(view.active().iter().any(|p|p.same_enrollment(&inner.profile)
+            ensure!(view.iter_active().any(|p|p.same_enrollment(&inner.profile)
                 && p.native_access == inner.profile.native_access), "接纳名册没有包含本机实际原生身份。");
             (incoming, view)
         };
     if let Some(sender) = sender {
-        ensure!(view.active().iter().any(|p|MemberRef::from(p) == *sender), "发送此名册的成员授权已经失效。");
+        ensure!(view.iter_active().any(|p|MemberRef::from(p) == *sender), "发送此名册的成员授权已经失效。");
     }
     let bytes = serde_json::to_vec(&next)?.len();
-    ensure!(bytes <= 7 << 20, "合并后的名册超过大小限制。");
-    if bytes > 4 << 20 || next.entries.len() > crate::ledger::CHANGE_LIMIT {
-        // Keep the desktop writer's reserved capacity for every enrolled
-        // identity's removal, including the causal frontier of the first one.
-        let remaining = view.members.keys().filter(|key|!view.removed.contains(*key)).count();
-        let reserve = if remaining == 0 {0} else {768 * remaining + 67 * next.heads().len()};
-        ensure!(next.entries.len() + remaining <= crate::ledger::LIMIT && bytes + reserve <= 7 << 20,
-            "织域没有足够空间保存所有现有身份的撤权记录。");
-    }
+    ensure!(bytes <= STORED_PROOF_BYTES, "合并后的名册超过大小限制。");
+    next.check_reserve(&view, bytes)?;
     NativeTrust::from_verified_view(&view)?;
     persist(&inner.directory.join("roster.json"), &next, false)?;
     inner.trust.update_verified_view(&view)?;
-    current.active = view.active().iter().map(MemberRef::from).collect();
+    current.active = view.iter_active().map(MemberRef::from).collect();
     current.proof = Some(next);
     current.view = view;
     Ok(())
@@ -283,23 +253,13 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
     let signature = inner.identity.sign(&transcript("server", &hello, &challenge, &local_hash, "")?);
     tunnel::write_frame(stream, &Challenge { nonce:challenge.clone(), digest:local_hash.clone(), signature, ended:None }, HEADER_LIMIT).await?;
     let request: Request = tunnel::read_frame(stream, PROOF_LIMIT).await?;
-    if let Some(proof) = &request.proof {
-        ensure!(proof["domain"] == hello.domain, "织域证明与握手不匹配。");
-    } else {
-        ensure!(snapshot(&inner)?.0.domain == hello.domain, "缺少织域变更证明。");
-    }
-    let supplied = request.proof.as_ref().map(digest).transpose()?.unwrap_or_else(||local_hash.clone());
-    ensure!(supplied == hello.digest, "织域名册摘要不匹配。");
-    if hello.action != Action::Depart {
-        ensure!(request.departing.is_none(), "无效的织域请求。");
-        identity::verify(&hello.member, &transcript("client", &hello, &challenge, &local_hash, &supplied)?, &request.signature)?;
-    }
+    request.verify_client(&hello, &challenge, &local_hash, ||Ok(Some(snapshot(&inner)?.0.domain)))?;
     let sender = MemberRef { endpoint:hello.from.clone(), member:hello.member.clone(), incarnation:hello.incarnation.clone() };
     if hello.action == Action::Admit {
         let incoming = as_proof(request.proof.as_ref().context("缺少织域名册。")?)?;
         let view = incoming.verify()?;
-        ensure!(view.active().iter().any(|p|MemberRef::from(p) == sender)
-            && view.active().iter().any(|p|p == &inner.profile), "接纳操作的织域身份无效。");
+        ensure!(view.iter_active().any(|p|MemberRef::from(p) == sender)
+            && view.iter_active().any(|p|p == &inner.profile), "接纳操作的织域身份无效。");
         {
             let mut pending = inner.membership.pending.lock().map_err(|_|anyhow!("入域申请不可用。"))?;
             validate_application(&inner, pending.as_ref(), &hello)?;
@@ -328,8 +288,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
     let incoming = request.proof.as_ref().map(as_proof).transpose()?;
     let projected = if let Some(proof) = &incoming { combined(&local, &before, proof)?.1 } else { before.clone() };
     let matches = |p: &Profile|MemberRef::from(p) == sender;
-    let present = projected.active().iter().any(matches);
-    let known = before.active().into_iter().find(matches);
+    let present = projected.iter_active().any(matches);
+    let known = before.iter_active().find(|p|matches(p));
     if !present {
         if let Some(proof) = incoming.as_ref().filter(|p|wire::verify_removal(p, &inner.profile, false).unwrap_or(false)) {
             commit(&inner, proof.clone(), false, None)?;
@@ -338,23 +298,23 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
         }
         if known.is_none() {
             let old = before.members.values().find(|p|matches(p)).context("未知成员。")?;
-            let proof = wire::removal_proof(&local, old, false)?.context("未知成员。")?;
+            let proof = wire::removal_from_view(&local, &before, old, false)?.context("未知成员。")?;
             return respond(&inner, stream, &hello, &challenge,
                 Reply { projects:None, proof:Some(serde_json::to_value(proof)?), applied:true }).await;
         }
-        ensure!(known.as_ref().is_some_and(|old|incoming.as_ref()
+        ensure!(known.is_some_and(|old|incoming.as_ref()
             .is_some_and(|proof|wire::verify_removal(proof, old, false).unwrap_or(false))),
             "已退役的身份只能送达其退出记录。");
     }
     if let Some(proof) = incoming { commit(&inner, proof, false, present.then_some(&sender))?; applied(&inner).await?; }
     let (current, view) = snapshot(&inner)?;
-    let removed = if !view.active().iter().any(matches) {
+    let removed = if !view.iter_active().any(matches) {
         Some(view.members.values().find(|p|matches(p)).context("未知成员。")?)
     } else if !view.permits(&Instance::from(&inner.profile)) { Some(&inner.profile) } else { None };
-    let proof = if let Some(old) = removed { wire::removal_proof(&current, old, false)?.map(serde_json::to_value).transpose()? }
+    let proof = if let Some(old) = removed { wire::removal_from_view(&current, &view, old, false)?.map(serde_json::to_value).transpose()? }
         else {
             let value = serde_json::to_value(current)?;
-            (digest(&value)? != supplied).then_some(value)
+            (digest(&value)? != hello.digest).then_some(value)
         };
     // Native A2 does not exchange desktop project tables. Omitting projects is
     // already the old-client negotiation path and uses the original receipt.
@@ -428,8 +388,7 @@ async fn sync_to(inner: &Arc<Inner>, endpoint: &Dialer, target: &Profile) -> Res
     let reply = exchange_on(inner, endpoint, target, &proof, Action::Sync, None, &hint).await?;
     if let Some(incoming) = &reply.proof {
         let incoming = as_proof(incoming)?;
-        let removal = wire::verify_removal(&incoming, target, false)?
-            || wire::verify_removal(&incoming, &inner.profile, false)?;
+        let removal = wire::verify_removal_for(&incoming, &[target, &inner.profile], false, ReserveCheck::OnCommit)?;
         commit(inner, incoming, false, (!removal).then_some(&MemberRef::from(target)))?;
         applied(inner).await?;
     }
@@ -451,13 +410,13 @@ pub(super) async fn admit(inner: Arc<Inner>, code: &str, hint_json: &str) -> Res
     let (current, view) = snapshot(&inner)?;
     ensure!(view.permits(&Instance::from(&inner.profile)), "本机成员身份已失效。");
     ensure!(ticket.profile.endpoint != inner.profile.endpoint && ticket.profile.member != inner.profile.member, "不能接纳本机。");
-    if let Some(enrolled) = view.active().into_iter().find(|p|p.same_enrollment(&ticket.profile)) {
+    if let Some(enrolled) = view.iter_active().find(|p|p.same_enrollment(&ticket.profile)) {
         return Ok(json!({"accepted":true,"already_member":true,"profile":enrolled,"authorization_error":null}));
     }
     ensure!(current.entries.len() < crate::ledger::CHANGE_LIMIT, "织域普通成员变更历史已满。");
     let offer = current.changed(&MemberRef::from(&inner.profile),
         crate::ledger::Change::Include(ticket.profile.clone()), &inner.identity)?;
-    ensure!(serde_json::to_vec(&offer)?.len() <= 4 << 20, "接纳名册超过普通变更的大小限制。");
+    ensure!(serde_json::to_vec(&offer)?.len() <= NORMAL_PROOF_BYTES, "接纳名册超过普通变更的大小限制。");
     let endpoint = inner.running.lock().map_err(|_|anyhow!("核心状态不可用。"))?
         .as_ref().map(|r|r.endpoint.clone()).context("原生节点尚未启动。")?;
     let reply = timeout(Duration::from_secs(30), exchange_on(&inner, &endpoint, &ticket.profile,
@@ -485,7 +444,7 @@ async fn refresh_on(inner: Arc<Inner>, endpoint: &Dialer, forced: bool) -> Resul
     let targets = {
         let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
         if !roster.active.contains(&MemberRef::from(&inner.profile)) { return Ok(()); }
-        roster.view.active().into_iter().filter(|p|!p.same_enrollment(&inner.profile)).collect::<Vec<_>>()
+        roster.view.iter_active().filter(|p|!p.same_enrollment(&inner.profile)).cloned().collect::<Vec<_>>()
     };
     let now = unix_ms();
     let target = {

@@ -90,12 +90,16 @@ fn offline_roster_is_portable_and_old_retirement_does_not_revoke_rejoin() {
     merge(b.path(),&export(c.path()).unwrap()).unwrap();
     retire(b.path(),&pc.endpoint,&pc.incarnation).unwrap();
     let withdrawal=removal_proof(b.path(),&pc).unwrap().unwrap();
+    assert!(verify_departure(&withdrawal, &[&pa, &pc], false).unwrap());
+    assert!(!verify_departure(&withdrawal, &[&pa, &pb], false).unwrap());
+    assert!(!verify_departure(&withdrawal, &[&pc], true).unwrap());
     assert!(self_departure_proof(b.path(),&pc).unwrap().is_none());
     merge(c.path(),&withdrawal).unwrap();
     assert!(!active(c.path()).unwrap().contains(&pc));
     merge(c.path(),&admission).unwrap();
     let old_signature=sign(c.path(),b"session").unwrap();
     let new_pc=participant(c.path(),30,2);
+    assert!(!verify_departure(&withdrawal, &[&new_pc], false).unwrap());
     assert_ne!(new_pc.member,pc.member);
     assert!(verify(&new_pc.member,b"session",&old_signature).is_err());
     let mut old_control=new_pc.clone();

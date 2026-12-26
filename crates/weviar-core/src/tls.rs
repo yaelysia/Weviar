@@ -182,11 +182,10 @@ impl NativeTrust {
         let mut endpoints = BTreeSet::new();
         let mut certificates = BTreeSet::new();
         let mut public_keys = BTreeSet::new();
-        for profile in view.active() {
+        for profile in view.iter_active() {
             profile.validate()?;
             let Some(access) = &profile.native_access else { continue; };
-            access.validate()?;
-            let member = MemberRef::from(&profile);
+            let member = MemberRef::from(profile);
             let ca_der = STANDARD.decode(&access.ca_der)?;
             validate_ca(&ca_der)?;
             ensure!(endpoints.insert(member.endpoint.clone()), "原生端点对应多个现役身份。");

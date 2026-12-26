@@ -512,7 +512,7 @@ pub(super) fn sync(node:&Node, local:&mesh::Profile, target:&mesh::Profile) -> R
         }
     };
     if let Some(proof) = &reply.proof {
-        if mesh::verify_removal(proof,target)? || mesh::verify_removal(proof,local)? {
+        if mesh::verify_departure(proof, &[target, local], false)? {
             mesh::merge(state,proof)?;
         } else {
             mesh::merge_from_active(state,proof,&target.endpoint,&target.member,&target.incarnation)?;

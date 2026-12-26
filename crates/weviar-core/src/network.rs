@@ -164,7 +164,7 @@ impl NativeNode {
         let proof: Option<Proof> = read(&proof_file, PROOF_LIMIT, OVERSIZE)?;
         let view = proof.as_ref().map(Proof::verify).transpose()?.unwrap_or_else(View::default);
         let trust = NativeTrust::from_verified_view(&view)?;
-        let active = view.active().iter().map(MemberRef::from).collect();
+        let active = view.iter_active().map(MemberRef::from).collect();
         let capabilities = basic_capabilities();
         let capability_ids: Vec<_> = capabilities.iter().filter_map(|value|value["id"].as_str()).collect();
         let handler = Arc::new(SnapshotHandler::new(ReadOnlySnapshot {
