@@ -8,9 +8,8 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
 pub(super) const COPY_FLAGS: [&str; 12] = [
@@ -179,6 +178,25 @@ pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<boo
 }
 
 type PathIdentity = (String, String);
+
+pub(super) fn original(req: &Value) -> Value {
+    json!({"source":req["source"], "destination":req["destination"], "directory":req["directory"]})
+}
+
+pub(super) fn copy_id(req: &Value) -> Result<String> {
+    let request = req["request_id"].as_str();
+    let Some(id) = request.or(req["assigned_id"].as_str()) else { return rclone::token(); };
+    ensure!(super::dispatch_receipt::valid_id(id),
+        if request.is_some() { "复制 request_id 必须为32位小写十六进制。" } else { "复制任务编号无效。" });
+    Ok(id.to_owned())
+}
+
+pub(super) fn local_claims(source: &PathIdentity, target: &PathIdentity) -> Result<Vec<super::reservation::Claim>> {
+    [(source, false), (target, true)].into_iter()
+        .filter(|(identity, _)| identity.0 == "physical:local")
+        .map(|(identity, write)| super::reservation::Claim::new(Path::new(&identity.1), write))
+        .collect()
+}
 
 fn local_identity(exe: &Path, path: PathBuf, backend: &str) -> Result<PathIdentity> {
     match super::path_names::local(exe, &path, backend) {
@@ -554,21 +572,13 @@ impl Runtime {
     }
     fn copy_impl(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>, forced_id: Option<&str>)
         -> Result<(Value, Option<super::transfer::InlineRead>)> {
-        let requested_id = if forced_id.is_none() { req["request_id"].as_str().map(str::to_owned) } else { None };
-        let original_request = json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]});
-        if let Some(id) = &requested_id {
-            ensure!(super::dispatch_receipt::valid_id(id),
-                "复制 request_id 必须为32位小写十六进制。");
-            if let Some(reply)=self.replay_copy(id,&original_request)? {
-                return Ok((reply, None));
-            }
+        // Only an explicit request ID promises replay. An assigned or dispatched
+        // ID just names the job, and dispatch has its own durable start gate.
+        let id = match forced_id { Some(id) => id.to_owned(), None => copy_id(req)? };
+        let original_request = (forced_id.is_none() && req["request_id"].is_string()).then(|| original(req));
+        if let Some(reply) = self.replay_copy(&id, original_request.as_ref())? {
+            return Ok((reply, None));
         }
-        // An assigned ID only names the job. It does not promise a replay.
-        let id = match forced_id.or(requested_id.as_deref()).or(req["assigned_id"].as_str()) {
-            Some(id) => id.to_owned(),
-            None => rclone::token()?,
-        };
-        ensure!(super::dispatch_receipt::valid_id(&id), "复制任务编号无效。");
         let stage = self.starts.enter(&id);
         stage.at("检查来源和目标");
         let directory = req["directory"]
@@ -809,8 +819,8 @@ impl Runtime {
             Err(error)=>{
                 // Another submission may have published this same ID while
                 // we waited for its owner-resource acquisition lock.
-                if requested_id.is_some() {
-                    if let Some(reply)=self.replay_copy(&id,&original_request)? {return Ok((reply,None));}
+                if let Some(reply) = self.replay_copy(&id, original_request.as_ref())? {
+                    return Ok((reply, None));
                 }
                 return Err(error);
             }
@@ -824,12 +834,7 @@ impl Runtime {
             // when supported; otherwise retain the guarded SFTP fallback.
             grants.configure_archive(&mut plan,&source_arg,&target_arg)?;
         }
-        let mut local_claims=Vec::new();
-        for (identity,write) in [(&source_identity,false),(&target_identity,true)] {
-            if identity.0=="physical:local" {
-                local_claims.push(super::reservation::Claim::new(Path::new(&identity.1),write)?);
-            }
-        }
+        let local_claims = local_claims(&source_identity, &target_identity)?;
         // Only an ordinary member file with a confirmed owner grant can
         // bypass the staged copy. Cloud/legacy/custom backends are unchanged.
         let direct_limit = max_file_bytes.filter(|_| !directory && !uses_remote
@@ -853,8 +858,8 @@ impl Runtime {
         let reply = host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
-            if requested_id.is_some() {
-                if let Some(reply)=self.replay_copy(&id,&original_request)? {return Ok(reply);}
+            if let Some(reply) = self.replay_copy(&id, original_request.as_ref())? {
+                return Ok(reply);
             }
             if let Some(id)=forced_id{
                 // Inbound receipt pruning shares this admission lock. Do
@@ -871,15 +876,12 @@ impl Runtime {
             // Keep the account-local admission lock until job publication.
             // The independently launched archive helper can add proof
             // claims without taking this node process's jobs mutex.
-            let resource_table=if self.state.join("storage-reservations").is_dir(){
-                Some(super::reservation::Table::open(&self.state)?)
-            }else{None};
-            if let Some(table)=&resource_table{
-                table.reap(&self.state,&|g|self.resource_released(g))?;
-                if table.busy()? {
-                    ensure!(![&source_identity,&target_identity].iter().any(|i|i.0=="unverified:local"),"无法验证本机资源占用路径。");
-                    table.check(&local_claims,None)?;
+            let resource_table = self.reservations()?;
+            if let Some(table) = &resource_table {
+                if [&source_identity, &target_identity].iter().any(|i| i.0 == "unverified:local") {
+                    ensure!(!table.busy()?, "无法验证本机资源占用路径。");
                 }
+                table.check(&local_claims, None)?;
             }
             let mut proof_parent = source_proof_parent(&plan, &source_identity);
             for job in jobs.iter().filter(|row| row["phase"] == "running") {
@@ -913,7 +915,7 @@ impl Runtime {
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
-            if requested_id.is_some() { row["original_request"] = original_request.clone(); }
+            if let Some(request) = original_request { row["original_request"] = request; }
             if let Some(owner)=&task_owner {row["task_owner"]=serde_json::to_value(owner)?;}
             if forced_id.is_some(){row["dispatch_request_id"]=json!(id);}
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
@@ -945,28 +947,15 @@ impl Runtime {
                 });
                 return Ok(json!({"job":id,"task_owner":task_owner}));
             }
-            let launch=(||->Result<()>{
-                let launcher=self.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
-                let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
-                cmd.arg("__storage-transfer").arg(&job).envs(&env).env("RCLONE_LOG_FILE","").env("RCLONE_SYSLOG","false").env("RCLONE_LOG_SYSTEMD","false")
-                    .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-                crate::node::detached(&mut cmd);
-                let mut p=cmd.spawn()?;
-                let mut input=p.stdin.take().context("复制工作进程缺少输入。")?;
-                let request=json!({"commands":commands,"peer":plan,"segments":segments,
-                    "mkdir_if_missing":mkdir_if_missing});
-                let sent=serde_json::to_writer(&mut input,&request);let flush=input.flush();drop(input);
-                self.wait_for_transfer(p,row.clone());
-                sent?;flush?;Ok(())
-            })();
-            if let Err(err)=launch{row["phase"]=json!("error");row["error"]=json!(err.to_string());row["failure"]=json!({"code":"transfer_failed","message":err.to_string()});
-                crate::node::write_json(&job.join("job.json"),&row)?;return Err(err);}
-            self.invalidate(&row);Ok(json!({"job":id,"task_owner":task_owner}))
+            self.launch_transfer(&job, row, &env, json!({"commands":commands,"peer":plan,
+                "segments":segments,"mkdir_if_missing":mkdir_if_missing}))?;
+            Ok(json!({"job":id,"task_owner":task_owner}))
         })?;
         Ok((reply, inline))
     }
 
-    fn replay_copy(&self,id:&str,request:&Value)->Result<Option<Value>> {
+    fn replay_copy(&self, id: &str, request: Option<&Value>) -> Result<Option<Value>> {
+        let Some(request) = request else { return Ok(None); };
         let Some(old)=self.task_record(id)? else{return Ok(None);};
         ensure!(old["original_request"]==*request,"同一复制请求ID不能用于不同参数。");
         Ok(Some(json!({"job":id,"phase":old["phase"],"replayed":true,"task_owner":old["task_owner"]})))
@@ -1040,14 +1029,14 @@ mod tests {
         let path=runtime.folder().join(&id);
         crate::node::private_directory(&path)?;
         super::super::lifetime::persist(&path.join("job.json"),&row)?;
-        let before=runtime.replay_copy(&id,&request)?.unwrap();
+        let before=runtime.replay_copy(&id, Some(&request))?.unwrap();
         runtime.remove_history(&[row])?;
         assert!(!path.exists());
-        let after=runtime.replay_copy(&id,&request)?.unwrap();
+        let after=runtime.replay_copy(&id, Some(&request))?.unwrap();
         assert_eq!(after,before);
         assert_eq!(after["task_owner"],owner);
         let mut changed=request;changed["destination"]["path"]=json!("/another");
-        assert!(runtime.replay_copy(&id,&changed).is_err());
+        assert!(runtime.replay_copy(&id, Some(&changed)).is_err());
         assert!(runtime.task_record("../../another-account").is_err());
         Ok(())
     }

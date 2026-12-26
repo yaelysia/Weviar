@@ -1,17 +1,17 @@
 use super::super::{
     arch,
     components::{self, bin, executable},
-    data_home, detached, json_file, private_directory, write_json,
+    data_home, detached, json_file, operation_lock, private_directory, write_json,
 };
 use crate::agent::transport::ChildGroup;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, io};
+use std::env;
 
 pub(super) fn now() -> f64 {
     SystemTime::now()
@@ -145,14 +145,6 @@ fn folder(state: &Path, kind: &str) -> Result<PathBuf> {
 fn read_status(dir: &Path) -> Value {
     json_file(&dir.join("status.json")).unwrap_or_else(|_| json!({"phase":"idle"}))
 }
-fn lock(dir: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("operation.lock"))
-}
 fn fresh(v: &Value) -> bool {
     v["phase"] == "queued" && now() - v["created"].as_f64().unwrap_or(0.) < 30.
 }
@@ -162,7 +154,7 @@ pub fn job_status(state: &Path, kind: &str) -> Result<Value> {
     if !busy(&row) || fresh(&row) {
         return Ok(row);
     }
-    let file = lock(&dir)?;
+    let file = operation_lock(&dir)?;
     match file.try_lock() {
         Ok(()) => {
             row = read_status(&dir);
@@ -293,7 +285,7 @@ pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str,
     let dir = folder(state, kind)?;
     private_directory(&dir)?;
     let id = weviar_core::identity::random_hex::<16>()?;
-    let lock = lock(&dir)?;
+    let lock = operation_lock(&dir)?;
     lock.try_lock().context("该管理任务正在执行。")?;
     let old = read_status(&dir);
     ensure!(!fresh(&old), "该管理任务正在执行。");
@@ -331,7 +323,7 @@ pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str,
 }
 pub fn run_job(app: &Path, state: &Path, kind: &str, id: &str, action: &str) -> Result<()> {
     let dir = folder(state, kind)?;
-    let lock = lock(&dir)?;
+    let lock = operation_lock(&dir)?;
     // The parent holds this lock across spawn, then releases as it returns.
     // Matching the queued identity also makes duplicate worker starts harmless.
     lock.lock()?;

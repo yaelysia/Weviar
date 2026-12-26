@@ -394,7 +394,7 @@ impl Runtime {
         }
         row["id"] = json!(job.file_name().and_then(|s| s.to_str()).context("读取任务编号无效。")?);
         self.ledger.lock().unwrap().retain(std::slice::from_ref(&row), &self.folder(), now())?;
-        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(job.join("worker.lock"))?;
+        let lock = crate::node::open_lock(job.join("worker.lock"))?;
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => return Ok(()),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),

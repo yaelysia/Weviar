@@ -35,10 +35,7 @@ pub fn has_history(state:&Path)->Result<bool> {
 pub(super) fn lock(state: &Path) -> Result<File> {
     let dir = directory(state);
     private_directory(&dir)?;
-    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).read(true)
-        .open(dir.join("writer.lock"))?;
-    f.lock()?;
-    Ok(f)
+    Ok(super::exclusive_lock(dir.join("writer.lock"))?)
 }
 
 fn signing_path(state:&Path, member:&str)->Result<PathBuf> {

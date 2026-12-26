@@ -12,15 +12,7 @@ use std::{fs, io};
 pub fn install(app: &Path) -> Result<()> {
     let home = crate::node::data_home()?;
     crate::node::private_directory(&home)?;
-    let launcher = app
-        .parent()
-        .context("安装目录无效。")?
-        .join(if cfg!(windows) { "Wevia.exe" } else { "wevia" });
-    let launcher = if launcher.is_file() {
-        launcher
-    } else {
-        std::env::current_exe()?
-    };
+    let launcher = super::transfer::launcher(app)?;
     let binding = json!({"native":launcher});
     let path = home.join("storage-helper-v1.json");
     if crate::node::json_file(&path).ok().as_ref() != Some(&binding) {

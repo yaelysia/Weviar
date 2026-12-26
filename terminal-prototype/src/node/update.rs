@@ -1,7 +1,7 @@
 //! Detached updater. The selected slot changes only after its own PID, version,
 //! node identity and state directory have been verified over the loopback API.
 use super::{
-    arch, json_file, launch_node, node_log, private_directory, read_pid, version, write_json,
+    arch, json_file, launch_node, node_log, operation_lock, private_directory, read_pid, version, write_json,
     LocalNode, POLL,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -789,17 +789,6 @@ mod tests {
         }
         Ok(())
     }
-}
-
-// Windows LockFileEx requires read or write access. Append-only handles can
-// write the log but cannot hold the operation lock.
-fn operation_lock(folder: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(folder.join("operation.lock"))
 }
 
 // Keep the actual double-click entry separate from the currently executing slot.

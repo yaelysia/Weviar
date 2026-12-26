@@ -101,12 +101,12 @@ fn shell(v: &Value) -> Result<Command> {
     Ok(cmd)
 }
 fn lock(path: &Path) -> Result<File> {
-    let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    let f=crate::node::open_lock(path)?;
     f.try_lock().context("该请求正在处理，请查询原任务")?;
     Ok(f)
 }
 fn held(path:&Path)->Result<bool> {
-    let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    let f=crate::node::open_lock(path)?;
     match f.try_lock() {
         Ok(())=>Ok(false),
         Err(std::fs::TryLockError::WouldBlock)=>Ok(true),

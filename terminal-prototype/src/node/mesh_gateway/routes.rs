@@ -6,7 +6,7 @@ use crate::node::transport::ssh_binding;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::File,
     io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -108,8 +108,7 @@ impl Routes {
     // Hints are optional. Never wait for another proxy or hold a file lock
     // across a network operation. Re-read on update to merge parallel ranges.
     fn update(&self, key: &str, change: impl FnOnce(&mut Sample, u64) -> bool) {
-        let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(self.file.with_extension("lock")) else { return };
+        let Ok(lock) = crate::node::open_lock(self.file.with_extension("lock")) else { return };
         // Other tests start processes, which briefly inherit this descriptor.
         let held = if cfg!(test) { lock.lock().is_ok() } else { lock.try_lock().is_ok() };
         if !held { return; }

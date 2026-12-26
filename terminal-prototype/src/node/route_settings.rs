@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -63,17 +63,6 @@ fn load(state: &Path) -> Result<Settings> {
     };
     ensure!(bytes.len() <= MAX_SETTINGS_BYTES, "线路设置文件过大。");
     serde_json::from_slice(&bytes).context("线路设置文件无效。")
-}
-
-fn lock(state: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(state.join(LOCK_FILE))?;
-    file.lock()?;
-    Ok(file)
 }
 
 fn save(state: &Path, settings: &Settings) -> Result<()> {
@@ -191,7 +180,7 @@ pub(super) fn operate(state:&Path, v:&Value,
     let writing=match v.get("save") {
         None=>false,Some(Value::Bool(b)) if !probe=>*b,_=>anyhow::bail!("保存标记无效。")
     };
-    let guard=writing.then(||lock(state)).transpose()?;
+    let guard=writing.then(||super::exclusive_lock(state.join(LOCK_FILE))).transpose()?;
     let mut settings=load(state)?;
     if endpoint=="local" {
         ensure!(!probe && v.get("mode").is_none(),"请选择远端设备。");

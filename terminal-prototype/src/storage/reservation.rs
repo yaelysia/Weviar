@@ -174,12 +174,6 @@ pub(crate) struct Table {
     _lock: File,
 }
 
-fn lock(path: &Path) -> Result<File> {
-    let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-    f.lock()?;
-    Ok(f)
-}
-
 fn read(path: &Path) -> Result<Grant> {
     Ok(serde_json::from_value(node::json_file(path)?)?)
 }
@@ -226,7 +220,7 @@ fn live_sessions(folder: &Path, cancel: bool) -> Result<bool> {
             continue;
         }
         if cancel { File::create(folder.join("cancel"))?; }
-        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(folder.join("worker.lock"))?;
+        let f = crate::node::open_lock(folder.join("worker.lock"))?;
         match f.try_lock() {
             Ok(()) => {
                 let mut status = json!({"phase":"running","lifetime_version":1});
@@ -244,7 +238,7 @@ impl Table {
     pub(crate) fn open(state: &Path) -> Result<Self> {
         let root = state.join("storage-reservations");
         node::private_directory(&root)?;
-        let guard = lock(&root.join("admission.lock"))?;
+        let guard = node::exclusive_lock(root.join("admission.lock"))?;
         Ok(Self {root,_lock:guard})
     }
     fn dir(&self, id: &str) -> Result<PathBuf> {
@@ -508,7 +502,7 @@ impl Table {
         let parent=self.dir(id)?;
         let folder=parent.join("sessions").join(rclone::token()?);
         node::private_directory(&folder)?;
-        let guard=lock(&folder.join("worker.lock"))?;
+        let guard=node::exclusive_lock(folder.join("worker.lock"))?;
         grant.phase="active".into();
         grant.used=true;
         grant.idle_since=None;

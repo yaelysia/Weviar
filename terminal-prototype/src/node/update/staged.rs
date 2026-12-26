@@ -31,10 +31,7 @@ impl Package{
 pub(crate) fn valid_id(id:&str)->bool{
     weviar_core::identity::hex_id(id, 32)
 }
-fn lock(path:&Path)->Result<File>{
-    Ok(OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?)
-}
-use crate::node::sync_json as record;
+use crate::node::{exclusive_lock, open_lock, sync_json as record};
 fn now()->u64{
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -60,9 +57,8 @@ pub(crate) fn acquire(app:&Path,state:&Path,version:&str,target:&str)->Result<Ca
     let path=folder.join(format!("{}-{}.zip",package.name.trim_end_matches(".zip"),&package.digest[7..]));
     // Only identical assets serialize downloads. Different platforms can
     // fetch concurrently, and an active distribution holds a shared pin.
-    let build=lock(&path.with_extension("build.lock"))?;
-    build.lock()?;
-    let pin=lock(&path.with_extension("lock"))?;
+    let build = exclusive_lock(path.with_extension("build.lock"))?;
+    let pin=open_lock(path.with_extension("lock"))?;
     pin.lock_shared()?;
     if verify_archive(asset,&path).is_err(){
         pin.unlock()?;
@@ -83,7 +79,7 @@ pub(crate) fn acquire(app:&Path,state:&Path,version:&str,target:&str)->Result<Ca
     Ok(Cached{package,path,_pin:pin})
 }
 fn prune_cache(folder:&Path,current:&Path){
-    let Ok(guard)=lock(&folder.join("cache.lock"))else{return;};
+    let Ok(guard)=open_lock(folder.join("cache.lock"))else{return;};
     if guard.try_lock().is_err(){return;}
     let Ok(entries)=fs::read_dir(folder)else{return;};
     let mut items=entries.flatten().filter(|p|p.path().extension().and_then(|e|e.to_str())==Some("zip"))
@@ -93,9 +89,9 @@ fn prune_cache(folder:&Path,current:&Path){
     for (_,path) in items{
         if count<=4{break;}
         if path==current{continue;}
-        let Ok(build)=lock(&path.with_extension("build.lock"))else{continue;};
+        let Ok(build)=open_lock(path.with_extension("build.lock"))else{continue;};
         if build.try_lock().is_err(){continue;}
-        if let Ok(pin)=lock(&path.with_extension("lock")){
+        if let Ok(pin)=open_lock(path.with_extension("lock")){
             if pin.try_lock().is_ok()&&fs::remove_file(&path).is_ok(){
                 // Keep the small stable lock files: unlinking an open
                 // lock can split its identity between two waiting writers.
@@ -163,7 +159,7 @@ fn expire_prepared(root:&Path)->Result<usize>{
         let entry=entry?;
         if !entry.file_name().to_str().is_some_and(valid_id)||!entry.file_type()?.is_dir(){continue;}
         let folder=entry.path();
-        let Ok(guard)=lock(&folder.join("stage.lock"))else{continue;};
+        let Ok(guard)=open_lock(folder.join("stage.lock"))else{continue;};
         if guard.try_lock().is_err(){
             // A sealing stage still consumes its prepared-slot capacity.
             if read(&folder).is_ok_and(|r|r["phase"]=="prepared"){count+=1;}
@@ -189,7 +185,7 @@ fn expire_prepared(root:&Path)->Result<usize>{
 pub(crate) fn reap(state:&Path)->Result<()>{
     let root=state.join("updates/incoming");
     if !root.is_dir(){return Ok(());}
-    let guard=lock(&root.join("admission.lock"))?;
+    let guard=open_lock(root.join("admission.lock"))?;
     if guard.try_lock().is_err(){return Ok(());}
     expire_prepared(&root)?;
     // recover_install obtains operation/stage locks nonblocking, and never
@@ -208,12 +204,10 @@ pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
     let folder=incoming(state,&request.id)?;
     let root=folder.parent().unwrap();
     private_directory(root)?;
-    let admission=lock(&root.join("admission.lock"))?;
-    admission.lock()?;
+    let _admission = exclusive_lock(root.join("admission.lock"))?;
     let count=expire_prepared(root)?;
     private_directory(&folder)?;
-    let guard=lock(&folder.join("stage.lock"))?;
-    guard.lock()?;
+    let _guard = exclusive_lock(folder.join("stage.lock"))?;
     let row=if folder.join("receipt.json").is_file(){
         let row=read(&folder)?;
         check_request(&row,request)?;
@@ -286,8 +280,7 @@ fn seal(folder:&Path,package:&Package)->Result<()>{
 // lifecycle after this operation.
 pub(crate) fn seal_request(app:&Path,state:&Path,request:&Request)->Result<()>{
     let folder=incoming(state,&request.id)?;
-    let guard=lock(&folder.join("stage.lock"))?;
-    guard.lock()?;
+    let _guard = exclusive_lock(folder.join("stage.lock"))?;
     let mut row=read(&folder)?;
     check_request(&row,request)?;
     if matches!(row["phase"].as_str(),Some("installing"|"complete")){return Ok(());}
@@ -310,7 +303,7 @@ pub(crate) fn seal_request(app:&Path,state:&Path,request:&Request)->Result<()>{
 // packages here. Only a sealed receipt may launch the detached updater.
 pub(crate) fn admit(app:&Path,state:&Path,request:&Request,workbench:bool)->Result<Option<Child>>{
     let folder=incoming(state,&request.id)?;
-    let guard=lock(&folder.join("stage.lock"))?;
+    let guard=open_lock(folder.join("stage.lock"))?;
     // A concurrent seal/recovery must not make admission wait while holding
     // the node lifecycle lock.
     match guard.try_lock(){
@@ -355,7 +348,7 @@ fn recover_install(state:&Path,folder:&Path,row:&mut Value)->Result<()>{
         Err(std::fs::TryLockError::WouldBlock)=>return Ok(()),
         Err(std::fs::TryLockError::Error(e))=>return Err(e.into()),
     }
-    let guard=lock(&folder.join("stage.lock"))?;
+    let guard=open_lock(folder.join("stage.lock"))?;
     match guard.try_lock(){
         Ok(())=>(),
         Err(std::fs::TryLockError::WouldBlock)=>return Ok(()),
@@ -389,8 +382,7 @@ pub(crate) fn status(state:&Path,request:&Request)->Result<Value>{
 }
 pub(super) fn run_install(app:&Path,state:&Path,pid:u32,id:&str,workbench:bool)->Result<()>{
     let folder=incoming(state,id)?;
-    let guard=lock(&folder.join("stage.lock"))?;
-    guard.lock()?;
+    let _guard = exclusive_lock(folder.join("stage.lock"))?;
     let mut row=read(&folder)?;
     let request:Request=serde_json::from_value(row["request"].clone())?;
     ensure!(request.id==id&&row["phase"]=="installing","没有已受理的暂存安装请求。");
@@ -424,9 +416,8 @@ mod tests{
         let folder=dir.path();
         let paths=(0..6).map(|i|folder.join(format!("asset-{i}.zip"))).collect::<Vec<_>>();
         for path in &paths{fs::write(path,b"asset")?;}
-        let build=lock(&paths[0].with_extension("build.lock"))?;
-        build.lock()?;
-        let reader=lock(&paths[1].with_extension("lock"))?;
+        let _build = exclusive_lock(paths[0].with_extension("build.lock"))?;
+        let reader=open_lock(paths[1].with_extension("lock"))?;
         reader.lock_shared()?;
         prune_cache(folder,&paths[5]);
         assert!(paths[0].exists()&&paths[1].exists()&&paths[5].exists());

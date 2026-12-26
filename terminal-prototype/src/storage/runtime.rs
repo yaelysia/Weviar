@@ -254,12 +254,17 @@ impl Runtime {
         }
         Ok(self.prefix.get().unwrap())
     }
+    // Callers that admit a writer retain this lock until its receipt is visible.
+    pub(super) fn reservations(&self) -> Result<Option<super::reservation::Table>> {
+        if !self.state.join("storage-reservations").is_dir() { return Ok(None); }
+        let table = super::reservation::Table::open(&self.state)?;
+        table.reap(&self.state, &|grant| self.resource_released(grant))?;
+        Ok(Some(table))
+    }
+
     pub fn copying(&self) -> Result<bool> {
-        if records(&self.folder())?.iter().any(|j|j["phase"]=="running"){return Ok(true);}
-        if !self.state.join("storage-reservations").is_dir(){return Ok(false);}
-        let table=super::reservation::Table::open(&self.state)?;
-        table.reap(&self.state,&|g|self.resource_released(g))?;
-        table.busy()
+        if records(&self.folder())?.iter().any(|job| job["phase"] == "running") { return Ok(true); }
+        self.reservations()?.map_or(Ok(false), |table| table.busy())
     }
     pub fn reap(&self) {
         // Recover workers and settle expired reads in one scan. Progress logs
@@ -276,7 +281,7 @@ impl Runtime {
         self.pool.reap();
         self.sftp_paths.reap();
         self.read_cache.reap();
-        if self.state.join("storage-reservations").is_dir() {if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.reap(&self.state,&|g|self.resource_released(g));}}
+        let _ = self.reservations();
     }
     pub fn recover_helpers(&self, host: &impl Host) {
         if self.closed.load(Ordering::Acquire) || self.helper_recovery.load(Ordering::Acquire) { return; }

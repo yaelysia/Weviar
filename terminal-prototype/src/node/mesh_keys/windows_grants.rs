@@ -434,9 +434,7 @@ fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<B
     let _roster = projection_reader_guard(state, record.revision, wanted.is_some()).context(UPDATE_REQUIRED)?;
     let work = state.join("mesh");
     node::private_directory(&work)?;
-    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(work.join("ssh-grants.lock"))?;
-    lock.lock()?;
+    let _lock = node::exclusive_lock(work.join("ssh-grants.lock"))?;
     let id = weviar_core::identity::random_hex::<32>()?;
     let request = work.join("ssh-grants-request.json");
     let name = state_id(state)?;

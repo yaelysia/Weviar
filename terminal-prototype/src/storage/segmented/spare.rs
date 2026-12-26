@@ -4,7 +4,6 @@
 use super::*;
 use crate::node::mesh_gateway;
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
 
 const POLL: Duration = Duration::from_millis(75);
 
@@ -19,13 +18,7 @@ pub(in crate::storage) struct Activity {
 }
 
 fn open(path: PathBuf) -> Option<File> {
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .ok()
+    crate::node::open_lock(path).ok()
 }
 
 impl Activity {

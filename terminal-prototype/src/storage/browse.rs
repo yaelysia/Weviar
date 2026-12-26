@@ -99,6 +99,13 @@ impl Cache {
         });
     }
     pub fn invalidate(&self, row: &Value) {
+        // A phone download records only its verified physical destination.
+        if row["mode"] == "native" && row["target_identity"][0] == "physical:local" {
+            if let Some(path) = row["target_identity"][1].as_str() {
+                self.invalidate_native(Path::new(path));
+            }
+            return;
+        }
         let (Some(src), Some(folder), Some(target)) = (
             row["destination"]["source"].as_str(),
             row["destination"]["path"].as_str(),
@@ -536,6 +543,21 @@ mod tests {
     use super::*;
     use crate::node::{mesh, transport, write_json};
     use std::fs;
+
+    #[test]
+    fn phone_download_invalidates_only_its_desktop_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().to_string_lossy().into_owned();
+        let cache = Cache::default();
+        let local = ("local".into(), folder.clone(), "same-stamp".into());
+        let peer = ("peer/other".into(), folder, "connection".into());
+        let old = cache.folder(&local, false);
+        let remote = cache.folder(&peer, false);
+        cache.invalidate(&json!({"mode":"native","target_identity":["physical:local",root.path().join("item")]}));
+        assert!(!Arc::ptr_eq(&old, &cache.folder(&local, false)));
+        assert!(Arc::ptr_eq(&remote, &cache.folder(&peer, false)));
+        Ok(())
+    }
 
     #[test]
     fn mesh_pool_uses_the_selected_login_key_and_host_pin_without_v1_state() {

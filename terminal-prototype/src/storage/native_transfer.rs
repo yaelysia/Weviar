@@ -1,17 +1,16 @@
 //! Native sequential file worker admitted by the existing storage ledger.
 //! The detached owner retains its lock across control disconnects. Per-file
 //! receipts retain completed files; only an explicit resume retries unfinished work.
-use super::{copy,dispatch_receipt::valid_id,locations,native_client,native_peer,rclone,runtime::{Host,Runtime,records,now},cloud};
+use super::{copy,locations,native_client,native_peer,rclone,runtime::{Host,Runtime,records,now},cloud};
 use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},
-    process::{Command,Stdio},sync::atomic::Ordering};
+    sync::atomic::Ordering};
 use weviar_core::identity::MemberRef;
 
-fn original(req:&Value)->Value {json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]})}
 fn fingerprint(req:&Value)->Value {
-    let mut value=original(req);
+    let mut value=copy::original(req);
     // Native object references already bind the member enrollment and grant.
     // A refreshed local management connection must not change file intent.
     for field in ["source","destination"] {
@@ -37,17 +36,19 @@ fn native_identity(member:&MemberRef,location:&Value)->Result<(String,String)> {
 pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
     ensure!(source_member.is_some()!=dest_member.is_some(),"请选择手机与实际执行桌面之间的复制。");
     let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
-    let id=match req["request_id"].as_str() {Some(id)=>{ensure!(valid_id(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},
-        None=>match req["assigned_id"].as_str() {Some(id)=>{ensure!(valid_id(id),"复制任务编号无效。");id.to_owned()},None=>rclone::token()?}};
+    let id = copy::copy_id(req)?;
     let stage=rt.starts.enter(&id);
     stage.at("检查手机与桌面路径");
-    let folder=rt.folder(); let job=folder.join(&id); let request=original(req);let request_fingerprint=fingerprint(req);
-    let existing=rt.task_record(&id)?;
-    if let Some(old)=&existing {
-        ensure!(fingerprint(&old["native_request"])==request_fingerprint,"同一复制请求ID不能用于不同来源或目标。");
-        if req["resume"]!=true || old["phase"]=="running" || old["phase"]=="complete" {
-            return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
-        }
+    let folder = rt.folder();
+    let job = folder.join(&id);
+    let replay = |row: &Value, conflict: &str| -> Result<Option<Value>> {
+        ensure!(fingerprint(&row["native_request"]) == fingerprint(req), "{conflict}");
+        let retry = req["resume"] == true && row["phase"] != "running" && row["phase"] != "complete";
+        Ok((!retry).then(|| json!({"job":id,"phase":row["phase"],"replayed":true})))
+    };
+    let existing = rt.task_record(&id)?;
+    if let Some(old) = &existing {
+        if let Some(reply) = replay(old, "同一复制请求ID不能用于不同来源或目标。")? { return Ok(reply); }
     }
     let native_loc=if source_member.is_some(){&req["source"]}else{&req["destination"]};
     let member=source_member.as_ref().or(dest_member.as_ref()).unwrap();
@@ -88,12 +89,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         (regular_loc.source.clone(),regular_loc.path.clone())
     }else {("physical:local".into(),copy::canonical(&regular_path)?.to_string_lossy().into_owned())};
     let (source_identity,target_identity)=if source_member.is_some(){(native_identity,regular_identity)}else{(regular_identity,native_identity)};
-    let mut local_claims=Vec::new();
-    for (identity,write) in [(&source_identity,false),(&target_identity,true)] {
-        if identity.0=="physical:local" {
-            local_claims.push(super::reservation::Claim::new(Path::new(&identity.1),write)?);
-        }
-    }
+    let local_claims = copy::local_claims(&source_identity, &target_identity)?;
     let binds=vec![(member.endpoint.clone(),native_loc["connection"].as_str().context("缺少连接代次。")?.to_owned())];
     let cloud_scopes=cloud::scope(&req["source"],&req["destination"]);
     // Admission holds the host peer/lifecycle locks; read its metadata first.
@@ -102,23 +98,17 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let _guard=rt.jobs.lock().unwrap();
         ensure!(!rt.closed.load(Ordering::Acquire),"节点正在退出。");
         crate::node::private_directory(&folder)?;
-        if let Some(current)=rt.task_record(&id)? {
-            ensure!(fingerprint(&current["native_request"])==request_fingerprint,"同一请求ID参数冲突。");
-            if current["phase"]=="running" || current["phase"]=="complete" || req["resume"]!=true {
-                return Ok(json!({"job":id,"phase":current["phase"],"replayed":true}));
-            }
+        if let Some(current) = rt.task_record(&id)? {
+            if let Some(reply) = replay(&current, "同一请求ID参数冲突。")? { return Ok(reply); }
         }
         let mut jobs=records(&folder)?;
         jobs.retain(|row|row["id"]!=id);
         copy::check_running(&jobs,&cloud_scopes,&source_identity,&target_identity)?;
         // Match ordinary copy and reserve_resource: jobs before admission.
         // Keep the shared path lock until this native job is published.
-        let resource_table=if !local_claims.is_empty() && rt.state.join("storage-reservations").is_dir(){
-            Some(super::reservation::Table::open(&rt.state)?)
-        }else{None};
-        if let Some(table)=&resource_table{
-            table.reap(&rt.state,&|g|rt.resource_released(g))?;
-            table.check(&local_claims,None)?;
+        let resource_table = if local_claims.is_empty() { None } else { rt.reservations()? };
+        if let Some(table) = &resource_table {
+            table.check(&local_claims, None)?;
         }
         let clock=now();
         let old=copy::history_to_remove(&jobs,false);
@@ -135,7 +125,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let mut row=json!({"id":id,"name":name,"phase":"running","mode":"native","lifetime_version":1,
             "lifecycle":"active","created":created,"source":req["source"],"destination":req["destination"],
             "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
-            "native_request":request,"owner_device":owner_device});
+            "native_request":copy::original(req),"owner_device":owner_device});
         if !cloud_scopes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(clock as i64,0).unwrap().format("%Y-%m").to_string());}
         let plan=json!({"state":rt.state,"member":member,"direction":if source_member.is_some(){"pull"}else{"push"},
             "object":native_loc["object"],"local":regular_loc.path,"argument":regular_loc.argument,
@@ -143,17 +133,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
             "cloud_flags":flags,"request_id":id});
         super::lifetime::persist(&job.join("job.json"),&row)?;
         drop(resource_table);
-        let launch=(||->Result<()> {
-            let launcher=rt.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
-            let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
-            cmd.arg("__storage-transfer").arg(&job).envs(&env).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-            crate::node::detached(&mut cmd);
-            let mut child=cmd.spawn()?;let mut input=child.stdin.take().context("复制工作进程缺少输入。")?;
-            let sent=serde_json::to_writer(&mut input,&json!({"commands":[],"native":plan}));let flushed=input.flush();drop(input);
-            rt.wait_for_transfer(child,row.clone());sent?;flushed?;Ok(())
-        })();
-        if let Err(e)=launch {row["phase"]=json!("error");row["failure"]=json!({"code":"transfer_failed","message":e.to_string()});super::lifetime::persist(&job.join("job.json"),&row)?;return Err(e);}
-        rt.invalidate(&row);
+        rt.launch_transfer(&job, row, &env, json!({"commands":[],"native":plan}))?;
         Ok(json!({"job":id,"phase":"running","resumed":existing.is_some()}))
     })
 }

@@ -3,7 +3,7 @@
 use super::{copy, locations::Location, reservation::{MemberRef,WireClaim}, runtime::{Host,Peer,Runtime,records,receipt}, rclone::{self,Env}, lifetime};
 use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
-use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
+use std::{collections::BTreeMap,fs::{self,File},io::{Read,Write},path::{Path,PathBuf}};
 
 #[derive(Clone)]
 struct Held { peer:Peer, owner:MemberRef, grant:String, ticket:String, alias:String, ssh:Vec<String>, stream_port:Option<u16>, archive:bool }
@@ -142,9 +142,7 @@ pub(super) fn acquire(rt:&Runtime,host:&impl Host,id:&str,exe:&Path,env:&Env,sou
     if !groups.is_empty(){
         let file=result.file();
         crate::node::private_directory(file.parent().unwrap())?;
-        let guard=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(file.with_extension("lock"))?;
-        guard.lock()?;
-        result._guard=Some(guard);
+        result._guard = Some(crate::node::exclusive_lock(file.with_extension("lock"))?);
         ensure!(!file.try_exists()?,"此复制已有资源占用记录。");
     }
     for (_, (loc,peer,alias,scopes)) in groups{
@@ -193,7 +191,7 @@ impl Runtime {
             let entry=entry?;
             if entry.path().extension().and_then(|v|v.to_str())!=Some("json"){continue;}
             let lock_path=entry.path().with_extension("lock");
-            let lock=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
+            let lock=crate::node::open_lock(&lock_path)?;
             match lock.try_lock(){
                 Ok(())=>(),Err(std::fs::TryLockError::WouldBlock)=>continue,
                 Err(std::fs::TryLockError::Error(e))=>return Err(e.into()),

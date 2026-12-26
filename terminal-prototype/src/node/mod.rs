@@ -80,6 +80,21 @@ pub(crate) fn snapshot_stamp(file: &File) -> Option<FileStamp> {
     Some((file_identity(file, &meta)?, metadata_stamp(&meta)?, change))
 }
 
+// Windows 文件锁要求可读或可写的句柄。打开已有锁文件时保留内容。
+pub(crate) fn open_lock(path: impl AsRef<Path>) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+}
+
+pub(crate) fn exclusive_lock(path: impl AsRef<Path>) -> io::Result<File> {
+    let file = open_lock(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn operation_lock(folder: &Path) -> io::Result<File> {
+    open_lock(folder.join("operation.lock"))
+}
+
 pub fn private_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
