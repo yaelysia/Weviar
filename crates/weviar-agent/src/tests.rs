@@ -640,3 +640,15 @@ fn exercise_repair_with_new_input(op: &str, malformed_retry: bool) {
     }
     assert_eq!(*host.requests.lock().unwrap(), vec![true,false,true]);
 }
+
+#[test]
+fn minimum_input_fits_first_request_with_runtime_tools() {
+    let cfg = json!({"window":4096});
+    let required = minimum_input(&cfg, vec![]) as usize;
+    assert!((2049..4096).contains(&required));
+    let tools = inference_tools(&cfg, vec![]);
+    let mut history = vec![json!({"role":"system"}), json!({"role":"user","content":"你好"})];
+    skills::inject(&json!({}), &mut history, &tools);
+    assert!(context::prepare(&history, required - request_overhead(&tools)).is_ok());
+    assert!(minimum_input(&json!({"memory":true}), vec![]) > required as u64);
+}

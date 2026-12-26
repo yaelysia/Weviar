@@ -31,6 +31,30 @@ use std::{
 mod skills;
 use skills::SYSTEM;
 
+fn inference_tools(config: &Value, mut tools: Vec<Value>) -> Vec<Value> {
+    if config["events"] != true {
+        tools.retain(|t| t["function"]["name"] != "refresh_agent");
+    }
+    tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取长结果。继续时将上次的 next 直接作为 offset（从 0 开始），不要重读预览，不用字节数作偏移。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}}}));
+    continuity::add_tools(config, &mut tools);
+    tools
+}
+
+fn request_overhead(tools: &[Value]) -> usize {
+    context::estimate(&json!(tools)) + 512
+}
+
+/// Reserve the same tools and base instructions as the first inference, plus a short prompt.
+pub fn minimum_input(config: &Value, tools: Vec<Value>) -> u64 {
+    let tools = inference_tools(config, tools);
+    let mut messages = vec![
+        json!({"role":"system","content":SYSTEM}),
+        json!({"role":"user","content":"你好"}),
+    ];
+    skills::inject(&json!({}), &mut messages, &tools);
+    (request_overhead(&tools) + messages.iter().map(context::estimate).sum::<usize>() + 256) as u64
+}
+
 pub struct Inference<'a> {
     pub config: &'a Value,
     pub messages: &'a [Value],
@@ -611,15 +635,10 @@ impl Runtime {
         Ok(if useful { candidate } else { current })
     }
     fn run(&self, id: &str, cancel: &AtomicBool, config: &Value, host: &dyn Host) -> Result<()> {
-        let mut tools = host.tools();
-        if config["events"] != true {
-            tools.retain(|t| t["function"]["name"] != "refresh_agent");
-        }
-        tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取长结果。继续时将上次的 next 直接作为 offset（从 0 开始），不要重读预览，不用字节数作偏移。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["ref"]}}}));
-        continuity::add_tools(config, &mut tools);
+        let tools = inference_tools(config, host.tools());
         let window = config["window"].as_u64().unwrap_or(32768) as usize;
         let mut budget = window.saturating_sub(
-            context::estimate(&json!(tools)) + count(config, "max_tokens") as usize + 512,
+            request_overhead(&tools) + count(config, "max_tokens") as usize,
         );
         let mut retries = 0;
         loop {
