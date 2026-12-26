@@ -382,6 +382,24 @@ fn path(path: &Path) -> io::Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| error("Codex 需要 UTF-8 路径"))
 }
+/// Keep record boundaries intact for Git's NUL-delimited machine-readable output.
+/// Unlike diagnostic capture this stream starts at byte zero, without stderr.
+pub(super) fn git_output(cwd: &Path, args: &[&str]) -> io::Result<io::BufReader<File>> {
+    let mut file = tempfile::tempfile()?;
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks").arg("-C").arg(cwd)
+        .args(["-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "core.quotePath=false"])
+        .args(args)
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(file.try_clone()?);
+    let mut child = ChildGroup::spawn(&mut cmd)?;
+    let status = child.wait_for(Duration::from_secs(8))?.ok_or_else(|| error("读取 Git 工作区超时"))?;
+    if !status.success() {
+        return Err(error("无法读取 Git 工作区"));
+    }
+    file.rewind()?;
+    Ok(io::BufReader::new(file))
+}
+
 pub(super) fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks").arg("-C").arg(cwd).args(args);

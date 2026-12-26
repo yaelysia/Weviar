@@ -122,6 +122,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "codex-history" | "codex-sessions" | "codex-models" | "codex-submit" => &["arguments"],
         "codex-task-list" => &["limit","cursor"],
         "codex-task-progress" => &["id"],
+        "agent-workspace" if params["view"]=="files" && params.get("query").is_some() => &["workspace","view","query","offset"],
         "agent-workspace" => &["workspace","view"],
         "codex-task-get" | "codex-task-cancel" => &["id"],
         "codex-task-respond" => &["id", "request_id", "answers"],
