@@ -612,9 +612,12 @@ async function upload(files){
     const target=opened;
     if(!target){if(files.length)toast('请先打开会话，再上传或粘贴文件');return}
     for(const file of files){
-        const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result.split(',')[1]);r.onerror=()=>reject(r.error);r.readAsDataURL(file)});
         if(opened!==target)return;
-        const saved=await request('/api/cc-attachment',{...target,name:file.name,data});
+        const path=query('/api/cc-attachment',{id:target.id,session:target.session,terminal:target.terminal,name:file.name});
+        const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/octet-stream',
+            'X-Workspace-Token':document.querySelector('meta[name=workspace-token]').content},body:file});
+        const saved=await response.json();
+        if(!response.ok)throw Error(saved.error||'上传失败');
         if(opened!==target)return;insertDraft('@'+JSON.stringify(saved.path)+' ');
     }
 }
@@ -623,7 +626,16 @@ $('session-files').onclick=run(async()=>{const target=opened;if(!target)return;
     const files=await request(query('/api/cc-files',{id:target.id,session:target.session}));if(opened!==target)return;
     $('file-list').replaceChildren(...files.map(file=>{const link=node('a','',file.name);
         link.href=query('/api/attachment',{id:target.id,session:target.session,attachment:file.id});link.download=file.name;
-        const p=node('p');p.append(link);return p}));
+        const p=node('p');p.append(link);
+        if(file.draft)p.append(button('移除草稿附件',async()=>{
+            await request('/api/attachment-discard',{id:target.id,session:target.session,attachment:file.id});
+            p.remove();
+            if(opened===target){
+                editor.value=editor.value.replaceAll('@'+JSON.stringify(file.path),'');
+                editor.dispatchEvent(new Event('input'));
+            }
+        }));
+        return p}));
     if(!files.length)$('file-list').textContent='当前会话没有上传的附件';$('files').showModal()});
 const workspace=document.querySelector('.workspace');
 workspace.ondragover=e=>e.preventDefault();

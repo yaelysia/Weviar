@@ -239,6 +239,28 @@ class TerminalReattachment(unittest.TestCase):
         self.assertTrue(wb.confirm_awaiting_input(self.route,identifier,self.foreground))
         self.assertFalse(list(wb.awaiting_inputs(self.route)))
 
+    def test_terminal_upload_keeps_one_copy_and_discards_only_unclaimed_files(self):
+        import io, attachments
+        args = dict(terminal=self.terminal,session=self.foreground,action='attachment',name='demo file')
+        body = b'x'*(1024*1024)
+        def upload(length):
+            with patch.object(cc,'current_binding',return_value=self.info),patch.object(cc,'write_identity'):
+                return cc.operate(self.project,args,upload=(io.BytesIO(body),length))
+        with self.assertRaisesRegex(ValueError,'中断'):
+            upload(len(body)+1)
+        self.assertEqual(list((wb.folder(self.route)/'attachments').iterdir()),[])
+        item = upload(len(body))
+        root = attachments.path(self.route,item['id'])
+        self.assertFalse((root/'data').exists())
+        self.assertEqual(attachments.get(self.route,item['id'])[1].read_bytes(),body)
+        self.assertTrue(cc.session_files(self.project,self.foreground)[0]['draft'])
+        attachments.discard(self.route,item['id'])
+        self.assertFalse(root.exists())
+        item = upload(len(body))
+        attachments.claim_terminal_files(self.route,'@'+json.dumps(item['path']),self.foreground)
+        with self.assertRaisesRegex(ValueError,'已用于消息'):
+            attachments.discard(self.route,item['id'])
+
     def test_worktree_file_suggestions_share_the_verified_launch_directory(self):
         import native_runtime
         tree=self.workspace.parent/'other'

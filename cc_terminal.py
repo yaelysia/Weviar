@@ -544,6 +544,9 @@ def submit_message(info, text):
         return {'accepted':False,'needs_terminal':True}
     cursor = input_cursor(info)
     bridge.save(Path(info['run'])/'input.json', {'at':time.time()})
+    if 'upload' in text and 'attachments' in text:
+        import attachments
+        attachments.claim_terminal_files(info['route'], text, info['session'])
     if not paste_message(info,text,identity):
         return {'accepted':False,'partial':True,'needs_terminal':True,'cursor':cursor}
     return {'accepted':True,'cursor':cursor}
@@ -556,8 +559,16 @@ def session_files(project, sid):
     result = []
     for path in (wb.folder(route)/'attachments').glob('*/metadata.json'):
         item = wb.read(path, {})
-        if item and item.get('session_id') in (sid,None) and (path.parent/'data').is_file():
-            result.append({k:item.get(k) for k in ('id','name','size')})
+        if item and item.get('session_id') in (sid,None):
+            import attachments
+            try:
+                _, body = attachments.get(route,item['id'])
+            except ValueError:
+                continue
+            view = {k:item.get(k) for k in ('id','name','size')}
+            if item.get('terminal_upload') and (path.parent/'draft').is_file():
+                view.update(draft=True,path=str(body))
+            result.append(view)
     return result
 
 
@@ -1056,8 +1067,20 @@ def _with_preview(info, value, result):
     return result
 
 
-def operate(project, value):
+def operate(project, value, *, upload=None):
     route = sessions.resolve(project, value.get('session'), require=True)
+    if value.get('action') == 'attachment':
+        import attachments
+        if upload is None:
+            import base64, io
+            data = base64.b64decode(value.get('data',''), validate=True)
+            upload = io.BytesIO(data), len(data)
+        with attachments.terminal_upload(route, value.get('name'), *upload) as publish:
+            return _operate(project, route, value, publish)
+    return _operate(project, route, value)
+
+
+def _operate(project, route, value, publish=None):
     with wb.session_start_lock('interactive:' + wb.state(route)['session_id']):
         info = wb.read(record(route), {})
         key = value.get('terminal')
@@ -1097,18 +1120,8 @@ def operate(project, value):
         if action == 'resize':
             return rpc('cc-size', key, {'rows':value.get('rows'),'cols':value.get('cols')})
         if action == 'attachment':
-            import attachments
             write_identity(actual)
-            name = value.get('name')
-            if (not isinstance(name,str) or not name or Path(name).name != name or
-                    os.name == 'nt' and (':' in name or Path(name).is_reserved() or name.endswith((' ','.')))):
-                raise ValueError('执行设备不支持此附件名')
-            item = attachments.upload(route,name,value.get('data'))
-            meta, source = attachments.get(route,item['id'])
-            target = source.parent/'upload'/meta['name']
-            target.parent.mkdir()
-            shutil.copyfile(source,target)
-            return {'path':str(target),'name':meta['name']}
+            return publish(actual['session'])
         if action == 'cancel-wait':
             run = Path(info['run'])
             failure = run_event(info, 'limit.json')

@@ -4,6 +4,9 @@ import binascii
 import hashlib
 import json
 import re
+import os
+import shutil
+from contextlib import contextmanager
 import uuid
 
 
@@ -46,12 +49,66 @@ def upload(route, name, encoded):
     return value
 
 
+def terminal_path(folder, name):
+    if (not isinstance(name,str) or not name or name in ('.','..') or re.search(r'[/\\\x00-\x1f]', name)
+            or os.name == 'nt' and (':' in name or (folder/name).is_reserved() or name.endswith((' ','.')))):
+        raise ValueError('执行设备不支持此附件名')
+    return folder/'upload'/name
+
+
+@contextmanager
+def terminal_upload(route, name, stream, length):
+    """Stage one copy, then let the caller verify the current terminal before publication."""
+    identifier = uuid.uuid4().hex
+    folder = path(route, identifier)
+    target = terminal_path(folder, name)
+    target.parent.mkdir(parents=True)
+    try:
+        digest = hashlib.sha256()
+        image = None
+        remaining = length
+        with target.open('xb') as output:
+            while remaining:
+                block = stream.read(min(remaining, 256*1024))
+                if not block:
+                    raise ValueError('上传已中断，请重新选择文件')
+                if remaining == length:
+                    image = image_type(block)
+                digest.update(block)
+                output.write(block)
+                remaining -= len(block)
+        def publish(session):
+            meta = dict(id=identifier,name=name,size=length,kind='image' if image else 'file',
+                        media_type=image or 'application/octet-stream',sha256=digest.hexdigest(),
+                        session_id=session,at=wb().now(),terminal_upload=True)
+            (folder/'draft').touch()
+            wb().bridge.save(folder/'metadata.json', meta)
+            return dict(path=str(target),name=name,id=identifier)
+        yield publish
+    finally:
+        if not (folder/'metadata.json').is_file():
+            shutil.rmtree(folder,ignore_errors=True)
+
+
+def claim_terminal_files(route, text, session):
+    # Claim before the first possible paste. A partial terminal write can still contain a path.
+    with wb().LOCK:
+        for identifier in set(re.findall(r'([a-f0-9]{32})[/\\]+upload[/\\]+', text)):
+            folder = path(route,identifier)
+            meta, file = get(route,identifier)
+            if meta.get('session_id') != session:
+                raise ValueError('此附件属于另一会话，请重新添加')
+            if meta.get('terminal_upload') or terminal_path(folder,meta['name']).is_file():
+                (folder/'draft').unlink(missing_ok=True)
+
+
 def get(route, identifier):
     folder = path(route, identifier)
     value = wb().read(folder / 'metadata.json')
-    if not value or not (folder / 'data').is_file():
+    file = terminal_path(folder,value['name']) if value and value.get('terminal_upload') else folder/'data'
+    if not value or not file.is_file():
         raise ValueError('没有找到附件')
-    return value, folder / 'data'
+    return value, file
 
 
 def discard(route, identifier):
@@ -74,7 +131,14 @@ def discard(route, identifier):
         meta, file = get(route, identifier)
         if meta.get('session_id') != w.state(route).get('session_id'):
             raise ValueError('附件属于另一个会话')
-        file.unlink()
+        # Older terminal uploads kept an additional copy under upload/.
+        if (folder/'upload').is_dir():
+            if (folder/'upload').is_symlink():
+                raise ValueError('附件路径已变化')
+            terminal_path(folder,meta['name']).unlink(missing_ok=True)
+            (folder/'upload').rmdir()
+        if not meta.get('terminal_upload'):
+            file.unlink()
         (folder / 'metadata.json').unlink()
         (folder / 'draft').unlink()
         folder.rmdir()
