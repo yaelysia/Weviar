@@ -42,26 +42,15 @@ fn wait_state(rt: &Runtime, id: &str, want: &str) -> Value {
 
 #[test]
 fn lost_receipt_never_replays_a_write_on_resume() {
-    struct Lost(AtomicUsize);
-    impl Host for Lost {
-        fn access(&self, _: &str, _: &Value) -> Access {
-            Access::Write
-        }
-        fn tools(&self) -> Vec<Value> {
-            vec![json!({"function":{"name":"effect"}})]
-        }
-        fn call(&self, _: &str, _: Value) -> Result<Value> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            bail!("disconnected after commit")
-        }
-    }
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Write));
+    host.fail_call = true;
+    let host = Arc::new(host);
     let rt = memory_runtime();
-    let mut s = fixture();
-    let host = Arc::new(Lost(AtomicUsize::new(0)));
+    let mut s = fixture_in("Paused");
     let cfg = json!({"model":"mock","url":"http://localhost"});
-    let calls = vec![json!({"id":"a1","function":{"name":"effect","arguments":"{}"}})];
+    let calls = [tool_call("a1", "effect", json!({}))];
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
-    s["state"] = json!("Paused");
     rt.lock().unwrap().save(&s).unwrap();
     let flag = AtomicBool::new(false);
     for _ in 0..2 {
@@ -80,7 +69,7 @@ fn lost_receipt_never_replays_a_write_on_resume() {
     assert!(rt
         .request(&json!({"op":"resume","session":"a"}), host.clone(), cfg)
         .is_err());
-    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         rt.lock().unwrap().load("a").unwrap()["inflight"]["call"]["id"],
         "a1"
@@ -93,31 +82,22 @@ fn lost_receipt_never_replays_a_write_on_resume() {
     assert_eq!(closed["state"], "Cancelled");
     assert!(closed["inflight"].is_null());
     assert!(rt.request(&settle, host.clone(), Value::Null).is_err());
-    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn appended_input_supersedes_an_unapproved_write() {
-    struct Ask;
-    impl Host for Ask {
-        fn access(&self, _: &str, _: &Value) -> Access {
-            Access::Ask
-        }
-        fn tools(&self) -> Vec<Value> {
-            vec![json!({"function":{"name":"effect"}})]
-        }
-        fn call(&self, _: &str, _: Value) -> Result<Value> {
-            panic!("superseded write dispatched")
-        }
-    }
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
     let rt = memory_runtime();
     let mut s = fixture();
-    let calls = vec![json!({"id":"a1","function":{"name":"effect","arguments":"{}"}})];
+    let calls = [tool_call("a1", "effect", json!({}))];
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     s["pending"] = json!(["先检查"]);
     rt.lock().unwrap().save(&s).unwrap();
     let flag = AtomicBool::new(false);
-    assert!(rt.tool_round("a", &flag, &json!({}), &Ask, &Ask.tools(), &calls, 10000).unwrap());
+    assert!(rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 10000).unwrap());
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
     let s = rt.lock().unwrap().load("a").unwrap();
     assert!(s["approval"].is_null());
     assert!(text(&s["answers"][0]["content"]).contains("未提交"));
@@ -163,7 +143,6 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     }
     let host = Reader::default();
     let rt = memory_runtime();
-    let mut s = fixture();
     let calls: Vec<_> = [
         ("x", "{}"),
         ("y", "{ }"),
@@ -173,13 +152,8 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     .into_iter()
     .map(|(id, args)| json!({"id":id,"function":{"name":"get_device_status","arguments":args}}))
     .collect();
-    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
-    rt.lock().unwrap().save(&s).unwrap();
-    let flag = AtomicBool::new(false);
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 4000)
-        .unwrap();
+    let s = run_calls(&rt, &host, fixture(), &json!({}), 4000, &calls, 1);
     assert_eq!(*host.calls.lock().unwrap(), 2);
-    let mut s = rt.lock().unwrap().load("a").unwrap();
     assert_eq!(s["messages"].as_array().unwrap().len(), 6);
     for (reply, call) in s["messages"].as_array().unwrap()[2..].iter().zip(&calls) {
         assert_eq!(reply["tool_call_id"], call["id"]);
@@ -193,13 +167,9 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     assert!(text(&preview["preview"]).starts_with('{'));
     assert!(text(&preview["preview"]).ends_with('}'));
     let first_args = json!({"ref":preview["ref"],"offset":0,"limit":200});
-    let calls =
-        vec![json!({"id":"z","function":{"name":"read_result","arguments":first_args.to_string()}})];
-    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
-    rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 2000)
-        .unwrap();
-    let s = rt.lock().unwrap().load("a").unwrap();
+    let calls = [tool_call("z", "read_result", first_args)];
+    let s = run_calls(&rt, &host, s, &json!({}), 2000, &calls, 1);
+    assert_eq!(*host.calls.lock().unwrap(), 2);
     let more: Value = serde_json::from_str(text(&s["messages"][7]["content"])).unwrap();
     assert_eq!(more["next"], 200);
     assert_eq!(
@@ -1024,31 +994,9 @@ fn trimmed_old_results_keep_their_ref() {
 
 #[test]
 fn summary_source_omits_reasoning_and_private_fields() {
-    struct SummaryHost {
-        prompts: Mutex<Vec<Vec<Value>>>,
-    }
-    impl Host for SummaryHost {
-        fn tools(&self) -> Vec<Value> {
-            vec![]
-        }
-        fn candidates(&self) -> Vec<String> {
-            vec!["worker".into()]
-        }
-        fn call(&self, _: &str, _: Value) -> Result<Value> {
-            panic!("no tool call")
-        }
-        fn remote(
-            &self,
-            _: &str,
-            req: &Inference<'_>,
-            _: &mut dyn FnMut(&str),
-        ) -> Result<Value> {
-            self.prompts.lock().unwrap().push(req.messages.to_vec());
-            Ok(json!({"finish_reason":"stop","message":{"role":"assistant","content":"summary"},"usage":{"total_tokens":5}}))
-        }
-    }
     let rt = memory_runtime();
-    let host = Arc::new(SummaryHost { prompts: Mutex::new(vec![]) });
+    let host = ScriptHost::new();
+    host.reply(json!({"finish_reason":"stop","message":{"role":"assistant","content":"summary"}}));
     let s = json!({"id":"a","state":"WaitingModel","turn":1,"generation":1,"events":[],
         "messages":[
             {"role":"system","content":"rule"},
@@ -1063,10 +1011,11 @@ fn summary_source_omits_reasoning_and_private_fields() {
     rt.lock().unwrap().save(&s).unwrap();
     let cfg = json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":100,"window":1000});
     let history = rt
-        .history(&s, &cfg, 600, &AtomicBool::new(false), host.as_ref())
+        .history(&s, &cfg, 600, &AtomicBool::new(false), &host)
         .unwrap();
     assert!(!history.is_empty());
-    let prompts = host.prompts.lock().unwrap();
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    let prompts = host.requests.lock().unwrap();
     assert_eq!(prompts.len(), 1);
     let source = text(&prompts[0][1]["content"]);
     assert!(source.contains("list_devices"), "{source}");
@@ -1163,16 +1112,11 @@ fn large_results_are_complete_or_keep_head_tail_query_and_error() {
     let host = Big;
     let rt = memory_runtime();
     rt.lock().unwrap().save(&fixture()).unwrap();
-    let flag = AtomicBool::new(false);
     let run = |name: &str, args: Value| -> Value {
-        let calls = vec![json!({"id":"c","function":{"name":name,"arguments":args.to_string()}})];
-        let mut current = rt.lock().unwrap().load("a").unwrap();
-        push(&mut current, json!({"role":"assistant","tool_calls":calls}));
-        rt.lock().unwrap().save(&current).unwrap();
-        rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 100_000)
-            .unwrap();
+        let calls = [tool_call("c", name, args)];
         let current = rt.lock().unwrap().load("a").unwrap();
-        let last = current["messages"].as_array().unwrap().last().unwrap().clone();
+        let current = run_calls(&rt, &host, current, &json!({}), 100_000, &calls, 1);
+        let last = current["messages"].as_array().unwrap().last().unwrap();
         serde_json::from_str(text(&last["content"])).unwrap()
     };
     let small = run("small", json!({}));
@@ -1216,15 +1160,6 @@ fn large_results_are_complete_or_keep_head_tail_query_and_error() {
 
 #[test]
 fn query_matches_respect_result_cap_and_report_total() {
-    struct QueryHost;
-    impl Host for QueryHost {
-        fn tools(&self) -> Vec<Value> {
-            vec![json!({"function":{"name":"read_result"}})]
-        }
-        fn call(&self, _: &str, _: Value) -> Result<Value> {
-            bail!("unexpected call")
-        }
-    }
     let rt = memory_runtime();
     let g = rt.lock().unwrap();
     g.save(&fixture()).unwrap();
@@ -1233,8 +1168,8 @@ fn query_matches_respect_result_cap_and_report_total() {
     let body = "🧵İ".to_owned() + &format!("needle{}", "x".repeat(100)).repeat(30);
     g.db.execute("INSERT INTO results VALUES('a','r1',?)", params![body]).unwrap();
     drop(g);
-    let calls = vec![json!({"id":"q","function":{"name":"read_result","arguments":json!({"ref":"r1","query":"needle"}).to_string()}})];
-    rt.tool_round("a", &AtomicBool::new(false), &json!({}), &QueryHost, &QueryHost.tools(), &calls, 2000)
+    let calls = [tool_call("q", "read_result", json!({"ref":"r1","query":"needle"}))];
+    rt.tool_round("a", &AtomicBool::new(false), &json!({}), &Dummy, &[tool_def("read_result")], &calls, 2000)
         .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
     let out: Value = serde_json::from_str(text(&s["messages"][1]["content"])).unwrap();
@@ -1351,6 +1286,13 @@ impl ScriptHost {
 
     fn reply(&self, value: Value) {
         self.replies.lock().unwrap().push_back(value);
+    }
+
+    fn complete(self, cfg: Value, text: &str) -> Value {
+        let rt = memory_runtime();
+        let host = Arc::new(self);
+        let id = start(&rt, host.clone(), cfg, text);
+        wait_session_done(&rt, &id, &host, 1)
     }
 }
 
@@ -1798,18 +1740,12 @@ fn delay_wait_wakes_with_time_reached_notice() {
 
 #[test]
 fn task_wait_notice_includes_capped_result() {
-    let mut host = ScriptHost::new();
-    host.ready = Some(json!({
-        "task": {"kind":"command","id":"job","owner_device":"d","owner_account":"a"},
-        "phase": "complete",
-        "result": {"stdout": "x".repeat(20000)}
-    }));
-    host.reply(stop_reply("已看到结果"));
-    let host = Arc::new(host);
+    let task = task_ref("command", "job");
+    let host = ScriptHost::ready(json!({
+        "task":task, "phase":"complete", "result":{"stdout":"x".repeat(20000)}
+    }), &["已看到结果"]);
     let rt = memory_runtime();
-    let s = session_with_wait("Completed", json!({
-        "kind":"task","task":{"kind":"command","id":"job","owner_device":"d","owner_account":"a"}
-    }));
+    let s = session_with_wait("Completed", json!({"kind":"task","task":task}));
     rt.lock().unwrap().save(&s).unwrap();
     let done = wake_first(&rt, &host);
     let notice = wake_notices(&done).next().expect("missing wake notice");
@@ -1824,9 +1760,8 @@ fn task_wait_notice_includes_capped_result() {
 
 #[test]
 fn automatic_wake_does_not_bypass_approval() {
-    let mut host = ScriptHost::new();
+    let mut host = ScriptHost::with_tool("danger");
     host.ready = Some(json!({"ready":true}));
-    host.tools = vec![tool_def("danger")];
     host.grant = Some(("danger", Access::Ask));
     host.reply(calls_reply(&[("d1", "danger", json!({}))]));
     let host = Arc::new(host);
@@ -1935,10 +1870,7 @@ fn task_submissions_auto_follow_by_canonical_id_direct_and_wrapped() {
                 host.reply(calls_reply(&[("c1", direct, json!({"device":"d"}))]));
             }
             host.reply(stop_reply("已提交"));
-            let host = Arc::new(host);
-            let rt = memory_runtime();
-            let id = start(&rt, host.clone(), wake_cfg("r"), "提交任务");
-            let done = wait_session_done(&rt, &id, &host, 1);
+            let done = host.complete(wake_cfg("r"), "提交任务");
             assert_eq!(done["state"], "Completed");
             let waits = done["waits"].as_array().unwrap();
             assert_eq!(waits.len(), 1, "{op} wrapped={wrapped}: {done}");
@@ -1957,19 +1889,15 @@ fn task_submissions_auto_follow_by_canonical_id_direct_and_wrapped() {
 #[test]
 fn task_follow_skips_without_events_or_task_permission() {
     for (events, can_follow) in [(false, true), (true, false)] {
-        let mut host = ScriptHost::new();
+        let mut host = ScriptHost::with_tool("start_codex");
         host.can_follow = can_follow;
-        host.tools = vec![tool_def("start_codex")];
         host.grant = Some(("agent.codex.submit", Access::Write));
         host.call_result = json!({"task":task_ref("codex", "codex_1")});
         host.reply(calls_reply(&[("c1", "start_codex", json!({"device":"d"}))]));
         host.reply(stop_reply("已提交"));
-        let host = Arc::new(host);
-        let rt = memory_runtime();
         let mut cfg = wake_cfg("r");
         cfg["events"] = json!(events);
-        let id = start(&rt, host.clone(), cfg, "提交任务");
-        let done = wait_session_done(&rt, &id, &host, 1);
+        let done = host.complete(cfg, "提交任务");
         let answer = tool_answer(&done, "c1");
         assert_eq!(answer["task"]["id"], "codex_1", "{answer}");
         assert!(answer.get("following").is_none(), "{answer}");
@@ -2029,9 +1957,9 @@ fn unknown_submission_waits_for_recovered_receipt_before_following() {
         host.recover_result = recover;
         host.reply(calls_reply(&[("c1", "start_codex", json!({"device":"d"}))]));
         host.reply(stop_reply("已核对回执"));
-        Arc::new(host)
+        host
     };
-    let host = make_host(None);
+    let host = Arc::new(make_host(None));
     let rt = memory_runtime();
     let id = start(&rt, host.clone(), wake_cfg("r"), "提交任务");
     let paused = wait_state(&rt, &id, "Paused");
@@ -2040,10 +1968,7 @@ fn unknown_submission_waits_for_recovered_receipt_before_following() {
     assert_eq!(paused["error"], "agent.codex.submit 未取得确定回执，禁止重放。请核对原操作。连接中断，未取得回执");
 
     let receipt = json!({"task":task_ref("codex", "codex_1"), "phase":"running"});
-    let host = make_host(Some(receipt.clone()));
-    let rt = memory_runtime();
-    let id = start(&rt, host.clone(), wake_cfg("r"), "提交任务");
-    let done = wait_session_done(&rt, &id, &host, 1);
+    let done = make_host(Some(receipt)).complete(wake_cfg("r"), "提交任务");
     assert!(done["inflight"].is_null());
     let waits = done["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 1);
@@ -2054,10 +1979,9 @@ fn unknown_submission_waits_for_recovered_receipt_before_following() {
 
 #[test]
 fn refresh_agent_registers_agent_ready_wait() {
-    let mut host = ScriptHost::new();
+    let mut host = ScriptHost::with_tool("refresh_agent");
     host.bind_identity = json!("id");
     host.device_names.insert("d".into(), "开发机".into());
-    host.tools = vec![tool_def("refresh_agent")];
     host.grant = Some(("refresh_agent", Access::Read));
     host.call_result = json!({
         "accepted": true,
@@ -2065,10 +1989,7 @@ fn refresh_agent_registers_agent_ready_wait() {
     });
     host.reply(calls_reply(&[("r1", "refresh_agent", json!({"device":"d","provider":"codex"}))]));
     host.reply(stop_reply("等待服务就绪"));
-    let host = Arc::new(host);
-    let rt = memory_runtime();
-    let id = start(&rt, host.clone(), wake_cfg("r"), "刷新服务");
-    let done = wait_session_done(&rt, &id, &host, 1);
+    let done = host.complete(wake_cfg("r"), "刷新服务");
     let waits = done["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0]["condition"]["kind"], "agent_ready");
@@ -2750,11 +2671,10 @@ fn wait_descriptions_include_device_object_note_and_redaction() {
         assert!(detail.contains("Claude Code 会话"), "{detail}");
     }
     {
-        let mut host = ScriptHost::new();
+        let mut host = ScriptHost::with_tool("wait_for_event");
         host.device_names.insert("d".into(), "开发机".into());
         host.ready = Some(json!({"online":true,"device":"d"}));
         host.reply(stop_reply("完成"));
-        host.tools = vec![tool_def("wait_for_event")];
         let host = Arc::new(host);
         let rt = memory_runtime();
         let s = run_wait_tool(
@@ -3823,6 +3743,17 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     let same = request(poll.clone())?;
     assert_eq!(same["same"], true);
     assert!(same.to_string().len() < 200);
+    s["state"] = json!("Paused");
+    rt.lock()?.save(&s)?;
+    let changed = request(poll.clone())?;
+    assert_ne!(changed["version"], first["version"]);
+    assert_eq!(changed["state"], "Paused");
+    assert_eq!(changed["after"], 10000);
+    assert_eq!(changed["events"], json!([]));
+    let reset = request(json!({"op":"get","session":"a","after":u64::MAX}))?;
+    assert_eq!(reset["after"], 0);
+    assert_eq!(reset["events"], s["events"]);
+    s["state"] = json!("WaitingUser");
     event(&mut s, "assistant", "更新");
     rt.lock()?.save(&s)?;
     let next = request(poll)?;
