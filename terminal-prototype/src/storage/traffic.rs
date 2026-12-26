@@ -73,6 +73,9 @@ pub(super) fn scan_attempt(
         let Some(count) = network_bytes(stats) else {
             continue;
         };
+        // Older native logs may predate explicit process boundaries. A
+        // reset alone cannot distinguish restart from a progress rollback.
+        if count == 0 && high_water > result.attempt_base { result.uncertain = true; }
         let count = result.attempt_base.saturating_add(count);
         let delta = count.saturating_sub(high_water);
         high_water = high_water.max(count);

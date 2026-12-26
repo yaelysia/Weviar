@@ -232,6 +232,8 @@ class TrafficScan:
                         self.attempt_base = self.count or 0
                     if count is None:
                         continue
+                    if count == 0 and (self.count or 0) > self.attempt_base:
+                        self.uncertain = True
                     count += self.attempt_base
                     rate = event['stats'].get('speed')
                     self.speed = int(rate) if type(rate) in (int, float) and math.isfinite(rate) and 0 <= rate <= MAX_VALUE else None
