@@ -27,6 +27,7 @@ import uuid
 import live_updates as live
 import sync_merge as sync
 import git_history
+from tests import wait_for as poll
 from tests.ports import http_server
 
 REAL_REMOTE_FOLLOW = live.RemoteFollow
@@ -535,13 +536,8 @@ for line in sys.stdin:
         def rpc(method, route_id=route, **params):
             return ui.rpc_response(route_id, {'jsonrpc':'2.0','id':1,'method':method,'params':{**params,'_meta':META}})
         def wait(task_id):
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                result = rpc('tasks/get', taskId=task_id)['result']
-                if result['status'] != 'working':
-                    return result
-                time.sleep(.05)
-            self.fail('Codex task did not finish')
+            return poll(lambda: rpc('tasks/get', taskId=task_id)['result'],
+                        lambda row: row['status'] != 'working', seconds=10, what='Codex task finished')
         tool = next(tool for tool in rpc('tools/list')['result']['tools'] if tool['name'] == 'delegate_to_codex')
         self.assertIn({'required': ['task']}, tool['inputSchema']['anyOf'])
         for bad in ({'task': ' '}, {'task': 'valid', 'project': '/tmp'}, {'task': 'valid', 'write': 'true'}):
@@ -658,11 +654,8 @@ for line in sys.stdin:
                         self.assertEqual(ui.codex_tasks.questions_for(self.project_id), [])
                         if channel == 'cancel':
                             rpc('tasks/cancel', taskId=job)
-                            deadline = time.monotonic() + 5
-                            status = ui.codex_tasks.status(route, job)['status']
-                            while status == 'working' and time.monotonic() < deadline:
-                                time.sleep(.05)
-                                status = ui.codex_tasks.status(route, job)['status']
+                            status = poll(lambda: ui.codex_tasks.status(route, job)['status'],
+                                          lambda state: state != 'working', seconds=5, what='Codex task cancellation')
                             self.assertEqual(status, 'cancelled')
                             self.assertEqual(ui.codex_tasks.questions_for(route), [])
                             task = ui.codex_tasks.path(route, job)
@@ -702,10 +695,7 @@ for line in sys.stdin:
 
             ticket = rpc('tools/call', name=tool['name'], arguments={'task': '等待取消'})['result']
             try:
-                deadline = time.monotonic() + 5
-                while not (self.base / 'codex-started').exists() and time.monotonic() < deadline:
-                    time.sleep(.05)
-                self.assertTrue((self.base / 'codex-started').exists())
+                poll((self.base / 'codex-started').exists, seconds=5, what='Codex task started')
                 self.assertEqual(rpc('tasks/get', taskId=ticket['taskId'])['result']['status'], 'working')
             finally:
                 self.assertEqual(rpc('tasks/cancel', taskId=ticket['taskId'])['result']['resultType'], 'complete')
@@ -1572,11 +1562,9 @@ os.execv(provider, [provider, *command[2:]])
                 for index in range(2):
                     identifier=('00000000-0000-4000-8000-%012d'%index)
                     bridge.save(control/'inbox'/(identifier+'.json'),{'id':identifier,'text':'message '+str(index)})
-                    deadline=time.monotonic()+6
-                    while time.monotonic()<deadline:
-                        if (control/'stream.jsonl').exists() and ('message '+str(index)) in (control/'stream.jsonl').read_text():break
-                        time.sleep(.05)
-                    else:self.fail('Persistent worker did not process input')
+                    stream = control/'stream.jsonl'
+                    poll(lambda: stream.exists() and f'message {index}' in stream.read_text(),
+                         seconds=6, what=f'persistent worker input {index}')
                     self.assertTrue(thread.is_alive())
                 self.assertEqual(len(captured),1)
                 results=[json.loads(line) for line in (control/'stream.jsonl').read_text().splitlines() if json.loads(line).get('type')=='result']
@@ -1616,11 +1604,7 @@ for line in sys.stdin:
         original=subprocess.Popen;captured=[];errors=[]
         def fake(args,**kwargs):captured.append(args);return original([sys.executable,'-u','-c',program],**kwargs)
         def wait_for(predicate):
-            deadline=time.monotonic()+6
-            while time.monotonic()<deadline:
-                if predicate():return
-                time.sleep(.03)
-            self.fail('Native protocol event was not received')
+            poll(predicate, seconds=6, interval=.03, what='native protocol event')
         def run():
             try:rs.worker(launch)
             except BaseException as error:errors.append(error)

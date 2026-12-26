@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
-import time
 import unittest
 import uuid
 
@@ -87,14 +86,7 @@ class ProjectAgentMcpTest(unittest.TestCase):
                          'reasoning_effort':'high','web_search':'disabled','output_schema':{'type':'object'}}
 
             def wait(task):
-                deadline = time.monotonic()+20
-                while time.monotonic()<deadline:
-                    value = node.mcp('get_task',{'task':task})
-                    if value['phase']=='complete':
-                        return value
-                    self.assertNotIn(value['phase'],('error','cancelled','unknown'),value)
-                    time.sleep(.05)
-                self.fail(value)
+                return node.await_task(task, interval=.05, terminal=('error','cancelled','unknown'))
 
             def requests():
                 return [json.loads(line) for line in (node.home/'requests.jsonl').read_text().splitlines()]

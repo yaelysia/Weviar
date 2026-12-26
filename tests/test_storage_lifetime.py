@@ -1,4 +1,5 @@
 """Synthetic local subprocesses exercise copy ownership without network access."""
+from functools import partial
 import json
 import io
 import os
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from tests import wait_for
 import wevia_storage as storage
 import wevia_storage_lifetime as lifetime
 from wevia_update import write_json, read_json
@@ -19,14 +21,7 @@ from wevia_update import write_json, read_json
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def until(condition, seconds=6):
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        result = condition()
-        if result:
-            return result
-        time.sleep(.03)
-    raise AssertionError('condition did not become true')
+until = partial(wait_for, seconds=6, interval=.03)
 
 
 class LifetimeTest(unittest.TestCase):

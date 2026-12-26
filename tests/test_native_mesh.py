@@ -16,8 +16,9 @@ import tempfile
 import time
 import unittest
 
+from tests import wait_for as poll
 from tests.ssh_fixture import ssh_key, start_sshd
-from tests.test_native_http import NodeFixture
+from tests.test_native_http import NodeFixture, completed_copy
 
 
 PIGEONS = """
@@ -314,16 +315,18 @@ sys.exit(ssh.wait())
 
     def wait_for_dispatch(self, job):
         # A remote receipt need not appear in the local panel immediately.
-        deadline = time.monotonic() + 90
-        row = {}
-        while time.monotonic() < deadline:
+        def dispatched():
             rows = self.op('storage-status')['jobs']
-            row = next((item for item in rows if item['id'] == job), {})
-            if row.get('phase') in ('complete', 'error', 'cancelled'):
-                break
-            time.sleep(.25)
+            return next((item for item in rows if item['id'] == job), {})
+
+        row = poll(dispatched, lambda r: r.get('phase') in ('complete', 'error', 'cancelled'),
+                   seconds=90, interval=.25, what=f'dispatch {job}')
         self.test.assertEqual(row.get('phase'), 'complete', row)
         return row
+
+    def await_projects(self, matches):
+        return poll(lambda: self.op('project-list')['projects'], matches,
+                    seconds=45, interval=.2, what='项目定义收敛')
 
     def wait_for_mesh(self, matches):
         deadline=time.monotonic()+90
@@ -844,13 +847,8 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(recovered['job'], retry['request_id'])
 
             def check_copy_task(task):
-                deadline = time.monotonic() + 90
-                while time.monotonic() < deadline:
-                    result = a.mcp('get_task', {'task': task})
-                    if result['phase'] in ('complete', 'error', 'cancelled'):
-                        break
-                    time.sleep(.25)
-                self.assertEqual(result['phase'], 'complete', result)
+                # Unknown may still become determinate when the owner reconnects.
+                return a.await_task(task, seconds=90, interval=.25, terminal=('error', 'cancelled'))
 
             check_copy_task(recovered['task'])
             self.assertEqual((retry_target / source.name).read_bytes(), content)
@@ -873,14 +871,9 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(explicit['owner_device'], c.endpoint, explicit)
             check_copy_task(explicit['task'])
             self.assertEqual((third_target / local_source.name).read_bytes(), content)
-            deadline = time.monotonic() + 20
-            changes = []
-            while time.monotonic() < deadline:
-                changes = b.op('storage-status').get('directory_changes', [])
-                if any(e['destination']['path'] == str(third_target) for e in changes):
-                    break
-                time.sleep(.25)
-            self.assertTrue(any(e['destination']['path'] == str(third_target) for e in changes), changes)
+            poll(lambda: b.op('storage-status').get('directory_changes', []),
+                 lambda changes: any(e['destination']['path'] == str(third_target) for e in changes),
+                 seconds=20, interval=.25, what='copy destination change')
             self.assertIn(local_source.name, [e['name'] for e in
                           b.mcp('browse_files', {'location': local_target})['entries']])
 
@@ -1395,12 +1388,7 @@ sys.exit(2)
                 self.assertFalse((actual/'conflict').exists())
             finally:
                 permit.touch()
-            deadline=time.monotonic()+90
-            while time.monotonic()<deadline:
-                row=next(j for j in a.op('storage-status')['jobs'] if j['id']==job)
-                if row['phase']!='running':break
-                time.sleep(.1)
-            self.assertEqual(row['phase'],'complete',row)
+            completed_copy(lambda: a.op('storage-status'), job, seconds=90, interval=.1)
             self.assertEqual({p.name:p.read_bytes() for p in actual.iterdir()},
                              {p.name:p.read_bytes() for p in many.iterdir()})
             self.assertFalse(list(dest.glob('.wevia-path-*')))
@@ -1452,13 +1440,7 @@ sys.exit(2)
             def copy_to_local(source, *, directory):
                 job = a.op('storage-copy', source={**bound, 'path': str(source)},
                            destination={'source': 'local', 'path': str(dest)}, directory=directory)['job']
-                deadline = time.monotonic() + 60
-                while True:
-                    row = next(j for j in a.op('storage-status')['jobs'] if j['id'] == job)
-                    if row['phase'] != 'running' or time.monotonic() >= deadline:
-                        break
-                    time.sleep(.1)
-                self.assertEqual(row['phase'], 'complete', row)
+                completed_copy(lambda: a.op('storage-status'), job, seconds=60, interval=.1)
 
             copy_to_local(folder / 'member.bin', directory=False)
             self.assertEqual((dest / 'member.bin').read_bytes(), payload)
@@ -1533,11 +1515,7 @@ sys.exit(2)
         self.assertEqual(rest['text'], 'ture')
         self.assertEqual(rest['sampled_at'], body['sampled_at'])
 
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            if any(p['id'] == project and len(p['directories']) == 2 for p in b.op('project-list')['projects']):
-                break
-            time.sleep(.2)
+        b.await_projects(lambda rows: any(p['id'] == project and len(p['directories']) == 2 for p in rows))
         other = context(b, remote['directory_id'])
         self.assertEqual(other['working_directory'], made['path'])
         self.assertEqual({d['device_id']: d['access'] for d in other['directories']},
@@ -1807,16 +1785,6 @@ class CatalogNode(MeshNode):
         adapter.chmod(0o700)
         self.activate()
         self.restart()
-
-    def await_projects(self, matches):
-        deadline = time.monotonic() + 45
-        while True:
-            rows = self.op('project-list')['projects']
-            if matches(rows):
-                return rows
-            if time.monotonic() >= deadline:
-                self.test.fail(f'项目定义未收敛：{rows}')
-            time.sleep(.2)
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux member transport fixture')

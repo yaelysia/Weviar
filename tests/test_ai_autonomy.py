@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 
+from tests import wait_for
 from tests.test_ai_runtime import AiNode, ModelGateway
 
 
@@ -59,15 +60,17 @@ class AssistantTest(unittest.TestCase):
         return self.ai("save", node, revision=saved["revision"], profile={**self.profile, **kwargs})
 
     def wait(self, session, state="Completed", seconds=20):
-        end = time.monotonic()+seconds
-        while time.monotonic() < end:
-            data = self.ai("get", session=session)
-            if data["state"] == state:
-                return data
-            if data["state"] == "Paused":
-                break
-            time.sleep(.1)
-        self.fail(data)
+        data = wait_for(lambda: self.ai("get", session=session),
+                        lambda row: row["state"] in (state, "Paused"),
+                        seconds=seconds, interval=.1, what=f"session {session}: {state}")
+        self.assertEqual(data["state"], state, data)
+        return data
+
+    def wait_after_wake(self, session, *, seconds, requests=4):
+        # A completed answer alone can be the one that originally registered the wait.
+        return wait_for(lambda: self.ai("get", session=session),
+                        lambda row: row["state"] == "Completed" and not row["waits"] and len(self.inputs) >= requests,
+                        seconds=seconds, interval=.2, what=f"session {session} after wake")
 
     def notice(self, message):
         self.assertTrue(message.startswith("【织域通知，不是用户的话】"), message)
@@ -445,14 +448,7 @@ class AssistantTest(unittest.TestCase):
         registered=json.loads(self.inputs[2][1]["messages"][-1]["content"])
         self.assertEqual(registered.get("registered"),True,registered)
         self.assertEqual(result["waits"][0]["condition"]["kind"],"agent_ready")
-        end=time.monotonic()+35
-        while time.monotonic()<end:
-            result=self.ai("get",session=sid)
-            if result["state"]=="Completed" and not result["waits"] and len(self.inputs)>=4:
-                break
-            time.sleep(.2)
-        else:
-            self.fail(result)
+        result = self.wait_after_wake(sid, seconds=35)
         self.assertEqual(result["budget"]["calls"],4)
         report=self.notice(self.inputs[3][1]["messages"][-1]["content"])
         self.assertEqual(report.get("sessions_on_page"),1,report)
@@ -668,14 +664,7 @@ class AssistantTest(unittest.TestCase):
         self.ai("memory-save", name="style", value="preferred")
         self.a.reap()
         self.a.boot()
-        end = time.monotonic() + 15
-        while time.monotonic() < end:
-            result = self.ai("get", session=sid)
-            if result["state"] == "Completed" and not result["waits"] and len(self.inputs) >= 4:
-                break
-            time.sleep(.2)
-        else:
-            self.fail(result)
+        result = self.wait_after_wake(sid, seconds=15)
         self.assertEqual(len(self.inputs), 4)
         self.assertEqual(sum(1 for e in result["events"] if e.get("text", "").endswith("继续执行")), 1)
         self.assertNotIn("preferred", json.dumps(self.inputs[-1][1]))
@@ -711,19 +700,25 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(wait["condition"]["kind"], "task")
         self.assertEqual(wait["condition"]["task"], task)
         self.assertEqual(ack["wait"], wait["ticket"])
-        end = time.monotonic() + 12
-        while time.monotonic() < end:
-            result = self.ai("get", session=sid)
-            if result["state"] == "Completed" and not result["waits"] and len(self.inputs) >= 4:
-                break
-            time.sleep(.2)
-        else:
-            self.fail(result)
+        result = self.wait_after_wake(sid, seconds=12)
         notice = self.inputs[3][1]["messages"][-1]["content"]
         observation = self.notice(notice)
         self.assertEqual(observation["task"], task)
         self.assertEqual(observation["phase"], "complete")
         self.assertIn("result", observation)
+
+    def connect(self, node, target, capability):
+        node.op("refresh-resources")
+        for _ in range(100):
+            row = node.mcp("get_device_status", {"device": target.endpoint})
+            # A shared directory or a cached sample can contain capabilities
+            # before the fresh connection is ready to serve bound reads.
+            if (row.get("reachable") and row.get("connection") and not row.get("checking")
+                    and row.get("capability_source") == "verified_probe"
+                    and capability in row.get("capabilities", [])):
+                return row
+            time.sleep(.2)
+        self.fail(row)
 
     def paired(self):
         from tests.test_native_mesh import CatalogNode
@@ -733,13 +728,7 @@ class AssistantTest(unittest.TestCase):
         self.a.forward_to(b)
         self.a.create_mesh(b)
         b.wait_for_mesh(lambda m: len(m["members"]) == 2)
-        self.a.op("refresh-resources")
-        for _ in range(100):
-            device = self.a.mcp("get_device_status", {"device":b.endpoint})
-            if device.get("reachable") and "weviar.ai.inference.v1" in device.get("capabilities", []):
-                break
-            time.sleep(.2)
-        self.assertTrue(device.get("reachable"), device)
+        self.connect(self.a, b, "weviar.ai.inference.v1")
         ak = self.ai("settings", b)["members"][0]["key"]
         bk = self.ai("settings")["members"][0]["key"]
         return b, ak, bk
@@ -759,7 +748,7 @@ class AssistantTest(unittest.TestCase):
         state=json.loads(self.inputs[1][1]["messages"][-1]["content"])
         report=json.loads(self.inputs[2][1]["messages"][-1]["content"])
         self.assertEqual(state["device"],b.endpoint)
-        self.assertIsInstance(state["agents"],list)
+        self.assertIsInstance(state.get("agents"), list, state)
         self.assertEqual(report.get("finding"),"capability_not_reported",report)
         self.assertEqual(report["connection"],state["connection"])
         self.assertEqual(report["device"],b.endpoint)
@@ -854,16 +843,8 @@ class AssistantTest(unittest.TestCase):
         self.configure(b, shared=True, roles={keys[self.a.endpoint]:"use",keys[c.endpoint]:"hold"},
                        key="holder-secret")
 
-        def connect(node, target):
-            node.op("refresh-resources")
-            for _ in range(100):
-                row = node.mcp("get_device_status", {"device":target.endpoint})
-                if row.get("reachable") and "weviar.ai.profiles.v1" in row.get("capabilities", []):
-                    return
-                time.sleep(.2)
-            self.fail(row)
         for node in (self.a, c):
-            connect(node, b)
+            self.connect(node, b, "weviar.ai.profiles.v1")
             data = self.ai("sync", node)
             self.assertEqual(data["profiles"][0]["has_key"], node is c)
             # A is just a client. C can serve its copy even without picking it in its own panel.
@@ -872,7 +853,7 @@ class AssistantTest(unittest.TestCase):
         b.reap()
         # The synthetic SSH adapter connects one target at a time.
         self.a.forward_to(c, endpoint=c.endpoint)
-        connect(self.a, c)
+        self.connect(self.a, c, "weviar.ai.profiles.v1")
         result = self.wait(self.ai("start",text="still online")["id"])
         self.assertEqual(result["route"]["worker"], keys[c.endpoint])
         self.assertEqual(self.inputs[-1][0],"Bearer holder-secret")
@@ -964,14 +945,7 @@ class AssistantTest(unittest.TestCase):
         self.wait(sid)
         registered = json.loads(self.inputs[base + 1][1]["messages"][-1]["content"])
         self.assertEqual(registered["registered"], True)
-        end = time.monotonic() + 12
-        while time.monotonic() < end:
-            view = self.ai("get", session=sid)
-            if view["state"] == "Completed" and not view["waits"] and len(self.inputs) >= base + 3:
-                break
-            time.sleep(.2)
-        else:
-            self.fail(view)
+        self.wait_after_wake(sid, seconds=12, requests=base + 3)
         observation = self.notice(self.inputs[base + 2][1]["messages"][-1]["content"])
         self.assertTrue(observation["online"])
         self.assertEqual(observation["device"], b.endpoint)
