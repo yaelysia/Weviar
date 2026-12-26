@@ -49,14 +49,56 @@ function Test-WeviaComponent([string]$base, $definition, [string]$account = '') 
     catch { $false }
 }
 
+$script:accountProxy = $null
+function Close-WeviaAccountProxy {
+    $child = $script:accountProxy
+    $script:accountProxy = $null
+    if (!$child) { return }
+    try {
+        if (!$child.HasExited) {
+            $child.StandardInput.Close()
+            if (!$child.WaitForExit(3000)) { $child.Kill() }
+        }
+    } finally { $child.Dispose() }
+}
+
+function Get-WeviaAccountProxy {
+    if ($script:accountProxy -and $script:accountProxy.HasExited) { Close-WeviaAccountProxy }
+    if (!$script:accountProxy) {
+        $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$python -or $python.Source -like '*\Microsoft\WindowsApps\*') { throw '本机控制台需要可用的 Python，请更新织域节点。' }
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $python.Source
+        $profilePath = Join-Path (Split-Path -Parent $state) 'claude-console'
+        $start.Arguments = '-B -X utf8 "{0}" --console-proxy "{1}"' -f (Join-Path $PSScriptRoot 'wevia_claude.py'),$profilePath
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $script:accountProxy = [Diagnostics.Process]::Start($start)
+    }
+    try {
+        $script:accountProxy.StandardInput.WriteLine('open')
+        $script:accountProxy.StandardInput.Flush()
+        $reply = $script:accountProxy.StandardOutput.ReadLineAsync()
+        if (!$reply.Wait(25000)) { throw '控制台代理启动超时。' }
+        $value = $reply.Result | ConvertFrom-Json
+        if ($value.error) { throw $value.error }
+        if ($value.url -cnotmatch '^http://127\.0\.0\.1:[0-9]+$') { throw '控制台代理未启动，请更新织域节点。' }
+        return $value.url
+    } catch {
+        Close-WeviaAccountProxy
+        throw
+    }
+}
+
 function Get-WeviaComponent([string]$id, [string]$capability) {
     $definition = $weviaCapabilities.PSObject.Properties[$capability].Value
     if (!$definition) { throw '未知的 Wevia 能力。' }
     if (!$id) { throw '请选择 Wevia 节点。' }
     if ($id -ceq 'local' -or $id -ceq (Get-DirectorySelf (Get-LocalNode))) {
-        $base = "http://127.0.0.1:$($definition.port)"
-        if (!(Test-WeviaComponent $base $definition ([Environment]::UserName))) { throw '当前节点的 Claude Code 协作组件尚未启动。' }
-        return $base
+        if ($capability -cne $claudeCapability) { throw '旧版面板不支持此组件，请更新织域节点。' }
+        return Get-WeviaAccountProxy
     }
     if ($id -cnotmatch '^[a-f0-9]{64}$' -or !$peers.Contains($id)) { throw '请选择已配对的 Wevia 节点。' }
     $peer = $peers[$id]
@@ -93,7 +135,7 @@ function Get-WeviaComponent([string]$id, [string]$capability) {
             }
             Start-Sleep -Milliseconds 150
         }
-        throw '无法打开对端 Claude Code 组件，请检查配对连接和对端服务。'
+        throw '兼容面板无法连接对端控制台。新版账户代理需要使用原生织域节点，请更新本机节点后重新探测。'
     } finally {
         if (!$weviaTunnels.ContainsKey($key)) {
             if (!$process.HasExited) { $process.Kill() }
@@ -103,6 +145,7 @@ function Get-WeviaComponent([string]$id, [string]$capability) {
 }
 
 function Close-WeviaPeerComponents([string]$id = '') {
+    if (!$id) { Close-WeviaAccountProxy }
     foreach ($key in @($weviaTunnels.Keys)) {
         if (!$id -or $key.StartsWith($id + '/', [StringComparison]::Ordinal)) {
             $process = $weviaTunnels[$key].process
