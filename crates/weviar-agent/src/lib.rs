@@ -233,10 +233,11 @@ impl Inner {
             (!broken).then_some(head.len())
         };
         let state = if broken { "Paused" } else { text(&s["state"]) };
+        let wait = (state == "WaitingEvent").then(|| s["wait"].to_string());
         db.execute(
-            "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain,head_bytes,event_count)
-             VALUES(?,?,?,?,?,?,?)",
-            params![db.last_insert_rowid(),id,text(&s["title"]),state,s["inflight"].is_object(),head_bytes,count],
+            "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain,head_bytes,event_count,wait_json)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![db.last_insert_rowid(),id,text(&s["title"]),state,s["inflight"].is_object(),head_bytes,count,wait],
         )?;
         Ok(())
     }
@@ -276,12 +277,16 @@ impl Runtime {
         tx.execute_batch("INSERT OR REPLACE INTO sessions(id,body)
             SELECT id,json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复')
             FROM sessions WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+        // The old partial index reparses the entire JSON on every replacement.
+        // Waiting conditions now use the same transactional list projection.
+        // Older releases recreate their index when opening this database.
+        tx.execute_batch("DROP INDEX IF EXISTS waiting_sessions;")?;
         // Keep only compact summaries in this connection. Existing session JSON
         // remains readable by older releases. Every save replaces its rowid.
         tx.execute_batch("CREATE TEMP TABLE session_list(
             version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER,
-            head_bytes INTEGER, event_count INTEGER);
+            head_bytes INTEGER, event_count INTEGER, wait_json TEXT);
+            CREATE INDEX session_list_wait ON session_list(id) WHERE state='WaitingEvent';
             CREATE INDEX session_list_open ON session_list(version)
             WHERE state NOT IN ('Completed','Cancelled','Failed');
             CREATE TEMP TABLE tool_page(version INTEGER,seq INTEGER,section TEXT,body TEXT);")?;
@@ -295,9 +300,10 @@ impl Runtime {
                      AND json_extract(body,'$.messages[#-1].role')='assistant'
                      AND json_type(body,'$.messages[#-1].tool_calls') IS NOT 'array'
                      AND json_type(body,'$.messages[#-1].content')='text'
-                     THEN json_extract(body,'$.messages[#-1].content') END
+                     THEN json_extract(body,'$.messages[#-1].content') END,
+                CASE WHEN json_extract(body,'$.state')='WaitingEvent' THEN json_extract(body,'$.wait') END
                 FROM sessions")?;
-            let mut insert = tx.prepare("INSERT INTO session_list(version,id,title,state,uncertain) VALUES(?,?,?,?,?)")?;
+            let mut insert = tx.prepare("INSERT INTO session_list(version,id,title,state,uncertain,wait_json) VALUES(?,?,?,?,?,?)")?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let mut state: String = row.get(3)?;
@@ -305,7 +311,7 @@ impl Runtime {
                     state = "Paused".to_owned();
                 }
                 insert.execute(params![row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?, state, row.get::<_, bool>(4)?])?;
+                    row.get::<_, String>(2)?, state, row.get::<_, bool>(4)?, row.get::<_, Option<String>>(6)?])?;
             }
         }
         tx.commit()?;

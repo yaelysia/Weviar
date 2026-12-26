@@ -733,15 +733,25 @@ fn restart_invalidates_cached_running_state_and_lists_repairable_answers() -> Re
     broken["state"] = json!("Completed");
     broken["closing"] = json!("attempts");
     push(&mut broken, json!({"role":"assistant","content":"<tool_call>"}));
+    db.execute_batch("CREATE INDEX waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+    let mut waiting = fixture();
+    waiting["id"] = json!("pending");
+    waiting["state"] = json!("WaitingEvent");
+    waiting["wait"] = json!({"ticket":"old","condition":{"kind":"delay","until":42}});
+    db.execute("INSERT INTO sessions VALUES('pending',?)", [waiting.to_string()])?;
     db.execute("INSERT INTO sessions VALUES('broken',?)", [broken.to_string()])?;
     db.execute("INSERT INTO sessions VALUES('a',?)", [fixture().to_string()])?;
     let version = db.last_insert_rowid();
     let rt = Runtime::from_connection(db)?;
+    assert_eq!(rt.waiting()?, vec![("pending".to_owned(), waiting["wait"].clone())]);
+    rt.note_wait_error("pending", &waiting["wait"])?;
+    assert_eq!(rt.waiting()?[0].1["notice"], "检查等待条件失败，正在重试");
     let get = rt.request(&json!({"op":"get","session":"a","known_version":version}), Arc::new(Dummy), Value::Null)?;
     assert_eq!(get["state"], "Paused");
     assert_ne!(get["version"], version);
     let open = rt.lock()?.list(&json!({"open":true}))?;
-    assert_eq!(open["sessions"][1]["id"], "broken");
+    assert!(open["sessions"].as_array().unwrap().iter().any(|item|
+        item["id"] == "broken" && item["state"] == "Paused"));
     assert_eq!(open["sessions"][1]["state"], "Paused");
     Ok(())
 }
