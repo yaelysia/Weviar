@@ -36,6 +36,12 @@ internal class TransferPollSchedule {
     }
 
     fun due(id: String) = failures[id]?.due ?: 0L
+    fun nextDeadline(ids: List<String>, now: Long, scheduled: Long): Long {
+        val earliest = ids.minOfOrNull { due(it) } ?: return Long.MAX_VALUE
+        if (earliest == Long.MAX_VALUE) return Long.MAX_VALUE
+        // Unrelated storage updates must not keep deferring the same query.
+        return minOf(scheduled, maxOf(now + 5_000L, earliest))
+    }
     fun clear(id: String) { failures.remove(id) }
     fun reset() = failures.clear()
     fun reconnected() { failures.entries.removeAll { it.value.due != Long.MAX_VALUE } }

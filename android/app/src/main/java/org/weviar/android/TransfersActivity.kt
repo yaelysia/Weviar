@@ -59,7 +59,8 @@ class TransfersActivity : Activity() {
     private val retries = TransferPollSchedule()
     private var networkRevision = -1L
     private val observer: (JSONObject) -> Unit = { render(it) }
-    private val poll = Runnable { queryNext() }
+    private var scheduled = Long.MAX_VALUE
+    private val poll = Runnable { scheduled = Long.MAX_VALUE; queryNext() }
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             service = (binder as CoreService.LocalBinder).service
@@ -68,7 +69,7 @@ class TransfersActivity : Activity() {
         }
         override fun onServiceDisconnected(name: ComponentName) {
             service = null
-            handler.removeCallbacks(poll)
+            cancelPoll()
             status.text = "节点服务已停止，本机传输记录仍保留。"
         }
     }
@@ -299,7 +300,7 @@ class TransfersActivity : Activity() {
     private fun confirmCancel(id: String) {
         if (busy) return
         dialogOpen = true
-        handler.removeCallbacks(poll)
+        cancelPoll()
         // The local dialog only confirms intent; the receipt remains cancelling until a later query.
         val dialog = android.app.AlertDialog.Builder(this)
             .setTitle("取消这次传输？")
@@ -314,7 +315,7 @@ class TransfersActivity : Activity() {
 
     private fun pauseForDialog(dialog: Dialog) {
         dialogOpen = true
-        handler.removeCallbacks(poll)
+        cancelPoll()
         dialog.setOnDismissListener { dialogOpen = false; schedulePoll() }
     }
 
@@ -341,12 +342,21 @@ class TransfersActivity : Activity() {
     private fun pollableIds() = records.filter { transferPhase(it) in setOf("running", "accepted", "cancelling") }
         .map { it.getString("request_id") }
 
-    private fun schedulePoll() {
+    private fun cancelPoll() {
+        scheduled = Long.MAX_VALUE
         handler.removeCallbacks(poll)
-        if (!visible || !running || busy || dialogOpen || isFinishing || isDestroyed) return
-        val next = pollableIds().minOfOrNull { retries.due(it) } ?: return
-        if (next != Long.MAX_VALUE)
-            handler.postDelayed(poll, maxOf(5000L, next - android.os.SystemClock.elapsedRealtime()))
+    }
+
+    private fun schedulePoll() {
+        if (!visible || !running || busy || dialogOpen || isFinishing || isDestroyed) return cancelPoll()
+        val now = android.os.SystemClock.elapsedRealtime()
+        val next = retries.nextDeadline(pollableIds(), now, scheduled)
+        if (next == scheduled) return
+        cancelPoll()
+        if (next != Long.MAX_VALUE) {
+            scheduled = next
+            handler.postDelayed(poll, next - now)
+        }
     }
 
     private fun taskAction(op: String, id: String, automatic: Boolean = false) {
@@ -377,7 +387,7 @@ class TransfersActivity : Activity() {
         val owner = service ?: run { if (manual) status.text = "节点服务尚未连接。"; return }
         if (busy) { if (manual) status.text = "正在查询上一项任务，请稍候。"; return }
         busy = true
-        handler.removeCallbacks(poll)
+        cancelPoll()
         if (manual) status.text = "正在查询原执行端…"
         renderRecords()
         owner.submit(request) { response -> runOnUiThread {
@@ -423,7 +433,7 @@ class TransfersActivity : Activity() {
     }
     override fun onStop() {
         visible = false
-        handler.removeCallbacks(poll)
+        cancelPoll()
         service?.removeObserver(observer)
         if (bound) unbindService(connection)
         bound = false; service = null
