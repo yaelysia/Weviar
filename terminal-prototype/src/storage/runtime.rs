@@ -134,7 +134,7 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
             }
             if row["phase"] == "running"
                 && (row["started"].as_bool() == Some(true)
-                    || row["created"].as_f64().is_some_and(|t| now() - t > 15.0))
+                    || row["attempt_started"].as_f64().or_else(||row["created"].as_f64()).is_some_and(|t| now() - t > 15.0))
             {
                 let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
                 row["phase"] = json!(if folder.join("cancel").exists() { "cancelled" } else { "error" });
@@ -577,6 +577,7 @@ impl Runtime {
     }
 
     fn project_record(&self,row:&mut Value)->Result<()>{
+        if row["mode"]=="native" {row["task_scope"]=json!("local");}
         if let Some(fields) = row.as_object_mut() {
             fields.remove("source_identity");
             fields.remove("target_identity");
@@ -814,6 +815,25 @@ mod tests {
         assert!(selected.get("source_identity").is_none());
         assert!(other_runtime.task_snapshot(&id)?.is_none());
         assert!(runtime.task_snapshot("../outside").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_resume_is_local_and_gets_its_own_spawn_window() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let rt = Runtime::new(temp.path().into(), temp.path().into());
+        let job = rt.folder().join("e".repeat(32));
+        fs::create_dir_all(&job)?;
+        let mut row = json!({"mode":"native","owner_device":"this-device","attempt":2,
+            "phase":"running","lifetime_version":1,"created":1,"attempt_started":now()});
+        let path = job.join("job.json");
+        super::super::lifetime::persist(&path,&row)?;
+        let status = rt.status()?;
+        assert_eq!(status["jobs"][0]["phase"],"running");
+        assert_eq!(status["jobs"][0]["task_scope"],"local");
+        row["attempt_started"] = json!(now()-16.0);
+        super::super::lifetime::persist(&path,&row)?;
+        assert_eq!(rt.status()?["jobs"][0]["failure"]["code"],"interrupted");
         Ok(())
     }
 

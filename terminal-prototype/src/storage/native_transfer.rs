@@ -47,7 +47,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
     if let Some(old)=&existing {
         ensure!(fingerprint(&old["native_request"])==request_fingerprint,"同一复制请求ID不能用于不同来源或目标。");
         if req["resume"]!=true || old["phase"]=="running" || old["phase"]=="complete" {
-            return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
+            return Ok(json!({"job":id,"task_scope":"local","phase":old["phase"],"replayed":true}));
         }
     }
     let native_loc=if source_member.is_some(){&req["source"]}else{&req["destination"]};
@@ -103,10 +103,11 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let _guard=rt.jobs.lock().unwrap();
         ensure!(!rt.closed.load(Ordering::Acquire),"节点正在退出。");
         crate::node::private_directory(&folder)?;
-        if let Some(current)=rt.task_record(&id)? {
+        let latest=rt.task_record(&id)?;
+        if let Some(current)=&latest {
             ensure!(fingerprint(&current["native_request"])==request_fingerprint,"同一请求ID参数冲突。");
             if current["phase"]=="running" || current["phase"]=="complete" || req["resume"]!=true {
-                return Ok(json!({"job":id,"phase":current["phase"],"replayed":true}));
+                return Ok(json!({"job":id,"task_scope":"local","phase":current["phase"],"replayed":true}));
             }
         }
         let mut jobs=records(&folder)?;
@@ -131,17 +132,20 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         stage.check()?;
         rt.remove_history(&old)?;
         crate::node::private_directory(&job)?;
+        let created=latest.as_ref().and_then(|v|v["created"].as_f64()).unwrap_or(clock);
+        let attempt=latest.as_ref().and_then(|v|v["attempt"].as_u64()).unwrap_or(0)+1;
+        let publishing=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(job.join("worker.lock"))?;
+        ensure!(publishing.try_lock().is_ok(),"原任务仍在退出，请稍后恢复。");
         if job.join("cancel").exists(){fs::remove_file(job.join("cancel"))?;}
-        let created=existing.as_ref().and_then(|v|v["created"].as_f64()).unwrap_or(clock);
         let mut row=json!({"id":id,"name":name,"phase":"running","mode":"native","lifetime_version":1,
-            "lifecycle":"active","created":created,"source":req["source"],"destination":req["destination"],
+            "lifecycle":"active","created":created,"attempt":attempt,"attempt_started":clock,"source":req["source"],"destination":req["destination"],
             "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
             "native_request":request,"owner_device":owner_device});
         if !cloud_scopes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(clock as i64,0).unwrap().format("%Y-%m").to_string());}
         let plan=json!({"state":rt.state,"member":member,"direction":if source_member.is_some(){"pull"}else{"push"},
             "object":native_loc["object"],"local":regular_loc.path,"argument":regular_loc.argument,
             "name":name,"directory":directory,"source_stat":source_stat,"rclone":exe,
-            "cloud_flags":flags,"request_id":id});
+            "cloud_flags":flags,"request_id":id,"attempt":attempt});
         super::lifetime::persist(&job.join("job.json"),&row)?;
         drop(resource_table);
         let launch=(||->Result<()> {
@@ -149,13 +153,17 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
             let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
             cmd.arg("__storage-transfer").arg(&job).envs(&env).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
             crate::node::detached(&mut cmd);
-            let mut child=cmd.spawn()?;let mut input=child.stdin.take().context("复制工作进程缺少输入。")?;
+            let mut child=cmd.spawn()?;
+            // The worker takes this lock before reading stdin. Release it
+            // before writing a plan larger than the pipe buffer.
+            drop(publishing);
+            let mut input=child.stdin.take().context("复制工作进程缺少输入。")?;
             let sent=serde_json::to_writer(&mut input,&json!({"commands":[],"native":plan}));let flushed=input.flush();drop(input);
             rt.wait_for_transfer(child,row.clone());sent?;flushed?;Ok(())
         })();
         if let Err(e)=launch {row["phase"]=json!("error");row["failure"]=json!({"code":"transfer_failed","message":e.to_string()});super::lifetime::persist(&job.join("job.json"),&row)?;return Err(e);}
         rt.invalidate(&row);
-        Ok(json!({"job":id,"phase":"running","resumed":existing.is_some()}))
+        Ok(json!({"job":id,"phase":"running","resumed":latest.is_some(),"task_scope":"local","attempt":attempt}))
     })
 }
 fn modified(meta:&fs::Metadata)->Value {meta.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok()).map(|v|json!(v.as_nanos().to_string())).unwrap_or(Value::Null)}

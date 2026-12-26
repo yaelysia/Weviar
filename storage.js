@@ -59,13 +59,22 @@ const storageView = (() => {
     const ready = pane => Boolean(available && pane?.result && !pane.loading && !pane.error && validLocation(pane.location)
         && !(findSource(pane)?.id.startsWith('cloud/') && findSource(pane)?.status==='offline'));
     const copyDestination = pane => ready(pane) && (!pane.result.object_storage || !!pane.location.object);
-    const ownerOf = job => job.owner_device ? job.owner : job.task_owner;
+    // Older nodes also set owner_device on local phone transfers.
+    const isDispatch = job => job.task_scope ? job.task_scope === 'remote' :
+        Boolean(job.owner_device && (job.mode !== 'native' || job.owner));
+    const ownerOf = job => isDispatch(job) ? job.owner : job.task_owner;
+    const latestAttempt = (old, job) => {
+        if (!old) return job;
+        const delta = (job.attempt || 0) - (old.attempt || 0);
+        if (delta) return delta > 0 ? job : old;
+        return job.phase === 'running' && old.phase !== 'running' ? old : job;
+    };
     const jobKey = job => {
         const owner=ownerOf(job);
-        return JSON.stringify([job.owner_device?'remote':'local',owner?.device||job.owner_device||'',
+        return JSON.stringify([isDispatch(job)?'remote':'local',owner?.device||(isDispatch(job) && job.owner_device)||'',
             owner?.account||'',owner?.member||'',owner?.incarnation||'',job.id ?? job.job]);
     };
-    const jobRequest = job => ({job:job.id,task_scope:job.owner_device?'remote':'local',
+    const jobRequest = job => ({job:job.id,task_scope:isDispatch(job)?'remote':'local',
         ...(ownerOf(job)?{owner:ownerOf(job)}:{})});
     const awaitingStatus = () => [...submittedJobs.keys()].some(key => !jobs.has(key));
     const busy = (source,destination,executor) => {
@@ -75,7 +84,7 @@ const storageView = (() => {
         // 同一个云盘同时只能进行一项复制。别的设备执行的任务里，remote/ 指的是那台设备自己的云盘。
         const clouds=ids.filter(id=>/^(remote|cloud)\//.test(id));
         if (clouds.length && [...jobs.values()].some(job=>job.phase==='running' && [job.source?.source,job.destination?.source]
-            .some(id=>clouds.includes(id) && (!job.owner_device || id.startsWith('cloud/'))))) return true;
+            .some(id=>clouds.includes(id) && (!isDispatch(job) || id.startsWith('cloud/'))))) return true;
         return (executor ? executor==='local' : localOnly) && localRunningCount >= 2;
     };
     const entryLocation = (pane, entry) => entry.object
@@ -313,6 +322,18 @@ const storageView = (() => {
         });
         return new Set([...found.values()].filter(i => i >= 0));
     }
+    // A page change has no previous anchor. On refresh, follow the entry
+    // itself, even if the directory was reordered while loading.
+    function restoreSelection(pane, result, previous) {
+        pane.result = result;
+        pane.selected = result && previous ? findKeys(result, previous.picks) : new Set();
+        const locate = index => {
+            const entry = previous?.result?.entries[index];
+            return entry && result && !entry.path_error ? findKeys(result, [entryKey(entry)]).values().next().value : undefined;
+        };
+        pane.mark = locate(pane.mark) ?? pane.selected.values().next().value ?? 0;
+        pane.anchor = locate(pane.anchor) ?? pane.mark;
+    }
     // 返回上一级时选中刚才那个文件夹，新建后选中新文件夹。
     function applyPick(pane) {
         if (!pane.pick || !pane.result) return;
@@ -360,13 +381,12 @@ const storageView = (() => {
         pane.error = '';
         pane.loading = true;
         const payload = pageRequest(pane), key = listingKey(payload), last = pane.last?.key === key ? pane.last : null;
-        const picks = pane.result ? pickKeys(pane) : last?.picks || [];
+        const previous = pane.shown === key && pane.result ? {result:pane.result, picks:pickKeys(pane)} : last;
         // Show exactly this page immediately; never display another directory
         // as the new one. Copy/paste stays disabled until the server confirms.
-        pane.result = cachedPage(payload)?.result || (pane.shown === key ? pane.result : null) || last?.result || null;
+        restoreSelection(pane, cachedPage(payload)?.result || previous?.result || null, previous);
         pane.last = null;
         pane.shown = key;
-        pane.selected = pane.result ? findKeys(pane.result, picks) : new Set();
         applyPick(pane);
         if (refresh) {
             const canonical = aliasFor(payload.location);
@@ -411,8 +431,7 @@ const storageView = (() => {
             unchanged = Boolean(pane.result && !location.native_path && (result.object_storage || location.path === result.path) &&
                 JSON.stringify(pane.result) === JSON.stringify(result));
             if (!unchanged) {
-                pane.selected = findKeys(result, pickKeys(pane));
-                pane.result = result;
+                restoreSelection(pane, result, pane.result && {result:pane.result, picks:pickKeys(pane)});
             }
             pane.location = canonicalLocation(location, result);
             delete pane.location.native_path;
@@ -1226,7 +1245,8 @@ const storageView = (() => {
         focusPane(pane);
         if (range) {
             if (!toggle) pane.selected = new Set();
-            for (let i = Math.min(pane.anchor, index); i <= Math.max(pane.anchor, index); i++) pane.selected.add(i);
+            const anchor = Math.max(0, Math.min(pane.anchor, pane.result.entries.length - 1));
+            for (let i = Math.min(anchor, index); i <= Math.max(anchor, index); i++) pane.selected.add(i);
         } else {
             if (!toggle) pane.selected = new Set([index]);
             else if (!pane.selected.delete(index)) pane.selected.add(index);
@@ -1473,12 +1493,13 @@ const storageView = (() => {
 
     // 一次提交一项，等它出现在任务列表里再交下一项。提交结果不明时不重发，只查任务列表。
     async function pumpCopies() {
-        for (const row of [...queue]) if (!row.error && !(validLocation(row.item.source) && validLocation(row.destination))) refuse(row, '连接已经变化，这一项没有复制');
+        for (const row of [...queue]) if (!row.submitting && !row.error && !(validLocation(row.item.source) && validLocation(row.destination))) refuse(row, '连接已经变化，这一项没有复制');
         if (copying || awaitingStatus()) return;
         const row = queue.find(row => !row.error && !row.held && !busy(row.item.source, row.destination, row.execution.executor_device));
         if (!row) return;
         const {item, destination, execution, batch} = row;
-        copying = true;
+        copying = row.submitting = true;
+        drawJobs();
         ++statusRequest;
         try {
             const result = await api({action: 'storage-copy', source: item.source, destination, directory: item.directory, ...execution});
@@ -1506,7 +1527,7 @@ const storageView = (() => {
                 settle(batch, 'other', '不确定「' + item.name + '」有没有开始复制，先看「后台活动」里有没有它', 'warn');
             }
         } finally {
-            copying = false;
+            copying = row.submitting = false;
             toolbar();
             drawJobs();
             refreshStatus();
@@ -1618,7 +1639,7 @@ const storageView = (() => {
         }, 'btn plain');
         const drop = textButton('', () => {
             const row = queued();
-            if (!row) return;
+            if (!row || row.submitting) return;
             unqueue(row);
             if (!row.error) settle(row.batch, 'other', '已取消排队', 'good');
             drawJobs();
@@ -1630,7 +1651,7 @@ const storageView = (() => {
     }
     function drawJob(row, item, key) {
         const waiting = !item.phase, job = waiting ? {name: item.item.name, source: item.item.source, destination: item.destination} : item;
-        const [label, tone] = !waiting ? transferState(job) : item.error ? ['失败', 'error'] : ['排队中', 'none'];
+        const [label, tone] = !waiting ? transferState(job) : item.submitting ? ['提交中', 'busy'] : item.error ? ['失败', 'error'] : ['排队中', 'none'];
         put(row.name, '复制 ' + job.name);
         row.name.title = job.name;
         put(row.state, label);
@@ -1650,13 +1671,13 @@ const storageView = (() => {
         const runner = job.owner_device ? '，由 ' + (job.owner_name || deviceName(job.owner_device)) + ' 执行' : '';
         put(row.path, done + runner);
         row.path.title = done + runner;
-        put(row.text, waiting ? item.error || item.note || '前面的复制完成后开始'
+        put(row.text, waiting ? item.submitting ? '正在确认复制任务' : item.error || item.note || '前面的复制完成后开始'
             : transferNote(job));
         row.stop.hidden = waiting || job.phase !== 'running';
         row.stop.disabled = cancelling.has(key);
         row.expand.hidden = waiting;
         row.again.hidden = !waiting || !item.error;
-        row.drop.hidden = !waiting;
+        row.drop.hidden = !waiting || !!item.submitting;
         put(row.drop, waiting && item.error ? '移除' : '取消排队');
         const open = detail?.key === key ? detail : null;
         put(row.expand, open ? '收起' : '文件明细');
@@ -1806,7 +1827,7 @@ const storageView = (() => {
         for (const job of data.jobs) {
             const key = jobKey(job);
             const old = jobs.get(key);
-            next.set(key, job.phase === 'running' && old && old.phase !== 'running' ? old : job);
+            next.set(key, latestAttempt(old, job));
         }
         if (statusStream && !readback) {
             const expected = [...submittedJobs.keys(), ...readbackIds];
@@ -1833,11 +1854,11 @@ const storageView = (() => {
         for (const [key, job] of jobs) {
             if (job.phase === 'running') {
                 runningCount++;
-                if (!job.owner_device) localRunningCount++;
+                if (!isDispatch(job)) localRunningCount++;
                 continue;
             }
             const old = previous.get(key), mine = submittedJobs.get(key);
-            if (!mine && old?.phase !== 'running' && !(job.owner_device && !old)) continue;
+            if (!mine && old?.phase !== 'running' && !(isDispatch(job) && !old)) continue;
             invalidateDestination(job.destination || mine?.destination, job);
             if (detail?.key === key) loadDetails(job, detail.offset);
             if (mine) {
