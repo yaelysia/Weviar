@@ -79,6 +79,7 @@ pub struct Node {
     notices: notices::Notices,
     copies: copies::Copies,
     dispatch_checked: Mutex<Option<Instant>>,
+    dispatch_index: Mutex<dispatch::DispatchIndex>,
     cloud_catalogs: cloud_route::Catalogs,
     distribution_jobs: update_distribution::Jobs,
 }
@@ -229,6 +230,7 @@ impl Node {
             notices: notices::Notices::new(state.join("task-notices")),
             copies: copies::Copies::new(state.join("copy-starts")),
             dispatch_checked: Mutex::new(None),
+            dispatch_index: Mutex::default(),
             cloud_catalogs: Default::default(),
             distribution_jobs: Default::default(),
             #[cfg(windows)]

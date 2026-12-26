@@ -3,6 +3,7 @@
 use super::*;
 use crate::storage::{dispatch::Endpoint, dispatch_receipt::{self as receipts, Journal}, reservation::MemberRef};
 use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, time::SystemTime};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,9 +37,15 @@ fn task(s:&Submission)->Value{
 fn dispatched(mut row:Value)->Result<(Submission,Value)>{
     let request=row.get_mut("request").context("派单回执缺少请求。")?.take();
     let s:Submission=serde_json::from_value(request)?;
+    ensure!(s.selection.is_object() && ["source","destination"].iter().all(|key|
+        s.selection[*key].is_null() || s.selection[*key].is_object()), "派单位置格式无效。");
+    ensure!(row["result"].is_null() || row["result"].is_object(),"派单回执结果无效。");
     let mut record=row.get_mut("result").and_then(|result|result.get_mut("record"))
         .map(Value::take).unwrap_or_default();
-    if !record.is_object(){
+    if !record.is_null(){
+        ensure!(record["id"]==s.request_id && (record["phase"]=="running" || terminal_record(&record)),
+            "派单任务编号或状态无效。");
+    } else {
         record=json!({"id":s.request_id,"name":s.source.name,"created":s.issued_at,
             "directory":s.directory,"phase":if row["phase"]=="rejected"{"error"}else{"running"},
             "lifecycle":"dispatch_pending","error":row["result"]["error"]});
@@ -55,7 +62,102 @@ pub(super) fn terminal_record(v:&Value)->bool{
     matches!(v["phase"].as_str(),Some("complete"|"error"|"cancelled"))
 }
 
+// This cache is only a read model. Admission, retry and cancellation always
+// consult the authoritative receipt under submission.lock, even on a cache hit.
+#[derive(Default)]
+pub(super) struct DispatchIndex {
+    stamp: Option<SystemTime>,
+    built: Option<Instant>,
+    active: HashMap<String,Value>,
+    recent: Vec<Value>,
+    damaged: HashSet<String>,
+}
+
+fn receipt_order(row:&Value) -> std::cmp::Reverse<(i64,&str)> {
+    std::cmp::Reverse((row["request"]["issued_at"].as_i64().unwrap_or_default(),
+        row["request"]["request_id"].as_str().unwrap_or_default()))
+}
+
+impl DispatchIndex {
+    fn insert(&mut self,id:&str,row:Value){
+        self.damaged.remove(id);
+        self.active.remove(id);
+        self.recent.retain(|v|v["request"]["request_id"]!=id);
+        if row["phase"]=="rejected" || terminal_record(&row["result"]["record"]) {
+            let position=self.recent.partition_point(|v|receipt_order(v)<receipt_order(&row));
+            if position<12 {
+                self.recent.insert(position,row);
+                self.recent.truncate(12);
+            }
+        } else { self.active.insert(id.to_owned(),row); }
+    }
+
+    fn recover(&mut self,journal:&Journal,now:i64,id:&str,row:Result<Option<Value>>){
+        let row=row.and_then(|row| {
+            if let Some(row)=&row {
+                let (_,record)=dispatched(row.clone())?;
+                if terminal_record(&record) && journal.remove_expired(id,row,now)? {
+                    return Ok(None);
+                }
+            }
+            Ok(row)
+        });
+        match row {
+            Ok(Some(row))=>self.insert(id,row),
+            Ok(None)=>{self.damaged.remove(id);}
+            Err(_)=>{self.damaged.insert(id.to_owned());}
+        }
+    }
+
+    fn sync(&mut self,journal:&Journal,now:i64)->Result<()> {
+        // A different writer can atomically replace receipts. Rebuild on an
+        // external change or during periodic expiry maintenance, not each poll.
+        if self.stamp.is_none() || self.stamp!=journal.stamp()
+            || self.built.is_none_or(|t| t.elapsed()>=Duration::from_secs(300)) {
+            *self=Self::default();
+            journal.visit(|id,row|{ self.recover(journal,now,id,row); Ok(()) })?;
+            self.built=Some(Instant::now());
+        } else {
+            for id in self.damaged.clone() {
+                self.recover(journal,now,&id,journal.get(&id));
+            }
+        }
+        self.stamp=journal.stamp();
+        Ok(())
+    }
+
+    fn publish<T>(&mut self,journal:&Journal,write:impl FnOnce()->Result<(Value,T)>)->Result<(Value,T)> {
+        let current=self.stamp.is_some() && self.stamp==journal.stamp();
+        let (row,value)=write()?;
+        if current {
+            self.insert(receipts::request_id(&row["request"])?,row.clone());
+            self.stamp=journal.stamp();
+        }
+        Ok((row,value))
+    }
+
+    fn snapshot(&self,active_only:bool)->(Vec<Value>,usize) {
+        let mut rows:Vec<_>=self.active.values().cloned().collect();
+        if !active_only {rows.extend(self.recent.iter().cloned());}
+        rows.sort_by(|a,b|receipt_order(a).cmp(&receipt_order(b)));
+        (rows,self.damaged.len())
+    }
+}
+
 impl Node {
+    fn dispatch_rows(&self,active_only:bool)->Result<(Vec<Value>,usize)> {
+        let journal=Journal::open(&self.state,true)?;
+        let mut index=self.dispatch_index.lock().unwrap();
+        index.sync(&journal,receipts::clock())?;
+        drop(journal);
+        Ok(index.snapshot(active_only))
+    }
+
+    fn update_dispatch(&self,journal:&Journal,id:&str,phase:&str,result:Value)->Result<Value>{
+        self.dispatch_index.lock().unwrap()
+            .publish(journal,||Ok((journal.update(id,phase,result)?,()))).map(|(row,_)|row)
+    }
+
     pub(super) fn dispatch_cap(&self,id:&str,cap:&str)->bool{
         self.peers.pairing(id).is_ok_and(|(_,p)|{
             let info=p["result"].get("node").filter(|v|v.is_object()).unwrap_or(&p["last_node"]);
@@ -161,7 +263,7 @@ impl Node {
         if supplied.is_some(){
             let prior=Journal::open(&self.state,true)?.get(&id)?;
             if let Some(row)=prior{
-                let s:Submission=serde_json::from_value(row["request"].clone())?;
+                let (s,_)=dispatched(row.clone())?;
                 ensure!(s.origin==origin&&s.issued_at==issued&&s.selection==selection(v),"同一派单请求已变更。");
                 // An explicit same-ID retry is allowed on this protocol.
                 // Never re-run selection, refresh its timestamp or replay a
@@ -251,7 +353,10 @@ impl Node {
             }
             stage.check()?;
             stage.at("提交任务");
-            let (row,new)=Journal::open(&self.state,true)?.begin(&envelope,receipts::clock())?;
+            let journal=Journal::open(&self.state,true)?;
+            let (row,new)=self.dispatch_index.lock().unwrap()
+                .publish(&journal,||journal.begin(&envelope,receipts::clock()))?;
+            drop(journal);
             if !new{return Ok(self.dispatch_result(&s,&row));}
             return self.submit_dispatch(&s,&envelope);
         }
@@ -285,7 +390,7 @@ impl Node {
             current
         }else if current["phase"]=="accepted"&&phase=="unknown" {
             current
-        }else{journal.update(&s.request_id,&phase,result)?};
+        }else{self.update_dispatch(&journal,&s.request_id,&phase,result)?};
         drop(journal);
         if row["phase"]!="rejected"{self.invalidate_dispatch(s);}
         return Ok(self.dispatch_result(s,&row));
@@ -397,7 +502,7 @@ impl Node {
             if let Some(current)=journal.get(&s.request_id)?{
                 if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&(current["phase"]!=phase||current["result"]!=result){
                     let terminal=terminal_record(&result["record"]);
-                    journal.update(&s.request_id,phase,result)?;
+                    self.update_dispatch(&journal,&s.request_id,phase,result)?;
                     drop(journal);
                     if terminal{self.invalidate_dispatch(&s);}
                 }
@@ -410,7 +515,7 @@ impl Node {
                     if !result.is_object(){result=json!({});}
                     result["stale"]=json!(true);
                     let phase=current["phase"].as_str().unwrap_or("unknown");
-                    journal.update(&s.request_id,phase,result)?;
+                    self.update_dispatch(&journal,&s.request_id,phase,result)?;
                 }
             }
         }
@@ -418,9 +523,7 @@ impl Node {
         Ok(())
     }
     pub(super) fn refresh_dispatches(&self)->Result<()>{
-        let pending = Journal::open(&self.state, true)?.prune(receipts::clock(), |row| {
-            row["phase"] != "rejected" && !terminal_record(&row["result"]["record"])
-        })?;
+        let (pending,_)=self.dispatch_rows(true)?;
         if pending.is_empty() { return Ok(()); }
         let peers=self.peers.storage_peers();
         for group in pending.chunks(4){
@@ -440,17 +543,24 @@ impl Node {
         let mut status=self.storage.status()?;
         if !self.state.join("storage-dispatch-out").is_dir(){return Ok(status);}
         let jobs=status["jobs"].as_array_mut().context("复制状态格式无效。")?;
-        let mut finished=0;
         let peers=self.peers.storage_peers();
-        let rows = Journal::open(&self.state,true)?.rows()?;
+        let (rows,mut damaged)=match self.dispatch_rows(false) {
+            Ok(view)=>view,
+            Err(error)=>{
+                status["dispatch_warning"]=json!(format!("远端派单列表暂不可用：{error}。请勿重复提交。"));
+                return Ok(status);
+            }
+        };
         for row in rows {
-            let (s,mut record)=dispatched(row)?;
-            if terminal_record(&record){finished+=1;if finished>12{continue;}}
+            let Ok((s,mut record))=dispatched(row) else {damaged+=1;continue};
             self.project_dispatch(&s,&mut record);
             record["owner_device"]=json!(s.executor.device);
             record["owner"]=serde_json::to_value(&s.executor)?;
             record["owner_name"]=json!(peers.iter().find(|p|p.endpoint==s.executor.device).map(|p|p.name.clone()).unwrap_or_else(||s.executor.device.chars().take(8).collect()));
             jobs.push(record);
+        }
+        if damaged>0 {
+            status["dispatch_warning"]=json!(format!("{damaged} 条远端派单回执无法读取，请核对原任务，避免重复提交。"));
         }
         Ok(status)
     }
@@ -492,6 +602,51 @@ impl Node {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn damaged_receipts_do_not_block_the_recent_or_active_index() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let journal=Journal::open(temp.path(),true)?;
+        let dir=temp.path().join("storage-dispatch-out");
+        let owner=json!({"device":"d","member":"m","incarnation":"i","account":"a"});
+        let endpoint=json!({"owner":owner,"native":"a","wire":"a","name":"a"});
+        let now=1_000_000;
+        let mut index=DispatchIndex::default();
+        for i in 0..1002 {
+            let id=format!("{i:032x}");
+            let request=json!({"request_id":id,"issued_at":now-i,"origin":owner,"executor":owner,
+                "source":endpoint,"destination":endpoint,"directory":false,"selection":{}});
+            let phase=if i>=1000 {"running"} else {"complete"};
+            let row=json!({"phase":"accepted","request":request,"result":{"record":{"id":id,"phase":phase}}});
+            fs::write(dir.join(format!("{id}.json")),serde_json::to_vec(&row)?)?;
+        }
+        let bad="a".repeat(32);
+        let path=dir.join(format!("{bad}.json"));
+        fs::write(&path,b"{")?;
+        index.sync(&journal,now)?;
+        let built=index.built;
+        let (rows,damaged)=index.snapshot(false);
+        assert_eq!((rows.len(),damaged),(14,1));
+        assert_eq!(rows[11]["request"]["issued_at"],now-11);
+        assert_eq!(index.snapshot(true).0.len(),2);
+        let request=json!({"request_id":bad,"issued_at":now});
+        assert!(journal.begin(&request,now).is_err());
+        assert_eq!(fs::read(&path)?,b"{");
+        index.sync(&journal,now)?;
+        assert_eq!(built,index.built);
+        let id=format!("{:032x}",1001);
+        index.publish(&journal,||Ok((journal.update(&id,"rejected",json!({}))?,())))?;
+        index.sync(&journal,now)?;
+        assert_eq!(built,index.built);
+        assert_eq!(index.snapshot(true).0.len(),1);
+        let mut repaired=rows[0].clone();
+        repaired["request"]["request_id"]=json!(bad);
+        repaired["result"]["record"]["id"]=json!(bad);
+        fs::write(&path,serde_json::to_vec(&repaired)?)?;
+        index.sync(&journal,now)?;
+        assert_eq!(index.snapshot(false).1,0);
+        Ok(())
+    }
+
     #[test]
     fn selection_does_not_depend_on_pairing_generation(){
         let mut v=json!({"source":{"source":"peer/a","path":"/a","connection":"old"},"destination":{"source":"peer/b","path":"/b","connection":"old"},"directory":false});

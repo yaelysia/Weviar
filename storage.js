@@ -1829,7 +1829,14 @@ const storageView = (() => {
             const old = jobs.get(key);
             next.set(key, latestAttempt(old, job));
         }
-        if (statusStream && !readback) {
+        // A damaged remote receipt is not evidence that the job disappeared.
+        const warning = data.dispatch_warning || '';
+        if (warning) {
+            for (const [key, old] of jobs) {
+                if (!next.has(key) && isDispatch(old)) next.set(key, old);
+            }
+        }
+        if (statusStream && !readback && !warning) {
             const expected = [...submittedJobs.keys(), ...readbackIds];
             if (detail) expected.push(detail.key);
             if (expected.some(key => !next.has(key))) {
@@ -1847,9 +1854,9 @@ const storageView = (() => {
         receivedStatus = true;
         const previous = jobs;
         jobs = next;
-        const changed = activity && (statusError || JSON.stringify([...previous.values()]) !== JSON.stringify([...jobs.values()]));
+        const changed = activity && (statusError !== warning || JSON.stringify([...previous.values()]) !== JSON.stringify([...jobs.values()]));
         needsStatusRead = false;
-        statusError = '';
+        statusError = warning;
         runningCount = localRunningCount = 0;
         for (const [key, job] of jobs) {
             if (job.phase === 'running') {
@@ -1868,7 +1875,7 @@ const storageView = (() => {
                 else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
             }
         }
-        if (readback) {
+        if (readback && !warning) {
             // A fresh read after submission can also find that history was pruned
             // while disconnected. A buffered SSE frame can predate the submission.
             for (const [key, old] of previous) {
