@@ -70,6 +70,14 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _warn(message):
+    # Redirected Windows stdout may reject Chinese text. A closed diagnostic
+    # stream must not interrupt delivery, receipt recovery or the watcher.
+    if sys.stderr is not None:
+        with suppress(OSError, ValueError):
+            print(message, file=sys.stderr, flush=True)
+
+
 def read(path, default=None):
     try:
         return json.loads(path.read_text(encoding='utf-8-sig'))
@@ -436,7 +444,7 @@ def discover_native_projects():
     try:
         workspaces = native_features.session_workspaces()
     except (ImportError, OSError) as error:
-        print(f'Claude 项目探测失败：{error}', file=sys.stderr, flush=True)
+        _warn(f'Claude 项目探测失败：{error}')
         return
     known = {Path(row['workspace']).resolve() for row in read(STATE / 'projects.json', {'projects': []})['projects']}
     for workspace in workspaces:
@@ -805,7 +813,7 @@ def ensure_tunnel():
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             # A failed inspection cannot justify starting a competing forward.
             TUNNEL_CHECK_AT = time.monotonic() + 3
-            print('MCP 隧道检查失败：' + str(error), flush=True)
+            _warn(f'MCP 隧道检查失败：{error}')
             return
         if alive:
             return True
@@ -873,7 +881,7 @@ def confirm_awaiting_input(project_id, identifier, session_id):
             except sqlite3.Error as error:
                 # Keep the durable receipt for the next check. A notification
                 # store failure cannot be allowed to stop the output stream.
-                print(f'通知交付回执暂未更新：{error}', flush=True)
+                _warn(f'通知交付回执暂未更新：{error}')
                 return False
         for item in receipt.get('message', {}).get('attachments', ()):
             (attachments.path(project_id, item['id']) / 'draft').unlink(missing_ok=True)
@@ -923,7 +931,7 @@ def refresh_input_receipts(project_id, after='', *, stopped=False):
                             previous['notice_seq'], identifier, previous['notice_started'], stopped=stopped):
                         updated['notice_checked'] = True
                 except sqlite3.Error as error:
-                    print(f'通知交付状态暂未更新：{error}', flush=True)
+                    _warn(f'通知交付状态暂未更新：{error}')
             if updated != previous:
                 bridge.save(path, updated)
     return batch[-1] if len(keys) > len(batch) else ''
@@ -1071,7 +1079,8 @@ def start_connection_monitor():
     def loop():
         while not live.STOPPING.wait(3):
             try:reconcile_connections()
-            except Exception as error:print('连接自愈检查失败：'+str(error),flush=True)
+            except Exception as error:
+                _warn(f'连接自愈检查失败：{error}')
     threading.Thread(target=loop,name='connection-health',daemon=True).start()
 
 
@@ -1500,7 +1509,7 @@ def watch(project_id):
                         offer_github_event(project_id)
                     except (sqlite3.Error, ValueError, KeyError, OSError) as error:
                         # A webhook database failure must not stop the Claude output feed.
-                        print(f'GitHub 通知暂未投递：{error}', flush=True)
+                        _warn(f'GitHub 通知暂未投递：{error}')
                         next_github = time.monotonic() + 5
                 if feed is None:
                     recovery=state(project_id).get('connection_recovery') or {}
@@ -1703,7 +1712,7 @@ def start_validation_monitor():
                 if not reconcile_validations():
                     return
             except Exception as error:
-                print('验证任务状态核对失败：'+str(error),file=sys.stderr,flush=True)
+                _warn(f'验证任务状态核对失败：{error}')
             time.sleep(5)
     threading.Thread(target=run,name='validation-monitor',daemon=True).start()
 

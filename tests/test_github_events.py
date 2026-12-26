@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import io
 import json
 import os
 import sqlite3
@@ -258,7 +259,6 @@ class GithubEventCheck(unittest.TestCase):
 
     def test_managed_exit_before_confirmation_marks_review_and_keeps_receipt(self):
         import workbench as wb
-        import sqlite3
         (self.state / 'projects' / 'route').mkdir(parents=True)
         watch = self.watch(mode='continuous')
         self.post()
@@ -273,7 +273,14 @@ class GithubEventCheck(unittest.TestCase):
                 wb.refresh_input_receipts('route',stopped=True)
             self.assertEqual(self.store.owner_status(watch)['needs_review'],1)
             with patch.object(github.Store,'sent',side_effect=sqlite3.OperationalError('busy')):
-                self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
+                # Windows pipes can use a non-Chinese code page. Even if
+                # logging fails, the same receipt must remain retryable.
+                with io.TextIOWrapper(io.BytesIO(), encoding='cp1252') as output, \
+                        patch('sys.stdout', output), patch('sys.stderr', io.StringIO()) as log:
+                    self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
+                    self.assertIn('busy', log.getvalue())
+                    log.close()
+                    self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
             self.assertTrue(wb.confirm_awaiting_input('route',identifier,'session'))
             self.assertEqual(self.store.owner_status(watch)['delivered'],1)
             self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
