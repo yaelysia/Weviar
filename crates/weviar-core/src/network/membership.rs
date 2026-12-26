@@ -88,7 +88,8 @@ impl Membership {
 fn current_state<'a>(inner: &Inner, roster: &'a RosterState) -> (&'static str, Vec<&'a Profile>) {
     let local = Instance::from(&inner.profile);
     let state = if roster.active.contains(&MemberRef::from(&inner.profile)) { "active" }
-        else if roster.view.members.contains_key(&local) { "retired" }
+        else if roster.view.removed.contains(&local) { "retired" }
+        else if roster.view.members.contains_key(&local) { "conflicted" }
         else { "never_joined" };
     let members = roster.view.members.iter().filter(|(key, _)|roster.view.permits(key)).map(|(_, p)|p).collect();
     (state, members)
@@ -164,6 +165,20 @@ fn validate_application(inner: &Inner, application: Option<&Application>, hello:
     Ok(())
 }
 
+fn wire_digest(roster: &RosterState) -> Result<&str> {
+    if let Some(value) = roster.wire_digest.get() { return Ok(value); }
+    let proof = roster.proof.as_ref().context("本机尚未加入织域。")?;
+    let value = digest(&serde_json::to_value(proof)?)?;
+    Ok(roster.wire_digest.get_or_init(||value))
+}
+
+fn can_sync(view: &View, local: &Profile) -> bool {
+    // A conflicted enrollment may fetch a resolving signed update. This
+    // does not enable business traffic, admission or retired identities.
+    let key = Instance::from(local);
+    !view.removed.contains(&key) && view.members.get(&key).is_some_and(|p|p.same_enrollment(local))
+}
+
 fn snapshot(inner: &Inner) -> Result<(Proof, View)> {
     let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
     Ok((roster.proof.clone().context("本机尚未加入织域。")?, roster.view.clone()))
@@ -226,6 +241,7 @@ fn commit(inner: &Inner, incoming: Proof, first_adoption: bool, sender: Option<&
     inner.trust.update_verified_view(&view)?;
     current.active = view.active().iter().map(MemberRef::from).collect();
     current.proof = Some(next);
+    current.wire_digest = Default::default();
     current.view = view;
     Ok(())
 }
@@ -279,7 +295,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
             ensure!(hello.target_member.as_deref() == Some(inner.profile.member.as_str()), "缺少退出通知接收身份。");
             snapshot(&inner)?;
             String::new()
-        } else { digest(&serde_json::to_value(snapshot(&inner)?.0)?)? }
+        } else { wire_digest(&*inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?)?.to_owned() }
     };
     let challenge = nonce()?;
     let signature = inner.identity.sign(&transcript("server", &hello, &challenge, &local_hash, "")?);
@@ -288,7 +304,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
     if let Some(proof) = &request.proof {
         ensure!(proof["domain"] == hello.domain, "织域证明与握手不匹配。");
     } else {
-        ensure!(snapshot(&inner)?.0.domain == hello.domain, "缺少织域变更证明。");
+        ensure!(inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?.proof.as_ref().is_some_and(|p|p.domain == hello.domain), "缺少织域变更证明。");
     }
     let supplied = request.proof.as_ref().map(digest).transpose()?.unwrap_or_else(||local_hash.clone());
     ensure!(supplied == hello.digest, "织域名册摘要不匹配。");
@@ -326,42 +342,48 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
         applied(&inner).await?;
         return respond(&inner, stream, &hello, &challenge, Reply { projects:None, proof:None, applied:true }).await;
     }
-    let (local, before) = snapshot(&inner)?;
-    let incoming = request.proof.as_ref().map(as_proof).transpose()?;
-    let projected = if let Some(proof) = &incoming { combined(&local, &before, proof)?.1 } else { before.clone() };
-    let matches = |p: &Profile|MemberRef::from(p) == sender;
-    let present = projected.active().iter().any(matches);
-    let known = before.active().into_iter().find(matches);
-    if !present {
-        if let Some(proof) = incoming.as_ref().filter(|p|wire::verify_removal(p, &inner.profile, false).unwrap_or(false)) {
-            commit(&inner, proof.clone(), false, None)?;
-            applied(&inner).await?;
-            return respond(&inner, stream, &hello, &challenge, Reply { projects:None, proof:None, applied:true }).await;
+    // Recheck under the same lock after the signed challenge. A commit
+    // during the handshake invalidates the cached digest.
+    let matched = hello.action == Action::Sync && request.proof.is_none() && {
+        let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
+        roster.active.contains(&sender) && roster.active.contains(&MemberRef::from(&inner.profile))
+            && wire_digest(&roster)? == supplied
+    };
+    let proof = if matched { None } else {
+        let (local, before) = snapshot(&inner)?;
+        let incoming = request.proof.as_ref().map(as_proof).transpose()?;
+        let projected = if let Some(proof) = &incoming { combined(&local, &before, proof)?.1 } else { before.clone() };
+        let matches = |p: &Profile|MemberRef::from(p) == sender;
+        let present = projected.active().iter().any(matches);
+        let known = before.active().into_iter().find(matches);
+        if !present {
+            if let Some(proof) = incoming.as_ref().filter(|p|wire::verify_removal(p, &inner.profile, false).unwrap_or(false)) {
+                commit(&inner, proof.clone(), false, None)?;
+                applied(&inner).await?;
+                return respond(&inner, stream, &hello, &challenge, Reply { projects:None, proof:None, applied:true }).await;
+            }
+            if known.is_none() {
+                let old = before.members.values().find(|p|matches(p)).context("未知成员。")?;
+                let proof = wire::removal_proof(&local, old, false)?.context("未知成员。")?;
+                return respond(&inner, stream, &hello, &challenge,
+                    Reply { projects:None, proof:Some(serde_json::to_value(proof)?), applied:true }).await;
+            }
+            ensure!(known.as_ref().is_some_and(|old|incoming.as_ref()
+                .is_some_and(|proof|wire::verify_removal(proof, old, false).unwrap_or(false))),
+                "已退役的身份只能送达其退出记录。");
         }
-        if known.is_none() {
-            let old = before.members.values().find(|p|matches(p)).context("未知成员。")?;
-            let proof = wire::removal_proof(&local, old, false)?.context("未知成员。")?;
-            return respond(&inner, stream, &hello, &challenge,
-                Reply { projects:None, proof:Some(serde_json::to_value(proof)?), applied:true }).await;
-        }
-        ensure!(known.as_ref().is_some_and(|old|incoming.as_ref()
-            .is_some_and(|proof|wire::verify_removal(proof, old, false).unwrap_or(false))),
-            "已退役的身份只能送达其退出记录。");
-    }
-    if let Some(proof) = incoming { commit(&inner, proof, false, present.then_some(&sender))?; applied(&inner).await?; }
-    let (current, view) = snapshot(&inner)?;
-    let removed = if !view.active().iter().any(matches) {
-        Some(view.members.values().find(|p|matches(p)).context("未知成员。")?)
-    } else if !view.permits(&Instance::from(&inner.profile)) { Some(&inner.profile) } else { None };
-    let proof = if let Some(old) = removed { wire::removal_proof(&current, old, false)?.map(serde_json::to_value).transpose()? }
-        else {
-            let value = serde_json::to_value(current)?;
-            (digest(&value)? != supplied).then_some(value)
-        };
-    // Native A2 does not exchange desktop project tables. Omitting projects is
-    // already the old-client negotiation path and uses the original receipt.
-    let matched = hello.action == Action::Sync && request.proof.is_none() && proof.is_none()
-        && present && removed.is_none();
+        if let Some(proof) = incoming { commit(&inner, proof, false, present.then_some(&sender))?; applied(&inner).await?; }
+        let (current, view) = snapshot(&inner)?;
+        let removed = if !view.active().iter().any(matches) {
+            Some(view.members.values().find(|p|matches(p)).context("未知成员。")?)
+        } else if !view.permits(&Instance::from(&inner.profile)) { Some(&inner.profile) } else { None };
+        let proof = if let Some(old) = removed { wire::removal_proof(&current, old, false)?.map(serde_json::to_value).transpose()? }
+            else {
+                let value = serde_json::to_value(current)?;
+                (digest(&value)? != supplied).then_some(value)
+            };
+        proof
+    };
     respond(&inner, stream, &hello, &challenge, Reply { projects:None, proof, applied:true }).await?;
     // The authenticated peer just confirmed the same roster. Avoid a second,
     // outgoing handshake for this generation. Preserve initial and forced probes.
@@ -404,7 +426,7 @@ async fn exchange_on(inner: &Arc<Inner>, endpoint: &Dialer, target: &Profile,
             && (challenge.digest.is_empty() || hex(&challenge.digest,64)), "对端挑战无效。");
         identity::verify(&target.member, &transcript("server", &hello, &challenge.nonce, &challenge.digest, "")?, &challenge.signature)?;
         let (_, current) = snapshot(inner)?;
-        ensure!(current.permits(&Instance::from(&inner.profile))
+        ensure!((current.permits(&Instance::from(&inner.profile)) || (action == Action::Sync && can_sync(&current,&inner.profile)))
             && (action == Action::Admit || current.permits(&Instance::from(target))), "同步成员已失效。");
         let signature = inner.identity.sign(&transcript("client", &hello, &challenge.nonce, &challenge.digest, &hash)?);
         let request = Request { projects:None, proof:(hash != challenge.digest).then_some(value), signature, departing:None };
@@ -425,7 +447,7 @@ async fn exchange_on(inner: &Arc<Inner>, endpoint: &Dialer, target: &Profile,
 
 async fn sync_to(inner: &Arc<Inner>, endpoint: &Dialer, target: &Profile) -> Result<()> {
     let (proof, view) = snapshot(inner)?;
-    ensure!(view.permits(&Instance::from(&inner.profile)) && view.permits(&Instance::from(target)), "同步成员已失效。");
+    ensure!(can_sync(&view, &inner.profile) && view.permits(&Instance::from(target)), "同步成员已失效。");
     let hint = DialHint { endpoint:target.endpoint.clone(), direct_addresses:Vec::new(), relay_url:None };
     let reply = exchange_on(inner, endpoint, target, &proof, Action::Sync, None, &hint).await?;
     if let Some(incoming) = &reply.proof {
@@ -486,7 +508,7 @@ async fn refresh_on(inner: Arc<Inner>, endpoint: &Dialer, forced: bool) -> Resul
     if !forced && inner.membership.unavailable.load(Ordering::Relaxed) { return Ok(()); }
     let targets = {
         let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
-        if !roster.active.contains(&MemberRef::from(&inner.profile)) { return Ok(()); }
+        if !can_sync(&roster.view,&inner.profile) { return Ok(()); }
         roster.view.active().into_iter().filter(|p|!p.same_enrollment(&inner.profile)).collect::<Vec<_>>()
     };
     let now = unix_ms();
@@ -528,7 +550,7 @@ fn next_sync_delay(inner: &Inner) -> Result<Option<Duration>> {
     if inner.membership.unavailable.load(Ordering::Relaxed) { return Ok(None); }
     let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
     let local = MemberRef::from(&inner.profile);
-    if !roster.active.contains(&local) { return Ok(None); }
+    if !can_sync(&roster.view,&inner.profile) { return Ok(None); }
     let schedule = inner.membership.schedule.lock().map_err(|_|anyhow!("同步计划不可用。"))?;
     let now = unix_ms();
     Ok(roster.active.iter().filter(|member| *member != &local)

@@ -81,6 +81,7 @@ struct RunLease {
 }
 
 struct RosterState {
+    wire_digest: std::sync::OnceLock<String>,
     proof: Option<Proof>,
     /// Replaced together with the signed proof after verification. Hot calls
     /// only consult this set; they never reverify the whole history.
@@ -208,7 +209,7 @@ impl NativeNode {
         let membership = membership::Membership::open(&directory)?;
         Ok(Arc::new(Self { runtime, lifecycle: Mutex::new(()), inner: Arc::new(Inner {
             directory, identity, endpoint_seed: stored.endpoint_seed, credentials: stored.credentials,
-            profile, roster: Mutex::new(RosterState { proof, active, view }), membership, trust, handler, dispatcher,
+            profile, roster: Mutex::new(RosterState { proof, active, view, wire_digest: Default::default() }), membership, trust, handler, dispatcher,
             running: Mutex::new(None), run_epoch: AtomicU64::new(0),
             network_change_count: AtomicU64::new(0), last_network_change_ms: AtomicU64::new(0),
             diagnostics: Arc::new(diagnostics::Diagnostics::default()),
