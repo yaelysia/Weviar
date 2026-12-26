@@ -256,6 +256,28 @@ class GithubEventCheck(unittest.TestCase):
             with self.subTest(identifier=identifier, value=value), self.assertRaises(ValueError):
                 self.store.notify('route', 'session', identifier, '', value)
 
+    def test_managed_exit_before_confirmation_marks_review_and_keeps_receipt(self):
+        import workbench as wb
+        import sqlite3
+        (self.state / 'projects' / 'route').mkdir(parents=True)
+        watch = self.watch(mode='continuous')
+        self.post()
+        with patch.object(wb,'STATE',self.state):
+            wb.update_state('route',phase='idle',cli_alive=True,session_id='session',
+                            native={'github_event_watch':True,'input_delivery_version':2})
+            with patch.object(wb,'rpc',return_value={'queued':True,'delivery_state':'submitted'}) as send:
+                wb.offer_github_event('route')
+            identifier=send.call_args.kwargs['message']['id']
+            receipt={'session_id':'session','delivery_state':'uncertain'}
+            with patch.object(wb,'rpc',return_value={'messages':{identifier:receipt}}):
+                wb.refresh_input_receipts('route',stopped=True)
+            self.assertEqual(self.store.owner_status(watch)['needs_review'],1)
+            with patch.object(github.Store,'sent',side_effect=sqlite3.OperationalError('busy')):
+                self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
+            self.assertTrue(wb.confirm_awaiting_input('route',identifier,'session'))
+            self.assertEqual(self.store.owner_status(watch)['delivered'],1)
+            self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
+
     def test_task_notices_distinguish_owners_and_kinds(self):
         identifier = 'b' * 32
         for device, kind in [('desk','command'), ('remote','command'), ('desk','transfer')]:

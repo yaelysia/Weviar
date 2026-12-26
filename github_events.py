@@ -756,14 +756,15 @@ class Store:
                     return
             db.execute("UPDATE github_matches SET state='sent' WHERE (seq=? OR batch=?) AND state IN ('sending','cancelled','review')", (seq,seq))
 
-    def check_managed(self, seq, started):
-        if time.time() < started + NATIVE_CONFIRM_SECONDS:
-            return
+    def check_managed(self, seq, identifier, started, *, stopped=False):
+        if not stopped and time.time() < started + NATIVE_CONFIRM_SECONDS:
+            return False
         with self.connection() as db:
             row = db.execute("SELECT * FROM github_matches WHERE seq=? AND state='sending'", (seq,)).fetchone()
-        if row:
-            self.check_native(row, {'started':started,'source':None,'after':0},
-                              reason='受管会话尚未确认交付，请核对原记录')
+        if not row or message_id(row) != identifier:
+            return True
+        return self.check_native(row, {'started':started,'source':None,'after':0},
+                                 reason='受管会话尚未确认交付，请核对原记录')
 
     def release(self, seq):
         with self.connection(write=True) as db:

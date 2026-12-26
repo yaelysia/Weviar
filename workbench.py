@@ -868,7 +868,13 @@ def confirm_awaiting_input(project_id, identifier, session_id):
             return False
         activity.confirm_input(project_id, identifier)
         if receipt.get('notice_seq'):
-            github_events.Store(STATE).sent(receipt['notice_seq'], identifier)
+            try:
+                github_events.Store(STATE).sent(receipt['notice_seq'], identifier)
+            except sqlite3.Error as error:
+                # Keep the durable receipt for the next check. A notification
+                # store failure cannot be allowed to stop the output stream.
+                print(f'通知交付回执暂未更新：{error}', flush=True)
+                return False
         for item in receipt.get('message', {}).get('attachments', ()):
             (attachments.path(project_id, item['id']) / 'draft').unlink(missing_ok=True)
         confirmed = now()
@@ -884,7 +890,7 @@ def awaiting_inputs(project_id):
             yield path
 
 
-def refresh_input_receipts(project_id, after=''):
+def refresh_input_receipts(project_id, after='', *, stopped=False):
     """One bounded batch per watcher tick, including after a lost RPC reply."""
     base = folder(project_id) / 'awaiting-cli'
     keys = sorted(path.name for path in awaiting_inputs(project_id) if path.name > after)
@@ -911,6 +917,13 @@ def refresh_input_receipts(project_id, after=''):
                 updated['session_id'] = value['session_id']
             if value.get('reason'):
                 updated['reason'] = value['reason']
+            if previous.get('notice_seq') and not previous.get('notice_checked'):
+                try:
+                    if github_events.Store(STATE).check_managed(
+                            previous['notice_seq'], identifier, previous['notice_started'], stopped=stopped):
+                        updated['notice_checked'] = True
+                except sqlite3.Error as error:
+                    print(f'通知交付状态暂未更新：{error}', flush=True)
             if updated != previous:
                 bridge.save(path, updated)
     return batch[-1] if len(keys) > len(batch) else ''
@@ -974,7 +987,7 @@ def offer_github_event(route):
     with LOCK:
         pending = read(folder(route) / 'awaiting-cli' / identifier, {})
         if pending.get('notice_seq') == seq:
-            store.check_managed(seq, pending['notice_started'])
+            store.check_managed(seq, identifier, pending['notice_started'])
             return
     text = github_events.notification(store.members(seq))
     message = {'id': identifier, 'text': text, 'at': now(), 'origin': 'github_event', 'message_mode': 'queue',
@@ -1539,11 +1552,12 @@ def watch(project_id):
                                  error=None, connection_error=None)
                 parse_stream(project_id)
                 if value.get('native', {}).get('input_delivery_version') == 2 and (not value['alive'] or time.monotonic() >= next_receipts):
-                    receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
+                    receipt_cursor = refresh_input_receipts(project_id, receipt_cursor if value['alive'] else '',
+                                                            stopped=not value['alive'])
                     # A stopped worker has no next tick. Finish this pass in
                     # bounded requests before closing the output subscription.
                     while not value['alive'] and receipt_cursor:
-                        receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
+                        receipt_cursor = refresh_input_receipts(project_id, receipt_cursor, stopped=True)
                     if not value['alive']:
                         update_state(project_id, input_receipts_pending=False)
                     next_receipts = time.monotonic() + 1
