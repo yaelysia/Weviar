@@ -133,7 +133,7 @@ pub(super) fn inject(
         |r| Ok(json!([r.get::<_, String>(0)?, r.get::<_, String>(1)?])),
     )?;
     let mut memories = vec![];
-    let used = messages.iter().map(context::estimate).sum::<usize>();
+    let used = context::fit(messages);
     let mut free = (budget / 8)
         .min(6000)
         .min(budget.saturating_sub(used))

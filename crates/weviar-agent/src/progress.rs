@@ -58,10 +58,9 @@ fn fingerprint(v: &Value) -> u64 {
     v.hash(&mut h);
     h.finish()
 }
-fn observation(call: &Value, out: &Value) -> (u64, u64) {
+fn observation(call: &Value, mut stable: Value) -> (u64, u64) {
     let f = &call["function"];
     let args = serde_json::from_str::<Value>(text(&f["arguments"])).unwrap_or_default();
-    let mut stable = out.clone();
     if let Some(fields) = stable.as_object_mut() {
         // Sampling timestamps, round-trip time and page references change even
         // when the relevant service is still in exactly the same state.
@@ -103,10 +102,7 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
     if calls.len() != answers.len() || answers.is_empty() {
         return;
     }
-    let mut p = s["progress"].take();
-    if !p.is_object() {
-        p = json!({})
-    }
+    let p = &s["progress"];
     let mut recent = p["recent"].as_array().cloned().unwrap_or_default();
     let mut changed = false;
     let mut discovered = true;
@@ -117,31 +113,33 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
     let mut diagnostic = false;
     let mut off_target = false;
     let mut auxiliary = true;
-    let mut pages = false;
     let mut new_page = false;
     let mut located = false;
     let mut no_active = false;
     let mut outcome = false;
     let mut has_receipt = false;
-    if !s["activity"].is_object() {
-        s["activity"] = json!({})
-    }
-    s["activity"]["tools"] = json!(count(&s["activity"], "tools") + calls.len() as u64);
+    let mut activity = s
+        .get("activity")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    activity["tools"] = json!(count(&activity, "tools") + calls.len() as u64);
     for (call, response) in calls.iter().zip(answers) {
         let Ok(out) = serde_json::from_str::<Value>(text(&response["content"])) else {
             continue;
         };
         let name = text(&call["function"]["name"]);
-        discovered &= matches!(name, "list_capabilities" | "describe_capability");
-        failures &= failed(&out);
+        let success = !failed(&out);
+        failures &= !success;
         let page = name == "read_result";
         let lookup = matches!(name, "list_capabilities" | "describe_capability");
         auxiliary &= page || lookup;
-        pages |= page;
-        new_page |= page && !failed(&out) && out["already_read"] != true;
+        discovered &= lookup;
+        let fresh = out["already_read"] != true;
+        new_page |= page && success && fresh;
         if page || lookup {
             let kind = if page { "pages" } else { "lookups" };
-            s["activity"][kind] = json!(count(&s["activity"], kind) + 1);
+            activity[kind] = json!(count(&activity, kind) + 1);
         }
         located |=
             name == "find_sessions" && out["active"].as_array().is_some_and(|a| !a.is_empty());
@@ -150,7 +148,7 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
             && out["coverage"]["claude"]["complete"] == true
             && out["coverage"]["codex"]["complete"] == true;
         outcome |= name == "watch_session"
-            && !failed(&out)
+            && success
             && out["finding"].is_string()
             && out["finding"] != "timeout";
         has_receipt |= out["accepted"] == true;
@@ -159,8 +157,7 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
             && !out["observation"].is_object();
         verified |= out["observation"]["phase"].is_string() || outcome;
         diagnostic |= out["finding"].is_string() || out["error_code"] == "capability_not_reported";
-        waiting |=
-            matches!(name, "wait_for_event" | "refresh_agent" | "watch_session") && !failed(&out);
+        waiting |= matches!(name, "wait_for_event" | "refresh_agent" | "watch_session") && success;
         if let (Some(focus), Some(device)) = (
             s["focus"].as_str(),
             out["device"]
@@ -169,15 +166,15 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
         ) {
             off_target |= focus != device
         }
-        let (key, value) = observation(call, &out);
+        let (key, value) = observation(call, out);
         let previous = recent.iter().rev().find(|item| item[0] == key);
-        changed |= out["already_read"] != true && previous.is_none_or(|v| v[1] != value);
+        changed |= fresh && previous.is_none_or(|v| v[1] != value);
         recent.push(json!([key, value]));
     }
     if recent.len() > 16 {
         recent.drain(..recent.len() - 16);
     }
-    let streak = |k: &str, yes: bool| if yes { count(&p, k) + 1 } else { 0 };
+    let streak = |k: &str, yes: bool| if yes { count(p, k) + 1 } else { 0 };
     let stagnant = streak("stagnant", !changed && !waiting && !has_receipt);
     let errors = streak("errors", failures);
     let catalog = streak("catalog", discovered);
@@ -204,7 +201,8 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
     let close = stagnant >= 3
         || (errors >= 3 && !changed)
         || catalog >= 5
-        || (exploring >= 6 && (!pages || !new_page || s["tracking"] == "located"));
+        || (exploring >= 6 && (!new_page || s["tracking"] == "located"));
+    s["activity"] = activity;
     s["progress"] = json!({"phase":phase,"recent":recent,"stagnant":stagnant,"errors":errors,
         "catalog":catalog,"exploring":exploring,"off_target":off_target,"close":close});
 }

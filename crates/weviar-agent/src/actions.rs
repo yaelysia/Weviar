@@ -2,9 +2,9 @@
 //! Only contiguous reads can run concurrently. A write crosses a durable fence first.
 use super::*;
 
-pub(super) fn pending(s: &Value) -> Option<Vec<Value>> {
+pub(super) fn pending(s: &Value) -> Option<&[Value]> {
     let calls = s["messages"].as_array()?.last()?["tool_calls"].as_array()?;
-    (!calls.is_empty()).then(|| calls.clone())
+    (!calls.is_empty()).then_some(calls)
 }
 
 pub(super) fn record(s: &mut Value, call: &Value, result: Value) {
@@ -39,7 +39,7 @@ pub(super) fn settle_wait(s: &mut Value, wait: &Value, observation: Value) -> Re
 
 pub(super) fn abandon(s: &mut Value) {
     pictures::retire(s, true);
-    if let Some(calls) = pending(s) {
+    if let Some(calls) = pending(s).map(<[Value]>::to_vec) {
         let start = s["answers"].as_array().map_or(0, Vec::len);
         for call in &calls[start..] {
             record(s, call, json!({"error":"已中断，未取得结果"}))
@@ -111,8 +111,7 @@ pub(super) fn assign_requests(db: &Connection, message: &mut Value) -> Result<()
             _ => continue,
         };
         if args["arguments"].is_object() && args["arguments"].get("request_id").is_none() {
-            let rid: String =
-                db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            let rid = new_id(db)?;
             args["arguments"]["request_id"] = json!(&rid[..length]);
             call["function"]["arguments"] = json!(args.to_string());
         }
@@ -128,7 +127,7 @@ impl Runtime {
         config: &Value,
         host: &dyn Host,
         tools: &[Value],
-        calls: Vec<Value>,
+        calls: &[Value],
         budget: usize,
     ) -> Result<bool> {
         ensure!(calls.len() <= 8, "单次工具数量过多");
@@ -157,11 +156,13 @@ impl Runtime {
                 return Ok(true);
             }
             let call = &calls[start];
+            let respond = |s: &mut Value, result| {
+                record(s, call, result);
+                g.save(s)?;
+                Ok(true)
+            };
             let mode = access(call);
-            let ticket = json!(g
-                .db
-                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r
-                    .get::<_, String>(0))?);
+            let ticket = new_id(&g.db)?;
             let mut token = json!({"ticket":ticket,"call":call,"operation":label(call),"revision":config["revision"]});
             if mode != Access::Deny && name(call) == "call_capability" {
                 if let Err(e) = parse(call).and_then(|args| {
@@ -188,9 +189,7 @@ impl Runtime {
                 }
             }
             if s["hide_pending"] == true && matches!(mode, Access::Write | Access::Ask) {
-                record(&mut s, call, json!({"error":"权限已变化，未执行旧请求"}));
-                g.save(&s)?;
-                return Ok(true);
+                return respond(&mut s, json!({"error":"权限已变化，未执行旧请求"}));
             }
             if mode == Access::Ask
                 || matches!(
@@ -213,28 +212,22 @@ impl Runtime {
                 return Ok(false);
             }
             if matches!(mode, Access::Write | Access::Ask) {
+                let once = s["once"].take();
                 if mode == Access::Ask {
-                    token = s["once"].clone()
+                    token = once;
                 }
-                s["once"] = Value::Null;
                 if s["pending"].is_array() {
-                    record(
+                    return respond(
                         &mut s,
-                        call,
                         json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
                     );
-                    g.save(&s)?;
-                    return Ok(true);
                 }
                 if matches!(name(call), "wait_for_event" | "watch_session") {
                     if calls.len() != 1 {
-                        record(
+                        return respond(
                             &mut s,
-                            call,
                             json!({"error":"等待必须是本次响应的最后一个操作，请单独调用"}),
                         );
-                        g.save(&s)?;
-                        return Ok(true);
                     }
                     match parse(call).and_then(|args| {
                         if name(call) == "watch_session" {
@@ -259,11 +252,7 @@ impl Runtime {
                             drop_job(g, id);
                             return Ok(false);
                         }
-                        Err(e) => {
-                            record(&mut s, call, json!({"error":e.to_string()}));
-                            g.save(&s)?;
-                            return Ok(true);
-                        }
+                        Err(e) => return respond(&mut s, json!({"error":e.to_string()})),
                     }
                 }
                 if name(call) == "remember" {
@@ -273,9 +262,7 @@ impl Runtime {
                     if result["saved"] == true {
                         event(&mut s, "status", "已学习一条记忆，可在「记忆」中修改")
                     }
-                    record(&mut s, call, result);
-                    g.save(&s)?;
-                    return Ok(true);
+                    return respond(&mut s, result);
                 }
                 s["inflight"] = token.clone();
                 g.save(&s)?;
@@ -284,13 +271,10 @@ impl Runtime {
                 && mode == Access::Read
                 && (calls.len() != 1 || s["pending"].is_array())
             {
-                record(
+                return respond(
                     &mut s,
-                    call,
                     json!({"error":"收到新要求或同批还有其他操作，刷新未提交。请单独调用。"}),
                 );
-                g.save(&s)?;
-                return Ok(true);
             }
             let end = if mode == Access::Read && name(call) != "refresh_agent" {
                 start
@@ -303,10 +287,10 @@ impl Runtime {
             };
             (start, end, mode, token, count(&s, "retired_refs"))
         };
-        let invoke = |call: &Value| -> Result<Value> {
+        let invoke = |call: &Value, parsed: Result<Value>| -> Result<Value> {
             check(cancel)?;
             let f = name(call);
-            let args = parse(call)?;
+            let args = parsed?;
             ensure!(mode != Access::Deny, "未获授权，不能执行此操作或绕过限制");
             if f == "read_result" {
                 let key = text(&args["ref"]);
@@ -327,7 +311,7 @@ impl Runtime {
                 ensure!(offset <= i32::MAX as u64, "offset 超出范围");
                 let (row,total):(String,u64)=g.db.query_row(
                     "SELECT substr(body,?,?),length(body) FROM results WHERE session=? AND ref=?",
-                    params![offset + 1, page, id, text(&args["ref"])],
+                    params![offset + 1, page, id, key],
                     |r| Ok((r.get(0)?,r.get(1)?)),
                 ).context("结果引用不存在，请使用本会话返回的 ref")?;
                 ensure!(offset <= total, "offset 超过结果字符数");
@@ -335,25 +319,28 @@ impl Runtime {
                 return Ok(json!({"text":row,"offset":offset,"chars":total,"next":next}));
             }
             host.validate()?;
-            host.call(f, args.clone()).or_else(|error| {
-                if matches!(mode, Access::Write | Access::Ask) {
-                    if let Some(receipt) = host.recover(f, &args) {
-                        return Ok(receipt);
-                    }
-                }
-                Err(error)
-            })
+            if mode == Access::Read {
+                return host.call(f, args);
+            }
+            host.call(f, args.clone())
+                .or_else(|error| host.recover(f, &args).ok_or(error))
         };
         // Coalesce only identical pure lookups within this contiguous read batch.
         // Keep one response per model call ID. Never coalesce submissions or approvals.
         let started = std::time::Instant::now();
         let results = thread::scope(|scope| {
-            let mut jobs = vec![];
-            let mut slots = vec![];
+            enum Job<T> {
+                First(Result<Value>),
+                Run(T),
+                Reuse(usize),
+            }
+            let mut jobs = Vec::with_capacity(end - start);
             let mut unique = HashMap::new();
             for c in &calls[start..end] {
                 let f = name(c);
-                if mode == Access::Read
+                let parsed = parse(c);
+                if end > start + 1
+                    && mode == Access::Read
                     && matches!(
                         f,
                         "list_capabilities"
@@ -368,32 +355,42 @@ impl Runtime {
                 {
                     let key = (
                         f,
-                        parse(c)
+                        parsed
+                            .as_ref()
                             .ok()
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| text(&c["function"]["arguments"]).to_owned()),
                     );
                     if let Some(&slot) = unique.get(&key) {
-                        slots.push(slot);
+                        jobs.push(Job::Reuse(slot));
                         continue;
                     }
                     unique.insert(key, jobs.len());
                 }
-                slots.push(jobs.len());
-                jobs.push(scope.spawn(move || invoke(c)));
+                // This session already owns a worker. Schedule the other
+                // independent reads before running its first call here.
+                jobs.push(if jobs.is_empty() {
+                    Job::First(parsed)
+                } else {
+                    Job::Run(scope.spawn(move || invoke(c, parsed)))
+                });
             }
-            let results = jobs
-                .into_iter()
-                .map(|j| {
-                    j.join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("工具异常")))
-                        .map_err(|e| e.to_string())
-                })
-                .collect::<Vec<_>>();
-            slots
-                .into_iter()
-                .map(|i| results[i].clone())
-                .collect::<Vec<_>>()
+            let mut results: Vec<Result<Value, String>> = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                let result = match job {
+                    Job::First(args) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        invoke(&calls[start], args)
+                    })),
+                    Job::Run(handle) => handle.join(),
+                    Job::Reuse(i) => {
+                        results.push(results[i].clone());
+                        continue;
+                    }
+                };
+                results.push(result.unwrap_or_else(|_| Err(anyhow::anyhow!("工具异常")))
+                    .map_err(|e| e.to_string()));
+            }
+            results
         });
         let mut g = self.lock()?;
         check(cancel)?;
@@ -475,6 +472,7 @@ impl Runtime {
             let reference = format!("r{seq}");
             let brief = evidence::observe(&mut s, &op, &mut result, seq);
             let body = result.to_string();
+            let paged = body.len() > page * 4 && name(call) != "read_result";
             let archive = matches!(
                 op.as_str(),
                 "get_device_status"
@@ -485,39 +483,38 @@ impl Runtime {
                     | "describe_capability"
                     | "device.logs.read"
             );
-            if body.len() > page * 4 && name(call) != "read_result" {
-                tx.execute(
-                    "INSERT INTO results VALUES(?,?,?)",
-                    params![id, reference, body],
-                )?;
-                let chars = body.chars().count();
-                let error_code = result["error_code"].clone();
-                let next_action = result["next_action"].clone();
-                result = json!({"ref":reference,"preview":body.chars().take(page).collect::<String>(),"bytes":body.len(),"chars":chars,
-                    "next":(chars>page).then_some(page),"task":task});
-                if let Some(view) = brief.filter(|v| v.to_string().len() <= page * 4) {
-                    result.as_object_mut().unwrap().remove("preview");
-                    result["summary"] = view;
-                    result["next"] = json!(0);
-                } else {
-                    evidence::cover(&mut s, &reference, 0, chars.min(page) as u64);
-                }
-                if error_code.is_string() {
-                    result["error"] = json!("操作未成功，详细信息见预览");
-                    result["error_code"] = error_code;
-                    result["next_action"] = next_action;
-                }
-            } else if archive
-                && body.len() > 1200
-                && result.is_object()
-                && !progress::failed(&result)
+            if paged
+                || (archive
+                    && body.len() > 1200
+                    && result.is_object()
+                    && !progress::failed(&result))
             {
                 tx.execute(
                     "INSERT INTO results VALUES(?,?,?)",
                     params![id, reference, body],
                 )?;
-                evidence::cover(&mut s, &reference, 0, body.chars().count() as u64);
-                result["result_ref"] = json!(reference);
+                let chars = body.chars().count();
+                if !paged {
+                    evidence::cover(&mut s, &reference, 0, chars as u64);
+                    result["result_ref"] = json!(reference);
+                } else {
+                    let error_code = result["error_code"].clone();
+                    let next_action = result["next_action"].clone();
+                    result = json!({"ref":reference,"bytes":body.len(),"chars":chars,"task":task});
+                    if let Some(view) = brief.filter(|v| context::json_bytes(v) <= page * 4) {
+                        result["summary"] = view;
+                        result["next"] = json!(0);
+                    } else {
+                        result["preview"] = Value::String(body.chars().take(page).collect());
+                        result["next"] = json!((chars > page).then_some(page));
+                        evidence::cover(&mut s, &reference, 0, chars.min(page) as u64);
+                    }
+                    if error_code.is_string() {
+                        result["error"] = json!("操作未成功，详细信息见预览");
+                        result["error_code"] = error_code;
+                        result["next_action"] = next_action;
+                    }
+                }
             }
             if op == "read_result" && result["text"].is_string() {
                 let args = parse(call)?;
@@ -547,11 +544,10 @@ impl Runtime {
                 s["events"][seq - 1]["finding"] = result["finding"].clone();
                 s["events"][seq - 1]["provider"] = result["provider"].clone();
             }
-            if result["error_code"].is_string() {
-                s["events"][seq - 1]["error_code"] = result["error_code"].clone()
-            }
-            if result["device"].is_string() {
-                s["events"][seq - 1]["device"] = result["device"].clone()
+            for key in ["error_code", "device"] {
+                if result[key].is_string() {
+                    s["events"][seq - 1][key] = result[key].clone()
+                }
             }
             if matches!(mode, Access::Write | Access::Ask) {
                 s["events"][seq - 1]["receipt"] =

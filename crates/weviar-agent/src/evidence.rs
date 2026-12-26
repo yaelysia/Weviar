@@ -66,7 +66,7 @@ fn compact(op: &str, r: &Value) -> Option<Value> {
             item["directories"]=json!(row["directories"].as_array().into_iter().flatten().take(8)
                 .map(|d|json!({"directory_id":d["id"],"device":d["device_name"],"online":d["device_online"]})).collect::<Vec<_>>());
         }
-        size += item.to_string().len();
+        size += context::json_bytes(&item);
         if size > 4800 {
             break;
         }
@@ -122,7 +122,8 @@ pub(super) fn observe(s: &mut Value, op: &str, r: &mut Value, seq: usize) -> Opt
         s["targets"] = json!(targets);
     }
     let brief = compact(op, r)?;
-    if !matches!(op, "list_capabilities" | "describe_capability") && brief.to_string().len() <= 3000
+    if !matches!(op, "list_capabilities" | "describe_capability")
+        && context::json_bytes(&brief) <= 3000
     {
         if !s["facts"].is_object() {
             s["facts"] = json!({})

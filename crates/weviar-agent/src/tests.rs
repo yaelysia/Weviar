@@ -41,7 +41,7 @@ fn lost_receipt_never_replays_a_write_on_resume() {
                 &cfg,
                 host.as_ref(),
                 &host.tools(),
-                calls.clone(),
+                &calls,
                 10000
             )
             .is_err());
@@ -90,7 +90,11 @@ fn successful_empty_error_and_nested_timeout_have_distinct_status() {
 
 #[test]
 fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
-    struct Reader(std::sync::atomic::AtomicUsize);
+    #[derive(Default)]
+    struct Reader {
+        calls: Mutex<usize>,
+        both: std::sync::Condvar,
+    }
     impl Host for Reader {
         fn tools(&self) -> Vec<Value> {
             vec![
@@ -102,26 +106,39 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
             Access::Read
         }
         fn call(&self, _: &str, _: Value) -> Result<Value> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            self.both.notify_all();
+            let (_calls, timed) = self.both
+                .wait_timeout_while(calls, Duration::from_secs(2), |n| *n < 2)
+                .unwrap();
+            ensure!(!timed.timed_out(), "两组查询未并发执行");
             Ok(json!({"error":"","name":"测试".repeat(420)}))
         }
     }
-    let host = Reader(std::sync::atomic::AtomicUsize::new(0));
+    let host = Reader::default();
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let mut s = fixture();
-    let calls: Vec<_> = ["x", "y"]
-        .into_iter()
-        .map(|id| json!({"id":id,"function":{"name":"get_device_status","arguments":"{}"}}))
-        .collect();
+    let calls: Vec<_> = [
+        ("x", "{}"),
+        ("y", "{ }"),
+        ("a", r#"{"id":2}"#),
+        ("b", r#"{"id": 2}"#),
+    ]
+    .into_iter()
+    .map(|(id, args)| json!({"id":id,"function":{"name":"get_device_status","arguments":args}}))
+    .collect();
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&s).unwrap();
     let flag = AtomicBool::new(false);
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2400)
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 4800)
         .unwrap();
-    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+    assert_eq!(*host.calls.lock().unwrap(), 2);
     let mut s = rt.lock().unwrap().load("a").unwrap();
-    assert_eq!(s["messages"][2]["tool_call_id"], "x");
-    assert_eq!(s["messages"][3]["tool_call_id"], "y");
+    for (reply, call) in s["messages"].as_array().unwrap()[2..].iter().zip(&calls) {
+        assert_eq!(reply["tool_call_id"], call["id"]);
+    }
+    assert_eq!(s["messages"].as_array().unwrap().len(), 6);
     assert_eq!(s["events"][0]["text"], "get_device_status · 已返回");
     let preview: Value = serde_json::from_str(text(&s["messages"][2]["content"])).unwrap();
     assert_eq!(preview["next"], 100);
@@ -131,10 +148,10 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
         vec![json!({"id":"z","function":{"name":"read_result","arguments":next.to_string()}})];
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2400)
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 2400)
         .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
-    let more: Value = serde_json::from_str(text(&s["messages"][5]["content"])).unwrap();
+    let more: Value = serde_json::from_str(text(&s["messages"][7]["content"])).unwrap();
     assert_eq!(more["next"], 300);
     let original = json!({"error":"","name":"测试".repeat(420)}).to_string();
     assert_eq!(
@@ -172,7 +189,7 @@ fn task_followup_keeps_submission_and_observation_in_one_result() {
     rt.lock().unwrap().save(&s).unwrap();
     let flag = AtomicBool::new(false);
     assert!(!rt
-        .tool_round("a", &flag, &cfg, &host, &host.tools(), calls.clone(), 10000)
+        .tool_round("a", &flag, &cfg, &host, &host.tools(), &calls, 10000)
         .unwrap());
     let mut s = rt.lock().unwrap().load("a").unwrap();
     assert_eq!(s["state"], "WaitingEvent");
@@ -181,7 +198,7 @@ fn task_followup_keeps_submission_and_observation_in_one_result() {
     actions::settle_wait(&mut s, &wait, json!({"phase":"complete"})).unwrap();
     s["state"] = json!("Running");
     rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round("a", &flag, &cfg, &host, &host.tools(), calls, 10000)
+    rt.tool_round("a", &flag, &cfg, &host, &host.tools(), &calls, 10000)
         .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
     let out: Value = serde_json::from_str(text(&s["messages"][2]["content"])).unwrap();
@@ -232,7 +249,7 @@ fn parallel_session_results_remain_watchable_and_stop_only_cancels_the_wait() {
         &json!({"events":true}),
         &Bound,
         &Bound.tools(),
-        calls,
+        &calls,
         30000,
     )
     .unwrap();
@@ -280,7 +297,7 @@ fn reduced_permissions_exclude_old_tool_content_and_block_saved_pages() {
         &cfg,
         &Dummy,
         &[json!({"function":{"name":"read_result"}})],
-        calls,
+        &calls,
         20000,
     )
     .unwrap();
@@ -301,7 +318,7 @@ fn old_project_page_and_batch_schema_survive_when_window_has_room() {
         json!({"role":"user","content":"next"}),
     ];
     let view = context::prepare(&history, 10000).unwrap();
-    assert_eq!(view["messages"], json!(history));
+    assert_eq!(view.messages, history);
 }
 
 #[test]

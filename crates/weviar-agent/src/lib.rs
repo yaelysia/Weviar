@@ -112,6 +112,9 @@ fn push(s: &mut Value, m: Value) {
 fn count(s: &Value, k: &str) -> u64 {
     s[k].as_u64().unwrap_or_default()
 }
+fn new_id(db: &Connection) -> rusqlite::Result<String> {
+    db.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+}
 impl Inner {
     fn load(&self, id: &str) -> Result<Value> {
         let body: String = self
@@ -178,9 +181,7 @@ impl Runtime {
             return continuity::manage(&inner.db, &config, req);
         }
         let mut s = if id.is_empty() && op == "start" {
-            id = inner
-                .db
-                .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+            id = new_id(&inner.db)?;
             json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
         } else {
             inner.load(&id)?
@@ -529,11 +530,11 @@ impl Runtime {
         };
         let previous = text(&s["summary"]["text"]);
         let current = view(from, previous);
-        if until <= from
-            || count(s, "summaries") > 0
-            || !budget::can_summarize(s, config)
-            || current.iter().map(context::estimate).sum::<usize>() <= budget
-        {
+        if until <= from || count(s, "summaries") > 0 || !budget::can_summarize(s, config) {
+            return Ok(current);
+        }
+        let current_size = context::fit(&current);
+        if current_size <= budget {
             return Ok(current);
         }
         // Keep each source bounded. A failed summary never replaces the source.
@@ -550,7 +551,7 @@ impl Runtime {
                 break;
             }
             source.push_str(&row);
-            if raw[idx + 1]["role"] == "user" {
+            if raw.get(idx + 1).is_some_and(|next| next["role"] == "user") {
                 end = idx + 1;
                 boundary = source.len()
             }
@@ -581,8 +582,7 @@ impl Runtime {
         let candidate = view(end, summary);
         let useful = out["finish_reason"] == "stop"
             && !summary.is_empty()
-            && candidate.iter().map(context::estimate).sum::<usize>()
-                < current.iter().map(context::estimate).sum::<usize>();
+            && context::fit(&candidate) < current_size;
         let g = self.lock()?;
         check(cancel)?;
         let mut live = g.load(id)?;
@@ -661,13 +661,14 @@ impl Runtime {
             let images = s["images"]
                 .as_array()
                 .filter(|a| !a.is_empty() && config["vision"] == true);
-            let mut prepared = context::prepare(
+            let context::Prepared {
+                mut messages,
+                compacted,
+                estimate,
+            } = context::prepare(
                 &working,
                 budget.saturating_sub((image_count + images.map_or(0, Vec::len)) * 1024),
             )?;
-            let Value::Array(mut messages) = prepared["messages"].take() else {
-                bail!("无法构造上下文")
-            };
             if image_count > 0 {
                 pictures::attach(&mut messages, &s)?
             }
@@ -685,21 +686,25 @@ impl Runtime {
                 if current["events"] != s["events"] {
                     continue;
                 }
-                current["messages"] = s["messages"].clone();
-                current["focus"] = s["focus"].clone();
-                current["skills"] = s["skills"].clone();
-                current["progress"] = s["progress"].clone();
-                current["pending"] = Value::Null;
-                for key in ["answer_only", "repair_answer", "closing"] {
-                    current[key] = s[key].clone();
+                for key in [
+                    "messages",
+                    "focus",
+                    "skills",
+                    "progress",
+                    "answer_only",
+                    "repair_answer",
+                    "closing",
+                ] {
+                    current[key] = s[key].take();
                 }
+                current["pending"] = Value::Null;
                 current["state"] = json!("WaitingModel");
                 budget::check_turn(&current)?;
-                if prepared["compacted"] == true && current["compact_at"] != json!(messages.len()) {
+                if compacted && current["compact_at"] != messages.len() {
                     event(&mut current, "status", "上下文已精简，原始记录保留");
                     current["compact_at"] = json!(messages.len());
                 }
-                current["checkpoint"] = json!({"through":current["messages"].as_array().unwrap().len(),"estimate":prepared["estimate"],"compacted":prepared["compacted"],"model":config["model"]});
+                current["checkpoint"] = json!({"through":current["messages"].as_array().unwrap().len(),"estimate":estimate,"compacted":compacted,"model":config["model"]});
                 g.save(&current)?;
                 g.jobs.get_mut(id).unwrap().draft.clear();
             }
