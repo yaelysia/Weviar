@@ -2,6 +2,7 @@ package org.weviar.android
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.database.sqlite.SQLiteDatabase
 import android.os.ParcelFileDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
@@ -158,6 +159,32 @@ internal object StorageContractProbe {
             catch (error: StorageStore.Failure) { check(error.code == code) }
         }
         try {
+            // Migrate a legacy mailbox with actionable items just outside its last 100 rows.
+            val legacy = File(directory, "history-fixture").apply { mkdirs() }
+            val messages = JSONArray()
+            val transfers = JSONArray()
+            val sent = JSONArray()
+            repeat(102) { index ->
+                messages.put(JSONObject().put("sender", caller).put("item_id", "m$index").put("request_id", "r$index")
+                    .put("read_at_ms", if (index == 0) JSONObject.NULL else 100L))
+                transfers.put(JSONObject().put("request_id", "t$index").put("state", if (index == 0) "accepted" else "complete"))
+                sent.put(JSONObject().put("request_id", "s$index").put("state", if (index == 0) "pending" else "received"))
+            }
+            val old = JSONObject().put("inbox", messages).put("tasks", transfers).put("outbox", sent)
+            val history = StorageHistory(legacy, old)
+            check(!old.has("inbox") && history.unread() == 1L)
+            for ((box, field, prefix) in listOf(Triple("inbox","item_id","m"), Triple("outbox","request_id","s"),
+                Triple("tasks","request_id","t"))) {
+                val view = JSONObject()
+                val latest = history.window(box, view)
+                check(latest.length() == 101 && view.getBoolean("more_$box"))
+                check(latest.getJSONObject(0).getString(field) == prefix + "0")
+                history.older(box)
+                val all = history.window(box, view)
+                check(all.length() == 102 && !view.getBoolean("more_$box"))
+                check(all.getJSONObject(1).getString(field) == prefix + "1")
+            }
+            assertions.put("legacy_history_page_keeps_pending_and_unread")
             val original = constructor.newInstance(isolated).also { it.setOwner(caller) }
             val root = original.localStatus().getJSONArray("roots").getJSONObject(0).getJSONObject("object")
             val persisted = File(directory, "storage/state.json")
@@ -193,7 +220,26 @@ internal object StorageContractProbe {
             val ref = imported.getJSONObject("object")
             val sendId = java.util.UUID.randomUUID().toString().replace("-", "")
             original.enqueueShare(JSONObject().put("kind", "text").put("text", "fixture"), listOf(ref, ref), sendId)
+            val db = File(directory, "storage/history.db")
+            val copyId = "a".repeat(32)
+            SQLiteDatabase.openDatabase(db.path, null, SQLiteDatabase.OPEN_READWRITE).use { connection ->
+                // Fail exactly at durable submission. A later unrelated save must
+                // not turn an unsubmitted item into a sending or unknown row.
+                connection.execSQL("CREATE TRIGGER no_send BEFORE UPDATE ON history BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+                connection.execSQL("CREATE TRIGGER no_task BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+                try {
+                    check(runCatching { original.prepareSend(sendId, JSONObject().put("member", caller)) }.isFailure)
+                    check(runCatching { original.prepareCopy(JSONObject(), JSONObject().put("request_id", copyId)) }.isFailure)
+                } finally {
+                    connection.execSQL("DROP TRIGGER no_send")
+                    connection.execSQL("DROP TRIGGER no_task")
+                }
+            }
+            check(original.outboxRecord(sendId).getString("state") == "pending")
+            expect("not_found") { original.taskRecord(copyId) }
+            assertions.put("failed_durable_submission_does_not_change_live_state")
             val envelope = original.prepareSend(sendId, JSONObject().put("member", caller))
+            check(!original.outboxRecord(sendId).has("request"))
             original.completeSend(sendId, null)
             fun reply(row: JSONObject) = JSONObject().put("response", JSONObject().put("status", "ok").put("result", row))
             expect("not_found") { original.completeReceiptQuery(sendId, reply(JSONObject().put("found", false))) }

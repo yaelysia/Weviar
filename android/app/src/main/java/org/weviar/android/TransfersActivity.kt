@@ -50,6 +50,7 @@ class TransfersActivity : Activity() {
     private var dialogOpen = false
     private var running = false
     private var selectedFilter = "all"
+    private var moreTasks = false
     private var visibleLimit = 50
     private var lastPresentation = ""
     private var pollIndex = 0
@@ -96,7 +97,12 @@ class TransfersActivity : Activity() {
         body.addView(count)
         listing = ui.column()
         body.addView(listing)
-        loadEarlier = ui.button("加载更早记录") { visibleLimit += 50; renderRecords() }.apply { visibility = View.GONE }
+        loadEarlier = ui.button("加载更早记录") {
+            if (rows.size < visibleLimit || loadEarlier.tag == true)
+                submit(JSONObject().put("op", "history_older"), manual = true) { status.text = "已加载更早记录。" }
+            visibleLimit += 50
+            renderRecords()
+        }.apply { visibility = View.GONE }
         body.addView(loadEarlier)
         body.addView(ui.text("进行中的任务会自动更新。结果未知时查询原任务，不重复提交。", 13f, ui.colors.muted).apply {
             setPadding(0, ui.dp(8), 0, ui.dp(12))
@@ -112,7 +118,8 @@ class TransfersActivity : Activity() {
         val roster = snapshot.optJSONArray("members") ?: JSONArray()
         members = (0 until roster.length()).mapNotNull { roster.optJSONObject(it) }
         val tasks = snapshot.optJSONObject("storage")?.optJSONArray("tasks") ?: JSONArray()
-        val signature = tasks.toString() + roster.toString() + localEndpoint + running
+        moreTasks = snapshot.optJSONObject("storage")?.optBoolean("more_tasks") == true
+        val signature = tasks.toString() + roster.toString() + localEndpoint + running + moreTasks
         if (signature == lastPresentation) return
         lastPresentation = signature
         records = (tasks.length() - 1 downTo 0).mapNotNull { tasks.optJSONObject(it) }
@@ -159,7 +166,9 @@ class TransfersActivity : Activity() {
         }
         count.text = if (shown.size == filtered.size) "${shown.size} 项${if (selectedFilter == "all") "记录" else "筛选结果"}"
             else "已展示 ${shown.size} / ${filtered.size} 项"
-        loadEarlier.visibility = if (shown.size < filtered.size) View.VISIBLE else View.GONE
+        loadEarlier.tag = shown.size == filtered.size && moreTasks
+        loadEarlier.isEnabled = !busy
+        loadEarlier.visibility = if (shown.size < filtered.size || moreTasks) View.VISIBLE else View.GONE
         for (record in shown) rows[record.optString("request_id")]?.let { updateRow(it, record) }
     }
 

@@ -47,6 +47,7 @@ internal class StorageStore private constructor(private val context: Context) {
         stateFile.openRead().use { JSONObject(it.bufferedReader(Charsets.UTF_8).readText()) }
     } else JSONObject().put("version", 1).put("roots", JSONObject()).put("objects", JSONObject())
         .put("intents", JSONObject()).put("inbox", JSONArray()).put("outbox", JSONArray())
+    private val history = StorageHistory(directory, state.also { require(it.optInt("version") == 1) })
     private val roots get() = state.getJSONObject("roots")
     private val objects get() = state.getJSONObject("objects")
     private val intents get() = state.getJSONObject("intents")
@@ -59,23 +60,8 @@ internal class StorageStore private constructor(private val context: Context) {
         ensureManaged("inbox", "收件文件")
         ensureManaged("outbox", "待发送文件")
         directory.listFiles()?.filter { it.name.matches(Regex("receive-[a-f0-9]{32}[.]part")) }?.forEach { it.delete() }
-        val inbox = state.getJSONArray("inbox")
-        for (i in 0 until inbox.length()) {
-            val item = inbox.getJSONObject(i)
-            if (item.optString("attachment_state") in setOf("pending", "receiving")) item.put("attachment_state", "interrupted")
-        }
         // Older builds staged in outbox. A name alone cannot prove a file there is ours.
         importsDir.listFiles()?.forEach { it.delete() }
-        state.getJSONArray("outbox").let { records -> for (index in 0 until records.length()) {
-            val value = records.getJSONObject(index)
-            if (value.optString("state") == "sending" ||
-                value.optString("state") == "received" && value.optJSONObject("receipt")
-                    ?.optJSONObject("result")?.optBoolean("found", true) == false) value.put("state", "unknown")
-        } }
-        state.optJSONArray("tasks")?.let { records -> for (index in 0 until records.length()) {
-            val value = records.getJSONObject(index)
-            if (value.optString("state") == "submitting") value.put("state", "unknown")
-        } }
         intents.keys().forEach { key -> intents.getJSONObject(key).let {
             if (it.optString("state") in setOf("streaming", "creating", "created")) it.put("state", "unknown")
         } }
@@ -151,13 +137,23 @@ internal class StorageStore private constructor(private val context: Context) {
         return rootEntry(root)
     }
 
-    @Synchronized fun localStatus(): JSONObject = JSONObject()
-        .put("roots", JSONArray(roots.keys().asSequence().map { rootEntry(roots.getJSONObject(it)) }.toList()))
-        .put("inbox", localMessages("inbox")).put("outbox", localMessages("outbox"))
-        .put("unread", state.getJSONArray("inbox").let { rows ->
-            (0 until rows.length()).count { rows.getJSONObject(it).isNull("read_at_ms") }
-        })
-        .put("tasks", limited(state.optJSONArray("tasks") ?: JSONArray(), 100)).let { JSONObject(it.toString()) }
+    @Synchronized fun localStatus(): JSONObject = JSONObject().apply {
+        put("roots", JSONArray(roots.keys().asSequence().map { rootEntry(roots.getJSONObject(it)) }.toList()))
+        put("inbox", localMessages("inbox", this)).put("outbox", localMessages("outbox", this))
+        put("unread", history.unread())
+        put("tasks", history.window("tasks", this))
+    }
+
+    @Synchronized fun olderHistory(messages: Boolean): JSONObject {
+        for (box in if (messages) listOf("inbox", "outbox") else listOf("tasks")) history.older(box)
+        changed()
+        return JSONObject()
+    }
+
+    private fun saveRecord(box: String, row: JSONObject) {
+        history.put(box, row)
+        changed()
+    }
 
     @Synchronized fun control(request: JSONObject, completedStreamVerified: Boolean = false): JSONObject {
         val op = request.getJSONObject("operation")
@@ -179,7 +175,7 @@ internal class StorageStore private constructor(private val context: Context) {
             "storage.abort" -> abort(op, caller)
             "content.receive" -> receive(request)
             "content.receipt" -> contentReceipt(op.getString("item_id"), caller)
-            "content.inbox" -> JSONObject().put("items", copy(limited(state.getJSONArray("inbox"), op.optInt("limit", 100))))
+            "content.inbox" -> JSONObject().put("items", history.latestInbox(op.optInt("limit", 100)))
             "content.mark_read" -> markRead(op.getString("item_id"))
             else -> fail("unsupported_capability", "该存储操作未提供。")
         }
@@ -703,8 +699,8 @@ internal class StorageStore private constructor(private val context: Context) {
         .put("delete_created", delete).put("replace", false).put("rename", false).put("atomic_publish", false).put("seek", false)
 
     // Display metadata and private file handles never travel in content.receive/receipt.
-    private fun localMessages(box: String): JSONArray {
-        val rows = copy(limited(state.getJSONArray(box), 100))
+    private fun localMessages(box: String, result: JSONObject): JSONArray {
+        val rows = history.window(box, result)
         for (i in 0 until rows.length()) {
             val row = rows.getJSONObject(i)
             val files = if (box == "inbox") state.optJSONObject("received_files")?.optJSONArray(row.getString("item_id"))
@@ -731,10 +727,8 @@ internal class StorageStore private constructor(private val context: Context) {
         return file to JSONObject(meta.toString())
     }
 
-    private fun incoming(itemId: String): JSONObject {
-        val rows = state.getJSONArray("inbox")
-        return (0 until rows.length()).map { rows.getJSONObject(it) }.first { it.getString("item_id") == itemId }
-    }
+    private fun incoming(itemId: String): JSONObject = history.get("inbox", itemId)
+        ?: fail("not_found", "收件内容不存在。")
 
     @Synchronized fun beginAttachments(itemId: String): JSONObject {
         val row = incoming(itemId)
@@ -745,7 +739,7 @@ internal class StorageStore private constructor(private val context: Context) {
         check(roots.getJSONObject("inbox").getBoolean("enabled")) { "收件文件目录已关闭。" }
         val saved = state.optJSONObject("received_files")?.optJSONArray(itemId)?.length() ?: 0
         row.put("attachment_state", "receiving")
-        save()
+        saveRecord("inbox", row)
         return JSONObject(row.toString()).put("saved", saved).put("inbox_grant", roots.getJSONObject("inbox").getLong("grant_version"))
     }
 
@@ -772,6 +766,9 @@ internal class StorageStore private constructor(private val context: Context) {
             row.put("attachment_state", "interrupted")
             throw error
         }
+        // The object mapping is durable first. A restart can recover a last
+        // attachment even when the process exits before updating the receipt.
+        if (row.optString("attachment_state") == "complete") saveRecord("inbox", row)
         if (row.optString("attachment_state") == "complete" && row.isNull("read_at_ms"))
             onEvent?.invoke(StorageEvent.SAVED, itemId)
     }
@@ -779,9 +776,11 @@ internal class StorageStore private constructor(private val context: Context) {
     @Synchronized fun interruptAttachments(itemId: String) {
         val row = incoming(itemId)
         if (row.optString("attachment_state") in setOf("pending", "receiving")) {
-            row.put("attachment_state", "interrupted")
-            save()
-            if (row.isNull("read_at_ms")) onEvent?.invoke(StorageEvent.INTERRUPTED, itemId)
+            val saved = state.optJSONObject("received_files")?.optJSONArray(itemId)?.length() ?: 0
+            val complete = saved == row.getJSONObject("content").getJSONArray("files").length()
+            row.put("attachment_state", if (complete) "complete" else "interrupted")
+            saveRecord("inbox", row)
+            if (row.isNull("read_at_ms")) onEvent?.invoke(if (complete) StorageEvent.SAVED else StorageEvent.INTERRUPTED, itemId)
         }
     }
 
@@ -790,49 +789,30 @@ internal class StorageStore private constructor(private val context: Context) {
         validateContent(item)
         val key = request.getString("request_id")
         val caller = request.getJSONObject("caller")
-        val inbox = state.getJSONArray("inbox")
-        for (index in 0 until inbox.length()) {
-            val old = inbox.getJSONObject(index)
-            if (old.optString("request_id", old.optString("item_id")) == key && sameMember(old.getJSONObject("sender"), caller)) {
-                if (canonical(old.getJSONObject("content")) != canonical(item)) fail("request_conflict", "此内容编号已用于不同内容。")
-                return JSONObject(old.toString())
-            }
+        history.received(caller, key)?.let { old ->
+            if (canonical(old.getJSONObject("content")) != canonical(item)) fail("request_conflict", "此内容编号已用于不同内容。")
+            return old
         }
         val saved = JSONObject().put("item_id", id()).put("request_id", key).put("sender", caller).put("content", JSONObject(item.toString()))
             .put("received_at_ms", System.currentTimeMillis()).put("read_at_ms", JSONObject.NULL).put("state", "received")
         if (item.optString("kind") == "files") saved.put("attachment_state", "pending")
-        inbox.put(saved)
-        try { save() } catch (error: Exception) { inbox.remove(inbox.length() - 1); throw error }
+        saveRecord("inbox", saved)
         onEvent?.invoke(if (saved.has("attachment_state")) StorageEvent.ATTACHMENTS else StorageEvent.MESSAGE,
             saved.getString("item_id"))
         return JSONObject(saved.toString())
     }
 
-    private fun contentReceipt(requestId: String, caller: JSONObject): JSONObject {
-        val inbox = state.getJSONArray("inbox")
-        for (index in 0 until inbox.length()) {
-            val item = inbox.getJSONObject(index)
-            if (item.optString("request_id") == requestId && sameMember(item.getJSONObject("sender"), caller)) {
-                return JSONObject(item.toString())
-            }
-        }
-        fail("not_found", "尚未找到该内容的持久接收回执。")
-    }
+    private fun contentReceipt(requestId: String, caller: JSONObject): JSONObject =
+        history.received(caller, requestId) ?: fail("not_found", "尚未找到该内容的持久接收回执。")
 
     private fun markRead(itemId: String): JSONObject {
-        val inbox = state.getJSONArray("inbox")
-        for (index in 0 until inbox.length()) {
-            val item = inbox.getJSONObject(index)
-            if (item.getString("item_id") == itemId) {
-                if (item.isNull("read_at_ms")) {
-                    item.put("read_at_ms", System.currentTimeMillis())
-                    try { save() } catch (error: Exception) { item.put("read_at_ms", JSONObject.NULL); throw error }
-                    onEvent?.invoke(StorageEvent.READ, itemId)
-                }
-                return JSONObject(item.toString())
-            }
+        val item = incoming(itemId)
+        if (item.isNull("read_at_ms")) {
+            item.put("read_at_ms", System.currentTimeMillis())
+            saveRecord("inbox", item)
+            onEvent?.invoke(StorageEvent.READ, itemId)
         }
-        fail("not_found", "收件内容不存在。")
+        return item
     }
 
     private fun validateContent(item: JSONObject) {
@@ -853,10 +833,7 @@ internal class StorageStore private constructor(private val context: Context) {
 
     @Synchronized fun beginShareImport(requestId: String): JSONObject? {
         require(requestId.matches(Regex("[a-f0-9]{32}"))) { "分享请求编号无效。" }
-        val records = state.getJSONArray("outbox")
-        for (index in 0 until records.length()) if (records.getJSONObject(index).getString("request_id") == requestId) {
-            return JSONObject(records.getJSONObject(index).toString())
-        }
+        history.get("outbox", requestId)?.let { return it }
         val imports = state.optJSONObject("imports") ?: JSONObject().also { state.put("imports", it) }
         if (imports.has(requestId)) fail("result_unknown", "上次分享导入未确认完成，请重新从来源应用分享。", "unknown")
         imports.put(requestId, JSONObject().put("state", "importing").put("started_at_ms", System.currentTimeMillis()))
@@ -883,13 +860,8 @@ internal class StorageStore private constructor(private val context: Context) {
         validateContent(item)
         val record = JSONObject().put("request_id", requestId).put("content", item).put("created_at_ms", System.currentTimeMillis())
             .put("state", "pending").put("executor", JSONObject.NULL).put("task", JSONObject.NULL)
-        val outbox = state.getJSONArray("outbox")
-        outbox.put(record)
+        saveRecord("outbox", record)
         state.optJSONObject("imports")?.remove(requestId)
-        try { save() } catch (error: Exception) {
-            outbox.remove(outbox.length() - 1)
-            throw error
-        }
         return JSONObject(record.toString())
     }
 
@@ -950,10 +922,10 @@ internal class StorageStore private constructor(private val context: Context) {
             .put("deadline_unix_ms", System.currentTimeMillis() + 30_000)
             .put("operation", JSONObject().put("method", "content").put("operation",
                 JSONObject().put("method", "content.receive").put("item", record.getJSONObject("content"))))
-        record.put("executor", target).put("request", request).put("state", "sending")
+        record.put("executor", target).put("state", "sending")
             .put("sent_at_ms", System.currentTimeMillis())
-        save()
-        return JSONObject(record.toString())
+        saveRecord("outbox", record)
+        return record.put("request", request)
     }
 
     @Synchronized fun completeSend(requestId: String, response: JSONObject?): JSONObject {
@@ -962,7 +934,7 @@ internal class StorageStore private constructor(private val context: Context) {
         record.put("state", if (confirmedReceipt(wire, requestId)) "received"
             else if (wire?.optJSONObject("error")?.optString("execution") == "not_started") "pending" else "unknown")
             .put("receipt", wire ?: JSONObject.NULL)
-        save()
+        saveRecord("outbox", record)
         return JSONObject(record.toString())
     }
 
@@ -984,6 +956,7 @@ internal class StorageStore private constructor(private val context: Context) {
         if (!confirmedReceipt(wire, requestId))
             fail("not_found", "没有查到匹配的原回执，未重新发送。", "unknown")
         val result = requireNotNull(wire).getJSONObject("result")
+        result.remove("content")
         val previous = record.optJSONObject("receipt")?.optJSONObject("result")
         if (previous != null && record.optString("state") == "received") {
             if (previous.optString("item_id") != result.getString("item_id"))
@@ -995,30 +968,23 @@ internal class StorageStore private constructor(private val context: Context) {
         }
         if (record.optString("state") != "received" || previous?.toString() != result.toString()) {
             record.put("state", "received").put("receipt", wire)
-            save()
+            saveRecord("outbox", record)
         }
         return JSONObject(record.toString())
     }
 
-    private fun outbox(requestId: String): JSONObject {
-        val records = state.getJSONArray("outbox")
-        for (index in 0 until records.length()) {
-            val value = records.getJSONObject(index)
-            if (value.getString("request_id") == requestId) return value
-        }
-        fail("not_found", "待发送内容不存在。")
-    }
+    private fun outbox(requestId: String) = history.get("outbox", requestId)
+        ?: fail("not_found", "待发送内容不存在。")
 
     @Synchronized fun prepareCopy(target: JSONObject, request: JSONObject): JSONObject {
         val requestId = request.getString("request_id")
         if (!requestId.matches(Regex("[a-f0-9]{32}"))) fail("invalid_request", "复制请求编号无效。")
-        val records = state.optJSONArray("tasks") ?: JSONArray().also { state.put("tasks", it) }
-        if ((0 until records.length()).any { records.getJSONObject(it).getString("request_id") == requestId }) {
+        if (history.get("tasks", requestId) != null) {
             fail("request_conflict", "复制已提交，请查询原执行端。")
         }
         val record = JSONObject().put("request_id", requestId).put("executor", target).put("request", request)
             .put("state", "submitting").put("created_at_ms", System.currentTimeMillis()).put("task", JSONObject.NULL)
-        records.put(record); save()
+        saveRecord("tasks", record)
         return JSONObject(record.toString())
     }
 
@@ -1033,7 +999,7 @@ internal class StorageStore private constructor(private val context: Context) {
             record.put("state", "accepted").put("task", result?.optJSONObject("task") ?: JSONObject.NULL)
                 .put("job", result?.opt("job") ?: JSONObject.NULL)
         } else record.put("state", if (wire?.optJSONObject("error")?.optString("execution") == "not_started") "not_started" else "unknown")
-        record.put("receipt", wire ?: JSONObject.NULL); save()
+        record.put("receipt", wire ?: JSONObject.NULL); saveRecord("tasks", record)
         taskEvent(before, transferPhase(record))?.let { onEvent?.invoke(it, requestId) }
         return JSONObject(record.toString())
     }
@@ -1054,27 +1020,15 @@ internal class StorageStore private constructor(private val context: Context) {
             record.remove("query_error")
         }
         else record.put("query_error", wire?.opt("error") ?: JSONObject.NULL)
-        save()
+        saveRecord("tasks", record)
         taskEvent(before, transferPhase(record))?.let { onEvent?.invoke(it, requestId) }
         return JSONObject(record.toString())
     }
 
-    private fun localTask(requestId: String): JSONObject {
-        val records = state.optJSONArray("tasks") ?: JSONArray()
-        for (index in 0 until records.length()) {
-            val record = records.getJSONObject(index)
-            if (record.getString("request_id") == requestId) return record
-        }
-        fail("not_found", "复制记录不存在。")
-    }
+    private fun localTask(requestId: String) = history.get("tasks", requestId)
+        ?: fail("not_found", "复制记录不存在。")
 
-    private fun limited(array: JSONArray, limit: Int): JSONArray {
-        val result = JSONArray()
-        for (i in maxOf(0, array.length() - limit.coerceIn(1, 200)) until array.length()) result.put(array.get(i))
-        return result
-    }
     private fun JSONObject.stringOr(key: String, fallback: String): String = if (isNull(key)) fallback else optString(key, fallback)
-    private fun copy(array: JSONArray) = JSONArray(array.toString())
     private fun validateName(name: String) {
         if (name.isBlank() || name.length > 255 || name in setOf(".", "..") || name.any { it == '/' || it == '\\' || it.code < 32 }) {
             fail("invalid_request", "文件名称无效。")
@@ -1091,8 +1045,12 @@ internal class StorageStore private constructor(private val context: Context) {
     }
     private fun save() {
         val output = stateFile.startWrite()
-        try { output.write(state.toString().toByteArray(Charsets.UTF_8)); stateFile.finishWrite(output); revision++ }
+        try { output.write(state.toString().toByteArray(Charsets.UTF_8)); stateFile.finishWrite(output) }
         catch (error: Exception) { stateFile.failWrite(output); throw error }
+        changed()
+    }
+    private fun changed() {
+        revision++
         CoreService.instance?.storageChanged()
     }
     private fun fail(code: String, message: String, execution: String = "not_started"): Nothing = throw Failure(code, message, execution)

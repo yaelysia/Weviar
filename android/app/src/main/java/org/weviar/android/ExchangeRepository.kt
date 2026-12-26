@@ -119,7 +119,8 @@ internal class ExchangeRepository(private val app: Context, private val show: (M
                 receipt != null && (!receipt.isNull("read_at_ms") || receipt.optBoolean("read")))
         }
         val messages = storage.rows("inbox").map { message(it, true) } + storage.rows("outbox").map { message(it, false) }
-        val model = Mailbox(peers, messages.sortedByDescending { it.time }, unread(state), active)
+        val model = Mailbox(peers, messages.sortedByDescending { it.time }, unread(state), active,
+            storage.optBoolean("more_inbox") || storage.optBoolean("more_outbox"))
         last = model
         show(model)
         schedule()
@@ -139,6 +140,8 @@ internal class ExchangeRepository(private val app: Context, private val show: (M
             }
         }
     }
+
+    fun older() = submit(JSONObject().put("op", "history_older").put("messages", true))
 
     fun refresh() {
         checks.clear()

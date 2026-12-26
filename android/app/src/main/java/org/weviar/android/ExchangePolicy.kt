@@ -7,7 +7,7 @@ internal data class Attachment(val token: String, val name: String, val type: St
 internal data class Message(val id: String, val incoming: Boolean, val peer: Recipient?, val time: Long,
     val unread: Boolean, val link: Boolean, val text: String, val count: Int,
     val files: List<Attachment>, val status: Delivery, val peerRead: Boolean)
-internal data class Mailbox(val peers: List<Recipient>, val messages: List<Message>, val unread: Int, val active: Boolean)
+internal data class Mailbox(val peers: List<Recipient>, val messages: List<Message>, val unread: Int, val active: Boolean, val more: Boolean = false)
 
 internal enum class Delivery { DRAFT, SENDING, UNKNOWN, RECORDED, RECEIVING, SAVED, INTERRUPTED }
 
