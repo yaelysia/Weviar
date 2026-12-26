@@ -658,7 +658,9 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     let rt = Runtime::open(Path::new(":memory:"))?;
     let mut s = fixture();
     s["state"] = json!("WaitingEvent");
+    s["title"] = json!("会话\n\"}, 🦀");
     for _ in 0..10_000 { event(&mut s, "status", "进展"); }
+    s["events"][17]["text"] = json!("转义\n ]} \" 🦀");
     rt.lock()?.save(&s)?;
     let request = |req: Value| rt.request(&req, Arc::new(Dummy), Value::Null);
     let first = request(json!({"op":"get","session":"a","after":9999}))?;
@@ -690,7 +692,9 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
         let old: String = inner.db.query_row("SELECT body FROM sessions WHERE id='a'", [], |r| r.get(0))?;
         let restored: Value = serde_json::from_str(&old)?;
         assert!(restored.get("_event_base").is_none());
+        assert_eq!(restored["title"], s["title"]);
         assert_eq!(restored["events"][0], s["events"][0]);
+        assert_eq!(restored["events"][17], s["events"][17]);
         assert_eq!(restored["events"][10000], s["events"][10000]);
         assert_eq!(restored["events"][10001]["image_count"], 1);
         assert_eq!(restored["events"][10002]["seq"], 10003);
@@ -712,6 +716,11 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     let stopped = request(json!({"op":"get","session":"a","after":10003}))?;
     assert_eq!(stopped["state"], "Cancelled");
     assert_eq!(stopped["events"][0]["seq"], 10004);
+    // On reconnect, an old writer may have reordered the JSON fields.
+    rt.lock()?.db.execute("UPDATE session_list SET head_bytes=NULL,event_count=NULL", [])?;
+    let full = rt.lock()?.load("a")?;
+    assert_eq!(full["events"][10003]["seq"], 10004);
+    assert_eq!(full["events"][17]["text"], s["events"][17]["text"]);
     Ok(())
 }
 

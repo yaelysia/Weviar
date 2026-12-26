@@ -164,16 +164,17 @@ impl Inner {
     // instead of rebuilding thousands of Value maps under the runtime lock.
     // Repairing a legacy closing answer and reading a trace need the full log.
     fn snapshot(&self, id: &str, full: bool) -> Result<(i64, Value)> {
-        let (version, body): (i64, String) = self.db.query_row(
-            "SELECT rowid, CASE
-                WHEN ?2 OR length(CAST(body AS BLOB)) < 16384 THEN body
-                WHEN json_array_length(body,'$.events') >= 256
-                     AND json_extract(body,'$.state') IS NOT 'Completed'
-                THEN json_set(body,'$._event_base',json_array_length(body,'$.events'),'$.events',json('[]'))
-                ELSE body END FROM sessions WHERE id=?1",
-            params![id,full], |r| Ok((r.get(0)?, r.get(1)?)))
+        let (version, body, base): (i64, String, Option<u64>) = self.db.query_row(
+            "SELECT s.rowid, CASE WHEN l.head_bytes IS NULL THEN body
+                    ELSE CAST(substr(CAST(body AS BLOB),1,l.head_bytes) AS TEXT) || '[]}' END,
+                    l.event_count
+             FROM sessions s LEFT JOIN session_list l
+               ON NOT ?2 AND l.version=s.rowid AND l.id=s.id AND l.head_bytes IS NOT NULL
+             WHERE s.id=?1",
+            params![id,full], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .context("未找到会话")?;
-        let mut s = serde_json::from_str(&body)?;
+        let mut s: Value = serde_json::from_str(&body)?;
+        if let Some(base) = base { s["_event_base"] = json!(base); }
         budget::recover_final(&mut s);
         Ok((version, s))
     }
@@ -196,27 +197,46 @@ impl Inner {
 
     fn persist(db: &Connection, s: &Value) -> Result<()> {
         let id = text(&s["id"]);
-        let body = serde_json::to_string(s)?;
-        if let Some(base) = s["_event_base"].as_u64() {
-            // Keep the on-disk body readable by previous releases. Append only
-            // to the observed prefix, never overwrite a concurrent append.
-            let changed = db.execute(
-                "INSERT OR REPLACE INTO sessions(id,body)
-                 SELECT id,json_set(json_remove(?2,'$._event_base'),'$.events',
-                    json(CASE WHEN json_array_length(?2,'$.events')=0 THEN body->'events'
-                         ELSE substr(body->'events',1,length(body->'events')-1)
-                              || ',' || substr(?2->'events',2) END))
-                 FROM sessions WHERE id=?1 AND json_array_length(body,'$.events')=?3",
-                params![id,body,base],
-            )?;
-            ensure!(changed == 1, "会话记录已变化，请重新读取");
+        let count = event_count(s);
+        let broken = budget::broken_final(s);
+        let head_bytes = if count < 256 {
+            db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
+                params![id, serde_json::to_string(s)?])?;
+            None
         } else {
-            db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)", params![id,body])?;
-        }
-        let state = if budget::broken_final(s) { "Paused" } else { text(&s["state"]) };
+            // Emit the event array last. The byte boundary belongs only to this
+            // exact SQLite row and is never trusted across a restart or rollback.
+            let fields = s.as_object().context("会话结构无效")?.iter()
+                .filter(|(k,_)| !matches!(k.as_str(), "events" | "_event_base"))
+                .collect::<std::collections::BTreeMap<_,_>>();
+            let mut head = serde_json::to_string(&fields)?;
+            head.pop();
+            head.push_str(r#","events":"#);
+            let mut tail = serde_json::to_string(&s["events"])?;
+            tail.push('}');
+            if let Some(base) = s["_event_base"].as_u64() {
+                // Copy the previous array up to (but excluding) its closing ]}.
+                // BLOB slicing counts bytes, even for UTF-8 and escaped strings.
+                tail.replace_range(..1, if count > base as usize { "," } else { "" });
+                let changed = db.execute(
+                    "INSERT OR REPLACE INTO sessions(id,body)
+                     SELECT s.id, ?2 || substr(CAST(body AS BLOB),l.head_bytes+1,
+                         length(CAST(body AS BLOB))-l.head_bytes-2) || ?3
+                     FROM sessions s JOIN session_list l ON l.version=s.rowid AND l.id=s.id
+                     WHERE s.id=?1 AND l.head_bytes IS NOT NULL AND l.event_count=?4",
+                    params![id,head,tail,base],
+                )?;
+                ensure!(changed == 1, "会话记录已变化，请重新读取");
+            } else {
+                db.execute("INSERT OR REPLACE INTO sessions(id,body) VALUES(?,? || ?)", params![id,head,tail])?;
+            }
+            (!broken).then_some(head.len())
+        };
+        let state = if broken { "Paused" } else { text(&s["state"]) };
         db.execute(
-            "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain) VALUES(?,?,?,?,?)",
-            params![db.last_insert_rowid(), id, text(&s["title"]), state, s["inflight"].is_object()],
+            "INSERT OR REPLACE INTO session_list(version,id,title,state,uncertain,head_bytes,event_count)
+             VALUES(?,?,?,?,?,?,?)",
+            params![db.last_insert_rowid(),id,text(&s["title"]),state,s["inflight"].is_object(),head_bytes,count],
         )?;
         Ok(())
     }
@@ -260,7 +280,8 @@ impl Runtime {
         // Keep only compact summaries in this connection. Existing session JSON
         // remains readable by older releases. Every save replaces its rowid.
         tx.execute_batch("CREATE TEMP TABLE session_list(
-            version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER);
+            version INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, state TEXT, uncertain INTEGER,
+            head_bytes INTEGER, event_count INTEGER);
             CREATE INDEX session_list_open ON session_list(version)
             WHERE state NOT IN ('Completed','Cancelled','Failed');
             CREATE TEMP TABLE tool_page(version INTEGER,seq INTEGER,section TEXT,body TEXT);")?;
@@ -276,7 +297,7 @@ impl Runtime {
                      AND json_type(body,'$.messages[#-1].content')='text'
                      THEN json_extract(body,'$.messages[#-1].content') END
                 FROM sessions")?;
-            let mut insert = tx.prepare("INSERT INTO session_list VALUES(?,?,?,?,?)")?;
+            let mut insert = tx.prepare("INSERT INTO session_list(version,id,title,state,uncertain) VALUES(?,?,?,?,?)")?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let mut state: String = row.get(3)?;
