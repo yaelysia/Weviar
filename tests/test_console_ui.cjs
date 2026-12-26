@@ -505,9 +505,10 @@ async function exerciseClaudeReload(){
     };
     await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
     async function until(check){
-        // Virtual time runs ahead of the real reload on a busy machine.
         for(let n=0;n<500;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
-        throw Error('刷新会话等待超时');
+        throw Error('刷新会话等待超时 '+JSON.stringify({restored:Boolean(restored),ready:chat?.ready,
+            pending:chat?.pending.length,busy:chat?.busy,visibility:document.visibilityState,
+            status:$('terminal-status').textContent,error:$('error').textContent}));
     }
     if(!restored){
         await until(()=>!$('new-session').disabled);
@@ -1100,9 +1101,17 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
     let html = fs.readFileSync(path.join(root,file),'utf8').replace(/(href|src)="\/(?:(?:assets|vendor)\/)?([^"/]+)"/g,
         (_,attr,name)=>attr+'="'+pathToFileURL(path.join(root,['markdown-it.min.js','xterm.js','xterm.css'].includes(name)?'vendor/'+name:name)).href+'"');
     if (claude) html = html.replace(/<!-- standalone -->[\s\S]*?<!-- \/standalone -->/g,'').replace('<body>','<body class="wevia-node-claude" data-native-history="available" data-native-rename="available" data-native-fork="available" data-execution-device="执行设备测试">');
-    const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
+    const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){if(window.reportReload)return window.reportReload(value);document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
     let page = path.join(dir,'index.html');
     fs.writeFileSync(page,html.replace('<head>','<head>'+harness));
+    if (exercise === exerciseClaudeReload) {
+        // Chrome's virtual clock can expire while a real reload is still committing.
+        const result = spawnSync(process.execPath,[path.join(root,'tools/test-node-browser.cjs'),'--console-reload',page],
+            {encoding:'utf8',timeout:35000,env:{...process.env,CHROME_BIN:chrome}});
+        assert.ifError(result.error);
+        assert.equal(result.status,0,result.stderr);
+        return;
+    }
     if (narrow) {
         const child = pathToFileURL(page).href;
         page = path.join(dir,'viewport.html');
