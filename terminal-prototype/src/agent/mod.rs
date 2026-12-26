@@ -21,6 +21,7 @@ pub use transport::relay;
 pub enum Event {
     Ignore,
     Activity,
+    ItemCompleted,
     Response(Value),
     Request(Value),
     Resolved(Value),
@@ -149,6 +150,7 @@ impl Session {
                 if let (Some(turn), Some(text)) = (turn, reply.filter(|s| !s.is_empty())) {
                     self.messages.insert(turn.into(), text.into());
                 }
+                return Ok(Event::ItemCompleted);
             }
             "thread/tokenUsage/updated" => {
                 let stats = &params["tokenUsage"];
@@ -169,4 +171,17 @@ impl Session {
         }
         Ok(Event::Activity)
     }
+}
+
+#[test]
+fn progress_only_tracks_completed_items_on_the_bound_thread() {
+    let mut session = Session::default();
+    session.bind("mine", true);
+    let mut read = |method: &str, thread: &str| {
+        let packet = json!({"method":method,"params":{"threadId":thread,"item":{"id":"tool"}}});
+        session.ingest(packet.to_string().as_bytes()).unwrap()
+    };
+    assert!(matches!(read("heartbeat", "mine"), Event::Activity));
+    assert!(matches!(read("item/completed", "other"), Event::Ignore));
+    assert!(matches!(read("item/completed", "mine"), Event::ItemCompleted));
 }

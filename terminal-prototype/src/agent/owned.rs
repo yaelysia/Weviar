@@ -133,6 +133,11 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
             phase=if alive {"queued"}else{"unknown"};
         }
     }
+    if v["status"] == "working" {
+        if let Ok(offset) = store::read(&dir.join("progress-offset.json")) {
+            if offset.is_u64() { v["progress_offset"] = offset; }
+        }
+    }
     if phase=="running" && v["stage"]=="已排队" {phase="queued";}
     let mut pending=if v["status"]=="working" && phase!="unknown" {tasks::owner_pending(base,key)?}else{vec![]};
     let mut detail_budget=256*1024;
@@ -499,6 +504,9 @@ fn compact_record(mut value:Value)->Value {
     value
 }
 fn publish_summary(dir:&Path, stamp:&StatusStamp, record:&Value)->io::Result<()> {
+    if !matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed")) {
+        return Ok(());
+    }
     store::save(&dir.join("list-summary.json"),&json!({"version":1,"status_stamp":stamp,"record":record}))
 }
 pub(super) fn refresh_list_summary(dir:&Path)->io::Result<()> {
@@ -841,6 +849,17 @@ mod project_tests {
         let second=child();
         assert_eq!(second["reads"],0,"a fresh process must reuse persistent summaries");
         assert_eq!(second["value"],first["value"]);
+    }
+
+    #[test]
+    fn active_jobs_do_not_publish_throwaway_summaries() {
+        let base=tempfile::tempdir().unwrap();
+        let dir=fixture(base.path(),1,"working");
+        refresh_list_summary(&dir).unwrap();
+        for _ in 0..2 {
+            assert_eq!(list_record(&dir).unwrap()["status"],"working");
+            assert!(!dir.join("list-summary.json").exists());
+        }
     }
 
     #[test]

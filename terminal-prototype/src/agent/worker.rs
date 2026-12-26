@@ -401,7 +401,7 @@ pub(super) fn store_status(target: &Path, status: &mut Value) -> io::Result<()> 
     let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
     status["updated_at"] = now.to_rfc3339().into();
     store::save(&target.join("status.json"), status)?;
-    if status["owner_managed"] == true {
+    if status["owner_managed"] == true && status["status"] != "working" {
         // status.json is the commit point. A missing/stale summary is rebuilt
         // by readers and must never change the task's execution result.
         let _ = super::owned::refresh_list_summary(target);
