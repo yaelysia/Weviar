@@ -93,8 +93,8 @@ pub async fn read_native<R: AsyncRead + Unpin>(io: &mut R) -> Result<NativeTunne
     Ok(header)
 }
 
-/// Race transport establishment only. The caller sends exactly one signed
-/// challenge / TLS handshake and never passes a business operation here.
+/// Race usable paths, including relay and target handshakes. The caller
+/// submits its business operation only once, after a path has won.
 pub async fn open_path<T>(
     primary: impl std::future::Future<Output=Result<T>>,
     alternatives: &[MemberRef],
@@ -188,6 +188,9 @@ mod route_tests {
             Ok(3)
         }).await.unwrap();
         assert_eq!(result,(2,None));
+        let primary = async { tokio::time::sleep(Duration::from_secs(4)).await; Ok(5) };
+        let result = open_path(primary,peers,async |_|anyhow::bail!("relay refused target")).await.unwrap();
+        assert_eq!(result,(5,None));
         let start=tokio::time::Instant::now();
         let result=open_path(std::future::pending(),peers,async |_|Ok(4)).await.unwrap();
         assert_eq!(result,(4,Some(relay)));

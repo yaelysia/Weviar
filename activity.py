@@ -79,7 +79,10 @@ def with_input_receipts(route, messages):
         if key not in confirmed:
             path=w.folder(route)/'awaiting-cli'/key
             record=w.read_cached(path)
-            if record is not None or path.is_file():records[key]=record or {}
+            if record is not None or path.is_file():
+                records[key] = record or {}
+            elif (w.folder(route)/'failed-input'/key).is_file():
+                records[key] = {'delivery_state':'failed'}
     return [{**row,'cli_confirmed':True,'delivery_state':'confirmed'} if row['id'] in confirmed else
             {**row,'delivery_state':records[row['id']].get('delivery_state','legacy_unverified')}
             if row['id'] in records else row for row in messages]

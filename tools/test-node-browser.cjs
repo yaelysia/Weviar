@@ -1,10 +1,11 @@
-// One real HTTP/UI path through the running ZIP; Node 24 and the CI host's Chrome only.
+// Real-time Chrome checks for the running ZIP and navigation across a reload.
 const assert = require('node:assert/strict');
 const {spawn, spawnSync} = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const [origin, directory, filename, nodeName] = process.argv.slice(2);
+const reload = origin === '--console-reload';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const deadline = Date.now() + 60000;
 const failures = [], pending = new Map();
@@ -41,15 +42,16 @@ async function evaluate(expression) {
 async function main() {
     try {
         assert(Number(process.versions.node.split('.')[0]) >= 24, 'The browser smoke requires Node.js 24 or newer.');
-        assert(origin && directory && filename && nodeName, 'Usage: node test-node-browser.cjs ORIGIN DIRECTORY FILENAME NODE_NAME');
+        assert(directory && (reload || (origin && filename && nodeName)), 'Usage: node test-node-browser.cjs ORIGIN DIRECTORY FILENAME NODE_NAME');
         const binary = [process.env.CHROME_BIN, 'google-chrome', 'chromium', 'chromium-browser']
-            .filter(Boolean).find(candidate => spawnSync(candidate, ['--version'], {timeout: 5000}).status === 0);
+            .filter(Boolean).find(candidate => process.platform === 'win32' && path.isAbsolute(candidate)
+                ? fs.existsSync(candidate) : spawnSync(candidate, ['--version'], {timeout: 5000}).status === 0);
         assert(binary, 'Chrome is required for --browser (set CHROME_BIN to its executable).');
         profile = fs.mkdtempSync(path.join(path.dirname(directory), 'browser-profile-'));
         chrome = spawn(binary, ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
             '--no-first-run', '--no-default-browser-check', '--window-size=1280,900',
             '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'],
-        {detached: true, stdio: ['ignore', 'ignore', 'pipe']});
+        {detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'ignore', 'pipe']});
         chrome.once('error', error => { launchError = error; });
         chrome.stderr.on('data', data => { stderr = (stderr + data).slice(-8000); });
         const portFile = path.join(profile, 'DevToolsActivePort');
@@ -63,6 +65,7 @@ async function main() {
             socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, {once: true});
             socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Chrome WebSocket failed.')); }, {once: true});
         });
+        let report;
         socket.addEventListener('message', event => {
             const message = JSON.parse(event.data);
             const request = pending.get(message.id);
@@ -73,6 +76,7 @@ async function main() {
                 else request.resolve(message.result);
             }
             const data = message.params;
+            if (reload && message.method === 'Runtime.bindingCalled' && data.name === 'reportReload') report = data.payload;
             if (message.method === 'Runtime.exceptionThrown') failures.push(data.exceptionDetails.exception?.description || data.exceptionDetails.text);
             if (message.method === 'Runtime.consoleAPICalled' && data.type === 'error') failures.push('console.error: ' + data.args.map(arg => arg.value ?? arg.description).join(' '));
             if (message.method === 'Network.responseReceived' && ['Document', 'Script', 'Stylesheet', 'Fetch', 'XHR', 'EventSource'].includes(data.type)
@@ -82,6 +86,17 @@ async function main() {
         await cdp('Runtime.enable');
         await cdp('Page.enable');
         await cdp('Network.enable');
+        if (reload) {
+            // Keep one real tab and its sessionStorage across location.reload().
+            // A binding survives the navigation without polling the destroyed context.
+            await cdp('Runtime.addBinding', {name:'reportReload'});
+            const page = require('node:url').pathToFileURL(directory).href;
+            const navigation = await cdp('Page.navigate', {url:page});
+            assert(!navigation.errorText, navigation.errorText);
+            assert.equal(await waitFor('terminal reload and receipts', () => report), 'CONSOLE_PASS');
+            assert.deepEqual(failures, []);
+            return;
+        }
         const navigation = await cdp('Page.navigate', {url: origin + '/'});
         assert(!navigation.errorText, navigation.errorText);
         const files = '#main-nav [data-key="storage"]';
@@ -117,17 +132,26 @@ async function main() {
         if (stderr) console.error('Chrome stderr:', stderr);
         process.exitCode = 1;
     } finally {
+        if (process.platform === 'win32' && socket?.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({id: ++nextId, method:'Browser.close'}));
+        }
         socket?.close();
         for (const request of pending.values()) clearTimeout(request.timer);
         if (chrome?.pid) {
-            const stop = signal => { try { process.kill(-chrome.pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; } };
-            stop('SIGTERM');
+            const stop = signal => {
+                if (process.platform === 'win32') {
+                    if (chrome.exitCode === null && chrome.signalCode === null) chrome.kill(signal);
+                    return;
+                }
+                try { process.kill(-chrome.pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+            };
+            if (process.platform !== 'win32') stop('SIGTERM');
             if (chrome.exitCode === null && chrome.signalCode === null) {
                 await Promise.race([new Promise(resolve => chrome.once('exit', resolve)), delay(2000)]);
             }
             stop('SIGKILL');
         }
-        if (profile) fs.rmSync(profile, {recursive: true, force: true});
+        if (profile) fs.rmSync(profile, {recursive: true, force: true, maxRetries: 5});
     }
 }
 

@@ -76,12 +76,12 @@ API void dense(float *out, const float *in, const uint16_t *w, int depth, int wi
 // The optional draft head scans A's existing row-major BF16 input embeddings.
 // Reorder the one vector for the unpack instructions instead of keeping a
 // second copy of the vocabulary. This reduction only ranks proposals.
-API int vocabulary_dims(float *out, const float *in, const uint16_t *table,
+API int vocabulary_rows(float *out, const float *in, const uint16_t *table,
                         int threads, int width, int vocab) {
     float x[896];
     int i;
-    if (threads < 1 || threads > 32 || !((width == 576 && vocab == 49152)
-                                      || (width == 896 && vocab == 151936)))
+    if (threads < 1 || threads > 32 || vocab < 1 || !((width == 576 && vocab <= 49152)
+                                                    || (width == 896 && vocab <= 151936)))
         return -1;
     for (i = 0; i < width; i += 16) {
         __m256 lo = _mm256_loadu_ps(in+i), hi = _mm256_loadu_ps(in+i+8);
@@ -107,6 +107,13 @@ API int vocabulary_dims(float *out, const float *in, const uint16_t *table,
         out[i] = _mm_cvtss_f32(_mm_hadd_ps(half, half));
     }
     return 0;
+}
+
+API int vocabulary_dims(float *out, const float *in, const uint16_t *table,
+                        int threads, int width, int vocab) {
+    if (!((width == 576 && vocab == 49152) || (width == 896 && vocab == 151936)))
+        return -1;
+    return vocabulary_rows(out, in, table, threads, width, vocab);
 }
 
 API void vocabulary(float *out, const float *in, const uint16_t *table, int threads) {

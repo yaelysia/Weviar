@@ -43,7 +43,7 @@ scope.renderMembers();
 assert(!text(rows()[0]).includes('不能出现在本机'));
 assert(text(rows()[1]).includes('项目同步失败：<未连接>，15 秒后重试'));
 assert(!text(rows()[1]).includes('等待本机授权'), '同步失败不能撤销已有授权');
-assert(text(rows()[2]).includes('Android 手机') && text(rows()[2]).includes('正在同步项目') && text(rows()[2]).includes('等待本机授权'));
+assert(text(rows()[2]).includes('Android 手机') && !text(rows()[2]).includes('项目') && text(rows()[2]).includes('等待本机授权'));
 assert(!text(rows()[2]).includes('<未连接>'));
 assert(rows()[1].children[0].children[0].href.endsWith('/devices/peer-a'), '成员行要能打开设备页');
 

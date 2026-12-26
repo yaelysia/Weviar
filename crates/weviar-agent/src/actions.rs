@@ -37,7 +37,7 @@ pub(super) fn finish(s: &mut Value) {
         s["messages"].as_array_mut().unwrap().extend(answers);
         if s["hide_pending"].take() == true {
             s["private_before"] = json!(s["messages"].as_array().unwrap().len());
-            s["retired_refs"] = json!(s["events"].as_array().unwrap().len());
+            s["retired_refs"] = json!(event_count(s));
         }
     }
 }
@@ -233,6 +233,11 @@ impl Runtime {
                 },
             }
         };
+        let preflight = |call: &Value| -> Result<(String, Value)> {
+            let (id, params) = host.canonical(name(call), &parse(call)?)?;
+            host.preflight(&id, &params)?;
+            Ok((id, params))
+        };
         let (start, end, mode, token, retired) = {
             let g = self.lock()?;
             check(cancel)?;
@@ -253,27 +258,34 @@ impl Runtime {
                 .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r
                     .get::<_, String>(0))?);
             let mut token = json!({"ticket":ticket,"call":call,"operation":label(host, call),"revision":config["revision"]});
-            if mode != Access::Deny {
-                if let Err(e) = parse(call).and_then(|args| {
-                    let raw = name(call);
-                    let (id, params) = host.canonical(raw, &args)?;
-                    host.preflight(&id, &params)
-                }) {
-                    record(
-                        &mut s,
-                        call,
-                        json!({"error":e.to_string(),"status":"not_started"}),
-                    );
+            // Submissions must pass preflight before approval or a durable receipt.
+            if matches!(mode, Access::Write | Access::Ask) {
+                if let Err(e) = preflight(call) {
+                    let result = progress::normalize(json!({"error":e.to_string(),"status":"not_started"}));
+                    let status = match text(&result["error_code"]) {
+                        "invalid_arguments" | "binding_changed" => "参数未通过校验",
+                        _ => "未提交",
+                    };
+                    record(&mut s, call, result);
                     s["once"] = Value::Null;
-                    event(&mut s, "tool", &format!("{} · 参数未通过校验", label(host, call)));
-                    let seq = s["events"].as_array().unwrap().len();
-                    trace::mark(&mut s, seq, start, 0, "参数未通过校验，操作未提交".into());
+                    event(&mut s, "tool", &format!("{} · {status}", label(host, call)));
+                    trace::mark(&mut s, start, 0, "执行前检查未通过，操作未提交。".into());
                     g.save(&s)?;
                     return Ok(true);
                 }
             }
             if s["hide_pending"] == true && matches!(mode, Access::Write | Access::Ask) {
                 record(&mut s, call, json!({"error":"权限已变化，未执行旧请求"}));
+                g.save(&s)?;
+                return Ok(true);
+            }
+            if s["pending"].is_array() && matches!(mode, Access::Write | Access::Ask) {
+                s["once"] = Value::Null;
+                record(
+                    &mut s,
+                    call,
+                    json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
+                );
                 g.save(&s)?;
                 return Ok(true);
             }
@@ -302,15 +314,6 @@ impl Runtime {
                     token = s["once"].clone()
                 }
                 s["once"] = Value::Null;
-                if s["pending"].is_array() {
-                    record(
-                        &mut s,
-                        call,
-                        json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
-                    );
-                    g.save(&s)?;
-                    return Ok(true);
-                }
                 if matches!(name(call), "wait_for_event" | "watch_session") {
                     let result = parse(call).and_then(|args| {
                         ensure!(config["events"] == true, "等待条件未开启");
@@ -358,14 +361,13 @@ impl Runtime {
                     let op = label(host, call);
                     let failed = progress::failed(&result);
                     let result = progress::normalize(result);
-                    let seq = s["events"].as_array().unwrap().len() + 1;
                     let slot = s["answers"].as_array().map_or(0, Vec::len);
                     event(
                         &mut s,
                         "tool",
                         &format!("{op} · {}", if failed { "未执行或失败" } else { "已返回" }),
                     );
-                    trace::mark(&mut s, seq, slot, 0, trace::note(&op, &result));
+                    trace::mark(&mut s, slot, 0, trace::note(&op, &result));
                     record(&mut s, call, result);
                     g.save(&s)?;
                     return Ok(true);
@@ -410,10 +412,20 @@ impl Runtime {
         let invoke = |call: &Value| -> Result<Value> {
             check(cancel)?;
             let f = name(call);
-            let args = parse(call)?;
             ensure!(mode != Access::Deny, "未获授权，不能执行此操作或绕过限制");
+            host.validate()?;
+            // A read batch may mix direct tools, generic calls and local lookups.
+            // Check every distinct operation, including the ones after the first.
+            let (op, params) = if mode == Access::Read {
+                match preflight(call) {
+                    Ok(pair) => pair,
+                    Err(e) => return Ok(json!({"error":e.to_string(),"status":"not_started"})),
+                }
+            } else {
+                host.canonical(f, &parse(call)?)?
+            };
             if f == "read_result" {
-                let key = text(&args["ref"]);
+                let key = text(&params["ref"]);
                 if retired > 0 {
                     ensure!(
                         key.strip_prefix('r')
@@ -422,14 +434,12 @@ impl Runtime {
                         "原结果授权已收紧，请按当前权限重新查询"
                     );
                 }
-                return self.read_result(id, &args, cap);
+                return self.read_result(id, &params, cap);
             }
             if f == "recall" {
                 let g = self.lock()?;
-                return continuity::recall(&g.db, config, &args);
+                return continuity::recall(&g.db, config, &params);
             }
-            host.validate()?;
-            let (op, params) = host.canonical(f, &args)?;
             host.call(&op, params.clone()).or_else(|error| {
                 if matches!(mode, Access::Write | Access::Ask) {
                     if let Some(receipt) = host.recover(&op, &params) {
@@ -543,6 +553,8 @@ impl Runtime {
             }
             let status = if !progress::failed(&result) {
                 "已返回"
+            } else if result["status"] == "not_started" {
+                "参数未通过校验"
             } else {
                 "未执行或失败"
             };
@@ -619,7 +631,7 @@ impl Runtime {
                     }
                 }
             }
-            let seq = s["events"].as_array().unwrap().len() + 1;
+            let seq = event_count(&s) + 1;
             let note = trace::note(&op, &result);
             let reference = format!("r{seq}");
             evidence::observe(&mut s, &op, &mut result, seq);
@@ -637,23 +649,23 @@ impl Runtime {
             let slot = s["answers"].as_array().map_or(0, Vec::len);
             trace::mark(
                 &mut s,
-                seq,
                 slot,
                 started.elapsed().as_millis() as u64,
                 note,
             );
+            let latest = s["events"].as_array_mut().unwrap().last_mut().unwrap();
             if name(call) == "inspect_agent" {
-                s["events"][seq - 1]["finding"] = result["finding"].clone();
-                s["events"][seq - 1]["provider"] = result["provider"].clone();
+                latest["finding"] = result["finding"].clone();
+                latest["provider"] = result["provider"].clone();
             }
             if result["error_code"].is_string() {
-                s["events"][seq - 1]["error_code"] = result["error_code"].clone()
+                latest["error_code"] = result["error_code"].clone()
             }
             if result["device"].is_string() {
-                s["events"][seq - 1]["device"] = result["device"].clone()
+                latest["device"] = result["device"].clone()
             }
             if matches!(mode, Access::Write | Access::Ask) {
-                s["events"][seq - 1]["receipt"] =
+                latest["receipt"] =
                     json!({"ticket":token["ticket"],"task":task,"call_id":call["id"]});
             }
             record(&mut s, call, result);
@@ -662,10 +674,7 @@ impl Runtime {
             finish(&mut s);
             s["state"] = json!("Running")
         }
-        tx.execute(
-            "UPDATE sessions SET body=? WHERE id=?",
-            params![s.to_string(), id],
-        )?;
+        Inner::persist(&tx, &s)?;
         tx.commit()?;
         Ok(true)
     }

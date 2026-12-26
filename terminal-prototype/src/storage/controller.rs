@@ -250,7 +250,6 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
     let nonce = super::rclone::token()?;
     let helper_path = folder.join("helper.json");
     let mut receipt = json!({"nonce":nonce,"endpoint":plan["endpoint"],"connection":plan["connection"],"platform":plan["platform"],"started":false,"terminal":false});
-    super::lifetime::persist(&helper_path, &receipt)?;
     let result = (|| -> Result<Option<&'static str>> {
         let mut packed = None;
         let entries = if plan["op"] == "upload" {
@@ -274,6 +273,9 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
         if plan["proof_notice"] == true {
             request["proof_notice"] = json!(true);
         }
+        // Recovery is necessary only after we may have delivered the nonce.
+        // Small directories and failed process launches have no remote receipt.
+        super::lifetime::persist(&helper_path, &receipt)?;
         helper::send(ssh.input.as_mut().unwrap(), &request)?;
         let deadline = Instant::now() + HANDSHAKE;
         let hello = loop {
@@ -462,4 +464,23 @@ pub(super) fn recover(folder: &Path, args: &[String], expected: &Value, native_h
         super::lifetime::persist(&path, &current)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_directory_fallback_has_no_remote_recovery_work() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let source=tmp.path().join("source");
+        let transfer=tmp.path().join("transfer");
+        fs::create_dir(&source)?;
+        fs::create_dir(&transfer)?;
+        fs::write(source.join("file"),b"hello")?;
+        let mut log=super::super::lifetime::log_file(&transfer.join("transfer.log"))?;
+        assert_eq!(run(&json!({"op":"upload","source":source}), &transfer, &mut log)?,None);
+        assert!(!transfer.join("helper.json").exists());
+        Ok(())
+    }
 }

@@ -34,8 +34,8 @@ pub(super) fn message(s: &mut Value, input: &str, images: &[Value]) -> Result<Va
     if images.is_empty() {
         return Ok(m);
     }
+    let idx = event_count(s).to_string();
     let events = s["events"].as_array_mut().unwrap();
-    let idx = events.len().to_string();
     events.last_mut().unwrap()["image_count"] = json!(images.len());
     if !s["uploads"].is_object() {
         s["uploads"] = json!({})

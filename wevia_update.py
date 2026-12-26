@@ -31,7 +31,7 @@ API = f'repos/{REPO}/releases/latest'
 PORT = int(os.environ.get('WEVIA_LOOPBACK_PORT', '18769'))
 ORIGIN = f'http://127.0.0.1:{PORT}'
 SEMV = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-alpha\.([1-9][0-9]{0,5}))?')
-INSTALL = re.compile(r'v[0-9.]+-[0-9a-f]{32}')
+INSTALL = re.compile(rf'v{SEMV.pattern}-[0-9a-f]{{32}}')
 ACTIVE = {'checking', 'downloading', 'switching'}
 
 
@@ -68,7 +68,10 @@ def node_entry(root):
 
 def node_command(root, state, workbench=False, *, action='serve'):
     entry = node_entry(root)
-    if read_json(entry.parent / 'wevia-release.json', {}).get('node_runtime') == 'rust':
+    # The checkout also carries the native release manifest. Only packaged
+    # app/ trees have a sibling launcher. Never resolve above a source root.
+    packaged = entry.parent == root / 'app' or (root.name == 'app' and not entry.is_file())
+    if packaged and read_json(entry.parent / 'wevia-release.json', {}).get('node_runtime') == 'rust':
         launcher = entry.parent.parent / ('Wevia.exe' if WINDOWS else 'wevia')
         return [str(launcher), action, '--state', str(state)] + (['--workbench'] if workbench else [])
     runtime = entry.parent / 'runtime/python.exe'
@@ -88,7 +91,7 @@ def active_root(state):
             entry = node_entry(candidate)
             manifest = read_json(entry.parent / 'wevia-release.json', {})
             executable = candidate / ('Wevia.exe' if WINDOWS else 'wevia') if manifest.get('node_runtime') == 'rust' else entry
-            if (version_key(version) >= version_key(VERSION) and slot.startswith(f'v{version}-') and
+            if (version_key(version) >= version_key(VERSION) and slot.rsplit('-', 1)[0] == f'v{version}' and
                     executable.is_file() and manifest.get('version') == version):
                 return candidate
         except ValueError:

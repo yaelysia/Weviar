@@ -1,5 +1,6 @@
 """Shared subscription usage lookup. No model requests."""
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -57,8 +58,17 @@ except (OSError,ValueError,KeyError,RuntimeError,subprocess.TimeoutExpired) as e
 '''
 
 
+def cache_path(state_dir, name='quota.json'):
+    root = Path(state_dir)
+    if os.environ.get('CLAUDE_CONFIG_DIR'):
+        from cli_updates import config_dir
+        scope = hashlib.sha256(os.fsencode(config_dir())).hexdigest()[:24]
+        root = root / 'profiles' / scope
+    return root / name
+
+
 def query(state_dir, fresh_after=None):
-    path = Path(state_dir) / 'quota.json'
+    path = cache_path(state_dir)
     with LOCK:
         try:
             cached = json.loads(path.read_text())

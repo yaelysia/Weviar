@@ -49,6 +49,8 @@ class Reader:
         self.ready = threading.Event()
         self.users = 0
         self.used = time.monotonic()
+        self.large_listings = OrderedDict()
+        self.list_lock = threading.Lock()
         self.process = subprocess.Popen(
             [program, 'rcd', '--rc-addr=127.0.0.1:0', '--rc-user=wevia',
              '--rc-no-auth=false', '--ask-password=false', '--contimeout=15s',
@@ -71,6 +73,11 @@ class Reader:
             self.ready.set()
 
     def request(self, operation, params):
+        if operation == 'list':
+            key = params['fs'], params['remote']
+            with self.list_lock:
+                if self.large_listings.get(key, 0) > time.monotonic():
+                    raise Fallback('directory exceeds the RC reply budget')
         if not self.ready.wait(5) or not self.port or self.process.poll() is not None:
             raise Unavailable('Rclone RC startup failed')
         conn = HTTPConnection('127.0.0.1', self.port, timeout=50)
@@ -84,6 +91,12 @@ class Reader:
                 raise Fallback('Rclone RC list failed')
             raw = response.read(MAX_REPLY + 1)
             if len(raw) > MAX_REPLY:
+                if operation == 'list':
+                    with self.list_lock:
+                        self.large_listings[key] = time.monotonic() + 90
+                        self.large_listings.move_to_end(key)
+                        if len(self.large_listings) > 64:
+                            self.large_listings.popitem(last=False)
                 raise Fallback('directory exceeds the RC reply budget')
         except TimeoutError as error:
             raise ValueError('读取存储超时，请检查设备连接后重试。') from error

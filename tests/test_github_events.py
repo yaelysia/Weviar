@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import io
 import json
 import os
 import sqlite3
@@ -242,6 +243,7 @@ class GithubEventCheck(unittest.TestCase):
         for _ in range(2):
             self.store.notify('route', 'session', 'c'*32, '修好后重跑', event)
         claim = self.store.claim('route', 'session')
+        self.assertEqual(github.message_id(claim), github.message_id(self.store.claim('route','session')))
         head, value = self.notice(claim['seq'])
         self.assertTrue(head.startswith('织域通知。') and github.is_notification(github.notification(self.store.members(claim['seq']))))
         self.assertEqual({key: value[key] for key in ('note', 'exit_code', 'stderr_tail')},
@@ -254,6 +256,34 @@ class GithubEventCheck(unittest.TestCase):
         for identifier, value in (('not-an-id', event), ('d'*32, {}), ('d'*32, None)):
             with self.subTest(identifier=identifier, value=value), self.assertRaises(ValueError):
                 self.store.notify('route', 'session', identifier, '', value)
+
+    def test_managed_exit_before_confirmation_marks_review_and_keeps_receipt(self):
+        import workbench as wb
+        (self.state / 'projects' / 'route').mkdir(parents=True)
+        watch = self.watch(mode='continuous')
+        self.post()
+        with patch.object(wb,'STATE',self.state):
+            wb.update_state('route',phase='idle',cli_alive=True,session_id='session',
+                            native={'github_event_watch':True,'input_delivery_version':2})
+            with patch.object(wb,'rpc',return_value={'queued':True,'delivery_state':'submitted'}) as send:
+                wb.offer_github_event('route')
+            identifier=send.call_args.kwargs['message']['id']
+            receipt={'session_id':'session','delivery_state':'uncertain'}
+            with patch.object(wb,'rpc',return_value={'messages':{identifier:receipt}}):
+                wb.refresh_input_receipts('route',stopped=True)
+            self.assertEqual(self.store.owner_status(watch)['needs_review'],1)
+            with patch.object(github.Store,'sent',side_effect=sqlite3.OperationalError('busy')):
+                # Windows pipes can use a non-Chinese code page. Even if
+                # logging fails, the same receipt must remain retryable.
+                with io.TextIOWrapper(io.BytesIO(), encoding='cp1252') as output, \
+                        patch('sys.stdout', output), patch('sys.stderr', io.StringIO()) as log:
+                    self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
+                    self.assertIn('busy', log.getvalue())
+                    log.close()
+                    self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
+            self.assertTrue(wb.confirm_awaiting_input('route',identifier,'session'))
+            self.assertEqual(self.store.owner_status(watch)['delivered'],1)
+            self.assertFalse(wb.confirm_awaiting_input('route',identifier,'session'))
 
     def test_task_notices_distinguish_owners_and_kinds(self):
         identifier = 'b' * 32
@@ -466,6 +496,16 @@ class GithubEventCheck(unittest.TestCase):
                 self.assertEqual(wire['priority'], 'later')
                 self.assertNotIn('origin', wire)
                 self.assertEqual(wb.messages('route')[0]['origin'], 'github_event')
+                status, = self.store.list('route','session')
+                self.assertEqual((status['pending'],status['delivered']), (1,0))
+                self.assertFalse(wb.confirm_awaiting_input('route',message['id'],'other'))
+                with patch.object(github.time, 'time', return_value=github.time.time()+70):
+                    wb.offer_github_event('route')
+                self.assertEqual(self.store.list('route','session')[0]['needs_review'],1)
+                self.assertTrue(wb.confirm_awaiting_input('route',message['id'],'session'))
+                status, = self.store.list('route','session')
+                self.assertEqual((status['pending'],status['delivered']), (0,1))
+                send.assert_called_once()
             self.post('issues', issue_event)
             self.assertEqual(rpc('tasks/cancel', taskId=task['taskId']), {'resultType': 'complete'})
             self.assertEqual(rpc('tasks/get', taskId=task['taskId'])['status'], 'cancelled')

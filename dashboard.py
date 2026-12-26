@@ -445,7 +445,7 @@ class HTTPHandler(BaseHTTPRequestHandler):
         except (OSError,ValueError):
             pass
 
-    def body(self):
+    def body_length(self, allow_empty=False):
         lengths = self.headers.get_all('Content-Length', [])
         if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]+', lengths[0]):
             self.close_connection = True
@@ -455,9 +455,13 @@ class HTTPHandler(BaseHTTPRequestHandler):
         except ValueError:
             self.close_connection = True
             raise ValueError('请求长度无效') from None
-        if not 0 < length <= sys.maxsize:
+        if not int(not allow_empty) <= length <= sys.maxsize:
             self.close_connection = True
             raise ValueError('请求长度无效')
+        return length
+
+    def body(self):
+        length = self.body_length()
         data = self.rfile.read(length)
         if len(data) != length:
             self.close_connection = True
@@ -656,7 +660,7 @@ class Handler(HTTPHandler):
             elif url.path == '/api/projects':
                 rows = wb.projects()
                 self.send_value(200, {'projects': rows, 'selected': wb.read(STATE / 'projects.json', {}).get('selected'),
-                                     'quota': wb.read(STATE / 'quota.json'),
+                                     'quota': wb.read(subscription.cache_path(STATE)),
                                      **({'csrf': CSRF} if wb.NODE_STATE else {})},conditional=True)
             elif wb.NODE_STATE and url.path == '/api/project-folders':
                 self.send_value(200, project_folders(query.get('path', [None])[0]))
@@ -753,7 +757,17 @@ class Handler(HTTPHandler):
                         text = None
                     self.send_value(200, {'text': text, 'truncated': file.stat().st_size > len(raw)})
                 else:
-                    self.send_value(200, file.read_bytes(), meta['media_type'], filename=meta['name'] if meta['kind'] != 'image' else None)
+                    with file.open('rb') as stream:
+                        self.send_response(200)
+                        self.send_header('Content-Type',meta['media_type'])
+                        if meta['kind'] != 'image':
+                            self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(meta['name']))
+                        self.send_header('Content-Length',str(os.fstat(stream.fileno()).st_size))
+                        self.send_header('Cache-Control','no-store')
+                        self.send_header('X-Content-Type-Options','nosniff')
+                        self.end_headers()
+                        while block := stream.read(256*1024):
+                            self.wfile.write(block)
             elif url.path == '/api/file-suggestions':
                 route = sessions.resolve(query.get('id', [''])[0], query.get('session', [None])[0], require=True)
                 self.send_value(200, native_runtime.file_suggestions(route, query.get('query', [''])[0]))
@@ -773,7 +787,7 @@ class Handler(HTTPHandler):
             elif url.path == '/api/caches':
                 self.send_value(200,cache_manager.status(query.get('id',[''])[0]),conditional=True)
             elif url.path == '/api/sync-file':
-                self.send_value(200, wb.sync_merge.detail(query.get('id', [''])[0], query.get('plan', [''])[0], query.get('path', [''])[0]))
+                self.send_value(200, wb.sync_merge.detail(query.get('id', [''])[0], query.get('plan', [''])[0], query.get('path', [''])[0], include_diffs=query.get('diff') == ['1']))
             elif url.path == '/api/test-output':
                 route=session_service.job_route(query.get('id',[''])[0],query.get('session',[''])[0],query.get('job',[''])[0])
                 self.send_value(200,wb.test_output(route,query.get('job',[''])[0],
@@ -829,6 +843,14 @@ class Handler(HTTPHandler):
                 or self.headers.get('Origin') != 'https://' + self.headers.get('Host', '')):
             self.reject_post(403,'请求来源校验失败'); return
         try:
+            if wb.NODE_STATE and url.path == '/api/cc-attachment' and self.headers.get_content_type() == 'application/octet-stream':
+                import cc_terminal
+                self.close_connection = True
+                params = {k:v[0] for k,v in parse_qs(url.query).items()}
+                result = cc_terminal.operate(params.get('id'),{**params,'action':'attachment'},
+                    upload=(self.rfile,self.body_length(allow_empty=True)))
+                self.send_value(200,result)
+                return
             value = self.body()
             identifier = value.get('id', '')
             project = identifier
@@ -838,9 +860,11 @@ class Handler(HTTPHandler):
             if wb.NODE_STATE and url.path == '/api/cc-open':
                 import cc_terminal
                 result = cc_terminal.open_session(project,value['session'],value.get('new') is True,
-                                                  value.get('rows',32),value.get('cols',100),terminal=value.get('terminal'))
-                result = {k:result[k] for k in ('terminal','session','route')}
-                result['project'] = sessions.project_id(result['route'])
+                                                  value.get('rows',32),value.get('cols',100),terminal=value.get('terminal'),
+                                                  reviewed_inputs=value.get('reviewed_inputs'))
+                if 'input_review' not in result and 'more_inputs' not in result:
+                    result = {k:result[k] for k in ('terminal','session','route')}
+                    result['project'] = sessions.project_id(result['route'])
             elif wb.NODE_STATE and url.path == '/api/cc-stream':
                 import cc_terminal
                 if self.headers.get('Upgrade') != 'weviar-cc-v1':

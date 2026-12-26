@@ -26,9 +26,9 @@ pub(super) fn ongoing(host: &dyn Host, s: &Value) -> Value {
         .collect::<Vec<_>>())
 }
 
-pub(super) fn mark(s: &mut Value, seq: usize, slot: usize, elapsed: u64, note: String) {
+pub(super) fn mark(s: &mut Value, slot: usize, elapsed: u64, note: String) {
     let at = s["messages"].as_array().unwrap().len() - 1;
-    let e = &mut s["events"][seq - 1];
+    let e = s["events"].as_array_mut().unwrap().last_mut().unwrap();
     e["trace"] = json!([at, slot]);
     e["elapsed_ms"] = json!(elapsed);
     if !note.is_empty() {
@@ -123,6 +123,41 @@ fn has_private_key_header(lower: &str) -> bool {
     false
 }
 
+pub(super) fn sensitive_text(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    let provider_prefix = ["ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-"]
+        .iter()
+        .any(|prefix| prefixed_token(&lower, prefix, |_| true, 0));
+    provider_prefix
+        || prefixed_token(&lower, "sk-", |b| b.is_ascii_alphanumeric(), 16)
+        || prefixed_token(
+            val,
+            "AKIA",
+            |b| b.is_ascii_uppercase() || b.is_ascii_digit(),
+            16,
+        )
+        || has_private_key_header(&lower)
+        || [
+            "data:image/",
+            "authorization:",
+            "bearer ",
+            "api_key=",
+            "password=",
+            "sk-proj-",
+            "sk-ant-",
+            "api-key:",
+            "api_key\":",
+            "password\":",
+            "access_token\":",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        || (val.len() > 512
+            && val
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+/=_-".contains(&c)))
+}
+
 pub(super) fn sanitize(v: &mut Value) {
     match v {
         Value::Object(o) => {
@@ -179,39 +214,7 @@ pub(super) fn sanitize(v: &mut Value) {
             }
         }
         Value::String(val) => {
-            let lower = val.to_ascii_lowercase();
-            let provider_prefix = ["ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-"]
-                .iter()
-                .any(|prefix| prefixed_token(&lower, prefix, |_| true, 0));
-            if provider_prefix
-                || prefixed_token(&lower, "sk-", |b| b.is_ascii_alphanumeric(), 16)
-                || prefixed_token(
-                    val,
-                    "AKIA",
-                    |b| b.is_ascii_uppercase() || b.is_ascii_digit(),
-                    16,
-                )
-                || has_private_key_header(&lower)
-                || [
-                    "data:image/",
-                    "authorization:",
-                    "bearer ",
-                    "api_key=",
-                    "password=",
-                    "sk-proj-",
-                    "sk-ant-",
-                    "api-key:",
-                    "api_key\":",
-                    "password\":",
-                    "access_token\":",
-                ]
-                .iter()
-                .any(|k| lower.contains(k))
-                || (val.len() > 512
-                    && val
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"+/=_-".contains(&c)))
-            {
+            if sensitive_text(val) {
                 *v = json!("[已隐藏敏感内容或媒体]")
             }
         }
@@ -271,33 +274,56 @@ pub(super) fn details(host: &dyn Host, g: &Inner, s: &Value, req: &Value) -> Res
         answer["role"] == "tool" && answer["tool_call_id"] == call["id"],
         "工具结果不匹配"
     );
-    let mut args = serde_json::from_str::<Value>(text(&call["function"]["arguments"]))
-        .unwrap_or(json!("[参数格式无效]"));
-    let mut result: Value = serde_json::from_str(text(&answer["content"]))?;
-    let reference = format!("r{seq}");
-    if result["ref"] == reference {
-        let body: String =
-            g.db.query_row(
-                "SELECT body FROM results WHERE session=? AND ref=?",
-                params![text(&s["id"]), reference],
-                |row| row.get(0),
-            )
-            .context("原结果已失效")?;
-        let observation = result["observation"].clone();
-        result = serde_json::from_str(&body)?;
-        if !observation.is_null() && result.is_object() {
-            result["observation"] = observation
+    let offset = count(req, "offset") as usize;
+    let name = text(&req["section"]);
+    if offset > 0 {
+        use rusqlite::OptionalExtension;
+        // Only share an already sanitized page while the session version still matches.
+        let cached: Option<String> = g.db.query_row(
+            "SELECT substr(p.body,?+1,8193) FROM tool_page p JOIN session_list s ON p.version=s.version
+             WHERE s.id=? AND p.seq=? AND p.section=?",
+            params![offset, text(&s["id"]), seq, name], |r| r.get(0)
+        ).optional()?;
+        if let Some(raw) = cached {
+            let mut chars = raw.chars();
+            let page: String = chars.by_ref().take(8192).collect();
+            let next = chars.next().map(|_| offset + 8192);
+            return Ok(json!({"operation":actions::label(host, call),"text":page,"next":next}));
         }
     }
-    sanitize(&mut args);
-    sanitize(&mut result);
-    let section = match req["section"].as_str() {
-        Some("arguments") => args,
-        Some("result") => result,
+    let mut section = match req["section"].as_str() {
+        Some("arguments") => serde_json::from_str::<Value>(text(&call["function"]["arguments"]))
+            .unwrap_or(json!("[参数格式无效]")),
+        Some("result") => {
+            let mut result: Value = serde_json::from_str(text(&answer["content"]))?;
+            let reference = format!("r{seq}");
+            if result["ref"] == reference || result["result_ref"] == reference {
+                let body: String =
+                    g.db.query_row(
+                        "SELECT body FROM results WHERE session=? AND ref=?",
+                        params![text(&s["id"]), reference],
+                        |row| row.get(0),
+                    )
+                    .context("原结果已失效")?;
+                let observation = result["observation"].clone();
+                result = serde_json::from_str(&body)?;
+                if !observation.is_null() && result.is_object() {
+                    result["observation"] = observation
+                }
+            }
+            result
+        }
         _ => bail!("请选择调用参数或返回结果"),
     };
+    sanitize(&mut section);
     let raw = serde_json::to_string_pretty(&section)?;
-    let offset = count(req, "offset") as usize;
+    if (8193..=8 * 1024 * 1024).contains(&raw.len()) {
+        g.db.execute("DELETE FROM tool_page", [])?;
+        g.db.execute(
+            "INSERT INTO tool_page SELECT version,?,?,? FROM session_list WHERE id=?",
+            params![seq,name,&raw,text(&s["id"])],
+        )?;
+    }
     ensure!(offset <= raw.len(), "结果位置无效");
     let mut chars = raw.chars().skip(offset);
     let page: String = chars.by_ref().take(8192).collect();

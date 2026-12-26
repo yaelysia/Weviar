@@ -37,6 +37,23 @@ assert.equal(stream.update(codePrefix+'追加').retain,2,'A literal in a complet
 stream.update(codePrefix+'追加\n\n[id]: /late');
 assert.equal(stream.blocks.join(''),md.render(stream.text),'A late definition must still update retained links');
 
+// An open top-level fence only needs one parse until the actual closing marker.
+for(const marker of ['~~~', '\x60\x60\x60']){
+ const parser=new MarkdownIt({html:false}),original=parser.parse.bind(parser);
+ let bytes=0;
+ parser.parse=(text,env)=>{bytes+=text.length;return original(text,env)};
+ const code=new StreamingMarkdown(parser);
+ let text='[link][ref]\n\n[ref]: /initial\n\n'+marker+'js\n';
+ for(let i=0;i<128;i++){
+  text+='x'.repeat(506)+'<tag>\n';
+  code.update(text);
+ }
+ assert.ok(bytes<text.length);
+ assert.equal(code.blocks.join(''),md.render(text));
+ for(const chunk of ['  '+marker[0],marker.slice(1),'\n\nend\n']){
+  text+=chunk;code.update(text);assert.equal(code.blocks.join(''),md.render(text));
+ }
+}
 // Exercise the real dispatcher: token-only pushes must not touch unrelated UI.
 const page=fs.readFileSync('dashboard.html','utf8'),calls=[];
 const state={current:{state:{},messages:[]},document:{hidden:false},painting:false,repaint:false,

@@ -336,6 +336,7 @@ class MainActivity : Activity() {
             "never_joined" -> "尚未加入织域"
             "pending" -> "等待现有成员接纳"
             "active" -> "已加入织域"
+            "conflicted" -> "成员身份冲突"
             "retired" -> "成员已退役"
             else -> "正在读取成员身份…"
         }
@@ -362,13 +363,15 @@ class MainActivity : Activity() {
 
         joinSection.visibility = if (member == "active" || member.isBlank()) View.GONE else View.VISIBLE
         val retired = member == "retired"
-        setText(joinTitle, if (retired) "成员身份" else "加入织域")
+        val conflicted = member == "conflicted"
+        setText(joinTitle, if (retired || conflicted) "成员身份" else "加入织域")
         setText(joinDescription, when {
+            conflicted -> "本机身份与其他成员冲突，业务访问已暂停。请在其他成员设备上解决冲突，再刷新成员状态。"
             retired -> "原身份已退役，不再接受业务访问。"
             !running -> "连接节点后可生成申请码，在已加入织域的设备面板中接纳此手机。"
             else -> "在已加入织域的设备面板中接纳这台手机。申请码有效期为 10 分钟。"
         })
-        joinActions.visibility = if (retired) View.GONE else View.VISIBLE
+        joinActions.visibility = if (retired || conflicted) View.GONE else View.VISIBLE
         enabled(requestJoin, connected && running && !working && !stopping && member in setOf("never_joined", "pending"))
         setText(requestJoin, if (member == "pending") "重新生成申请码" else "生成申请码")
         enabled(cancelJoin, connected && running && !working && !stopping && member == "pending")
@@ -397,6 +400,7 @@ class MainActivity : Activity() {
         setText(controlStatus, when {
             availability == null -> "正在读取开放状态…"
             !availability.optBoolean("enabled") -> "已暂停"
+            conflicted -> "已开放 · 身份冲突，当前不可用"
             member == "retired" -> "已开放 · 成员已退役，当前不可用"
             member != "active" -> "已开放 · 尚未加入织域"
             !connected || !running -> "已开放 · 节点未运行"
@@ -446,6 +450,7 @@ class MainActivity : Activity() {
             membersEmpty.visibility = View.VISIBLE
             setText(memberCount, "")
             setText(membersEmpty, when (membership) {
+                "conflicted" -> "本机身份冲突，请在其他成员设备解决后刷新。"
                 "retired" -> "原身份已退役，成员业务访问已关闭。"
                 "never_joined", "pending" -> "加入织域后可查看成员名册。"
                 else -> "正在读取成员名册…"

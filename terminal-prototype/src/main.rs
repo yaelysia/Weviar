@@ -168,9 +168,13 @@ fn serve(directory: &Path) -> io::Result<()> {
             .retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
         let current = reap.lock().unwrap().clone();
         for (id, entry) in current {
-            if let Ok(mut session) = entry.session.try_lock() {
-                if matches!(session.try_wait(), Ok(Some(_))) {
-                    reap.lock().unwrap().remove(&id);
+            // cc-open takes registry then session. Never hold a session
+            // lock while acquiring the registry, or remove a replacement.
+            let exited = entry.session.try_lock().is_ok_and(|mut s| matches!(s.try_wait(), Ok(Some(_))));
+            if exited {
+                let mut registry = reap.lock().unwrap();
+                if registry.get(&id).is_some_and(|current| Arc::ptr_eq(current, &entry)) {
+                    registry.remove(&id);
                 }
             }
         }

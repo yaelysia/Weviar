@@ -668,9 +668,13 @@ async fn keep(pool: Weak<Pool>, slot: Weak<Slot>, target: EndpointId) {
 /// Replace a distant connection with our own direct path while the peer is in
 /// use. The ordinary connection stays open and takes over if that path fails.
 async fn improve(pool_ref: Weak<Pool>, slot_ref: Weak<Slot>, target: EndpointId) {
+    let Some(mut updates)=pool_ref.upgrade().and_then(|p|p.endpoint.direct.as_ref().map(|d|d.network_updates())) else {return};
     let mut pause = SETTLE;
     loop {
-        tokio::time::sleep(pause).await;
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {},
+            changed = updates.changed() => if changed.is_err() {return},
+        }
         let (Some(pool), Some(slot)) = (pool_ref.upgrade(), slot_ref.upgrade()) else { return };
         let ordinary = slot.peer.lock().await.connection.clone().filter(|c| c.close_reason().is_none());
         let (Some(direct), Some(ordinary)) = (pool.endpoint.direct.clone(), ordinary.filter(distant)) else {

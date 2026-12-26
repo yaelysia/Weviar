@@ -123,6 +123,7 @@ pub fn scope<'a>(source: &'a Value, destination: &'a Value) -> Vec<(&'a str, &'s
 struct Scan {
     file: Option<same_file::Handle>,
     offset: u64,
+    attempt_base: u64,
     count: Option<u64>,
     speed: Option<u64>,
     buckets: BTreeMap<i64, u64>,
@@ -145,11 +146,12 @@ impl Scan {
         if info.len() == self.offset {
             return;
         }
-        let Ok(next) = super::traffic::scan(file, self.offset, self.count, created, now, false)
+        let Ok(next) = super::traffic::scan_attempt(file, self.offset, self.count, created, now, false, self.attempt_base)
         else {
             return;
         };
         self.offset = next.offset;
+        self.attempt_base = next.attempt_base;
         if next.count.is_some() {
             self.count = next.count;
             self.speed = next.speed;
@@ -623,6 +625,37 @@ fn usage<'a>(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn native_retry_keeps_the_previous_attempt_once_across_midnight() -> Result<()> {
+        for settled in [true,false] {
+            let tmp=tempfile::tempdir()?;
+            let root=tmp.path();
+            let dir=root.join("job");
+            std::fs::create_dir(&dir)?;
+            let at=chrono::DateTime::parse_from_rfc3339("2026-12-10T00:02:00Z")?.timestamp() as f64;
+            let mut row=json!({"id":"job","phase":"error","created":at-240.0,"cloud_month":"2026-12",
+                "lifetime_version":1,"source":{"source":"remote/a"}});
+            let mut log=std::fs::OpenOptions::new().append(true).create(true).open(dir.join("transfer.log"))?;
+            let mut ledger=Ledger::new(root);
+            writeln!(log,"{}",json!({"time":"2026-12-09T23:59:00Z","stats":{"bytes":60}}))?;
+            if settled {ledger.retain(&[row.clone()],root,at)?;}
+            writeln!(log,"{}",json!({"weviaCloudAttempt":2}))?;
+            row["phase"]=json!("running");
+            ledger.summary(&["a".into()],&[row.clone()],root,at)?;
+            for bytes in [0,100,90,100] {
+                writeln!(log,"{}",json!({"time":"2026-12-10T00:01:00Z","stats":{"bytes":bytes}}))?;
+            }
+            for phase in ["running","complete","complete"] {
+                row["phase"]=json!(phase);
+                let out=ledger.summary(&["a".into()],&[row.clone()],root,at)?;
+                let usage=&out["remotes"][0]["usage"]["download"];
+                assert_eq!(usage["bytes"],160);
+                assert_eq!(usage["today"],100);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn recovered_writer_keeps_tail_without_double_billing() -> Result<()> {

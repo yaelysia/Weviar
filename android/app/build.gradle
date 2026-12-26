@@ -55,6 +55,7 @@ android {
         targetCompatibility JavaVersion.VERSION_21
     }
     kotlinOptions { jvmTarget = '21' }
+    sourceSets.test.java.srcDir '../../tests/android'
     sourceSets.main {
         java.srcDir bindingsDir
         jniLibs.srcDir nativeDir
@@ -79,7 +80,10 @@ android {
     }
 }
 
+configurations { policyRuntime }
+
 dependencies {
+    policyRuntime 'org.jetbrains.kotlin:kotlin-stdlib:2.3.21'
     compileOnly 'androidx.annotation:annotation:1.9.1'
     implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.3.21'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
@@ -111,4 +115,22 @@ tasks.register('verifyReleaseSigning') {
 }
 tasks.configureEach {
     if (name == 'preReleaseBuild') { dependsOn 'verifyReleaseSigning' }
+}
+
+// Both suites are also standalone JVM entry points. Reuse the Debug test
+// compilation and run with only our class files and Kotlin's standard library.
+def policySuites = ['ExchangePolicyTest', 'IdlePolicyTest'].collect { suite ->
+    tasks.register("run${suite}", JavaExec) {
+        group = 'verification'
+        mainClass = "org.weviar.android.${suite}Kt"
+        classpath = files(
+            tasks.named('compileDebugKotlin').flatMap { it.destinationDirectory },
+            tasks.named('compileDebugUnitTestKotlin').flatMap { it.destinationDirectory },
+            configurations.policyRuntime
+        )
+    }
+}
+tasks.register('testPolicies') {
+    group = 'verification'
+    dependsOn policySuites
 }

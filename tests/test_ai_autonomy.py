@@ -217,12 +217,14 @@ class AssistantTest(unittest.TestCase):
         grants["agent.claude.state"]="ask"
         self.ai("save",revision=saved["revision"],profile={**self.profile,"id":saved["active"],
                 "devices":True,"projects":True,"events":True,"memory":True,"grants":grants})
-        self.outputs=[{"content":"new answer"}]
+        self.outputs=[tool("recall",query="example"), {"content":"new answer"}]
         self.wait(self.ai("start",session=sid,text="还有什么")["id"])
         latest=self.inputs[-1][1]
         self.assertNotIn("watch_session",{t["function"]["name"] for t in latest["tools"]})
-        # 记忆由本节点账户共用，不随模型或授权变化隐藏；旧工具内容仍按权限隔离。
-        self.assertIn("synthetic-only",json.dumps(latest["messages"]))
+        # 自动记忆的快照与显式查询都遵守原来的读取权限。
+        self.assertNotIn("synthetic-only",json.dumps(latest["messages"]))
+        self.assertEqual(json.loads(latest["messages"][-1]["content"])["total"], 0)
+        self.assertIn("synthetic-only", json.dumps(self.ai("memory-list")))
         self.assertNotIn("prior-answer",json.dumps(latest["messages"]))
 
     def test_missing_console_diagnosis_and_bounded_wait(self):
@@ -609,6 +611,21 @@ class AssistantTest(unittest.TestCase):
         sid = self.ai("start", text="bad arguments")["id"]
         self.wait(sid)
         self.assertEqual(json.loads(self.inputs[-1][1]["messages"][-1]["content"])["status"],"not_started")
+
+    def test_missing_worker_is_not_a_changed_account_or_an_uncertain_write(self):
+        self.local()  # The isolated node has no Workbench binary.
+        self.configure(grants={"terminal.background.start": "allow"})
+        self.outputs = [tool("call_capability", id="terminal.background.start",
+                             arguments=dict(device="local", command="echo fixture",
+                                            cwd=str(self.a.home), request_id="a" * 32))]
+        done = self.wait(self.ai("start", text="test missing worker")["id"])
+        result = json.loads(self.inputs[-1][1]["messages"][-1]["content"])
+        self.assertEqual((result["status"], result["error_code"]), ("not_started", "component_missing"))
+        self.assertIn("Workbench", result["error"])
+        self.assertFalse(done.get("uncertain"))
+        step = next(e for e in done["events"] if e["kind"] == "tool")
+        self.assertIn("未提交", step["note"])
+        self.assertNotIn("参数", step["text"])
 
     def test_persistent_grant_does_not_expose_another_operation(self):
         self.local()

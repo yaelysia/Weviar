@@ -434,6 +434,24 @@ def start_fixture_receiver(webhook, state):
     raise AssertionError(f'Managed Webhook receiver not ready: {status}; launch={receiver}\n{detail}')
 
 
+@contextmanager
+def hold_old_launcher(app, version):
+    if os.name != 'nt':
+        yield
+        return
+    # An ordinary Windows read handle permits readers but denies deletion.
+    # Keep it across the first replacement attempt, then permit the retry.
+    backup = app / f'wevia-base-{version}.exe'
+    with (app / 'Wevia.exe').open('rb') as current:
+        yield
+        deadline = time.monotonic() + 15
+        while not backup.is_file() and time.monotonic() < deadline:
+            time.sleep(.1)
+        assert backup.is_file(), 'The new node never attempted launcher replacement.'
+        time.sleep(.6)
+        assert (app / 'Wevia.exe').read_bytes() == current.read(), 'Locked launcher changed unexpectedly.'
+
+
 def switch_with_running_worker(state_path, version, slot, origin, dashboard):
     # This function runs under the original package interpreter, with the package on its import path.
     import cc_terminal
@@ -490,7 +508,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
                 assert response.status==204
         send_event(1)
         delivered = 1
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        with hold_old_launcher(wevia_update.ROOT.parent, wevia_update.VERSION), ThreadPoolExecutor(max_workers=1) as executor:
             switch = executor.submit(wevia_update.switch, state, int((state / 'node.pid').read_text()),
                                      candidate, version, slot)
             while not switch.done():
@@ -573,6 +591,20 @@ def verify_installed_pigeons(app, state, environment):
     assert reported == f'pigeons {PIGEONS_REVISION}', reported
 
 
+def stage_test_launcher(source, destination):
+    # Only the disposable candidate changes. A distinct runnable image forces
+    # the real backup and replacement path without requiring a second release.
+    shutil.copy2(source, destination)
+    if sys.platform == 'darwin':
+        subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', 'org.weviar.fixture',
+                        str(destination)], check=True, timeout=30)
+    else:
+        # ELF and PE loaders ignore an overlay beyond their mapped segments.
+        with destination.open('ab') as stream:
+            stream.write(b'Weviar launcher upgrade fixture\n')
+    assert source.read_bytes() != destination.read_bytes()
+
+
 def verify_component_switch(app, state, release, environment, origin, dashboard):
     """Stage two versions of this build, then switch with a live PTY and managed worker."""
     old_app = app / 'app'
@@ -582,7 +614,8 @@ def verify_component_switch(app, state, release, environment, origin, dashboard)
     staged = state / 'updates/versions' / slot / 'app'
     shutil.copytree(old_app, staged)
     launcher = 'Wevia.exe' if os.name == 'nt' else 'wevia'
-    shutil.copy2(app / launcher, staged.parent / launcher)
+    original = (app / launcher).read_bytes()
+    stage_test_launcher(app / launcher, staged.parent / launcher)
     (staged / 'wevia-release.json').write_text(json.dumps({**release, 'version': version}), encoding='utf-8')
     python = old_app / 'runtime/python.exe' if os.name == 'nt' else sys.executable
     terminal = next((old_app / 'terminal-bin').glob('*/workbench-terminal' + ('.exe' if os.name == 'nt' else '')))
@@ -593,6 +626,11 @@ def verify_component_switch(app, state, release, environment, origin, dashboard)
                             env={**environment, 'WEVIA_SESSION_PROGRAM': str(terminal)},
                             capture_output=True, encoding='utf-8', errors='replace')
     assert result.returncode == 0, result.stderr
+    backup = app / ("wevia-base-" + release['version'] + ('.exe' if os.name == 'nt' else ''))
+    deadline = time.monotonic() + 40
+    while not backup.is_file() and time.monotonic() < deadline:
+        time.sleep(.2)
+    assert backup.read_bytes() == original, 'Launcher backup did not preserve the prior executable.'
     verify_installed_pigeons(staged, state, environment)
     official = state / ('pigeons-v0.2.4.exe' if os.name == 'nt' else 'pigeons')
     assert official.read_bytes() == b'official-component-cache-fixture', 'Updating the node overwrote the official component cache.'

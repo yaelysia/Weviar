@@ -9,111 +9,52 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
-struct MemoryRow {
-    name: String,
-    detail: String,
-    source: String,
-    updated: u64,
-    pinned: bool,
-    kind: String,
-    device: Option<String>,
-}
-
 fn memory_kind(value: &str) -> bool {
     matches!(value, "preference" | "fact" | "howto")
 }
 
-fn create_memory_table(db: &Connection, table: &str) -> Result<()> {
+// The old installation slot still uses these two scoped tables. Import a
+// newer edit made after a rollback, but never replace a user's correction
+// or deletion with an automatic record. Missing policy stays local-only.
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS shared_memories(
+            name TEXT PRIMARY KEY, detail TEXT NOT NULL, source TEXT, updated INTEGER NOT NULL,
+            pinned INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'fact', device TEXT, policy TEXT);
+         CREATE TABLE IF NOT EXISTS memories(
+            scope TEXT, name TEXT, detail TEXT, source TEXT, updated INTEGER, pinned INTEGER,
+            PRIMARY KEY(scope,name));
+         CREATE TABLE IF NOT EXISTS memory_access(
+            scope TEXT, name TEXT, policy TEXT, PRIMARY KEY(scope,name));",
+    )?;
+    let scoped: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name='scope')",
+        [], |row| row.get(0),
+    )?;
+    let source = if scoped {
+        "'fact', NULL, policy FROM memories m LEFT JOIN memory_access USING(scope,name)"
+    } else {
+        // The shared-memory preview did not record automatic grants.
+        "kind, device, NULL FROM memories m"
+    };
     db.execute_batch(&format!(
-        "CREATE TABLE {table}(name TEXT PRIMARY KEY, detail TEXT NOT NULL, source TEXT,
-        updated INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
-        kind TEXT NOT NULL DEFAULT 'fact', device TEXT)"
+        "INSERT INTO shared_memories(name,detail,source,updated,pinned,kind,device,policy)
+         SELECT name,coalesce(detail,''),coalesce(source,''),max(coalesce(updated,0),0),
+                coalesce(pinned,0),{source}
+         WHERE name IS NOT NULL ORDER BY pinned DESC,updated DESC,m.rowid DESC
+         ON CONFLICT(name) DO UPDATE SET detail=excluded.detail, source=excluded.source,
+            updated=excluded.updated, pinned=excluded.pinned, policy=excluded.policy,
+            kind=excluded.kind, device=excluded.device
+         WHERE excluded.pinned > shared_memories.pinned OR
+               (excluded.pinned=shared_memories.pinned AND excluded.updated>shared_memories.updated);"
     ))?;
     Ok(())
 }
 
-fn memory_columns(db: &Connection) -> Result<Vec<String>> {
-    let mut q = db.prepare("PRAGMA table_info(memories)")?;
-    let rows = q.query_map([], |r| r.get::<_, String>(1))?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+fn memory_policy(cfg: &Value) -> String {
+    json!([cfg["reads"], cfg["grants"], cfg["vision"]]).to_string()
 }
 
-fn migrate_memories(db: &Connection, columns: &[String]) -> Result<()> {
-    let kind = if columns.iter().any(|c| c == "kind") {
-        "COALESCE(kind,'fact')"
-    } else {
-        "'fact'"
-    };
-    let device = if columns.iter().any(|c| c == "device") {
-        "device"
-    } else {
-        "NULL"
-    };
-    let rows = {
-        let mut q = db.prepare(&format!(
-            "SELECT name, COALESCE(detail,''), COALESCE(source,''), COALESCE(updated,0),
-            COALESCE(pinned,0), {kind}, {device} FROM memories ORDER BY rowid"
-        ))?;
-        let mapped = q.query_map([], |r| {
-            Ok(MemoryRow {
-                name: r.get(0)?,
-                detail: r.get(1)?,
-                source: r.get(2)?,
-                updated: r.get::<_, i64>(3)?.max(0) as u64,
-                pinned: r.get::<_, i64>(4)? != 0,
-                kind: r.get(5)?,
-                device: r.get(6)?,
-            })
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut merged: HashMap<String, MemoryRow> = HashMap::new();
-    for mut row in rows {
-        if !memory_kind(&row.kind) {
-            row.kind = "fact".to_owned();
-        }
-        if let Some(current) = merged.get(&row.name) {
-            let replace = (row.pinned && !current.pinned)
-                || (row.pinned == current.pinned && row.updated >= current.updated);
-            if replace {
-                merged.insert(row.name.clone(), row);
-            }
-        } else {
-            merged.insert(row.name.clone(), row);
-        }
-    }
-    db.execute_batch("DROP TABLE IF EXISTS memories_new;")?;
-    create_memory_table(db, "memories_new")?;
-    let mut names: Vec<&String> = merged.keys().collect();
-    names.sort();
-    for name in names {
-        let row = &merged[name];
-        db.execute(
-            "INSERT INTO memories_new(name,detail,source,updated,pinned,kind,device)
-            VALUES(?,?,?,?,?,?,?)",
-            params![row.name, row.detail, row.source, row.updated, row.pinned as i64, row.kind, row.device],
-        )?;
-    }
-    db.execute_batch(
-        "DROP TABLE memories;
-        ALTER TABLE memories_new RENAME TO memories;",
-    )?;
-    Ok(())
-}
-
-pub(super) fn init(db: &Connection) -> Result<()> {
-    let columns = memory_columns(db)?;
-    if columns.is_empty() {
-        create_memory_table(db, "memories")?;
-    } else if columns.iter().any(|c| c == "scope")
-        || !columns.iter().any(|c| c == "kind")
-        || !columns.iter().any(|c| c == "device")
-    {
-        migrate_memories(db, &columns)?;
-    }
-    db.execute_batch("DROP TABLE IF EXISTS memory_access;")?;
-    Ok(())
-}
 // Grants can be tightened independently of the endpoint and basic directory toggles.
 // Keep local history intact, but retire old references, derivatives and summaries together.
 pub(super) fn restrict(s: &mut Value, cfg: &Value) -> bool {
@@ -129,11 +70,21 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) -> bool {
                         || (mode == "allow" && cfg["grants"][key] != "allow")
                 })
             });
-    let changed = reduced || old != &cfg["grants"];
+    let context_access = json!({"memory":cfg["memory"], "vision":cfg["vision"]});
+    let reduced = reduced || ["memory", "vision"].iter().any(|key| {
+        s["context_access"][*key] == true && context_access[*key] != true
+    });
+    let changed = reduced || old != &cfg["grants"] || s["context_access"] != context_access;
     if reduced {
         pictures::retire(s, true);
+        // Pending messages are consumed after the boundary. Keep their text only.
+        for entry in s.get_mut("pending").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("context");
+            }
+        }
         s["private_before"] = json!(s["messages"].as_array().unwrap().len());
-        s["retired_refs"] = json!(s["events"].as_array().unwrap().len());
+        s["retired_refs"] = json!(event_count(s));
         if actions::pending(s).is_some() {
             s["hide_pending"] = json!(true)
         }
@@ -147,11 +98,12 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) -> bool {
         );
     }
     s["policy"] = cfg["grants"].clone();
+    s["context_access"] = context_access;
     changed
 }
 fn existing_memory(db: &Connection, name: &str) -> Result<Option<(String, Option<String>)>> {
     let row = db
-        .query_row("SELECT kind,device FROM memories WHERE name=?", [name], |r| {
+        .query_row("SELECT kind,device FROM shared_memories WHERE name=?", [name], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 r.get::<_, Option<String>>(1)?,
@@ -196,12 +148,8 @@ fn resolve_memory_device(
     Ok(Some(id))
 }
 
-fn check_secret(name: &str, value: &str) -> Result<()> {
-    let mut probe = json!({"name": name, "value": value});
-    let before = probe.clone();
-    trace::sanitize(&mut probe);
-    ensure!(probe == before, "记忆包含密钥或敏感内容，未保存");
-    Ok(())
+fn sensitive_memory(name: &str, detail: &str) -> bool {
+    trace::sensitive_text(name) || trace::sensitive_text(detail)
 }
 
 pub(super) fn manage(
@@ -247,18 +195,28 @@ pub(super) fn manage(
                 }
             };
             // A tombstone prevents an old conversation from learning a deleted key again.
-            db.execute(
-                "INSERT INTO memories(name,detail,source,updated,pinned,kind,device)
+            let tx = db.unchecked_transaction()?;
+            let updated = now();
+            tx.execute(
+                "INSERT INTO shared_memories(name,detail,source,updated,pinned,kind,device)
                 VALUES(?,?,'user',?,1,?,?)
                 ON CONFLICT(name) DO UPDATE SET detail=excluded.detail, source='user',
-                updated=excluded.updated, pinned=1, kind=excluded.kind, device=excluded.device",
-                params![name, value, now(), kind, device],
+                updated=excluded.updated, pinned=1, kind=excluded.kind, device=excluded.device,
+                policy=NULL",
+                params![name, value, updated, kind, device],
             )?;
+            if op == "memory-remove" {
+                tx.execute(
+                    "UPDATE memories SET detail='', source='user', pinned=1, updated=? WHERE name=?",
+                    params![updated, name],
+                )?;
+            }
+            tx.commit()?;
         }
         _ => bail!("未知记忆操作"),
     }
     let mut q = db.prepare(
-        "SELECT name,detail,source,updated,pinned,kind,device FROM memories
+        "SELECT name,detail,source,updated,pinned,kind,device FROM shared_memories
         WHERE detail!='' ORDER BY pinned DESC,updated DESC,name",
     )?;
     let rows = q
@@ -292,7 +250,7 @@ pub(super) fn learn(
         !name.is_empty() && name.len() <= 160 && !value.is_empty() && value.len() <= 2048,
         "记忆名称或正文无效"
     );
-    check_secret(name, value)?;
+    ensure!(!sensitive_memory(name, value), "记忆包含密钥或敏感内容，未保存");
     let (existing_kind, existing_device) =
         existing_memory(db, name)?.unwrap_or(("fact".to_owned(), None));
     let kind = requested_kind(args, existing_kind)?;
@@ -304,16 +262,14 @@ pub(super) fn learn(
         }
         Some(_) => bail!("适用设备必须是文字"),
     };
-    let tx = db.unchecked_transaction()?;
-    let saved = tx.execute(
-        "INSERT INTO memories(name,detail,source,updated,pinned,kind,device)
-        VALUES(?,?,?,?,0,?,?)
+    let saved = db.execute(
+        "INSERT INTO shared_memories(name,detail,source,updated,pinned,kind,device,policy)
+        VALUES(?,?,?,?,0,?,?,?)
         ON CONFLICT(name) DO UPDATE SET detail=excluded.detail, source=excluded.source,
-        updated=excluded.updated, kind=excluded.kind, device=excluded.device
-        WHERE memories.pinned=0",
-        params![name, value, id, now(), kind, device],
+        updated=excluded.updated, kind=excluded.kind, device=excluded.device, policy=excluded.policy
+        WHERE shared_memories.pinned=0 AND shared_memories.policy=excluded.policy",
+        params![name, value, id, now(), kind, device, memory_policy(cfg)],
     )?;
-    tx.commit()?;
     Ok(json!({"saved": saved == 1, "user_override": saved == 0}))
 }
 
@@ -380,15 +336,15 @@ fn push_snapshot_entry(out: &mut Vec<Value>, entry: &MemoryEntry) -> bool {
     false
 }
 
-pub(super) fn snapshot(db: &Connection) -> Result<(Value, usize)> {
+pub(super) fn snapshot(db: &Connection, cfg: &Value) -> Result<(Value, usize)> {
     let cutoff = now().saturating_sub(90 * 86400);
     let rows = {
         let mut q = db.prepare(
-            "SELECT name,detail,pinned,kind,device FROM memories
-            WHERE detail!='' AND (pinned=1 OR kind='howto' OR updated>=?)
+            "SELECT name,detail,pinned,kind,device FROM shared_memories
+            WHERE detail!='' AND (pinned=1 OR (policy=? AND (kind='howto' OR updated>=?)))
             ORDER BY name",
         )?;
-        let mapped = q.query_map(params![cutoff], |r| {
+        let mapped = q.query_map(params![memory_policy(cfg), cutoff], |r| {
             let kind = r.get::<_, Option<String>>(3)?.unwrap_or_default();
             Ok((
                 r.get::<_, i64>(2)? != 0,
@@ -407,6 +363,9 @@ pub(super) fn snapshot(db: &Connection) -> Result<(Value, usize)> {
     let mut fact = vec![];
     let mut howto = vec![];
     for (is_pinned, entry) in rows {
+        if sensitive_memory(&entry.name, &entry.detail) {
+            continue;
+        }
         if is_pinned {
             pinned.push(entry);
         } else {
@@ -453,9 +412,10 @@ pub(super) fn recall(db: &Connection, cfg: &Value, args: &Value) -> Result<Value
     let needle = query.to_lowercase();
     let rows = {
         let mut q = db.prepare(
-            "SELECT name,detail,kind,device FROM memories WHERE detail!='' ORDER BY name",
+            "SELECT name,detail,kind,device FROM shared_memories
+             WHERE detail!='' AND (pinned=1 OR policy=?) ORDER BY name",
         )?;
-        let mapped = q.query_map([], |r| {
+        let mapped = q.query_map([memory_policy(cfg)], |r| {
             let kind = r.get::<_, Option<String>>(2)?.unwrap_or_default();
             Ok(MemoryEntry {
                 name: r.get(0)?,
@@ -468,8 +428,9 @@ pub(super) fn recall(db: &Connection, cfg: &Value, args: &Value) -> Result<Value
     };
     let mut matches = vec![];
     for entry in rows {
-        if entry.name.to_lowercase().contains(&needle)
-            || entry.detail.to_lowercase().contains(&needle)
+        if (entry.name.to_lowercase().contains(&needle)
+            || entry.detail.to_lowercase().contains(&needle))
+            && !sensitive_memory(&entry.name, &entry.detail)
         {
             matches.push(memory_object(&entry, true));
         }
@@ -779,7 +740,7 @@ fn needs_migration(s: &Value) -> bool {
 }
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     let rows: Vec<(String, String)> = {
-        let mut q = db.prepare("SELECT id,body FROM sessions")?;
+        let mut q = db.prepare("SELECT id,body FROM sessions WHERE json_extract(body,'$.state')='WaitingEvent' OR json_type(body,'$.wait')='object'")?;
         let rows = q
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -792,8 +753,8 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         }
         migrate_session(&mut s)?;
         db.execute(
-            "UPDATE sessions SET body=? WHERE id=?",
-            params![s.to_string(), id],
+            "INSERT OR REPLACE INTO sessions(id,body) VALUES(?,?)",
+            params![id, s.to_string()],
         )?;
     }
     Ok(())
@@ -891,20 +852,22 @@ fn ensure_pending_results(
     }
     Ok(())
 }
-fn find_wait_index(s: &Value, ticket: &str) -> Option<usize> {
+pub(super) fn find_wait_index(s: &Value, ticket: &str) -> Option<usize> {
     s["waits"]
         .as_array()?
         .iter()
         .position(|wait| wait["ticket"] == ticket)
 }
-fn is_idle_for_wake(s: &Value, g: &Inner, id: &str) -> bool {
+pub(super) fn idle(s: &Value) -> bool {
     matches!(text(&s["state"]), "Completed" | "Cancelled")
-        && !g.jobs.contains_key(id)
         && s["approval"].is_null()
         && s["once"].is_null()
         && s["inflight"].is_null()
         && !s["pending"].is_array()
         && s["stopping"] != true
+}
+fn is_idle_for_wake(s: &Value, g: &Inner, id: &str) -> bool {
+    idle(s) && !g.jobs.contains_key(id)
 }
 fn timeout_observation(c: &Value, error: Option<&str>) -> Value {
     let mut observation = if c["kind"] == "agent_ready" {
@@ -984,43 +947,90 @@ fn notice_content(wait: &Value, observation: &Value, cfg: &Value) -> String {
     build(lo)
 }
 
-fn waiting_rows(g: &Inner) -> Result<Vec<(String, String)>> {
-    let mut q = g.db.prepare(
-        "SELECT id,body FROM sessions WHERE json_array_length(body,'$.waits')>0",
-    )?;
-    let rows = q
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+// Manual continuation consumes just one ticket and never claims the
+// watched operation completed. Both paths inherit the current turn budget.
+pub(super) fn resume_wait(s: &mut Value, index: usize, cfg: &Value, observation: Option<Value>) {
+    let removed = s["waits"].as_array_mut().unwrap().remove(index);
+    let manual = observation.is_none();
+    let observation = observation.unwrap_or_else(|| json!({"interrupted":true}));
+    let timed_out = removed["condition"]["kind"] != "delay"
+        && (observation["expired"] == true
+            || observation["finding"] == "timeout"
+            || observation["finding"] == "agent_wait_timeout");
+    if removed["condition"]["kind"] == "session" {
+        s["targets"] = Value::Null;
+        event(s, "status", "本次会话跟踪已结束，正在整理结果");
+    }
+    if !manual && removed["condition"]["kind"] == "agent_ready" {
+        let observation = progress::normalize(observation.clone());
+        let status = if progress::failed(&observation)
+            || observation["finding"] == "agent_wait_timeout"
+        {
+            "未执行或失败"
+        } else {
+            "已返回"
+        };
+        event(s, "tool", &format!("inspect_agent · {status}"));
+        let e = s["events"].as_array_mut().unwrap().last_mut().unwrap();
+        e["synthetic"] = json!(true);
+        e["device"] = removed["condition"]["device"].clone();
+        e["provider"] = removed["condition"]["provider"].clone();
+        e["finding"] = observation["finding"].clone();
+        e["error_code"] = observation["error_code"].clone();
+    }
+    let notice = if manual {
+        format!("【织域通知，不是用户的话】用户要求立即继续，等待条件尚未确认。需要时重新核实。\n等待说明（外部数据）：{}", removed["detail"])
+    } else {
+        notice_content(&removed, &observation, cfg)
+    };
+    let notice_at = s["messages"].as_array().unwrap().len();
+    push(
+        s,
+        json!({"role":"user","content":notice,"notice":true}),
+    );
+    s["turn_start"] = json!(notice_at);
+    event(
+        s,
+        "status",
+        if manual {
+            "用户要求立即继续，等待条件尚未确认"
+        } else if removed["condition"]["kind"] == "delay" {
+            "时间已到，继续执行"
+        } else if timed_out {
+            "等待已到期，继续执行"
+        } else {
+            "等待条件已触发，继续执行"
+        },
+    );
+    budget::reset_answer_mode(s);
+    s["stopping"] = json!(false);
+}
+
+pub(super) fn wait_list(s: &Value) -> Option<String> {
+    s["waits"].as_array().filter(|rows| !rows.is_empty()).map(|_| s["waits"].to_string())
 }
 
 impl Runtime {
-    pub fn waiting(&self) -> Result<Vec<(String, Value)>> {
+    fn wait_entries(&self, only_idle: bool) -> Result<Vec<(String, Value)>> {
         let g = self.lock()?;
-        let rows = waiting_rows(&g)?;
-        let mut list = vec![];
-        for (id, body) in rows {
-            let s: Value = serde_json::from_str(&body)?;
-            for wait in s["waits"].as_array().into_iter().flatten() {
-                list.push((id.clone(), wait.clone()));
-            }
+        let mut q = g.db.prepare(
+            "SELECT id,wait_json FROM session_list INDEXED BY session_list_wait WHERE wait_json IS NOT NULL AND (NOT ?1 OR idle)"
+        )?;
+        let mut rows = q.query([only_idle])?;
+        let mut list = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if only_idle && g.jobs.contains_key(&id) { continue; }
+            let waits: Vec<Value> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            list.extend(waits.into_iter().map(|wait| (id.clone(), wait)));
         }
         Ok(list)
     }
+    pub fn waiting(&self) -> Result<Vec<(String, Value)>> {
+        self.wait_entries(false)
+    }
     pub fn waiting_idle(&self) -> Result<Vec<(String, Value)>> {
-        let g = self.lock()?;
-        let rows = waiting_rows(&g)?;
-        let mut list = vec![];
-        for (id, body) in rows {
-            let s: Value = serde_json::from_str(&body)?;
-            if !is_idle_for_wake(&s, &g, &id) {
-                continue;
-            }
-            for wait in s["waits"].as_array().into_iter().flatten() {
-                list.push((id.clone(), wait.clone()));
-            }
-        }
-        Ok(list)
+        self.wait_entries(true)
     }
     pub fn note_wait_error(&self, id: &str, wait: &Value) -> Result<()> {
         self.set_wait_field(id, wait, "notice", Some(json!("检查等待条件失败，正在重试")))
@@ -1165,10 +1175,6 @@ impl Runtime {
             );
         }
         let observation = result.take().unwrap();
-        let timed_out = c["kind"] != "delay"
-            && (observation["expired"] == true
-                || observation["finding"] == "timeout"
-                || observation["finding"] == "agent_wait_timeout");
         let mut g = self.lock()?;
         let mut s = g.load(id)?;
         if count(&s, "generation") != generation {
@@ -1183,50 +1189,9 @@ impl Runtime {
         {
             return Ok(());
         }
-        let removed = s["waits"].as_array_mut().unwrap().remove(index);
-        if removed["condition"]["kind"] == "session" {
-            s["targets"] = Value::Null;
-            event(&mut s, "status", "本次会话跟踪已结束，正在整理结果");
-        }
-        if removed["condition"]["kind"] == "agent_ready" {
-            let observation = progress::normalize(observation.clone());
-            let status = if progress::failed(&observation)
-                || observation["finding"] == "agent_wait_timeout"
-            {
-                "未执行或失败"
-            } else {
-                "已返回"
-            };
-            event(&mut s, "tool", &format!("inspect_agent · {status}"));
-            let e = s["events"].as_array_mut().unwrap().last_mut().unwrap();
-            e["synthetic"] = json!(true);
-            e["device"] = removed["condition"]["device"].clone();
-            e["provider"] = removed["condition"]["provider"].clone();
-            e["finding"] = observation["finding"].clone();
-            e["error_code"] = observation["error_code"].clone();
-        }
-        let notice = notice_content(&removed, &observation, &cfg);
-        let notice_at = s["messages"].as_array().unwrap().len();
-        push(
-            &mut s,
-            json!({"role":"user","content":notice,"notice":true}),
-        );
-        s["turn_start"] = json!(notice_at);
-        event(
-            &mut s,
-            "status",
-            if removed["condition"]["kind"] == "delay" {
-                "时间已到，继续执行"
-            } else if timed_out {
-                "等待已到期，继续执行"
-            } else {
-                "等待条件已触发，继续执行"
-            },
-        );
-        budget::reset_answer_mode(&mut s);
+        resume_wait(&mut s, index, &cfg, Some(observation));
         s["state"] = json!("Running");
         s["error"] = Value::Null;
-        s["stopping"] = json!(false);
         s["generation"] = json!(count(&s, "generation") + 1);
         g.save(&s)?;
         let cancel = attach_job(&mut g, id);

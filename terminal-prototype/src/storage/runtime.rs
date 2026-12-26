@@ -134,7 +134,7 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
             }
             if row["phase"] == "running"
                 && (row["started"].as_bool() == Some(true)
-                    || row["created"].as_f64().is_some_and(|t| now() - t > 15.0))
+                    || row["attempt_started"].as_f64().or_else(||row["created"].as_f64()).is_some_and(|t| now() - t > 15.0))
             {
                 let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
                 row["phase"] = json!(if folder.join("cancel").exists() { "cancelled" } else { "error" });
@@ -242,7 +242,7 @@ impl Runtime {
     pub(super) fn remove_history(&self,old:&[Value])->Result<()> {
         for row in old {
             let id=row["id"].as_str().filter(|id|valid_id(id)).context("复制任务编号无效。")?;
-            ensure!(row["phase"]!="running" && (row["mode"]!="native" || row["phase"]=="complete"),
+            ensure!(row["phase"]!="running" && (row["mode"]!="native" || row["phase"]=="complete" || row["checkpoint_discarded"]==true),
                 "未完成原生任务仍需保留恢复数据。");
             if row["mode"]=="native" || row["original_request"].is_object() {
                 let folder=self.state.join("storage-transfer-receipts");
@@ -260,6 +260,9 @@ impl Runtime {
             let _ = self.prefix.set(rclone::token()?);
         }
         Ok(self.prefix.get().unwrap())
+    }
+    pub(crate) fn copy_slots_full(&self) -> Result<bool> {
+        Ok(records(&self.folder())?.iter().filter(|j| j["phase"]=="running").nth(1).is_some())
     }
     pub fn copying(&self) -> Result<bool> {
         if records(&self.folder())?.iter().any(|j|j["phase"]=="running"){return Ok(true);}
@@ -577,6 +580,7 @@ impl Runtime {
     }
 
     fn project_record(&self,row:&mut Value)->Result<()>{
+        if row["mode"]=="native" {row["task_scope"]=json!("local");}
         if let Some(fields) = row.as_object_mut() {
             fields.remove("source_identity");
             fields.remove("target_identity");
@@ -586,7 +590,8 @@ impl Runtime {
         let job = self.folder().join(row["id"].as_str().unwrap_or(""));
         if let Ok(mut file) = File::open(job.join("transfer.log")) {
             let len = file.seek(SeekFrom::End(0))?;
-            file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
+            let offset = row["progress_offset"].as_u64().unwrap_or_default().min(len);
+            file.seek(SeekFrom::Start(len.saturating_sub(32768).max(offset)))?;
             let mut bytes = Vec::new();
             file.take(32768).read_to_end(&mut bytes)?;
             for line in bytes.rsplit(|&b| b == b'\n') {
@@ -741,10 +746,23 @@ impl Runtime {
             Some("storage-status") => self.status(),
             Some("storage-transfer-record") => self.transfer_record(request),
             Some("storage-results") => {self.verify_transfer_owner(request)?;self.results(request)},
+            Some("storage-discard") => {
+                self.verify_transfer_owner(request)?;
+                super::native_transfer::discard(self,request)
+            }
             Some("storage-cancel") => {
                 self.verify_transfer_owner(request)?;
+                // A resumed native worker reuses the same directory and clears
+                // the previous cancel marker under this admission lock.
+                let _jobs = self.jobs.lock().unwrap();
                 let job = self.job(&request["job"])?;
-                if receipt(&job)?.context("找不到复制任务。")?["phase"] == "running" {
+                let row = receipt(&job)?.context("找不到复制任务。")?;
+                if !request["attempt"].is_null() {
+                    let attempt = request["attempt"].as_u64().context("复制尝试编号无效。")?;
+                    ensure!(row["mode"] == "native" && row["attempt"].as_u64().unwrap_or(0) == attempt,
+                        "任务已重新启动，请刷新后核对。");
+                }
+                if row["phase"] == "running" {
                     OpenOptions::new()
                         .append(true)
                         .create(true)
@@ -814,6 +832,34 @@ mod tests {
         assert!(selected.get("source_identity").is_none());
         assert!(other_runtime.task_snapshot(&id)?.is_none());
         assert!(runtime.task_snapshot("../outside").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_resume_is_local_and_gets_its_own_spawn_window() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let rt = Runtime::new(temp.path().into(), temp.path().into());
+        let job = rt.folder().join("e".repeat(32));
+        fs::create_dir_all(&job)?;
+        let mut row = json!({"mode":"native","owner_device":"this-device","attempt":2,
+            "phase":"running","lifetime_version":1,"created":1,"attempt_started":now()});
+        let log=job.join("transfer.log");
+        let previous=br#"{"nativeStats":{"bytes":400}}"#;
+        fs::write(&log,previous)?;
+        row["progress_offset"]=json!(previous.len());
+        let path = job.join("job.json");
+        super::super::lifetime::persist(&path,&row)?;
+        let status = rt.status()?;
+        assert_eq!(status["jobs"][0]["phase"],"running");
+        assert_eq!(status["jobs"][0]["task_scope"],"local");
+        assert!(status["jobs"][0]["bytes"].is_null());
+        let mut data=previous.to_vec();
+        data.extend_from_slice(br#"{"nativeStats":{"bytes":9}}"#);
+        fs::write(&log,data)?;
+        assert_eq!(rt.status()?["jobs"][0]["bytes"],9);
+        row["attempt_started"] = json!(now()-16.0);
+        super::super::lifetime::persist(&path,&row)?;
+        assert_eq!(rt.status()?["jobs"][0]["failure"]["code"],"interrupted");
         Ok(())
     }
 

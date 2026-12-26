@@ -278,6 +278,15 @@ fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
     Ok(contains_path(a, b, true)? || contains_path(b, a, true)?)
 }
 
+#[derive(Debug)]
+pub(crate) struct SlotsFull;
+impl std::fmt::Display for SlotsFull {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("最多同时进行 2 个复制任务，请等待当前任务完成。")
+    }
+}
+impl std::error::Error for SlotsFull {}
+
 pub(super) fn check_running(
     jobs: &[Value],
     remotes: &[(&str, &str)],
@@ -288,10 +297,7 @@ pub(super) fn check_running(
     let Some(job) = running.next() else {
         return Ok(());
     };
-    ensure!(
-        running.next().is_none(),
-        "最多同时进行 2 个复制任务，请等待当前任务完成。"
-    );
+    if running.next().is_some() { return Err(SlotsFull.into()); }
 
     for (remote, _) in cloud::scope(&job["source"], &job["destination"]) {
         ensure!(
@@ -815,6 +821,9 @@ impl Runtime {
                 return Err(error);
             }
         };
+        // Older peers do not pin a native version across separate opens.
+        // Keep their single-stream copy path even if ModTime is available.
+        if !grants.versioned_read { segments=None; }
         let source_arg=grants.argument(&source);
         let target_arg=grants.argument(&target);
         if grants.managed() {
@@ -979,7 +988,7 @@ pub(super) fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
     }
     let running = jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] == "running").count();
     jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] != "running"
-        && (row["mode"]!="native" || row["phase"]=="complete"))
+        && (row["mode"]!="native" || row["phase"]=="complete" || row["checkpoint_discarded"]==true))
         .skip(11usize.saturating_sub(running)).cloned().collect()
 }
 

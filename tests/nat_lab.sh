@@ -5,10 +5,17 @@
 # makes the port of a later reply change; "drop" ignores them.
 # The router of the side named last assigns a port per destination, as many
 # mobile carriers do.
-set -e
+set -eo pipefail
 binary=$(realpath "$1"); policy=${2:-accept}; carrier=${3:-none}
+case "$carrier" in none|a|b) ;; *) echo "Unknown carrier: $carrier" >&2; exit 2 ;; esac
 if [ -z "$WEVIAR_LAB_INSIDE" ]; then
   exec env WEVIAR_LAB_INSIDE=1 unshare -Urnm bash "$0" "$binary" "$policy" "$carrier"
+fi
+listing=$("$binary" --list --ignored)
+mapfile -t tests < <(sed -nE 's/^(([^:]+::)*nat_laboratory): test$/\1/p' <<< "$listing")
+if [ "${#tests[@]}" -ne 1 ]; then
+  echo "Expected one ignored nat_laboratory test, found ${#tests[@]}" >&2
+  exit 1
 fi
 mount -t tmpfs none /run; mkdir -p /run/netns
 for n in a na r1 hub r2 nb b; do ip netns add $n; ip -n $n link set dev lo up; done
@@ -37,9 +44,13 @@ for n in na nb; do
   ip netns exec $n nft add rule ip lab in iifname wan $policy
   ip netns exec $n tc qdisc add dev wan root netem delay 5ms 2>/dev/null || true
 done
-run() { WEVIAR_LAB=$1 WEVIAR_LAB_IP=$2 WEVIAR_LAB_HUB=192.0.2.2 timeout 40 ip netns exec $1 "$binary" \
-  --ignored --exact --nocapture "$(ip netns exec $1 "$binary" --list --ignored 2>/dev/null | sed -n 's/: test$//p' | grep nat_laboratory)" 2>&1 | sed "s/^/$1: /"; return ${PIPESTATUS[0]}; }
-run hub & sleep 1
+run() {
+  WEVIAR_LAB=$1 WEVIAR_LAB_IP=$2 WEVIAR_LAB_HUB=192.0.2.2 WEVIAR_LAB_CARRIER=$carrier \
+    timeout 40 ip netns exec "$1" "$binary" --ignored --exact --nocapture "${tests[0]}" 2>&1 |
+    awk -v role="$1" '{ print role ": " $0 } /^test result: ok\. 1 passed;/ { passed++ } END { exit passed != 1 }'
+}
+run hub & hub=$!
+sleep 1
 run a 10.1.0.2 & a=$!
 sleep .2; run b 10.2.0.2 & b=$!
-wait $a; wait $b
+wait "$a"; wait "$b"; wait "$hub"

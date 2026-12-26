@@ -1,4 +1,5 @@
 use super::*;
+use weviar_core::identity::hash;
 use serde_json::json;
 
 fn key(seed:u8)->String {
@@ -575,6 +576,11 @@ fn project_retries_preserve_identity_and_the_accepted_enrollment() {
     assert_eq!(project(&peers)["directories"].as_array().unwrap().len(), 2);
     let online = |peers: &[Value]| project(peers)["directories"].as_array().unwrap().iter()
         .find(|d| d["id"] == extra["directory_id"]).unwrap()["device_online"].clone();
+    assert_eq!(online(&peers), false);
+    peers[0]["confirmed_via"]=json!("control");
+    assert_eq!(online(&peers), true);
+    peers[0]["confirmed_via"]=Value::Null;
+    peers[0]["last_checked"]=json!(chrono::Utc::now().to_rfc3339());
     assert_eq!(online(&peers), true);
     let result = std::mem::take(&mut peers[0]["result"]);
     assert_eq!(online(&peers), false);

@@ -14,6 +14,9 @@ use weviar_core::{identity::MemberRef,content::ContentOperation,
 pub(super) struct Provider {node:Weak<Node>}
 fn failure(e:impl std::fmt::Display)->RpcError {RpcError::unknown(ErrorCode::Internal,e.to_string())}
 fn control_failure(error: anyhow::Error) -> RpcError {
+    if error.is::<crate::storage::SlotsFull>() {
+        return RpcError::before(ErrorCode::CapabilityUnavailable, error.to_string());
+    }
     for cause in error.chain() {
         if let Some(typed) = cause.downcast_ref::<RpcError>() {
             return typed.clone();
@@ -31,6 +34,85 @@ fn attachment_state(phases: &[String]) -> &'static str {
     if !phases.is_empty() && phases.iter().all(|p| p == "complete") { "complete" }
     else if phases.iter().any(|p| p == "running") { "receiving" }
     else { "interrupted" }
+}
+
+// The cursor is separate from the message, so marking it read cannot
+// overwrite queue progress. Only an explicit pre-admission refusal is retried.
+fn advance_attachments(
+    cursor: &Path, ids: &[Value], folder: &Path,
+    mut full: impl FnMut() -> Result<bool>,
+    mut submit: impl FnMut(usize, &str) -> Result<()>,
+) -> Result<bool> {
+    let saved = node::json_file(cursor)?;
+    let first = saved["next"].as_u64().context("附件队列缺少位置。")? as usize;
+    ensure!(first <= ids.len(), "附件队列位置无效。");
+    for (i, value) in ids.iter().enumerate().skip(first) {
+        if full()? { return Ok(false); }
+        let id = value.as_str().context("附件任务编号无效。")?;
+        let interrupted = i == first && saved["starting"] == true;
+        if !interrupted { durable(cursor, &json!({"next":i,"starting":true}))?; }
+        let result = if interrupted {
+            // The real task receipt, if present, takes precedence over this
+            // fallback. Never submit an ambiguous start a second time.
+            Err(anyhow!("上次接收尚未取得回执，请核对原任务。"))
+        } else { submit(i, id) };
+        match result {
+            Err(e) if e.is::<crate::storage::SlotsFull>() => {
+                durable(cursor,&json!({"next":i}))?;
+                return Ok(false);
+            }
+            Err(e) => durable(&folder.join(format!("{i}.error")), &json!({
+                "id":id, "name":format!("附件 {}",i+1), "phase":"error","error":e.to_string()
+            }))?,
+            Ok(()) => {}
+        }
+        durable(cursor,&json!({"next":i+1}))?;
+    }
+    fs::remove_file(cursor)?;
+    Ok(true)
+}
+
+// Index an entire listing in one durable transaction. Existing JSON mappings
+// are immutable and stay readable, including references held by older clients.
+fn object_db(folder:&Path) -> Result<rusqlite::Connection> {
+    let db=rusqlite::Connection::open(folder.join("locations.db"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS objects (
+        id TEXT PRIMARY KEY, location TEXT NOT NULL
+    ) WITHOUT ROWID")?;
+    Ok(db)
+}
+
+fn lookup_location(folder:&Path,reference:&ObjectRef)->Result<Value>{
+    let old=folder.join(format!("{}.json",reference.object_id));
+    let location=if old.try_exists()? {
+        let entry=node::json_file(&old)?;
+        ensure!(entry["owner"]==json!(reference.owner),"对象所属成员已变化。");
+        entry["location"].clone()
+    } else {
+        let data:String=object_db(folder)?.query_row("SELECT location FROM objects WHERE id=?1",
+            [&reference.object_id],|row|row.get(0)).context("桌面存储对象映射缺失。")?;
+        serde_json::from_str(&data)?
+    };
+    ensure!(digest(&json!([reference.owner,location]))?==reference.object_id,"桌面存储对象映射损坏。");
+    Ok(location)
+}
+
+fn map_entry(db:&rusqlite::Connection,owner:&MemberRef,location:&Value,mut entry:Value)->Result<Value>{
+    let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
+    let object_id=digest(&json!([owner,location]))?;
+    db.prepare_cached("INSERT OR IGNORE INTO objects (id,location) VALUES (?1,?2)")?
+        .execute(rusqlite::params![object_id,serde_json::to_string(location)?])?;
+    entry["object"]=json!(ObjectRef{owner:owner.clone(),root:"desktop".into(),grant_version:1,object_id,version:version.clone()});
+    entry["version"]=json!(version);
+    // Desktop paths already belong to the existing fixed-account storage
+    // API. They let another desktop resolve a selected object into its
+    // established SSH/Rclone copy route. Android URI values never enter it.
+    if location["source"]=="local" {entry["copy_location"]=location.clone();}
+    entry["capabilities"]=json!({"read":location["source"]=="local","write":false,"seek":location["source"]=="local",
+        "size_known":entry["size"].is_u64(),"atomic_publish":false,"copy_source":true,
+        "copy_destination":entry["directory"]==true&&location["source"]=="local"});
+    entry.as_object_mut().context("条目格式无效。")?.remove("path");
+    Ok(entry)
 }
 
 impl Node {
@@ -71,37 +153,17 @@ impl Node {
     fn native_object_folder(&self)->Result<PathBuf>{
         let path=self.state.join("native-storage/objects");node::private_directory(&path)?;Ok(path)
     }
-    fn reference_for(&self,location:&Value,version:Option<String>)->Result<ObjectRef>{
-        let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
-        let owner=MemberRef::from(&profile);
-        let object_id=digest(&json!([owner,location]))?;
-        let path=self.native_object_folder()?.join(format!("{object_id}.json"));
-        if !path.exists(){durable(&path,&json!({"owner":owner,"location":location}))?;}
-        Ok(ObjectRef{owner,root:"desktop".into(),grant_version:1,object_id,version})
-    }
     fn object_location(&self,reference:&ObjectRef)->Result<Value>{
         let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
         reference.validate_owner(&MemberRef::from(&profile))?;
         ensure!(reference.root=="desktop"&&reference.grant_version==1
             && reference.object_id.len()==64&&reference.object_id.bytes().all(|b|b.is_ascii_hexdigit()),
             "桌面存储对象引用无效。");
-        let entry=node::json_file(&self.native_object_folder()?.join(format!("{}.json",reference.object_id)))?;
-        ensure!(entry["owner"]==json!(reference.owner),"对象所属成员已变化。");
-        Ok(entry["location"].clone())
+        lookup_location(&self.native_object_folder()?,reference)
     }
-    pub(super) fn native_entry(&self,location:&Value,mut entry:Value)->Result<Value>{
-        let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
-        entry["object"]=json!(self.reference_for(location,version.clone())?);
-        entry["version"]=json!(version);
-        // Desktop paths already belong to the existing fixed-account storage
-        // API. They let another desktop resolve a selected object into its
-        // established SSH/Rclone copy route. Android URI values never enter it.
-        if location["source"]=="local" {entry["copy_location"]=location.clone();}
-        entry["capabilities"]=json!({"read":location["source"]=="local","write":false,"seek":location["source"]=="local",
-            "size_known":entry["size"].is_u64(),"atomic_publish":false,"copy_source":true,
-            "copy_destination":entry["directory"]==true&&location["source"]=="local"});
-        entry.as_object_mut().context("条目格式无效。")?.remove("path");
-        Ok(entry)
+    pub(super) fn native_entry(&self,location:&Value,entry:Value)->Result<Value>{
+        let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+        map_entry(&object_db(&self.native_object_folder()?)?,&MemberRef::from(&profile),location,entry)
     }
     fn normalize_native_location(&self,location:&Value)->Result<Value>{
         if location["object"].is_null(){return Ok(location.clone())}
@@ -149,6 +211,8 @@ impl Node {
             }
             StorageOperation::Roots=>{
                 let sources=self.storage.operate(self,&json!({"action":"storage-sources"}))?;
+                let mut db=object_db(&self.native_object_folder()?)?;
+                let tx=db.transaction()?;
                 let mut roots=Vec::new();
                 for source in sources["sources"].as_array().context("来源列表缺失。")? {
                     if !matches!(source["kind"].as_str(),Some("local"|"remote")){continue}
@@ -156,24 +220,28 @@ impl Node {
                         .unwrap_or_else(||vec![source["path"].clone()]);
                     for path in paths {
                         let location=json!({"source":source["id"],"path":path});
-                        roots.push(self.native_entry(&location,json!({"name":format!("{} {}",source["name"].as_str().unwrap_or(""),path.as_str().unwrap_or("")),
+                        roots.push(map_entry(&tx,&local,&location,json!({"name":format!("{} {}",source["name"].as_str().unwrap_or(""),path.as_str().unwrap_or("")),
                             "directory":true,"size":null,"modified_ms":null,"mime_type":"vnd.android.document/directory"}))?);
                     }
                 }
+                tx.commit()?;
                 Ok(json!({"roots":roots,"owner":local}))
             },
-            StorageOperation::List{reference,after,limit:_,query,sort,order}=>{
+            StorageOperation::List{reference,after,limit,query,sort,order}=>{
                 let location=self.object_location(&reference)?;
                 let after=after.map(|v|serde_json::from_str::<Value>(&v)).transpose()?;
                 let mut result=self.storage.operate(self,&json!({"action":"storage-browse","location":location,
-                    "after":after,"query":query.unwrap_or_default(),"sort":sort.unwrap_or_else(||"name".into()),"order":order.unwrap_or_else(||"asc".into())}))?;
+                    "after":after,"limit":limit,"query":query.unwrap_or_default(),"sort":sort.unwrap_or_else(||"name".into()),"order":order.unwrap_or_else(||"asc".into())}))?;
+                let mut db=object_db(&self.native_object_folder()?)?;
+                let tx=db.transaction()?;
                 let mut entries=Vec::new();
                 for entry in result["entries"].as_array().context("目录列表缺失。")? {
                     let child=json!({"source":location["source"],"path":entry["path"],"object_id":entry["object_id"]});
                     let mut child=child; if child["object_id"].is_null(){child.as_object_mut().unwrap().remove("object_id");}
-                    entries.push(self.native_entry(&child,entry.clone())?);
+                    entries.push(map_entry(&tx,&local,&child,entry.clone())?);
                 }
-                result["entries"]=json!(entries);
+                tx.commit()?;
+                result["entries"]=Value::Array(entries);
                 if !result["next"].is_null(){result["next"]=json!(serde_json::to_string(&result["next"])?);}
                 result.as_object_mut().unwrap().remove("path");
                 Ok(result)
@@ -197,8 +265,12 @@ impl Node {
                 ensure!(fields.keys().all(|k|matches!(k.as_str(),"source"|"destination"|"directory"|"request_id"|"resume")),"复制请求包含未登记字段。");
                 ensure!(context.request_id.len()==32&&context.request_id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"复制request_id需为32位小写十六进制。");
                 ensure!(request["request_id"].is_null()||request["request_id"]==context.request_id,"复制提交ID与外层请求不一致。");
-                let source=self.normalize_native_location(&request["source"])?;
-                let destination=self.normalize_native_location(&request["destination"])?;
+                // A failed stat during normalization is a read error. The copy
+                // has not reached the storage runtime at this point.
+                let resolve = |location: &Value| self.normalize_native_location(location)
+                    .map_err(|error|crate::storage::native_client::before_submit(ErrorCode::InvalidRequest,error));
+                let source=resolve(&request["source"])?;
+                let destination=resolve(&request["destination"])?;
                 let mut result=self.storage.operate(self,&json!({"action":"storage-copy","source":source,
                     "destination":destination,"directory":request["directory"],"request_id":context.request_id,"resume":request["resume"]}))?;
                 result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":local.endpoint,"owner_account":self.owner});
@@ -234,8 +306,16 @@ impl Node {
         let mut tasks = Vec::new();
         if let Some(ids) = row["attachment_tasks"].as_array() {
             let mut phases = Vec::new();
-            for id in ids {
-                let task = self.storage.task_snapshot(id.as_str().context("附件任务编号无效。")?)?;
+            let item_id = row["item_id"].as_str().context("缺少收件编号。")?;
+            ensure!(item_id.len()==64 && item_id.bytes().all(|b|b.is_ascii_hexdigit()),"收件编号无效。");
+            let base = self.state.join("native-content");
+            let queued = base.join("queue").join(format!("{item_id}.json")).try_exists()?;
+            for (index, id) in ids.iter().enumerate() {
+                let mut task = self.storage.task_snapshot(id.as_str().context("附件任务编号无效。")?)?;
+                if task.is_none() {
+                    let error = base.join("files").join(item_id).join(format!("{index}.error"));
+                    if error.try_exists()? { task = Some(node::json_file(&error)?); }
+                }
                 phases.push(task.as_ref().and_then(|v| v["phase"].as_str()).unwrap_or("unknown").to_owned());
                 tasks.push(task);
             }
@@ -243,27 +323,56 @@ impl Node {
             // A receipt may arrive before even the first task is registered.
             let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?
                 .as_millis().saturating_sub(row["received_at_ms"].as_u64().unwrap_or(0) as u128);
-            let pending = phases.iter().any(|p| p == "unknown") && age < 60_000;
+            let pending = phases.iter().any(|p| p == "unknown") && (queued || age < 60_000);
             row["attachment_state"] = json!(if pending { "pending" } else { attachment_state(&phases) });
         }
         Ok((row,tasks))
     }
 
-    fn receive_files(&self, mut context: StorageContext, row: &Value) -> Result<()> {
-        let folder = self.state.join("native-content/files").join(row["item_id"].as_str().context("缺少收件编号。")?);
-        for (index, id) in row["attachment_tasks"].as_array().context("缺少附件任务。")?.iter().enumerate() {
-            context.request_id = id.as_str().context("附件任务编号无效。")?.to_owned();
-            let dest = folder.join(index.to_string());
-            node::private_directory(&dest)?;
-            let request = json!({
-                "source":{"object":row["item"]["files"][index]},
-                "destination":{"source":"local","path":dest},
-                "directory":false
-            });
-            // Each position has an independent receipt, even with duplicate filenames.
-            let _ = self.native_storage_control(&context, StorageOperation::Copy { request });
-        }
-        Ok(())
+    pub(super) fn pump_attachments(&self) {
+        let queue = self.state.join("native-content/queue");
+        if !crate::storage::dispatch_receipt::has_receipts(&queue) { return; }
+        let Ok(lock) = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(queue.join("receive.lock")) else { return };
+        if lock.try_lock().is_err() { return; }
+        let Some(node) = self.this.upgrade() else { return };
+        std::thread::spawn(move || {
+            let _lock = lock;
+            let Ok(entries)=fs::read_dir(&queue) else {return};
+            for item in entries.flatten() {
+                let path=item.path();
+                if path.extension().is_none_or(|ext|ext!="json") { continue; }
+                if node.stopping.load(std::sync::atomic::Ordering::Acquire) { break; }
+                if matches!(node.receive_files(&path), Ok(false)) { break; }
+            }
+        });
+    }
+
+    fn receive_files(&self, cursor:&Path) -> Result<bool> {
+        let file = cursor.file_name().context("缺少收件编号。")?;
+        let base = self.state.join("native-content");
+        let row = node::json_file(&base.join(file))?;
+        let item_id = row["item_id"].as_str().context("缺少收件编号。")?;
+        ensure!(cursor.file_stem()==Some(item_id.as_ref()),"收件编号无效。");
+        let local = mesh::current_profile(&self.state)?.context("本机成员身份不可用。")?;
+        ensure!(row["recipient"]==json!(MemberRef::from(&local)),"收件账户已变化。");
+        let folder=base.join("files").join(item_id);
+        node::private_directory(&folder)?;
+        let ids=row["attachment_tasks"].as_array().context("缺少附件任务。")?;
+        let sender:MemberRef=serde_json::from_value(row["sender"].clone())?;
+        advance_attachments(cursor,ids,&folder,
+            || if self.stopping.load(std::sync::atomic::Ordering::Acquire) {Ok(true)} else {self.storage.copy_slots_full()},
+            |index,id| {
+                let dest=folder.join(index.to_string());
+                node::private_directory(&dest)?;
+                let context=StorageContext{member:sender.clone(),owner_account:self.owner.clone(),
+                    request_id:id.to_owned(),deadline_unix_ms:std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64+30000};
+                let request=json!({"source":{"object":row["item"]["files"][index]},
+                    "destination":{"source":"local","path":dest},"directory":false});
+                self.native_storage_control(&context, StorageOperation::Copy{request})?;
+                Ok(())
+            })
     }
 
     fn native_content(&self,context:&StorageContext,operation:ContentOperation)->Result<Value>{
@@ -291,17 +400,22 @@ impl Node {
                         let ids = (0..files.len()).map(|_| crate::storage::rclone::token()).collect::<Result<Vec<_>>>()?;
                         row["attachment_tasks"] = json!(ids);
                         row["attachment_state"] = json!("pending");
+                        let queue=folder.join("queue");
+                        node::private_directory(&queue)?;
+                        let cursor=queue.join(path.file_name().context("缺少收件编号。")?);
+                        // A cursor is eligible only once the message exists.
+                        durable(&cursor,&json!({"next":0}))?;
+                        if let Err(error)=durable(&path,&row) {
+                            if !path.exists() {let _=fs::remove_file(cursor);}
+                            return Err(error);
+                        }
+                        return Ok(row);
                     }
                 }
                 durable(&path,&row)?;Ok(row)
             },
             ContentOperation::Inbox{limit}=>{
-                let mut rows=Vec::new();
-                for entry in fs::read_dir(&folder)? {
-                    let entry=entry?;if entry.path().extension().is_some_and(|v|v=="json"){rows.push(node::json_file(&entry.path())?);}
-                }
-                rows.sort_by_key(|v|std::cmp::Reverse(v["received_at_ms"].as_i64().unwrap_or(0)));
-                rows.truncate(limit.unwrap_or(50).min(200) as usize);
+                let rows=self.latest_inbox(limit.unwrap_or(50).min(200) as usize)?;
                 let items = rows.into_iter().map(|row| self.content_status(row)).collect::<Result<Vec<_>>>()?;
                 Ok(json!({"items":items}))
             },
@@ -331,8 +445,7 @@ impl StorageProvider for Provider {
             let receive = matches!(operation, ContentOperation::Receive { .. });
             let row = node.native_content(&context,operation).map_err(failure)?;
             if receive && row["attachment_tasks"].is_array() {
-                let message = row.clone();
-                tokio::task::spawn_blocking(move || node.receive_files(context, &message));
+                node.pump_attachments();
             }
             Ok(row)
         }).await.map_err(failure)?})
@@ -372,7 +485,37 @@ mod tests {
     use weviar_core::rpc::ExecutionState;
 
     #[test]
+    fn busy_attachments_wait_across_restart_and_ambiguous_launch_is_not_replayed() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let cursor=temp.path().join("queue.json");
+        let ids=[json!("a"),json!("b"),json!("c")];
+        let mut launched=Vec::new();
+        durable(&cursor,&json!({"next":0}))?;
+        assert!(!advance_attachments(&cursor,&ids,temp.path(),||Ok(true),|_,_|panic!())?);
+        assert!(!advance_attachments(&cursor,&ids,temp.path(),||Ok(false),|i,id|{
+            if i==2 {return Err(crate::storage::SlotsFull.into());}
+            launched.push(id.to_owned());Ok(())
+        })?);
+        assert_eq!(node::json_file(&cursor)?["next"],2);
+        assert!(advance_attachments(&cursor,&ids,temp.path(),||Ok(false),|_,id|{
+            launched.push(id.to_owned());Ok(())
+        })?);
+        assert_eq!(launched,["a","b","c"]);
+        assert!(!cursor.exists());
+        durable(&cursor,&json!({"next":1,"starting":true}))?;
+        assert!(advance_attachments(&cursor,&ids,temp.path(),||Ok(false),|i,_|{
+            assert_eq!(i,2);bail!("来源已变化")
+        })?);
+        assert_eq!(node::json_file(&temp.path().join("1.error"))?["id"],"b");
+        assert_eq!(node::json_file(&temp.path().join("2.error"))?["error"],"来源已变化");
+        Ok(())
+    }
+
+    #[test]
     fn control_error_preserves_typed_before_and_unknown_boundary() {
+        let full=control_failure(crate::storage::SlotsFull.into());
+        assert_eq!(full.execution, ExecutionState::NotStarted);
+        assert_eq!(full.code, ErrorCode::CapabilityUnavailable);
         let expected = RpcError::before(ErrorCode::DeadlineExceeded, "target stat timed out");
         let wrapped = anyhow::Error::new(expected.clone()).context("copy preflight");
         let actual = control_failure(wrapped);
@@ -715,6 +858,31 @@ mod acceptance {
 #[cfg(test)]
 mod exchange_tests {
     use super::attachment_state;
+
+    #[test]
+    fn object_listing_survives_restart_and_keeps_old_json_references() -> anyhow::Result<()> {
+        use super::*;
+        let folder=tempfile::tempdir()?;
+        let owner=MemberRef{endpoint:"e".repeat(64),member:"a".repeat(64),incarnation:"b".repeat(32)};
+        let mut db=object_db(folder.path())?;
+        let tx=db.transaction()?;
+        let mut refs=Vec::<ObjectRef>::new();
+        for n in 0..100 {
+            let loc=json!({"source":"local","path":format!("/{n}")});
+            let row=map_entry(&tx,&owner,&loc,json!({"directory":true}))?;
+            refs.push(serde_json::from_value(row["object"].clone())?);
+        }
+        tx.commit()?;
+        drop(db);
+        assert_eq!(fs::read_dir(folder.path())?.count(),1);
+        assert_eq!(lookup_location(folder.path(),&refs[99])?["path"],"/99");
+        let old=json!({"source":"local","path":"/legacy"});
+        let mut reference=refs[0].clone();
+        reference.object_id=digest(&json!([owner,old]))?;
+        durable(&folder.path().join(format!("{}.json",reference.object_id)),&json!({"owner":owner,"location":old}))?;
+        assert_eq!(lookup_location(folder.path(),&reference)?,old);
+        Ok(())
+    }
 
     #[test]
     fn all_original_transfers_must_finish_before_claiming_delivery() {

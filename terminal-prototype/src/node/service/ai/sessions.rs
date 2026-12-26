@@ -13,6 +13,13 @@ pub(super) fn tools(watch: bool) -> Vec<Value> {
     v
 }
 
+fn codex_cursor(record: &Value) -> Value {
+    match record["progress_offset"].as_u64() {
+        Some(offset) => json!([record["updated_at"], offset]),
+        None => record["updated_at"].clone(),
+    }
+}
+
 fn active(phase: &str) -> bool {
     matches!(
         phase,
@@ -124,7 +131,7 @@ fn collect(
                 "任务所属账户或设备不匹配"
             );
             item["task"] = task.clone();
-            item["cursor"] = row["record"]["updated_at"].clone();
+            item["cursor"] = codex_cursor(&row["record"]);
         }
         rows.push(item)
     }
@@ -320,7 +327,7 @@ impl PanelHost {
                 v["task"] == t["task"] && v["record"]["project_binding"]["id"] == t["project_id"],
                 "任务身份已变化"
             );
-            json!({"phase":v["phase"],"cursor":v["record"]["updated_at"],"stage":v["record"]["stage"]})
+            json!({"phase":v["phase"],"cursor":codex_cursor(&v["record"]),"stage":v["record"]["stage"]})
         };
         self.validate()?;
         ensure!(self.bound(device)? == t["identity"], "跟踪对象身份已变化");

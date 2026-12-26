@@ -15,6 +15,13 @@ async function check(){
  assert.ok(state.sessionRequest('/api/project?id=project').path.includes('session='+a));
  assert.equal(state.sessionRequest('/api/sync-prepare',{id:'project'}).payload.session,undefined,'Project sync stays project-scoped');
  const text='  中文🙂\n';assert.equal(state.sessionRequest('/api/message',{text}).payload.text,text);
+ $('message-input').value='A 的子会话';$('sync-before-send').checked=true;
+ state.switchSessionProject('project','another');state.projectId='another';state.current=null;state.restoreSessionDraft();
+ assert.equal($('message-input').value,'');assert.equal($('sync-before-send').checked,false);
+ $('message-input').value='另一项目';
+ state.switchSessionProject('another','project');state.projectId='project';state.restoreSessionDraft();
+ assert.equal($('message-input').value,'A 的子会话');assert.equal($('sync-before-send').checked,true);
+ assert.equal(state.sessionRequest('/api/message',{text}).payload.session,a);
  $('message-input').value='A 会话草稿';$('follow').checked=false;$('chat').scrollTop=123;state.messageModes.set('project','queue');
  await state.selectSession(b);assert.equal($('message-input').value,'');assert.equal(state.current.state.session_id,b);
  $('message-input').value='B 会话草稿';await state.selectSession(a);assert.equal($('message-input').value,'A 会话草稿');assert.equal($('chat').scrollTop,123);

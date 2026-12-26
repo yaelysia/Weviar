@@ -119,6 +119,25 @@ def release(project,identifier):
         write(project,identifier,cleanup_error=str(error),cleanup_retry_at=time.time()+30)
 
 
+def transport_failure(error):
+    while error.__cause__ is not None:
+        error = error.__cause__
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        command = error.cmd
+        command = command[0] if isinstance(command, (tuple,list)) and command else command
+        program = Path(str(command)).name.lower().removesuffix('.exe')
+        if program not in ('ssh','scp','rsync'):
+            return False
+        if isinstance(error, subprocess.TimeoutExpired):
+            return True
+        return error.returncode in ((10,12,30,35,255) if program == 'rsync' else (255,))
+    return isinstance(error, (RuntimeError, subprocess.SubprocessError)) and any(
+        word in str(error).lower() for word in ('connection lost','connection reset','connection closed',
+            'connection refused','ssh timeout','传输超时','连接中断','增量传输连接失败'))
+
+
 def run(project,identifier,resume=False):
     import sync_merge
     w=wb();p=path(project,identifier);request=w.read(p/'request.json');kind=request['kind'];values=request['values']
@@ -153,11 +172,8 @@ def run(project,identifier,resume=False):
             if kind=='refresh':
                 import cloud_changes
                 cloud_changes.update(project,error=str(error),retry_after=time.time()+30)
-            cause=error
-            while cause.__cause__ is not None:cause=cause.__cause__
             operation=(sync_merge.current(project) or {}).get('operation') or {}
-            transport=(isinstance(cause,(subprocess.SubprocessError,ConnectionError,TimeoutError)) or
-                       isinstance(cause,RuntimeError) and any(word in str(cause).lower() for word in ('connection lost','connection reset','connection closed','connection refused','传输超时','连接中断')))
+            transport=transport_failure(error)
             if transport and (kind in READ_ONLY or kind=='apply' and operation.get('task_id')==identifier):
                 retries=current.get('retries',0)+1
                 delay=min(30,2**min(retries,5)) if kind in READ_ONLY else min(300,15*2**min(retries-1,5))

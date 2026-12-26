@@ -2,7 +2,7 @@
 use super::worker;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{fs, io::{Read, Seek, SeekFrom}, path::Path};
+use std::{fs, io::{BufRead, Read, Seek, SeekFrom}, path::Path};
 
 pub(crate) fn workspace(params: &Value) -> Result<Value> {
     let path = Path::new(params["workspace"].as_str().context("缺少工作目录")?);
@@ -15,14 +15,37 @@ pub(crate) fn workspace(params: &Value) -> Result<Value> {
     let repo = git(&["rev-parse","--is-inside-work-tree"]).is_ok_and(|v|v=="true");
     match params["view"].as_str() {
         Some("files") => {
-            let files:Vec<_> = if repo {
-                git(&["ls-files","--cached","--others","--exclude-standard","-z","--","."])?
-                    .split_terminator('\0').take(1500).map(str::to_owned).collect()
-            } else {
-                fs::read_dir(path)?.flatten().filter(|f|f.file_type().is_ok_and(|t|t.is_file()))
-                    .take(500).filter_map(|f|f.file_name().into_string().ok()).collect()
+            let query = params["query"].as_str().unwrap_or_default().to_lowercase();
+            let offset = params["offset"].as_u64().unwrap_or_default();
+            let mut skip = offset;
+            let mut files = Vec::new();
+            let mut bytes = 0;
+            let mut more = false;
+            let mut select = |name: String| {
+                if !query.is_empty() && !name.to_lowercase().contains(&query) { return true; }
+                if skip > 0 { skip -= 1; return true; }
+                bytes += name.len();
+                if files.len() == 80 || (!files.is_empty() && bytes > 128 * 1024) {
+                    more = true;
+                    return false;
+                }
+                files.push(name);
+                true
             };
-            Ok(json!({"files":files}))
+            if repo {
+                let records = worker::git_output(path,&["ls-files","--cached","--others","--exclude-standard","-z","--","."])?;
+                for record in records.split(0) {
+                    if !select(String::from_utf8(record?)?) { break; }
+                }
+            } else {
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_file() && !select(entry.file_name().into_string()
+                        .map_err(|_| anyhow::anyhow!("文件路径不是 UTF-8"))?) { break; }
+                }
+            }
+            let next = more.then_some(offset.saturating_add(files.len() as u64));
+            Ok(json!({"files":files,"next":next,"limited":more,"paged":true}))
         }
         Some("diff") => {
             ensure!(repo,"当前目录不在 Git 工作树中");
@@ -35,10 +58,25 @@ pub(crate) fn workspace(params: &Value) -> Result<Value> {
         Some("summary") => {
             if !repo {return Ok(json!({"git":false}));}
             let branch=git(&["branch","--show-current"])?;
-            let status=git(&["status","--porcelain=v1","--ignore-submodules","--","."])?;
+            let mut records = worker::git_output(path,&["status","--porcelain=v1","-z","--ignore-submodules","--","."])?.split(0);
+            let mut entries = Vec::new();
+            let mut bytes = 0;
+            let mut limited = false;
+            while let Some(record) = records.next() {
+                let record = String::from_utf8(record?)?;
+                ensure!(record.len() >= 4, "无效的 Git 文件状态");
+                // -z lists the destination first, followed by the old name for renames/copies.
+                if record.as_bytes()[..2].iter().any(|b| matches!(*b, b'R' | b'C')) {
+                    records.next().context("缺少文件原名")??;
+                }
+                bytes += record.len();
+                if bytes > 128 * 1024 { limited = true; break; }
+                entries.push(record);
+            }
+            let status = entries.join("\n");
             let trees=git(&["worktree","list","--porcelain","-z"]).unwrap_or_default();
             let roots:Vec<_>=trees.split('\0').filter_map(|s|s.strip_prefix("worktree ")).take(50).collect();
-            Ok(json!({"git":true,"branch":branch,"status":status,"worktrees":roots}))
+            Ok(json!({"git":true,"branch":branch,"status":status,"entries":entries,"limited":limited,"worktrees":roots}))
         }
         _ => anyhow::bail!("未知工作区视图"),
     }
@@ -120,6 +158,7 @@ fn panel_progress_workspace_reads_real_git_without_staging_changes(){
     let view=|name:&str|workspace(&json!({"workspace":path,"view":name})).unwrap();
     assert_eq!(view("files")["files"],json!(["demo.txt"]));
     assert_eq!(view("summary")["git"],true);
+    assert_eq!(view("summary")["entries"],json!([" M demo.txt"]));
     let diff=view("diff");
     let text=diff["diff"].as_str().unwrap();
     assert!(text.contains("-original") && text.contains("+changed"));
@@ -139,4 +178,25 @@ fn panel_progress_omits_other_threads_and_private_events() {
     assert_eq!(view["partial"],"hello");
     assert_eq!(view["tools"][0]["detail"],"echo");
     assert!(!view.to_string().contains("private"));
+}
+
+#[test]
+fn workspace_pages_whole_paths_and_keeps_rename_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    worker::git(path,&["init","-q"]).unwrap();
+    fs::write(path.join("old name"),"before").unwrap();
+    worker::git(path, &["add","old name"]).unwrap();
+    worker::git(path, &["-c","user.name=Fixture","-c","user.email=test@example.invalid","-c","commit.gpgsign=false",
+        "commit","-qm","initial"]).unwrap();
+    worker::git(path, &["mv","old name","new name"]).unwrap();
+    let summary = workspace(&json!({"workspace":path,"view":"summary"})).unwrap();
+    assert_eq!(summary["entries"], json!(["R  new name"]));
+    let name = |i| format!("{i:04}-{}.txt","test".repeat(22));
+    for i in 0..800 { fs::write(path.join(name(i)), "").unwrap(); }
+    let page = |query:&str, offset:u64| workspace(&json!({"workspace":path,"view":"files","query":query,"offset":offset})).unwrap();
+    assert_eq!(page("0000-",0)["files"],json!([name(0)]));
+    assert_eq!(page("0799-",0)["files"],json!([name(799)]));
+    assert_eq!(page(".txt",0)["next"],80);
+    assert_eq!(page(".txt",80)["files"][0], name(80));
 }

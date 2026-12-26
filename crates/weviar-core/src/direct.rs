@@ -750,6 +750,7 @@ pub(crate) struct Outcome {
 
 /// One negotiation, from whichever side it began.
 struct Round {
+    network: u64,
     begun: Instant,
     started: bool,
     local: Option<Seen>,
@@ -763,8 +764,8 @@ struct Round {
 }
 
 impl Round {
-    fn new(started: bool) -> Self {
-        Self { begun: Instant::now(), started, local: None, remote: None, unsupported: false, wide: None,
+    fn new(started: bool, network: u64) -> Self {
+        Self { network, begun: Instant::now(), started, local: None, remote: None, unsupported: false, wide: None,
             held: Duration::ZERO }
     }
 }
@@ -780,6 +781,7 @@ struct Pause {
 #[derive(Default)]
 struct Attempts {
     busy: HashSet<EndpointId>,
+    serving: HashSet<EndpointId>,
     /// This side begins nothing earlier. A peer may still ask: it has paused
     /// as well, or has moved to a network where the outcome can differ.
     after: HashMap<EndpointId, Pause>,
@@ -794,13 +796,16 @@ pub(crate) struct Direct {
     net: Arc<Net>,
     discovery: Discovery,
     attempts: Mutex<Attempts>,
+    network_epoch: tokio::sync::watch::Sender<u64>,
     accepting: Semaphore,
 }
 
-struct Busy<'a>(&'a Direct, EndpointId);
+struct Busy<'a> { direct: &'a Direct, peer: EndpointId, inbound: bool }
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.0.attempts.lock().unwrap().busy.remove(&self.1);
+        let mut attempts=self.direct.attempts.lock().unwrap();
+        if self.inbound {attempts.serving.remove(&self.peer);}
+        else {attempts.busy.remove(&self.peer);}
     }
 }
 
@@ -815,7 +820,7 @@ impl Direct {
         let carrier = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).clear_ip_transports()
             .add_custom_transport(Arc::new(Factory(net.clone()))).transport_config(transport)
             .secret_key(key).alpns(protocols).bind().await?;
-        Ok(Arc::new(Self { ordinary, carrier, net, discovery, attempts: Default::default(),
+        Ok(Arc::new(Self { ordinary, carrier, net, discovery, attempts: Default::default(), network_epoch: tokio::sync::watch::channel(0).0,
             accepting: Semaphore::new(4) }))
     }
 
@@ -934,6 +939,13 @@ impl Direct {
             attempts.after.remove(&peer);
             return;
         }
+        if let Some(from) = round.wide {
+            attempts.wide.retain(|_, (until, _)| *until > now);
+            attempts.wide.insert(peer, (now + RELEASE, from));
+        }
+        // A late failure belongs to the old network. Keep the router budget
+        // above, but never reinstate a long backoff after a network change.
+        if round.network != *self.network_epoch.borrow() { return; }
         if attempts.after.len() >= 256 { attempts.after.retain(|_, pause| pause.until > now); }
         let pause = attempts.after.entry(peer).or_insert(Pause { since: None, until: now, failures: 0 });
         if !round.held.is_zero() {
@@ -948,18 +960,17 @@ impl Direct {
         let base = if round.wide.is_some() { 45u64 } else { 5 };
         let seconds = if round.unsupported { 3600 } else { (base << pause.failures.min(9)).min(1800) };
         (pause.since, pause.until) = (Some(now), now + Duration::from_secs(seconds));
-        if let Some(from) = round.wide {
-            attempts.wide.retain(|_, (until, _)| *until > now);
-            attempts.wide.insert(peer, (now + RELEASE, from));
-        }
     }
 
     /// Open a path to a peer reachable through the ordinary endpoint.
     pub(crate) async fn establish(self: &Arc<Self>, peer: EndpointId) -> Result<()> {
         ensure!(self.wait(peer).is_zero(), "a recent attempt failed");
-        ensure!(self.attempts.lock().unwrap().busy.insert(peer), "already negotiating");
-        let _busy = Busy(self, peer);
-        let mut round = Round::new(true);
+        {
+            let mut attempts=self.attempts.lock().unwrap();
+            ensure!(!attempts.serving.contains(&peer) && attempts.busy.insert(peer), "already negotiating");
+        }
+        let _busy = Busy {direct:self,peer,inbound:false};
+        let mut round = Round::new(true, *self.network_epoch.borrow());
         let result = async {
             let (offer, connected) = tokio::join!(self.gather(),
                 timeout(Duration::from_secs(10), self.ordinary.connect(peer, ALPN)));
@@ -1003,16 +1014,15 @@ impl Direct {
         ensure!(offer.len() > 20 && offer[..4] == *MAGIC, "invalid direct offer");
         let session = offer[4..20].try_into()?;
         let theirs = decode(&offer[20..])?;
-        let mut round = Round::new(false);
+        let mut round = Round::new(false, *self.network_epoch.borrow());
         round.remote = Some(seen(&theirs));
         // When both sides start at once, the smaller identity keeps its attempt.
         let admitted = {
             let mut attempts = self.attempts.lock().unwrap();
             let own = attempts.busy.contains(&peer);
-            if !own { attempts.busy.insert(peer); }
-            !own || peer < self.net.key.public()
+            (!own || peer < self.net.key.public()) && attempts.serving.insert(peer)
         };
-        let busy = admitted.then(|| Busy(self, peer));
+        let busy = admitted.then(|| Busy {direct:self,peer,inbound:true});
         let gathered = if admitted { Some(self.gather().await) } else { None };
         let mine = gathered.as_ref().and_then(|offer| offer.as_ref().ok()).map_or(&[][..], |offer| &offer.addresses);
         if let Some(first) = mine.first() {
@@ -1089,9 +1099,16 @@ impl Direct {
     /// Addresses changed. Earlier failures say nothing about the new network,
     /// and paths in use are asked at once instead of being discarded. Entries
     /// in a router stay: this is also reported while its address is the same.
+    #[allow(dead_code, reason = "only the desktop broker waits for network changes")]
+    pub(crate) fn network_updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.network_epoch.subscribe()
+    }
+
     pub(crate) fn network_changed(&self) {
         for route in self.net.routes.read().unwrap().values() { route.doubted.store(true, Ordering::Relaxed); }
-        self.attempts.lock().unwrap().after.clear();
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.after.clear();
+        self.network_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 }
 
@@ -1203,6 +1220,31 @@ pub(crate) mod tests {
         assert!(left.establish(two.id()).await.is_err());
         assert!(left.wait(two.id()) > Duration::from_secs(3000), "{:?}", left.wait(two.id()));
         assert!(!left.available(two.id()));
+
+        let mut updates = left.network_updates();
+        let mut prior = Round::new(true, *updates.borrow());
+        prior.unsupported = true;
+        left.network_changed();
+        timeout(Duration::from_secs(1), updates.changed()).await.unwrap().unwrap();
+        left.settle(two.id(), prior, &Err(anyhow!("late refusal")));
+        assert!(left.wait(two.id()).is_zero());
+    }
+
+    #[tokio::test]
+    async fn ending_outbound_does_not_release_an_inbound_negotiation() {
+        let (_, direct) = node(&[], local_discovery().await).await;
+        let peer = SecretKey::generate().public();
+        {
+            let mut attempts = direct.attempts.lock().unwrap();
+            attempts.busy.insert(peer);
+            attempts.serving.insert(peer);
+        }
+        let inbound = Busy {direct:&direct, peer, inbound:true};
+        drop(Busy {direct:&direct, peer, inbound:false});
+        assert_eq!(direct.establish(peer).await.unwrap_err().to_string(), "already negotiating");
+        drop(inbound);
+        let attempts = direct.attempts.lock().unwrap();
+        assert!(attempts.busy.is_empty() && attempts.serving.is_empty());
     }
 
     #[test]
@@ -1397,7 +1439,12 @@ pub(crate) mod tests {
             local: Some(vec![std::env::var("WEVIAR_LAB_IP").unwrap().parse().unwrap()]) };
         let (_, direct) = node(&[], discovery).await;
         let offer = direct.gather().await.unwrap();
+        let carrier = std::env::var("WEVIAR_LAB_CARRIER").unwrap();
+        assert!(matches!(role.as_str(), "a" | "b"));
+        assert!(matches!(carrier.as_str(), "none" | "a" | "b"));
         println!("port per destination: {}", offer.shifting.is_some());
+        assert_eq!(offer.shifting.is_some(), role == carrier,
+            "unexpected port mapping for role {role}, carrier {carrier}");
         let mut link = TcpStream::connect((hub, 4000)).await.unwrap();
         let message = [direct.net.key.public().as_bytes().as_slice(), &encode(&offer.addresses)].concat();
         link.write_u16(message.len() as u16).await.unwrap();

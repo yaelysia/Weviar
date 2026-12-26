@@ -54,6 +54,42 @@ fn lost_receipt_never_replays_a_write_on_resume() {
         rt.lock().unwrap().load("a").unwrap()["inflight"]["call"]["id"],
         "a1"
     );
+    let mut settle = json!({"session":"a","op":"resolve-stop","ticket":"wrong","text":"已核对"});
+    assert!(rt.request(&settle, host.clone(), Value::Null).is_err());
+    settle["ticket"] = rt.lock().unwrap().load("a").unwrap()["inflight"]["ticket"].clone();
+    rt.request(&settle, host.clone(), Value::Null).unwrap();
+    let closed = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(closed["state"], "Cancelled");
+    assert!(closed["inflight"].is_null());
+    assert!(rt.request(&settle, host.clone(), Value::Null).is_err());
+    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn appended_input_supersedes_an_unapproved_write() {
+    struct Ask;
+    impl Host for Ask {
+        fn access(&self, _: &str, _: &Value) -> Access {
+            Access::Ask
+        }
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"function":{"name":"effect"}})]
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            panic!("superseded write dispatched")
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    let calls = vec![json!({"id":"a1","function":{"name":"effect","arguments":"{}"}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    s["pending"] = json!(["先检查"]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let flag = AtomicBool::new(false);
+    assert!(rt.tool_round("a", &flag, &json!({}), &Ask, &Ask.tools(), calls, 10000).unwrap());
+    let s = rt.lock().unwrap().load("a").unwrap();
+    assert!(s["approval"].is_null());
+    assert!(text(&s["answers"][0]["content"]).contains("未提交"));
 }
 
 #[test]
@@ -1834,7 +1870,7 @@ fn stop_keeps_wait_and_cancelled_session_can_wake() {
 }
 
 #[test]
-fn unwait_removes_one_wait_and_continue_is_gone() {
+fn unwait_and_manual_continue_only_consume_their_own_current_ticket() {
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let mut s = fixture();
     s["state"] = json!("Completed");
@@ -1852,15 +1888,21 @@ fn unwait_removes_one_wait_and_continue_is_gone() {
     let waits = rt.waiting().unwrap();
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].1["ticket"], "t2");
-    let error = rt
-        .request(
-            &json!({"op":"continue","session":"a","ticket":"t2"}),
-            Arc::new(Dummy),
-            json!({"model":"mock","url":"http://localhost"}),
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("未知中控操作"), "{error}");
+    let host = Arc::new(ScriptHost::new());
+    let req = json!({"op":"continue","session":"a","ticket":"t2"});
+    assert!(rt.request(&req, host.clone(), wake_cfg("changed")).is_err());
+    assert!(rt.request(&req, Arc::new(Dummy), wake_cfg("r")).is_err());
+    assert_eq!(rt.waiting().unwrap().len(), 1);
+    host.reply(stop_reply("先核对状态"));
+    rt.request(&req, host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_session_done(&rt, "a", &host, 1);
+    assert!(done["waits"].as_array().unwrap().is_empty());
+    let message = &done["messages"][1];
+    assert_eq!(message["notice"], true);
+    assert!(text(&message["content"]).contains("条件尚未确认"));
+    assert!(!text(&message["content"]).contains("条件已满足"));
+    assert!(rt.request(&req, host.clone(), wake_cfg("r")).is_err());
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -3211,29 +3253,26 @@ fn waiting_index_serves_the_wait_scan_query() {
         let sql: String = g
             .db
             .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='index' AND name='waiting_sessions'",
+                "SELECT sql FROM sqlite_temp_master WHERE type='index' AND name='session_list_wait'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(sql.contains("json_array_length(body,'$.waits')"), "{sql}");
+        assert!(sql.contains("wait_json IS NOT NULL"), "{sql}");
         assert!(sql.contains("WHERE"), "{sql}");
         for id in ["x", "y", "z"] {
-            let body = json!({"id":id,"state":"Completed","waits":[{"ticket":"t"}]}).to_string();
-            g.db
-                .execute("INSERT INTO sessions(id,body) VALUES(?,?)", params![id, body])
-                .unwrap();
+            g.save(&json!({"id":id, "state":"Completed", "events":[], "waits":[{"ticket":"t"}]})).unwrap();
         }
         let plan: Vec<String> = g
             .db
-            .prepare("EXPLAIN QUERY PLAN SELECT id,body FROM sessions WHERE json_array_length(body,'$.waits')>0")
+            .prepare("EXPLAIN QUERY PLAN SELECT id,wait_json FROM session_list INDEXED BY session_list_wait WHERE wait_json IS NOT NULL AND (NOT ?1 OR idle)")
             .unwrap()
-            .query_map([], |r| r.get::<_, String>(3))
+            .query_map([true], |r| r.get::<_, String>(3))
             .unwrap()
             .map(|row| row.unwrap())
             .collect();
         assert!(
-            plan.iter().any(|line| line.contains("waiting_sessions")),
+            plan.iter().any(|line| line.contains("session_list_wait")),
             "{plan:?}"
         );
     }
@@ -3288,8 +3327,8 @@ fn memory_row(
     device: Option<&str>,
 ) {
     db.execute(
-        "INSERT OR REPLACE INTO memories(name,detail,source,updated,pinned,kind,device)
-        VALUES(?,?,'user',?,?,?,?)",
+        "INSERT OR REPLACE INTO shared_memories(name,detail,source,updated,pinned,kind,device,policy)
+        VALUES(?,?,'user',?,?,?,?,'[null,null,null]')",
         params![name, detail, updated, pinned as i64, kind, device],
     )
     .unwrap();
@@ -3326,13 +3365,16 @@ fn old_memories_merge_in_one_transaction_and_are_idempotent() {
         }
         db.execute("INSERT INTO memory_access VALUES('m1','user-kept','[]')", [])
             .unwrap();
+        db.execute("INSERT INTO memories VALUES('m1','legacy','步骤','s',1,0)", []).unwrap();
+        db.execute("INSERT INTO memory_access VALUES('m1','legacy','[null,null,null]')", []).unwrap();
+        db.execute("INSERT INTO memories VALUES('m1','sensitive','password=example','user',1,1)", []).unwrap();
     }
     let rt = Runtime::open(&path).unwrap();
     let snapshot = {
         let g = rt.lock().unwrap();
         let cols: Vec<String> = g
             .db
-            .prepare("PRAGMA table_info(memories)")
+            .prepare("PRAGMA table_info(shared_memories)")
             .unwrap()
             .query_map([], |r| r.get::<_, String>(1))
             .unwrap()
@@ -3344,15 +3386,15 @@ fn old_memories_merge_in_one_transaction_and_are_idempotent() {
         let access: i64 = g
             .db
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_access'",
+                "SELECT count(*) FROM memories JOIN memory_access USING(scope,name) WHERE policy='[]' AND detail='旧自动'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(access, 0);
+        assert_eq!(access, 1);
         let row = |name: &str| -> (String, String, Option<String>, bool, String) {
             g.db.query_row(
-                "SELECT detail,kind,device,pinned,source FROM memories WHERE name=?",
+                "SELECT detail,kind,device,pinned,source FROM shared_memories WHERE name=?",
                 [name],
                 |r| {
                     Ok((
@@ -3373,7 +3415,19 @@ fn old_memories_merge_in_one_transaction_and_are_idempotent() {
         assert_eq!(row("both-pinned").0, "新固定");
         assert_eq!(row("deleted").0, "");
         assert!(row("deleted").3);
-        let (snapshot, omitted) = continuity::snapshot(&g.db).unwrap();
+        // Missing legacy grants must keep automatic memories out of recall too.
+        let found = continuity::recall(&g.db, &json!({"memory":true}), &json!({"query":"newest"})).unwrap();
+        assert_eq!(found["total"], 0);
+        let cfg = json!({"memory":true});
+        assert_eq!(continuity::recall(&g.db, &cfg, &json!({"query":"legacy"})).unwrap()["total"], 1);
+        assert_eq!(continuity::recall(&g.db, &cfg, &json!({"query":"sensitive"})).unwrap()["total"], 0);
+        continuity::manage(&g.db, &cfg, &Dummy, &json!({"op":"memory-remove","name":"legacy"})).unwrap();
+        let old: (String, bool) = g.db.query_row(
+            "SELECT detail,pinned FROM memories WHERE scope='m1' AND name='legacy'", [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(old, (String::new(), true));
+        let (snapshot, omitted) = continuity::snapshot(&g.db, &json!({"memory":true})).unwrap();
         assert_eq!(omitted, 0);
         let names: Vec<&str> = snapshot
             .as_array()
@@ -3408,16 +3462,60 @@ fn old_memories_merge_in_one_transaction_and_are_idempotent() {
         .unwrap();
         assert_eq!(deleted["saved"], false);
         assert_eq!(deleted["user_override"], true);
-        assert_eq!(continuity::snapshot(&g.db).unwrap(), snapshot);
+        assert_eq!(continuity::snapshot(&g.db, &json!({"memory":true})).unwrap(), snapshot);
     }
     drop(rt);
     let rt = Runtime::open(&path).unwrap();
     assert_eq!(
-        continuity::snapshot(&rt.lock().unwrap().db).unwrap(),
+        continuity::snapshot(&rt.lock().unwrap().db, &cfg).unwrap(),
         snapshot
     );
     drop(rt);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn automatic_memory_follows_grants_across_profiles_and_cannot_be_relabelled() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let g = rt.lock()?;
+    let mut cfg = json!({"memory":true,"model":"first","reads":true,"vision":true,"grants":{"op":"allow"}});
+    let args = json!({"name":"示例","value":"需要原授权","kind":"howto"});
+    let query = json!({"query":"示例"});
+    continuity::learn(&g.db, &Dummy, &cfg, "a", &args)?;
+    cfg["model"] = json!("second");
+    assert_eq!(continuity::snapshot(&g.db, &cfg)?.0[0]["detail"], args["value"]);
+    assert_eq!(continuity::recall(&g.db, &cfg, &query)?["total"], 1);
+    for (key, value) in [("reads", json!(false)), ("vision", json!(false)), ("grants", json!({"op":"ask"}))] {
+        let mut restricted = cfg.clone();
+        restricted[key] = value;
+        assert_eq!(continuity::snapshot(&g.db, &restricted)?, (Value::Null, 0));
+        assert_eq!(continuity::recall(&g.db, &restricted, &query)?["total"], 0);
+        let update = json!({"name":"示例","value":"覆盖"});
+        assert_eq!(continuity::learn(&g.db, &Dummy, &restricted, "b", &update)?["saved"], false);
+    }
+    assert_eq!(continuity::recall(&g.db, &cfg, &query)?["matches"][0]["detail"], args["value"]);
+    Ok(())
+}
+
+#[test]
+fn disabling_memory_or_vision_retires_snapshots_including_pending_input() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    for key in ["vision", "memory"] {
+        let mut cfg = json!({"grants":{},"memory":true,"vision":true});
+        let mut s = json!({"id":"a","events":[],"messages":[{"role":"system","content":SYSTEM}]});
+        continuity::restrict(&mut s, &cfg);
+        let msg = json!({"role":"user","content":"继续","context":{"memory":["旧授权"]}});
+        push(&mut s, msg.clone());
+        s["pending"] = json!([msg]);
+        cfg[key] = json!(false);
+        assert!(continuity::restrict(&mut s, &cfg));
+        consume(&mut s);
+        let view = rt.history(&s, &cfg, 10000, &AtomicBool::new(false), &Dummy)?;
+        assert_eq!(view.len(), 3);
+        assert!(view[1..].iter().all(|v| v["content"] == "继续" && v.get("context").is_none()));
+        assert!(!continuity::restrict(&mut s, &cfg));
+    }
+    Ok(())
 }
 
 #[test]
@@ -3451,7 +3549,7 @@ fn memory_snapshot_has_stable_order_and_90_day_rule() {
         "fact",
         None,
     );
-    let (out, omitted) = continuity::snapshot(&g.db).unwrap();
+    let (out, omitted) = continuity::snapshot(&g.db, &json!({"memory":true})).unwrap();
     assert_eq!(omitted, 0);
     let names: Vec<&str> = out
         .as_array()
@@ -3463,11 +3561,11 @@ fn memory_snapshot_has_stable_order_and_90_day_rule() {
     let raw = out.to_string();
     assert!(!raw.contains("old-pref") && !raw.contains("old-fact"), "{raw}");
     assert!(!raw.contains("updated") && !raw.contains("source"), "{raw}");
-    g.db.execute("UPDATE memories SET updated=? WHERE name='p2'", params![now - 5])
+    g.db.execute("UPDATE shared_memories SET updated=? WHERE name='p2'", params![now - 5])
         .unwrap();
-    g.db.execute("UPDATE memories SET updated=? WHERE name='p1'", params![now + 100])
+    g.db.execute("UPDATE shared_memories SET updated=? WHERE name='p1'", params![now + 100])
         .unwrap();
-    assert_eq!(continuity::snapshot(&g.db).unwrap(), (out, omitted));
+    assert_eq!(continuity::snapshot(&g.db, &json!({"memory":true})).unwrap(), (out, omitted));
 }
 
 #[test]
@@ -3486,7 +3584,7 @@ fn memory_snapshot_caps_2000_and_lists_oversized_howto_by_name_and_device() {
     );
     memory_row(&g.db, "b-short", "短步骤", now, false, "howto", Some("dev-2"));
     memory_row(&g.db, "p", "偏好正文", now, false, "preference", None);
-    let (out, omitted) = continuity::snapshot(&g.db).unwrap();
+    let (out, omitted) = continuity::snapshot(&g.db, &json!({"memory":true})).unwrap();
     assert_eq!(omitted, 0);
     assert!(
         context::estimate(&out) <= 2000,
@@ -3601,7 +3699,7 @@ fn remember_tool_rejects_secrets_resolves_devices_and_keeps_one_row_per_name() {
         rt.lock()
             .unwrap()
             .db
-            .query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM shared_memories", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -3616,7 +3714,7 @@ fn remember_tool_rejects_secrets_resolves_devices_and_keeps_one_row_per_name() {
             .unwrap()
             .db
             .query_row(
-                "SELECT kind,device FROM memories WHERE name=?",
+                "SELECT kind,device FROM shared_memories WHERE name=?",
                 [name],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -3634,7 +3732,7 @@ fn remember_tool_rejects_secrets_resolves_devices_and_keeps_one_row_per_name() {
         .lock()
         .unwrap()
         .db
-        .query_row("SELECT count(*) FROM memories WHERE name='部署'", [], |r| {
+        .query_row("SELECT count(*) FROM shared_memories WHERE name='部署'", [], |r| {
             r.get(0)
         })
         .unwrap();
@@ -3736,7 +3834,7 @@ fn exited_device_id_is_preserved_without_resolving_on_list_snapshot_or_same_devi
     .unwrap();
     let list = continuity::manage(&g.db, &cfg, &NoResolve, &json!({"op":"memory-list"})).unwrap();
     assert_eq!(list["memories"][0]["device"], "old-device-id");
-    let (snapshot, omitted) = continuity::snapshot(&g.db).unwrap();
+    let (snapshot, omitted) = continuity::snapshot(&g.db, &json!({"memory":true})).unwrap();
     assert_eq!(omitted, 0);
     assert_eq!(snapshot[0]["device"], "old-device-id");
     let saved = continuity::manage(
@@ -3863,6 +3961,10 @@ fn recall_runs_in_mixed_read_batches_without_host_call() {
         fn tools(&self) -> Vec<Value> {
             vec![tool_def("list_devices"), tool_def("recall")]
         }
+        fn preflight(&self, _: &str, args: &Value) -> Result<()> {
+            ensure!(args.get("bad").is_none(), "参数无效");
+            Ok(())
+        }
         fn call(&self, name: &str, _: Value) -> Result<Value> {
             self.dealt.lock().unwrap().push(name.to_owned());
             ensure!(name == "list_devices", "recall 不应交给 host.call");
@@ -3889,6 +3991,7 @@ fn recall_runs_in_mixed_read_batches_without_host_call() {
             json!({"id":"c1","function":{"name":"recall","arguments":json!({"query":"rustup"}).to_string()}}),
             json!({"id":"c2","function":{"name":"list_devices","arguments":"{}"}}),
             json!({"id":"c3","function":{"name":"recall","arguments":json!({"query":"日志"}).to_string()}}),
+            json!({"id":"c4","function":{"name":"list_devices","arguments":json!({"bad":true}).to_string()}}),
         ],
     ];
     for (index, calls) in cases.into_iter().enumerate() {
@@ -3923,6 +4026,8 @@ fn recall_runs_in_mixed_read_batches_without_host_call() {
             assert_eq!(answers[1]["devices"].as_array().unwrap().len(), 1);
             assert_eq!(answers[2]["total"], 1);
             assert_eq!(answers[2]["matches"][0]["name"], "日志位置");
+            assert_eq!(answers[3]["status"], "not_started");
+            assert!(text(&answers[3]["error"]).contains("参数无效"));
         }
     }
     let dealt = host.dealt.lock().unwrap();
@@ -4045,7 +4150,7 @@ fn memory_snapshot_reports_omitted_count_for_recall_within_limit() {
             None,
         );
     }
-    let (entries, omitted) = continuity::snapshot(&g.db).unwrap();
+    let (entries, omitted) = continuity::snapshot(&g.db, &json!({"memory":true})).unwrap();
     assert!(omitted > 0);
     let entries = entries.as_array().unwrap();
     assert!(!entries.is_empty() && entries.len() + omitted == 15);
@@ -4065,7 +4170,7 @@ fn memory_snapshot_reports_omitted_count_for_recall_within_limit() {
     let hint = text(&context["memory_omitted"]);
     assert!(hint.contains(&omitted.to_string()) && hint.contains("recall"), "{hint}");
     assert_eq!(
-        continuity::snapshot(&g.db).unwrap(),
+        continuity::snapshot(&g.db, &json!({"memory":true})).unwrap(),
         (Value::Array(entries.to_vec()), omitted)
     );
     assert_eq!(
@@ -4076,7 +4181,7 @@ fn memory_snapshot_reports_omitted_count_for_recall_within_limit() {
     let rt = Runtime::open(Path::new(":memory:")).unwrap();
     let g = rt.lock().unwrap();
     memory_row(&g.db, "巨型偏好", &"长".repeat(4000), now, false, "preference", None);
-    let (entries, omitted) = continuity::snapshot(&g.db).unwrap();
+    let (entries, omitted) = continuity::snapshot(&g.db, &json!({"memory":true})).unwrap();
     assert!(entries.is_null());
     assert_eq!(omitted, 1);
     let context = situation(&g.db, &fixture(), &cfg, &Value::Null).unwrap();
@@ -4154,4 +4259,176 @@ fn wait_descriptions_keep_cjk_latin_spacing_and_remove_cjk_spaces() {
         ),
         "跟踪开发机上「演示项目」的 Claude Code 会话"
     );
+}
+
+#[test]
+fn minimum_input_fits_first_request_with_runtime_tools() {
+    let cfg = json!({"window":4096});
+    let required = minimum_input(&cfg, vec![]) as usize;
+    let tools = inference_tools(&cfg, vec![]);
+    let history = vec![json!({"role":"system","content":SYSTEM}), json!({"role":"user","content":"你好"})];
+    assert!(required < 4096);
+    let available = history_budget(&json!({"max_tokens":4096-required}), &tools, 4096);
+    assert_eq!(available, history.iter().map(context::estimate).sum::<usize>() + 256);
+    assert!(context::prepare(&history, available).is_ok());
+    assert!(minimum_input(&json!({"window":4096,"memory":true}), vec![]) > required as u64);
+}
+
+#[test]
+fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let mut s = fixture();
+    s["state"] = json!("WaitingUser");
+    s["title"] = json!("会话\n\"}, 🦀");
+    for _ in 0..10_000 { event(&mut s, "status", "进展"); }
+    s["events"][17]["text"] = json!("转义\n ]} \" 🦀");
+    rt.lock()?.save(&s)?;
+    let request = |req: Value| rt.request(&req, Arc::new(Dummy), Value::Null);
+    let first = request(json!({"op":"get","session":"a","after":9999}))?;
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    let poll = json!({"op":"get","session":"a","after":10000,"known_version":first["version"]});
+    let same = request(poll.clone())?;
+    assert_eq!(same["same"], true);
+    assert!(same.to_string().len() < 200);
+    event(&mut s, "assistant", "更新");
+    rt.lock()?.save(&s)?;
+    let next = request(poll)?;
+    assert_eq!(next["events"][0]["seq"], 10001);
+    assert_ne!(next["version"], first["version"]);
+    // Exercise the actual long-session write path. A raw reader from an
+    // earlier release must still see the original events and absolute IDs.
+    {
+        let inner = rt.lock()?;
+        let mut work = inner.load("a")?;
+        assert_eq!(event_count(&work), 10001);
+        assert_eq!(work["events"], json!([]));
+        inner.save(&work)?;
+        let stale = work.clone();
+        event(&mut work, "user", "图片");
+        assert_eq!(pictures::message(&mut work, "图片", &[json!("inline")])?["upload"], "10002");
+        event(&mut work, "tool", "工具记录");
+        trace::mark(&mut work, 0, 12, String::new());
+        inner.save(&work)?;
+        assert!(inner.save(&stale).is_err());
+        let old: String = inner.db.query_row("SELECT body FROM sessions WHERE id='a'", [], |r| r.get(0))?;
+        let restored: Value = serde_json::from_str(&old)?;
+        assert!(restored.get("_event_base").is_none());
+        assert_eq!(restored["title"], s["title"]);
+        assert_eq!(restored["events"][0], s["events"][0]);
+        assert_eq!(restored["events"][17], s["events"][17]);
+        assert_eq!(restored["events"][10000], s["events"][10000]);
+        assert_eq!(restored["events"][10001]["image_count"], 1);
+        assert_eq!(restored["events"][10002]["seq"], 10003);
+        assert_eq!(restored["events"][10002]["elapsed_ms"], 12);
+        assert_eq!(inner.snapshot("a", true)?.1, restored);
+    }
+    for i in 0..201 {
+        let mut other = fixture();
+        other["id"] = json!(format!("done-{i}"));
+        other["state"] = json!("Completed");
+        if i == 0 {
+            other["waits"] = json!([wait_entry("old", "r", "auth", json!({"kind":"delay"}))]);
+        }
+        rt.lock()?.save(&other)?;
+    }
+    let page = request(json!({"op":"list"}))?;
+    let older = request(json!({"op":"list","before":page["next"]}))?;
+    assert_eq!(older["sessions"][1]["id"], "a");
+    let waiting = request(json!({"op":"list","open":true,"before":page["next"]}))?;
+    assert_eq!(waiting["sessions"][0]["id"], "done-0");
+    assert_eq!(waiting["sessions"][0]["waiting"], 1);
+    assert_eq!(waiting["sessions"][1]["id"], "a");
+    request(json!({"op":"stop","session":"a"}))?;
+    let stopped = request(json!({"op":"get","session":"a","after":10003}))?;
+    assert_eq!(stopped["state"], "Cancelled");
+    assert_eq!(stopped["events"][0]["seq"], 10004);
+    // On reconnect, an old writer may have reordered the JSON fields.
+    rt.lock()?.db.execute("UPDATE session_list SET head_bytes=NULL,event_count=NULL", [])?;
+    let full = rt.lock()?.load("a")?;
+    assert_eq!(full["events"][10003]["seq"], 10004);
+    assert_eq!(full["events"][17]["text"], s["events"][17]["text"]);
+    Ok(())
+}
+
+#[test]
+fn restart_invalidates_cached_running_state_and_lists_repairable_answers() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE sessions(id TEXT UNIQUE NOT NULL, body TEXT NOT NULL);")?;
+    let mut broken = fixture();
+    broken["id"] = json!("broken");
+    broken["state"] = json!("Completed");
+    broken["closing"] = json!("attempts");
+    push(&mut broken, json!({"role":"assistant","content":"<tool_call>"}));
+    db.execute_batch("CREATE INDEX waiting_sessions ON sessions(id) WHERE json_extract(body,'$.state')='WaitingEvent';")?;
+    let mut waiting = fixture();
+    waiting["id"] = json!("pending");
+    waiting["state"] = json!("WaitingEvent");
+    waiting["wait"] = json!({"ticket":"old","condition":{"kind":"delay","until":42}});
+    db.execute("INSERT INTO sessions VALUES('pending',?)", [waiting.to_string()])?;
+    db.execute("INSERT INTO sessions VALUES('broken',?)", [broken.to_string()])?;
+    db.execute("INSERT INTO sessions VALUES('a',?)", [fixture().to_string()])?;
+    let version = db.last_insert_rowid();
+    let rt = Runtime::from_connection(db)?;
+    let wait = rt.waiting()?;
+    assert_eq!(wait.len(), 1);
+    assert_eq!(wait[0].0, "pending");
+    assert_eq!(wait[0].1["ticket"], "old");
+    assert_eq!(wait[0].1["condition"], waiting["wait"]["condition"]);
+    rt.note_wait_error("pending", &wait[0].1)?;
+    assert_eq!(rt.waiting()?[0].1["notice"], "检查等待条件失败，正在重试");
+    let get = rt.request(&json!({"op":"get","session":"a","known_version":version}), Arc::new(Dummy), Value::Null)?;
+    assert_eq!(get["state"], "Paused");
+    assert_ne!(get["version"], version);
+    let open = rt.lock()?.list(&json!({"open":true}), &Value::Null)?;
+    assert!(open["sessions"].as_array().unwrap().iter().any(|item|
+        item["id"] == "broken" && item["state"] == "Paused"));
+    assert!(open["sessions"].as_array().unwrap().iter().any(|item| item["id"] == "a" && item["state"] == "Paused"));
+    Ok(())
+}
+
+#[test]
+fn appended_requirement_preempts_a_prepared_model_attempt() -> Result<()> {
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let prepared = fixture();
+    rt.lock()?.save(&prepared)?;
+    let version = rt.lock()?.version("a")?;
+    let mut current = prepared.clone();
+    event(&mut current, "user", "先等等");
+    rt.lock()?.save(&current)?;
+    let result = rt.infer("a", &json!({}), &[], &[json!({})], &AtomicBool::new(false),
+        &Dummy, Some((version, prepared, json!({}))), &mut |_| {})?;
+    assert!(result.is_none());
+    assert_eq!(rt.lock()?.load("a")?, current);
+    Ok(())
+}
+
+#[test]
+fn rejected_responses_charge_and_pause_in_one_commit() -> Result<()> {
+    struct Empty;
+    impl Host for Empty {
+        fn candidates(&self) -> Vec<String> { vec!["fixture".into()] }
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("unexpected tool") }
+        fn environment(&self) -> Value { json!({"device":"local"}) }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            Ok(json!({"finish_reason":"stop","message":{"role":"assistant","content":""},"usage":{"total_tokens":17}}))
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let cfg = json!({"model":"fixture","url":"http://localhost","remote_only":true,"max_tokens":4096});
+    let id = rt.request(&json!({"op":"start","text":"你好"}), Arc::new(Empty), cfg)?["id"].clone();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (version, s) = rt.lock()?.snapshot(text(&id), false)?;
+        if s["state"] == "Paused" {
+            assert_eq!(s["tokens"], 17);
+            assert_eq!(s["error"], "模型返回空内容");
+            assert!(s["environment"].is_null());
+            assert_eq!(version, 3); // start, dispatch, rejected response
+            break;
+        }
+        ensure!(std::time::Instant::now() < until, "fixture timeout: {s}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }

@@ -121,7 +121,6 @@ impl Policy {
         let mut tools = Vec::new();
         let limit = self.window / 8;
         let mut used = 0usize;
-        let mut exposed = std::collections::BTreeSet::new();
         let mut granted: Vec<&Value> = directory()
             .iter()
             .filter(|row| {
@@ -146,10 +145,15 @@ impl Policy {
                 break;
             }
             used += cost;
-            exposed.insert(id.to_owned());
             tools.push(tool);
         }
         if !self.grants.is_empty() {
+            // Basic directory reads need no dispatcher when all fit. Other
+            // grants may have a generic call pending from an earlier turn.
+            let needs_dispatch = tools.len() < self.grants.len() || self.grants.keys().any(|id| {
+                !matches!(id.as_str(),
+                    "device.directory.list" | "device.directory.get" | "project.workspace.list")
+            });
             let groups = self
                 .grants
                 .keys()
@@ -162,7 +166,7 @@ impl Policy {
             ]{
                 tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":capabilities::ai_discovery_schema(name)}}));
             }
-            if self.grants.keys().any(|id| !exposed.contains(id)) {
+            if needs_dispatch {
                 let props = json!({"id":{"type":"string"},"arguments":{"type":"object"}});
                 tools.push(json!({"type":"function","function":{"name":"call_capability","description":"按规范 id 执行已授权操作。arguments 使用其 inputSchema，保留节点、连接和任务引用。","parameters":{"type":"object","properties":props,"required":["id","arguments"],"additionalProperties":false}}}));
             }
@@ -850,6 +854,18 @@ impl Host for PanelHost {
         let definition = schema(id).context("未知操作")?;
         capabilities::ai_validate(params, &definition["inputSchema"])
             .map_err(anyhow::Error::msg)?;
+        // Only a new local request can be ruled out before submission.
+        // Existing receipts remain readable after a worker is removed.
+        if id == "terminal.background.start"
+            && self.device(params["device"].as_str().unwrap_or("local"))?["local"] == true
+            && super::super::components::bin(&self.node.app, "workbench").is_err()
+        {
+            let request = params["request_id"].as_str().context("缺少后台任务 ID")?;
+            ensure!(
+                crate::terminal_agent::job_dir(request)?.join("status.json").try_exists()?,
+                "当前执行账户缺少 Workbench 工作进程组件，命令未提交"
+            );
+        }
         let read_only = row["annotations"]["readOnlyHint"] == true;
         if connection_check_needed(&definition, read_only, params) {
             let rows = mcp::snapshot(&self.node)?;
@@ -1052,7 +1068,7 @@ impl Node {
         let mut config = Value::Null;
         let mut list_revision = None;
         let host;
-        if matches!(op, "get" | "list" | "stop") {
+        if matches!(op, "get" | "list" | "stop" | "resolve-stop") {
             if op == "list" && path.exists() {
                 let settings = settings::Settings::load(&path)?;
                 config = json!({"revision": settings.runtime_revision()});
@@ -1279,6 +1295,7 @@ mod tests {
             .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
             .collect();
         assert!(names.contains(&"run_command".to_owned()));
+        assert!(names.contains(&"call_capability".to_owned()));
         assert!(!names.contains(&"list_devices".to_owned()));
         assert!(!names.contains(&"write_terminal".to_owned()));
     }

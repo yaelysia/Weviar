@@ -8,6 +8,8 @@ use weviar_agent::Inference;
 const CAP: &str = "weviar.ai.inference.v1";
 const LIMIT: usize = 2 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(105);
+const RESERVATION: Duration = Duration::from_secs(20);
+const REPLAY: Duration = Duration::from_secs(15);
 type Output = Arc<Mutex<(String, Option<Value>)>>;
 struct Job {
     created: Instant,
@@ -17,6 +19,33 @@ struct Job {
     output: Output,
     cancel: Arc<AtomicBool>,
     started: bool,
+    replied: Option<Instant>,
+}
+impl Job {
+    fn retain(&self) -> bool {
+        let valid = match self.replied {
+            Some(sent) => sent.elapsed() < REPLAY,
+            None if self.started => self.created.elapsed() < TTL,
+            None => self.created.elapsed() < RESERVATION,
+        };
+        if !valid {
+            self.cancel.store(true, Ordering::Release);
+        }
+        valid
+    }
+
+    fn poll(&mut self, offset: usize, response: &mut Value) -> Result<()> {
+        let state = self.output.lock().unwrap();
+        response["chunk"] = json!(state.0.get(offset..).context("错误的推理偏移")?);
+        match &state.1 {
+            Some(Value::Null) => response["error"] = json!(true),
+            Some(result) => response["result"] = result.clone(),
+            None => return Ok(()),
+        }
+        // Replaying a lost final packet must not extend its retention indefinitely.
+        self.replied.get_or_insert_with(Instant::now);
+        Ok(())
+    }
 }
 pub(super) const MAX_WAKE_CHECKS: usize = 16;
 pub(super) struct CheckGuard {
@@ -64,14 +93,7 @@ impl Worker {
             return false;
         }
         *last = Some(Instant::now());
-        self.jobs.lock().unwrap().retain(|_, job| {
-            if job.created.elapsed() >= TTL {
-                job.cancel.store(true, Ordering::Release);
-                false
-            } else {
-                true
-            }
-        });
+        self.jobs.lock().unwrap().retain(|_, job| job.retain());
         !self.scanning.swap(true, Ordering::AcqRel)
     }
 }
@@ -227,11 +249,20 @@ pub(super) fn submit(
         );
         Ok(response)
     };
+    ensure!(!r.cancel.load(Ordering::Acquire), "请求已停止");
+    let data = json!({"messages":r.messages,"tools":r.tools,"max_tokens":r.config["max_tokens"],"effort":r.config["effort"]});
+    let begin = payload("begin", &"0".repeat(32), data);
+    ensure_wire(&begin)?;
     let offered = exchange("offer", "", json!({}))?;
     let token = offered["token"].as_str().context("推理接单失败")?;
-    ensure!(!r.cancel.load(Ordering::Acquire), "请求已停止");
-    let begin = json!({"messages":r.messages,"tools":r.tools,"max_tokens":r.config["max_tokens"],"effort":r.config["effort"]});
-    exchange("begin", token, begin)?;
+    if r.cancel.load(Ordering::Acquire) {
+        let _ = exchange("cancel", token, json!({}));
+        bail!("请求已停止")
+    }
+    if let Err(error) = exchange("begin", token, begin["data"].clone()) {
+        let _ = exchange("cancel", token, json!({}));
+        return Err(error);
+    }
     let started = Instant::now();
     let mut offset = 0;
     let mut miss = false;
@@ -332,7 +363,11 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
         .unwrap_or_else(|| settings.runtime_revision().to_owned());
     let mut jobs = node.ai_worker.jobs.lock().unwrap();
     let token = if op == "offer" {
-        ensure!(jobs.len() < 16, "推理端繁忙");
+        jobs.retain(|_, job| job.retain());
+        ensure!(
+            jobs.len() < 32 && jobs.values().filter(|job| job.replied.is_none()).count() < 16,
+            "推理端繁忙"
+        );
         let token = settings::nonce()?;
         jobs.insert(
             token.clone(),
@@ -344,6 +379,7 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
                 output: Default::default(),
                 cancel: Default::default(),
                 started: false,
+                replied: None,
             },
         );
         token
@@ -358,7 +394,7 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
         job.caller == identity(caller)
             && job.revision == revision
             && job.stamp == *stamp
-            && job.created.elapsed() < TTL,
+            && job.retain(),
         "委托身份或期限无效"
     );
     let mut response =
@@ -367,10 +403,9 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
     match op {
         "offer" => {}
         "begin" => {
-            ensure!(
-                !job.started && job.created.elapsed() < Duration::from_secs(20),
-                "委托已使用或已过期"
-            );
+            ensure!(!job.started, "委托已使用或已过期");
+            // Take only a verified, unused reservation. Any validation failure releases it.
+            let mut job = jobs.remove(&token).context("委托已失效")?;
             let mut config = profile.config(true)?;
             let max = data["max_tokens"].as_u64().context("缺少输出预算")?;
             ensure!(
@@ -401,8 +436,10 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
                 "接单端上下文窗口不足"
             );
             job.started = true;
+            job.created = Instant::now();
             let output = job.output.clone();
             let cancel = job.cancel.clone();
+            jobs.insert(token.clone(), job);
             thread::spawn(move || {
                 // No delegation or tool host is installed on this execution path.
                 let result =
@@ -421,22 +458,15 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
             });
         }
         "poll" => {
-            let state = job.output.lock().unwrap();
             let offset = data["offset"].as_u64().context("缺少推理偏移")? as usize;
-            response["chunk"] = json!(state.0.get(offset..).context("错误的推理偏移")?);
-            match &state.1 {
-                Some(Value::Null) => response["error"] = json!(true),
-                Some(result) => response["result"] = result.clone(),
-                None => {}
-            }
+            job.poll(offset, &mut response)?;
         }
         "cancel" => {
             job.cancel.store(true, Ordering::Release);
         }
         _ => bail!("未知推理委托步骤"),
     }
-    // Retire the one-shot token on completion. A late begin cannot spend a second request.
-    if op == "cancel" || response["error"] == true || response["result"].is_object() {
+    if op == "cancel" {
         jobs.remove(&token);
     }
     drop(jobs);
@@ -454,4 +484,34 @@ mod tests {
         assert!(error.starts_with("overflow:"), "{error}");
         assert!(ensure_wire(&json!({"op":"offer","data":{}})).is_ok());
     }
+}
+
+#[test]
+fn reservation_lifetime_and_lost_final_poll() -> Result<()> {
+    let mut job = Job {
+        created: Instant::now() - RESERVATION,
+        caller: String::new(),
+        stamp: Value::Null,
+        revision: String::new(),
+        output: Default::default(),
+        cancel: Default::default(),
+        started: false,
+        replied: None,
+    };
+    assert!(!job.retain());
+    job.cancel = Default::default();
+    job.started = true;
+    assert!(job.retain());
+    *job.output.lock().unwrap() = ("ok".into(), Some(json!({"usage":1})));
+    let (mut lost, mut retry) = (json!({}), json!({}));
+    job.poll(1, &mut lost)?;
+    let sent = job.replied;
+    job.poll(1, &mut retry)?;
+    assert_eq!(lost, retry);
+    assert_eq!(sent, job.replied);
+    assert_eq!(retry["result"]["usage"], 1);
+    assert!(job.started);
+    job.replied = Some(Instant::now() - REPLAY);
+    assert!(!job.retain());
+    Ok(())
 }

@@ -505,9 +505,10 @@ async function exerciseClaudeReload(){
     };
     await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
     async function until(check){
-        // Virtual time runs ahead of the real reload on a busy machine.
         for(let n=0;n<500;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
-        throw Error('刷新会话等待超时');
+        throw Error('刷新会话等待超时 '+JSON.stringify({restored:Boolean(restored),ready:chat?.ready,
+            pending:chat?.pending.length,busy:chat?.busy,visibility:document.visibilityState,
+            status:$('terminal-status').textContent,error:$('error').textContent}));
     }
     if(!restored){
         await until(()=>!$('new-session').disabled);
@@ -831,7 +832,7 @@ async function exerciseManagement() {
                 if(p.action==='route-probe'&&p.path==='member')
                     return new Response(JSON.stringify({error:'没有可用中转'}),{status:503});
                 value=p.action==='route-probe'?{path:p.path,ms:42,reused:false,at:1700000000}:
-                    {mode:p.mode||'auto',last:{path:'direct',ms:19,reused:true,at:1700000000}};
+                    {mode:p.mode||'auto',last:{path:'direct',ms:5019,handshake_ms:19,reason:'首选代理超时',reused:true,at:1700000000}};
             }
             else if(p.action==='node-manage'){
                 calls.push(p);
@@ -955,7 +956,8 @@ async function exerciseManagement() {
     buttonNamed('优先代理').click();
     check(!calls.some(x=>x.action==='route-settings'&&x.save),'读取前改变线路策略');
     holdRoute=false;releaseRoute();
-    await until(()=>!body.inert&&body.textContent.includes('19 ms'),'远端端口阻塞了本机线路设置');
+    await until(()=>!body.inert&&body.textContent.includes('5019 ms'),'远端端口阻塞了本机线路设置');
+    check(body.textContent.includes('握手 19 ms')&&body.textContent.includes('首选代理超时'),'线路回退遗漏握手时间或首选失败原因');
     click(body,'优先代理');
     await until(()=>calls.some(x=>x.action==='route-settings'&&x.save&&x.mode==='proxy'),'没有保存目标线路');
     click(body,'测试四条线路');
@@ -1099,9 +1101,17 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
     let html = fs.readFileSync(path.join(root,file),'utf8').replace(/(href|src)="\/(?:(?:assets|vendor)\/)?([^"/]+)"/g,
         (_,attr,name)=>attr+'="'+pathToFileURL(path.join(root,['markdown-it.min.js','xterm.js','xterm.css'].includes(name)?'vendor/'+name:name)).href+'"');
     if (claude) html = html.replace(/<!-- standalone -->[\s\S]*?<!-- \/standalone -->/g,'').replace('<body>','<body class="wevia-node-claude" data-native-history="available" data-native-rename="available" data-native-fork="available" data-execution-device="执行设备测试">');
-    const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
+    const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){if(window.reportReload)return window.reportReload(value);document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
     let page = path.join(dir,'index.html');
     fs.writeFileSync(page,html.replace('<head>','<head>'+harness));
+    if (exercise === exerciseClaudeReload) {
+        // Chrome's virtual clock can expire while a real reload is still committing.
+        const result = spawnSync(process.execPath,[path.join(root,'tools/test-node-browser.cjs'),'--console-reload',page],
+            {encoding:'utf8',timeout:35000,env:{...process.env,CHROME_BIN:chrome}});
+        assert.ifError(result.error);
+        assert.equal(result.status,0,result.stderr);
+        return;
+    }
     if (narrow) {
         const child = pathToFileURL(page).href;
         page = path.join(dir,'viewport.html');
@@ -1390,7 +1400,9 @@ async function exerciseCodex() {
     picker.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
     check(picker.isConnected && !get('chooser').hidden,'选词时回车误选文件');
     picker.dispatchEvent(new CompositionEvent('compositionend'));
-    check(get('chooser').textContent.includes('没有匹配'),'选词完成后没有更新结果');
+    await until(()=>get('chooser').textContent.includes('没有匹配'),'选词完成后没有更新结果');
+    check(calls.some(p=>p.operation==='agent-workspace' && p.params.view==='files' &&
+        p.params.query==='中文' && p.params.offset===0),'选词完成后没有从第一页查询工作区文件');
     get('chooser').querySelector('input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     get('prompt').value='请看 ';
     get('prompt').dispatchEvent(new KeyboardEvent('keydown',{key:'@',cancelable:true}));
@@ -2507,10 +2519,12 @@ async function exerciseAiRuntime() {
                 activity:{tools:2},budget:{calls:2,attempts:2,tokens:3000,limits:{calls:64,attempts:80,tokens:1000000}},
                 waits:[{ticket:'watch',revision:'one',authority:'auth',detail:'跟踪 Claude Code 会话',notice:null,problem:null,
                     condition:{kind:'session',device:member,trigger:'progress',until:Math.floor(Date.now()/1000)+90,target:{provider:'claude',project:'Demo',session_ref:{session:'fixture-session'}}}}]});
+            if (p.op === 'get' && mode === 'tracking' && !calls.some(c => c.op === 'continue' && c.ticket === 'delay'))
+                result.waits.push({ticket:'delay',revision:'one',authority:'auth',detail:'等待一会儿',condition:{kind:'delay'}});
             if(p.op==='get' && mode==='event') result.waits=[{ticket:'wait-1',revision:eventRearmed?'one':'old',authority:'auth',
                 detail:'等 Claude Code 就绪后验证会话',notice:null,problem:null,
                 condition:{kind:'agent_ready',provider:'claude',until:Math.floor(Date.now()/1000)+45,device:member}}];
-            if(p.op==='unwait'||p.op==='rearm')result={id:'one'};
+            if(p.op==='unwait'||p.op==='rearm'||p.op==='continue')result={id:'one'};
             if(p.op==='rearm'){eventRearmed=true;mode='running';}
             if(p.op==='approve'||p.op==='resolve')mode='running';
             if(p.op==='stop')mode='done';
@@ -2642,13 +2656,15 @@ async function exerciseAiRuntime() {
     check(waitCard('watch').querySelector('a').getAttribute('href')==='#/sessions/'+member+'/claude/fixture-session','原会话链接指向错误对象');
     check(run.textContent.includes('调用工具 2 次'),'使用详情缺失');
     check(!run.querySelector('textarea').disabled,'等待时输入框不可用');
-    check(![...run.querySelectorAll('button')].some(b=>['立即继续','停止跟踪','停止等待'].includes(b.textContent.trim())),'仍在显示已删除的等待操作');
+    check(tracking.includes('立即继续') && !tracking.includes('停止跟踪') && !tracking.includes('停止等待'),'空闲时应能单独立即继续或取消');
     check(run.scrollWidth<=run.clientWidth+1,'等待列表超出视口');
     $id('main-nav').querySelector('[data-key=home]').click();
     await until(()=>$id('home-weave').querySelector('[data-row="ai/one"]')?.textContent.includes('跟踪中'),'首页没有显示跟踪中');
     location.hash='#/run/one';
     // 离开会话后等待列表仍留在页面里，要等它重新显示出来再点。
     await until(()=>shown(waitCard('watch')),'返回会话后等待列表缺失');
+    press(waitCard('delay'),'立即继续');
+    await until(()=>calls.some(p=>p.op==='continue'&&p.ticket==='delay') && !waitCard('delay') && shown(waitCard('watch')),'立即继续没有绑定原等待票据或影响了其他等待');
     press(waitCard('watch'),'取消');
     await until(()=>calls.some(p=>p.op==='unwait'&&p.ticket==='watch'),'取消等待没有绑定票据');
     // 权限改过以后，等待要按现在的权限重新登记。

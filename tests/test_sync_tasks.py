@@ -90,6 +90,22 @@ class SyncTasksCheck(unittest.TestCase):
         with patch.object(tasks,'alive',return_value=False):tasks.reconcile()
         self.assertEqual(tasks.status(self.project,task['id'])['status'],'error')
 
+    def test_local_patch_rejection_is_not_retried_as_network_failure(self):
+        plan = sync.prepare(self.project)
+        task = tasks.start(self.project,'apply',{'plan':plan['id'],'revision':plan['revision']})
+        def reject(*args):
+            try:
+                raise subprocess.CalledProcessError(1, ['git','apply','--check'])
+            except subprocess.CalledProcessError as error:
+                raise ValueError('补丁不适用') from error
+        operation = dict(plan, operation={'task_id':task['id']})
+        with patch.object(sync, 'apply', side_effect=reject), patch.object(sync, 'current', return_value=operation):
+            tasks.run(self.project,task['id'])
+        value = tasks.status(self.project,task['id'])
+        self.assertEqual(value['status'],'error')
+        self.assertEqual(value['error'],'补丁不适用')
+        self.assertTrue(tasks.transport_failure(ConnectionResetError()))
+
     def test_transport_failure_waits_and_can_resume_without_model_messages(self):
         plan=sync.prepare(self.project);task=tasks.start(self.project,'apply',{'plan':plan['id'],'revision':plan['revision']})
         original=self.fixture.capture
@@ -114,13 +130,16 @@ class SyncTasksCheck(unittest.TestCase):
     def test_http_accepts_task_before_running_and_sse_observes_progress(self):
         server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         base='http://127.0.0.1:'+str(server.server_address[1]);view=live.ProjectView(self.project);view.refresh()
+        server.console_credential = 'fixture-console-credential'
+        headers = {'Content-Type':'application/json','X-Workspace-Token':ui.CSRF,
+                   'X-Wevia-Console':server.console_credential,'Origin':base.replace('http:', 'https:')}
         try:
-            request=Request(base+'/api/sync-tasks',data=json.dumps({'id':self.project,'kind':'prepare'}).encode(),headers={'Content-Type':'application/json','X-Workspace-Token':ui.CSRF,'Origin':base})
+            request=Request(base+'/api/sync-tasks',data=json.dumps({'id':self.project,'kind':'prepare'}).encode(),headers=headers)
             with urlopen(request) as response:
                 self.assertEqual(response.status,202);task=json.load(response)['task']
             self.assertEqual(view.refresh()[1]['sync_task']['id'],task['id'])
             self.assertIsNone(sync.current(self.project));tasks.run(self.project,task['id'])
-            with urlopen(base+'/api/sync-tasks?id='+self.project+'&task='+task['id']) as response:
+            with urlopen(Request(base+'/api/sync-tasks?id='+self.project+'&task='+task['id'], headers=headers)) as response:
                 self.assertEqual(json.load(response)['task']['result']['plan']['status'],'review')
         finally:server.shutdown();server.server_close();thread.join()
 

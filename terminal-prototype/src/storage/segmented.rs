@@ -516,7 +516,7 @@ pub(super) fn receive(plan: &Plan, folder: &Path, log: &File, activity: Option<&
         "目标目录已变化，请重新选择。");
     publish(candidate, &plan.target, plan.size, digest)?;
     let hash = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    writeln!(&*log, "{}", json!({"level":"info","object":plan.target.file_name(),"msg":"已复制并校验 SHA-256","sha256":hash}))?;
+    writeln!(&*log, "{}", json!({"level":"info","object":plan.target.file_name(),"msg":"已复制，已复核来源版本并校验本机暂存 SHA-256","sha256":hash}))?;
     Ok(Some(assisted))
 }
 

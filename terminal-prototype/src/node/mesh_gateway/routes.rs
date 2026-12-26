@@ -67,6 +67,7 @@ pub(super) struct Routes {
 // Called by a download worker before assigning an idle helper. This is a
 // local hint only. The proxy repeats the check against the current roster.
 pub(crate) fn spare_candidate(state: &Path, endpoint: &str, available: impl Fn(&str)->bool) -> Option<String> {
+    if crate::node::route_settings::policy(state,endpoint).ok()?.0=="only" { return None; }
     let current = super::mesh::current_profile(state).ok()??;
     let members = super::mesh::active(state).ok()?;
     let local = members.iter().find(|p| p.same_enrollment(&current))?;

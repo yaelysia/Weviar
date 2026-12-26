@@ -611,19 +611,19 @@ fn route_label(native_path: u8, member_relay: bool) -> &'static str {
     }
 }
 
-fn record_actual(state:&Path, target:&mesh::Profile, flight:&Flight, started:Instant, reason:&str) {
-    let path = route_label(flight.native_path, flight.relay.is_some());
-    let ms = started.elapsed().as_millis().clamp(1, 600_000) as u64;
-    let reason = match reason {
-        "direct_fallback" => "直连未能在限定时间内建立",
-        "proxy_fallback" => "代理线路未能在限定时间内建立",
-        _ => "",
-    };
-    crate::node::route_settings::record(state, target, path, ms, flight.reused, reason);
+fn fallback_reason(direct:bool, error:&anyhow::Error, elapsed:Duration) -> &'static str {
+    let timed_out = elapsed >= PREFERENCE_WINDOW || error.downcast_ref::<io::Error>()
+        .is_some_and(|e|e.kind() == io::ErrorKind::TimedOut);
+    match (direct,timed_out) {
+        (true,true) => "首选直连超时",
+        (true,false) => "首选直连建立失败",
+        (false,true) => "首选代理超时",
+        (false,false) => "首选代理建立失败",
+    }
 }
 
 fn bridge_verified(state:&Path,local:&mesh::Profile,target:&mesh::Profile,routes:&Routes,
-    (flight,reply):(Flight,Reply), actual:Option<(Instant,&str)>) -> Result<()> {
+    (flight,reply,started):(Flight,Reply,Instant), route_start:Instant, reason:&str) -> Result<()> {
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
         // helper can still reject an SSH session using newer retirement data.
@@ -633,9 +633,10 @@ fn bridge_verified(state:&Path,local:&mesh::Profile,target:&mesh::Profile,routes
             ensure!(effective.iter().any(|p|p.same_enrollment(hop)), "中转成员已失效。");
         }
     }
-    if let Some((started, reason)) = actual {
-        record_actual(state, target, &flight, started, reason);
-    }
+    let path = route_label(flight.native_path, flight.relay.is_some());
+    let now = Instant::now();
+    let ms = |from| now.duration_since(from).as_millis().clamp(1, 600_000) as u64;
+    crate::node::route_settings::record(state, target, path, ms(route_start), ms(started), flight.reused, reason);
     flight.bridge(state,local,target,routes)
 }
 
@@ -814,7 +815,7 @@ fn ssh_try_forced(
 
 fn ssh_route_race(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile,
-    profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>, reason: &str,
+    profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>, reason: &str, route_start: Instant,
 ) -> Result<()> {
     let paths = if routes.spare {
         let requested = std::env::var("WEVIAR_SPARE_HOP").context("缺少中转成员代次。")?;
@@ -858,50 +859,55 @@ fn ssh_route_race(
                 Err(error)
             }
         }
-    }, |(flight, reply, started)| bridge_verified(state, local, target, routes,
-        (flight, reply), Some((started, reason))))
+    }, |winner| bridge_verified(state, local, target, routes, winner, route_start, reason))
 }
 
 fn ssh_route(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile,
     profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>,
 ) -> Result<()> {
+    let route_start=Instant::now();
     let (mode, proxy) = crate::node::route_settings::policy(state, &target.endpoint)?;
+    // A spare download must actually use the selected member hop. Never
+    // count an ordinary connection to the destination as borrowed bandwidth.
+    if routes.spare {
+        ensure!(mode!="only","仅代理线路不使用成员协作下载。");
+        return ssh_route_race(state,local,target,profiles,routes,deadline,"",route_start);
+    }
     match mode.as_str() {
-        "auto" => ssh_route_race(state, local, target, profiles, routes, deadline, "auto"),
+        "auto" => ssh_route_race(state, local, target, profiles, routes, deadline,"",route_start),
         "direct" => {
             match ssh_try_forced(state, local, target, broker::Force::Direct, PREFERENCE_WINDOW, deadline) {
-                Ok((flight, reply, started)) => bridge_verified(state, local, target, routes,
-                    (flight, reply), Some((started, "direct"))),
+                Ok(winner) => bridge_verified(state, local, target, routes, winner, route_start, ""),
                 Err(failure) if failure.claimed => Err(failure.error),
-                Err(_) => {
+                Err(failure) => {
+                    let reason = fallback_reason(true, &failure.error, route_start.elapsed());
                     if !proxy.is_empty() {
                         match ssh_try_forced(state,local,target,broker::Force::Proxy(proxy),PREFERENCE_WINDOW,deadline) {
-                            Ok((flight,reply,started)) => return bridge_verified(state,local,target,routes,
-                                (flight,reply),Some((started,"direct_fallback"))),
+                            Ok(winner) => return bridge_verified(state,local,target,routes,winner,route_start,reason),
                             Err(failure) if failure.claimed => return Err(failure.error),
                             Err(_) => {}
                         }
                     }
-                    ssh_route_race(state,local,target,profiles,routes,deadline,"direct_fallback")
+                    ssh_route_race(state,local,target,profiles,routes,deadline,reason,route_start)
                 }
             }
         }
         "proxy" => {
             match ssh_try_forced(state, local, target, broker::Force::Proxy(proxy), PREFERENCE_WINDOW, deadline) {
-                Ok((flight, reply, started)) => bridge_verified(state, local, target, routes,
-                    (flight, reply), Some((started, "proxy"))),
+                Ok(winner) => bridge_verified(state, local, target, routes, winner, route_start, ""),
                 Err(failure) if failure.claimed => Err(failure.error),
-                Err(_) => ssh_route_race(state, local, target, profiles, routes, deadline, "proxy_fallback"),
+                Err(failure) => ssh_route_race(state, local, target, profiles, routes, deadline,
+                    fallback_reason(false, &failure.error, route_start.elapsed()), route_start),
             }
         }
         "only" => {
             // Strictly one proxy path. No member relay (including a spare
             // download hop) may bypass the policy.
-            let (flight, reply, started) = ssh_try_forced(state, local, target,
+            let winner = ssh_try_forced(state, local, target,
                 broker::Force::Proxy(proxy), Duration::from_secs(super::DIRECT_HANDSHAKE_SECS), deadline)
                 .map_err(|failure| failure.error)?;
-            bridge_verified(state, local, target, routes, (flight, reply), Some((started, "only")))
+            bridge_verified(state, local, target, routes, winner, route_start, "")
         }
         _ => anyhow::bail!("线路策略无效。"),
     }
@@ -1031,6 +1037,13 @@ mod route_policy_tests {
     fn descriptor(state: &Path, listener: &TcpListener) {
         std::fs::write(state.join("network-broker-v1"),
             format!("WVN2 {} {TOKEN}\n", listener.local_addr().unwrap().port())).unwrap();
+    }
+
+    #[test]
+    fn early_refusal_is_not_reported_as_a_timeout() {
+        let error = io::Error::from(io::ErrorKind::ConnectionRefused).into();
+        assert_eq!(fallback_reason(true, &error, Duration::from_millis(100)), "首选直连建立失败");
+        assert_eq!(fallback_reason(false, &error, PREFERENCE_WINDOW), "首选代理超时");
     }
 
     #[test]

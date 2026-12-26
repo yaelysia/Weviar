@@ -123,27 +123,34 @@ def network_bytes(event):
 
 def measure(lines):
     best = None
+    base = 0
     for line in lines:
         try:
-            value = network_bytes(json.loads(line))
+            event = json.loads(line)
+            if isinstance(event, dict) and type(event.get('weviaCloudAttempt')) is int:
+                base = best or 0
+            value = network_bytes(event)
         except (ValueError, UnicodeError):
             continue
         if value is not None:
-            best = max(value, best or 0)
+            best = max(base + value, best or 0)
     return best
 
 
 def active_stats(lines):
     count, speed = None, None
+    base = 0
     for line in lines:
         try:
             event = json.loads(line)
+            if isinstance(event, dict) and type(event.get('weviaCloudAttempt')) is int:
+                base = count or 0
             value = network_bytes(event)
         except (ValueError, UnicodeError):
             continue
         if value is None:
             continue
-        count = max(value, count or 0)
+        count = max(base + value, count or 0)
         rate = event['stats'].get('speed')
         speed = int(rate) if type(rate) in (int, float) and math.isfinite(rate) and 0 <= rate <= MAX_VALUE else None
     return count, speed
@@ -181,6 +188,7 @@ class TrafficScan:
     """Read each append-only Rclone stats log once, retaining minute deltas."""
     def __init__(self):
         self.offset = 0
+        self.attempt_base = 0
         self.identity = None
         self.count = None
         self.speed = None
@@ -197,9 +205,11 @@ class TrafficScan:
                     self.identity = identity
                 if info.st_size == self.offset:
                     return self
-                native = wevia_native_storage.scan_traffic(stream, self.offset, self.count, created, now)
+                native = None if self.attempt_base else wevia_native_storage.scan_traffic(
+                    stream, self.offset, self.count, created, now)
                 if native is not None:
                     self.offset = native['offset']
+                    self.attempt_base = native.get('attempt_base', 0)
                     if native['count'] is not None:
                         self.count, self.speed = native['count'], native['speed']
                     for minute, amount in native['buckets'].items():
@@ -218,8 +228,13 @@ class TrafficScan:
                         count = network_bytes(event)
                     except (ValueError, UnicodeError):
                         continue
+                    if isinstance(event, dict) and type(event.get('weviaCloudAttempt')) is int:
+                        self.attempt_base = self.count or 0
                     if count is None:
                         continue
+                    if count == 0 and (self.count or 0) > self.attempt_base:
+                        self.uncertain = True
+                    count += self.attempt_base
                     rate = event['stats'].get('speed')
                     self.speed = int(rate) if type(rate) in (int, float) and math.isfinite(rate) and 0 <= rate <= MAX_VALUE else None
                     delta = max(0, count - (self.count or 0))

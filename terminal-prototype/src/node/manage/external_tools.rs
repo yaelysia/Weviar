@@ -141,7 +141,13 @@ pub(super) fn execute(state: &Path, action: &str, p: &Value) -> Result<Value> {
                 "next_cursor":(next < total).then_some(next),"availability_source":"manual_registration"}))
         }
         "external-tools-put" => {
-            exact_fields(p, &["revision", "tool"])?;
+            let reconfirm = match p.get("reconfirm") {
+                Some(flag) => {
+                    exact_fields(p, &["revision", "tool", "reconfirm"])?;
+                    flag.as_bool().context("状态确认标志无效。")?
+                }
+                None => { exact_fields(p, &["revision", "tool"])?; false }
+            };
             wanted_revision(p, &registry)?;
             let tool: Tool = serde_json::from_value(p["tool"].clone()).context("外部工具登记字段无效。")?;
             validate(&tool)?;
@@ -151,12 +157,17 @@ pub(super) fn execute(state: &Path, action: &str, p: &Value) -> Result<Value> {
             }
             // A no-op must not manufacture a new verification timestamp.
             if let Some(i) = old {
-                if registry.tools[i].tool == tool {
+                if registry.tools[i].tool == tool && !reconfirm {
                     return Ok(json!({"accepted":true,"revision":registry.revision}));
                 }
             }
             let now = chrono::Utc::now().timestamp();
-            let reported = (tool.availability != Availability::Unknown).then_some(now);
+            let reported = match (tool.availability,old) {
+                (Availability::Unknown,_) => None,
+                (state,Some(i)) if !reconfirm && registry.tools[i].tool.availability == state
+                    => registry.tools[i].availability_reported_at,
+                _ => Some(now),
+            };
             let entry = Entry { tool, updated_at: now, availability_reported_at: reported };
             match old {
                 Some(i) => registry.tools[i] = entry,
@@ -223,6 +234,22 @@ mod tests {
         execute(path,"external-tools-put",&json!({"revision":3,"tool":changed})).unwrap();
         let entry = &list(path,"",0,20)["tools"][0];
         assert!(entry["availability_reported_at"].is_null());
+    }
+
+    #[test]
+    fn editing_description_is_not_an_availability_check() {
+        let d=tempfile::tempdir().unwrap();
+        let path=d.path();
+        let mut value=tool("demo");
+        execute(path,"external-tools-put",&json!({"revision":0,"tool":value})).unwrap();
+        let mut registry=load(path).unwrap();
+        registry.tools[0].availability_reported_at=Some(1);
+        save(path,&registry).unwrap();
+        value["description"]=json!("new");
+        execute(path,"external-tools-put",&json!({"revision":1,"tool":value})).unwrap();
+        assert_eq!(list(path,"",0,20)["tools"][0]["availability_reported_at"],1);
+        execute(path,"external-tools-put",&json!({"revision":2,"tool":value,"reconfirm":true})).unwrap();
+        assert_ne!(list(path,"",0,20)["tools"][0]["availability_reported_at"],1);
     }
 
     #[test]

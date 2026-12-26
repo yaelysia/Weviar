@@ -336,6 +336,9 @@ impl AndroidControlDispatcher {
                 }
                 let mut state = self.state.lock().map_err(internal)?;
                 Self::check_caller(&state, &context.member)?;
+                if context.deadline_unix_ms <= unix_ms() {
+                    return Err(RpcError::before(ErrorCode::DeadlineExceeded,"打开控制会话已超时，未创建会话。"));
+                }
                 if state.generation != generation {
                     return Err(RpcError::before(ErrorCode::Cancelled, "控制条件已变化，请重新查询状态。"));
                 }
@@ -599,6 +602,29 @@ mod tests {
         let restored=dispatcher(temp.path(),&Arc::new(Platform::default()));
         assert_eq!(restored.control(context(1,"crash-pending"),pending).await.unwrap_err().code,ErrorCode::ResultUnknown);
         assert_eq!(restored.receipt(&caller(1),"crash-pending").unwrap()["state"],"unknown");
+    }
+
+    #[tokio::test]
+    async fn late_status_after_open_deadline_leaves_a_receipt_and_no_session() {
+        let temp=tempfile::tempdir().unwrap();
+        let platform=Arc::new(Platform::default());
+        platform.pause_status.store(true,Ordering::SeqCst);
+        let control=dispatcher(temp.path(),&platform);
+        let running=control.clone();
+        let mut request=context(1,"late-open");
+        let deadline=unix_ms()+500;
+        request.deadline_unix_ms=deadline;
+        let waiter=tokio::spawn(async move {running.control(request,AndroidOperation::Open).await});
+        timeout(Duration::from_secs(2),platform.entered.notified()).await.unwrap();
+        waiter.abort();
+        let _=waiter.await;
+        tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(unix_ms())+1)).await;
+        platform.pause_status.store(false,Ordering::SeqCst);
+        platform.release.notify_one();
+        let receipt=settled(&control,"late-open").await;
+        assert_eq!(receipt["error"]["code"],json!(ErrorCode::DeadlineExceeded));
+        assert_eq!(control.local_status()["active"],false);
+        assert!(!open(&control).await.is_empty());
     }
 
     #[tokio::test]

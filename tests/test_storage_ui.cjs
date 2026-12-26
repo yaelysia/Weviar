@@ -764,6 +764,7 @@ async function exerciseSelection() {
     const drive = {id: 'remote/drive', kind: 'remote', name: '云盘', path: '', status: 'configured'};
     let names = ['a.txt', 'b.txt', 'c.txt', 'd.txt'], refuse = '', offline = false;
     const copies = [], jobs = [];
+    let releaseSubmit;
     // The file list shows browser-local time, even when the API sends a UTC timestamp.
     const modified = new Date(2026, 11, 22, 23, 48, 1, 500).toISOString();
     const file = (folder, name, i) => ({name, path: folder + '/' + name, directory: false, size: (i + 1) * 1024, type: 'txt', modified});
@@ -781,6 +782,7 @@ async function exerciseSelection() {
                 data = {path, parent: path === '/work/docs' ? '/work' : path, breadcrumbs: [{name: path || '云盘', path}], entries, total: entries.length, matched: entries.length, next: null};
             } else if (p.action === 'storage-copy') {
                 copies.push(p);
+                if (copies.length === 4) await new Promise(resolve => { releaseSubmit = resolve; });
                 if (offline) throw new TypeError('Failed to fetch');
                 check(!jobs.some(job => job.phase === 'running' && job.destination.source === p.destination.source), 'Two copies were sent to one cloud at the same time');
                 if (refuse && p.source.path.endsWith(refuse)) return new Response(JSON.stringify({error: '没有权限读取 ' + refuse}), {status: 400});
@@ -844,6 +846,9 @@ async function exerciseSelection() {
     await waitFor(() => toasts().includes('2 项已复制到 云盘，另外 1 项没有完成'), 'The group did not report its result');
     refuse = '';
     button(job('b.txt', '失败'), '再试一次').click();
+    await waitFor(() => releaseSubmit && job('b.txt', '提交中'), 'Submitted copy remained queued');
+    check(!button(job('b.txt', '提交中'), '取消排队'), 'A submitted copy can still be dropped');
+    releaseSubmit();
     await waitFor(() => job('b.txt', '传输中'), 'The refused item could not be retried');
     await settle();
     check(copies.map(copy => copy.source.path.at(-5)).join('') === 'abcb', 'Items were sent in the wrong order or more than once: ' + copies.length);
@@ -865,6 +870,16 @@ async function exerciseSelection() {
     storageView.receiveStatus({jobs: jobs.map(item => ({...item}))});
     await tick(50);
     check(copies.length === 6 && !button(side, '再试一次'), 'An unknown submission was sent again');
+
+    click('c.txt');
+    click('d.txt', {shiftKey: true});
+    byId('crossCopy').click();
+    await waitFor(() => copies.length === 7 && job('c.txt', '传输中'), 'Second group did not start');
+    jobs.shift();
+    storageView.receiveStatus({jobs: jobs.map(item => ({...item})), dispatch_warning: '另一台设备的回执损坏'}, true);
+    await waitFor(() => copies.length === 8 && job('d.txt', '传输中'), 'A remote receipt warning blocked local submissions');
+    check(copies[7].source.path.endsWith('d.txt'), 'A missing job was submitted twice');
+    await settle();
 }
 
 function browserCheckExplorer(t, narrow = false, exercise = exerciseExplorer) {
@@ -899,3 +914,42 @@ test('the storage panes, cloud policies and transfer controls fit a 360px viewpo
 
 test('native storage retains ObjectRef navigation, parent history and copy destinations', t => browserCheckExplorer(t, false, exerciseNativeExplorer));
 test('selected files are copied one at a time per cloud, and refused or uncertain ones are not repeated', t => browserCheckExplorer(t, false, exerciseSelection));
+
+test('phone transfer controls follow the local attempt and Shift tracks refreshed entries', () => {
+    const code = fs.readFileSync(path.join(__dirname, '..', 'storage.js'), 'utf8');
+    const view = require('node:vm').runInNewContext(code.replace('sync: syncDevices,',
+        'jobKey, jobRequest, latestAttempt, restoreSelection, choose, picked, pickKeys,')
+        .replace('focusPane(pane);\n        if (range)', 'if (range)')
+        .replace('mark(pane, index);\n        toolbar();', 'pane.mark = index;') + '\nstorageView',
+        {WeviarUI: {}, ResizeObserver: class {}});
+    const old = {id:'copy', mode:'native', phase:'cancelled', owner_device:'this', attempt:1};
+    const next = {...old, task_scope:'local', phase:'running', attempt:2};
+    const remote = {...next, task_scope:'remote', owner_device:'other', owner:{device:'other'}};
+    assert.equal(view.jobKey({job:'copy'}), view.jobKey(next));
+    assert.equal(view.jobRequest(old).task_scope, 'local');
+    assert.equal(view.jobRequest(next).task_scope, 'local');
+    assert.equal(view.jobRequest(next).attempt, 2);
+    assert.equal(view.jobRequest({...old, attempt:undefined}).attempt, 0);
+    assert.equal(view.jobRequest(remote).attempt, undefined);
+    assert.equal(view.jobRequest({id:'plain', attempt:3}).attempt, undefined);
+    assert.notEqual(view.jobKey(remote), view.jobKey(next));
+    assert.equal(view.jobRequest(remote).task_scope, 'remote');
+    assert.equal(view.latestAttempt(old, next), next);
+    assert.equal(view.latestAttempt(next, old), next);
+    const completed = {...next, phase:'complete'};
+    assert.equal(view.latestAttempt(completed, next), completed);
+    const discarded = {...old, checkpoint_discarded:true};
+    assert.equal(view.latestAttempt(discarded, old), discarded);
+    assert.equal(view.latestAttempt({...remote,phase:'unknown'}, remote),remote);
+    const pane = {mark:199, anchor:199, selected:new Set([199])};
+    const longer = {entries:Array.from({length:200}, (_,path)=>({path}))};
+    const shorter = {entries:[{path:199}, {path:0}]};
+    pane.result = longer;
+    view.restoreSelection(pane, shorter, {result:longer, picks:view.pickKeys(pane)});
+    assert.equal(pane.anchor,0);
+    view.choose(pane,1,{range:true});
+    assert.deepEqual(Array.from(view.picked(pane), x => x.path), [199,0]);
+    view.restoreSelection(pane, {entries:[{path:9}]}, null);
+    view.choose(pane,0,{range:true});
+    assert.deepEqual(Array.from(view.picked(pane), x => x.path), [9]);
+});

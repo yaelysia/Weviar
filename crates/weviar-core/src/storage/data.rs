@@ -11,10 +11,42 @@ use hyper::{body::{Body, Frame, Incoming, SizeHint}, client::conn::http1::SendRe
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{error::Error, io, pin::Pin, sync::{Arc, atomic::{AtomicU64, Ordering}},
     task::{Context, Poll}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::mpsc, task::JoinHandle, time::timeout};
+
+// Match StorageStore.fileStamp. Never re-open a path to infer what was written.
+#[cfg(unix)]
+async fn writer_stamp(file: &tokio::fs::File) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().await.ok()?;
+    meta.is_file().then(|| format!("{}:{}:{}:{}:{}", meta.dev(), meta.ino(),
+        meta.ctime(), meta.ctime_nsec(), meta.len()))
+}
+
+#[cfg(not(unix))]
+async fn writer_stamp(_: &tokio::fs::File) -> Option<String> { None }
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn writer_identity_survives_replacement_before_close() -> anyhow::Result<()> {
+    use std::os::fd::IntoRawFd;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("document");
+    let fd = std::fs::File::create(&path)?.into_raw_fd();
+    let mut stream = super::fd::NativeFd { fd, offset:0, length:None }.into_writer().unwrap();
+    stream.writer.write_all(b"first").await?;
+    stream.writer.shutdown().await?;
+    let moved = dir.path().join("old");
+    std::fs::rename(&path, &moved)?;
+    std::fs::write(&path, b"other")?;
+    let actual = writer_stamp(stream.writer.file().unwrap()).await.unwrap();
+    assert_eq!(writer_stamp(&tokio::fs::File::open(moved).await?).await.as_ref(), Some(&actual));
+    assert_ne!(writer_stamp(&tokio::fs::File::open(path).await?).await, Some(actual));
+    Ok(())
+}
 
 pub const DATA_PATH: &str = "/native/v1/data";
 const REQUEST_HEADER: &str = "x-weviar-data-request";
@@ -200,6 +232,13 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
             let provider = storage.provider.clone();
             let opened_context = context.clone();
             let opened_intent = intent_id.clone();
+            // Managed appends already verify the prefix. A provider may
+            // request evidence for a new write without changing wire receipts.
+            let witness = if offset == 0 { provider.witness_write(context.clone(), intent_id.clone()) } else { None };
+            let mut digest = witness.as_ref().map(|_| Sha256::new());
+            let mut stamp = None;
+            let written = &mut stamp;
+            let observed = &mut digest;
             let transfer = async move {
                 let request_info = WriteRequest { intent_id:opened_intent,offset,length };
                 let mut writer = if let Some((previous,hash)) = resume {
@@ -216,6 +255,7 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                     while !chunk.is_empty() {
                         let size = writer.write(chunk).await.map_err(|e| RpcError::unknown(ErrorCode::Internal,format!("文件写入失败：{e}")))?;
                         if size == 0 { return Err(RpcError::unknown(ErrorCode::Internal,"文件写入提前结束。")); }
+                        if let Some(hash) = observed.as_mut() { hash.update(&chunk[..size]); }
                         counted.fetch_add(size as u64,Ordering::Relaxed);
                         chunk = &chunk[size..];
                     }
@@ -225,6 +265,9 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 }
                 writer.flush().await.map_err(|e| RpcError::unknown(ErrorCode::Internal,format!("文件 flush 失败：{e}")))?;
                 writer.shutdown().await.map_err(|e| RpcError::unknown(ErrorCode::Internal,format!("文件关闭失败：{e}")))?;
+                if observed.is_some() {
+                    if let Some(file) = writer.file() { *written = writer_stamp(file).await; }
+                }
                 drop(writer);
                 Ok::<_,RpcError>(())
             };
@@ -236,6 +279,10 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 }
             }).await.unwrap_or_else(|_| Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件数据流超时。")));
             drop(permit);
+            let outcome = if let (Some(finish), Some(hash)) = (witness, digest) {
+                let closed = finish(bytes.load(Ordering::Relaxed), format!("{:x}", hash.finalize()), stamp).await;
+                outcome.and(closed)
+            } else { outcome };
             let state = match &outcome {
                 Ok(()) => DataState::Completed,
                 Err(error) if error.code == ErrorCode::Cancelled => DataState::Cancelled,
@@ -253,8 +300,9 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
 }
 
 struct ResponseBody {
-    receiver: mpsc::Receiver<std::result::Result<Bytes,RpcError>>,
-    producer: JoinHandle<()>,
+    receiver: mpsc::Receiver<Bytes>,
+    producer: JoinHandle<std::result::Result<(),RpcError>>,
+    done: bool,
     remaining: Option<u64>,
 }
 impl Body for ResponseBody {
@@ -262,12 +310,23 @@ impl Body for ResponseBody {
     type Error=BoxError;
     fn poll_frame(mut self: Pin<&mut Self>, cx:&mut Context<'_>) -> Poll<Option<std::result::Result<Frame<Bytes>,BoxError>>> {
         match self.receiver.poll_recv(cx) {
-            Poll::Ready(Some(Ok(bytes))) => {
+            Poll::Ready(Some(bytes)) => {
                 if let Some(left) = &mut self.remaining { *left = left.saturating_sub(bytes.len() as u64); }
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Box::new(error)))),
-            Poll::Ready(None) => Poll::Ready(None), Poll::Pending => Poll::Pending,
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) if self.done => Poll::Ready(None),
+            // A full payload queue must never mask the producer's final error.
+            // Even a panic or cancellation is a truncated response, not EOF.
+            Poll::Ready(None) => {
+                let result = std::task::ready!(std::future::Future::poll(Pin::new(&mut self.producer), cx));
+                self.done = true;
+                Poll::Ready(match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(Err(Box::new(error) as BoxError)),
+                    Err(error) => Some(Err(Box::new(error) as BoxError)),
+                })
+            }
         }
     }
     fn size_hint(&self) -> SizeHint {
@@ -294,19 +353,18 @@ fn receive_body(mut reader:BoxReader,length:Option<u64>,limit:Option<u64>,deadli
                 }
                 bytes.truncate(count);
                 if let Some(left)=&mut remaining {*left-=count as u64;}
-                if sender.send(Ok(Bytes::from(bytes))).await.is_err() {return Ok(());}
+                if sender.send(Bytes::from(bytes)).await.is_err() {return Ok(());}
                 delivered.fetch_add(count as u64,Ordering::Relaxed);
             }
         };
-        let result=transfer_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())),renewable,&delivered,async {
+        transfer_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())),renewable,&delivered,async {
             tokio::select! {
                 result=transfer=>result,
                 _=changes.changed()=>Err(RpcError::unknown(ErrorCode::GrantRevoked,"存储授权或服务状态变化，数据流已停止。")),
             }
-        }).await.unwrap_or_else(|_|Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件读取超时。")));
-        if let Err(error)=result {let _=timeout(IDLE,sender.send(Err(error))).await;}
+        }).await.unwrap_or_else(|_|Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件读取超时。")))
     });
-    ResponseBody {receiver,producer,remaining:length}.boxed_unsync()
+    ResponseBody {receiver,producer,done:false,remaining:length}.boxed_unsync()
 }
 
 struct UploadBody { reader:BoxReader, remaining:Option<u64>, bytes:Arc<AtomicU64>, done:bool }
@@ -475,6 +533,42 @@ fn decode_response_error(bytes:&[u8])->RpcError {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn full_download_queue_cannot_erase_unknown_length_error() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_tx, changes) = tokio::sync::watch::channel(0);
+        let body = receive_body(Box::new(io::Cursor::new(vec![1u8; CHUNK * 3])), None, None,
+            now_ms() + 1_000, true, changes, slots.clone().acquire_owned().await.unwrap());
+        // The first two chunks fill the queue. Leave the third blocked past
+        // both the idle timeout and the old error-enqueue timeout.
+        let _released = slots.acquire().await.unwrap();
+        let error = body.collect().await.err().expect("timed out producer reported EOF");
+        assert_eq!(error.downcast_ref::<RpcError>().unwrap().code, ErrorCode::DeadlineExceeded);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_length_clean_eof_is_preserved() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_tx, changes) = tokio::sync::watch::channel(0);
+        let body = receive_body(Box::new(io::Cursor::new(b"abc")), None, None,
+            now_ms() + 1_000, true, changes, slots.acquire_owned().await.unwrap());
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "abc");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_attachment_exceeds_five_minutes_but_stall_expires() {
+        let bytes = AtomicU64::new(0);
+        let work = async {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                bytes.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let deadline = Duration::from_secs(300);
+        assert_eq!(transfer_timeout(deadline, true, &bytes, work).await, Ok(()));
+        assert!(transfer_timeout(deadline, true, &bytes, std::future::pending::<()>()).await.is_err());
+    }
+
     #[tokio::test]
     async fn payload_progress_extends_only_the_renewable_lease() {
         let bytes = AtomicU64::new(0);

@@ -376,7 +376,7 @@ def receipt(folder):
             return unknown if recover(folder, unknown) else None
         original = dict(row)
         active = recover(folder,row) if row.get('lifetime_version') == 1 else legacy(folder,row)
-        if not active and row['phase'] == 'running' and (row.get('started') or time.time()-row.get('created',0)>15):
+        if not active and row['phase'] == 'running' and (row.get('started') or time.time()-row.get('attempt_started',row.get('created',0))>15):
             message='复制进程已中断。已写入的文件保留，可查看文件明细。'
             row.update(phase='cancelled' if (folder/'cancel').exists() else 'error', error=message,
                        failure={'code':'interrupted','message':message})

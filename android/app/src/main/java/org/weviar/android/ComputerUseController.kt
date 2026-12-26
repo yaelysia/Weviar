@@ -94,7 +94,7 @@ internal class NativeAndroidControlBridge(context: Context) : PlatformAndroidCon
                 .put("result", ComputerUse.status(application)).toString()
             execute = method == "execute"
             val expected = if (execute) request.getLong("control_generation") else generation.get()
-            val valid = { !execute || generation.get() == expected }
+            val valid = { generation.get() == expected }
             if (!valid()) return ComputerUse.failure("session_ended", "控制会话已结束。").toString()
             val state = ComputerUse.status(application)
             if (!state.getBoolean("available")) return ComputerUse.failure(

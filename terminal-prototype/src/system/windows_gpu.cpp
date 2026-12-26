@@ -23,17 +23,27 @@ extern "C" int wevia_discrete_gpu(void (*emit)(const char*, size_t, void*), void
             success = 1;
             for (uint32_t i = 0; i < list->GetAdapterCount(); ++i) {
                 IDXCoreAdapter* adapter = nullptr;
-                if (FAILED(list->GetAdapter(i, __uuidof(IDXCoreAdapter), reinterpret_cast<void**>(&adapter)))) continue;
+                if (FAILED(list->GetAdapter(i, __uuidof(IDXCoreAdapter), reinterpret_cast<void**>(&adapter)))) {
+                    success = 0;
+                    continue;
+                }
                 bool hardware = false, integrated = true;
                 size_t size = 0;
-                if (SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::IsHardware, sizeof(hardware), &hardware)) && hardware
-                    && SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::IsIntegrated, sizeof(integrated), &integrated)) && !integrated
-                    && SUCCEEDED(adapter->GetPropertySize(DXCoreAdapterProperty::DriverDescription, &size)) && size > 1 && size <= 4096) {
-                    std::vector<char> name(size, 0);
-                    if (SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::DriverDescription, size, name.data()))) {
-                        size_t length = 0;
-                        while (length < size && name[length]) ++length;
-                        emit(name.data(), length, context);
+                if (FAILED(adapter->GetProperty(DXCoreAdapterProperty::IsHardware, sizeof(hardware), &hardware)) ||
+                    (hardware && FAILED(adapter->GetProperty(DXCoreAdapterProperty::IsIntegrated, sizeof(integrated), &integrated)))) {
+                    success = 0;
+                } else if (hardware && !integrated) {
+                    if (FAILED(adapter->GetPropertySize(DXCoreAdapterProperty::DriverDescription, &size)) || size <= 1 || size > 4096) {
+                        success = 0;
+                    } else {
+                        std::vector<char> name(size, 0);
+                        if (FAILED(adapter->GetProperty(DXCoreAdapterProperty::DriverDescription, size, name.data())) || !name[0]) {
+                            success = 0;
+                        } else {
+                            size_t length = 0;
+                            while (length < size && name[length]) ++length;
+                            emit(name.data(), length, context);
+                        }
                     }
                 }
                 adapter->Release();

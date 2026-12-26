@@ -29,6 +29,11 @@ internal object AndroidUpdater {
         observer = listener
         listener?.invoke(state)
     }
+    fun checkCache(context: Context) {
+        if (state.ready && !apk(context).isFile)
+            publish(UpdateStatus("安装包缓存已清除，请重新检查版本。"))
+    }
+
     private fun publish(next: UpdateStatus) {
         state = next
         observer?.invoke(next)

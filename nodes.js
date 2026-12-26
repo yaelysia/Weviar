@@ -288,6 +288,8 @@ function peerState(peer) {
         return {label: '受限', tone: 'warn', hint: '本机还没有启用手机接入，所以连不上这台手机。在「设置」的「织域成员」里启用。'};
     if (!phone && peer.result?.ssh_connected)
         return {label: '受限', tone: 'warn', hint: '能登录 SSH，但没有读到织域的信息。请确认织域正在那台设备上运行。'};
+    if (peer.probe_state === 'suspect')
+        return {label: '疑似离线', tone: 'warn', hint: '最近的连接检查失败，可以重试。'};
     return {label: '离线', tone: 'none', offline: true, hint: phone ? '请确认手机能上网，手机上的织域没有被系统关闭，再检查一次连接。'
         : '请确认它已开机并能上网，织域正在运行，再检查一次连接。'};
 }
@@ -405,8 +407,8 @@ function resourceRows() {
 const systemMount = /^\/(boot|snap|run|dev|proc|sys|var\/(snap|lib\/(docker|containers?|lxd|lxc|kubelet|snapd)))(\/|$)/;
 const systemFiles = new Set(['squashfs', 'tmpfs', 'devtmpfs', 'overlay', 'iso9660', 'erofs']);
 function mainDisks(sample) {
-    const all = sample?.disks || [], main = all.filter(disk => !systemMount.test(disk.path) && !systemFiles.has(disk.filesystem));
-    return main.length ? main : all;
+    return (sample?.disks || []).filter(disk => disk.path === '/' ||
+        (!systemMount.test(disk.path) && !systemFiles.has(disk.filesystem)));
 }
 const fullestDisk = sample => mainDisks(sample).filter(disk => disk.total > 0 && Number.isFinite(disk.available))
     .sort((a, b) => a.available / a.total - b.available / b.total)[0];
@@ -443,7 +445,8 @@ function drawOverviewDevices(rows) {
         }
         update(2, percentOf(sample.cpu?.percent), () => txt(percentOf(sample.cpu?.percent)));
         update(3, resourceBytes(sample.memory?.available), () => txt(resourceBytes(sample.memory?.available)));
-        const gpus = (sample.gpus || []).map(gpu => resourceBytes(gpu.memory?.available)).join('，');
+        const gpus = sample.gpu_sampled_at && staleResource({sampled_at: sample.gpu_sampled_at})
+            ? '等待显存数据' : (sample.gpus || []).map(gpu => resourceBytes(gpu.memory?.available)).join('，');
         update(4, gpus, () => txt(gpus));
         const disk = fullestDisk(sample), text = disk ? disk.path + ' 剩 ' + resourceBytes(disk.available) : '';
         update(5, [text, disk && nearlyFull(disk)], () => txt(text, disk && nearlyFull(disk) ? 'near' : ''));
@@ -481,15 +484,18 @@ function renderResources() {
     show('device-sample-time', sampleTime(sample?.sampled_at * 1000, stale));
     const source = storageSource(id), canBrowse = isLocal || Boolean(source?.connection);
     $('device-open-storage').disabled = !canBrowse;
-    updateList('resource-detail', [id, sample?.cpu, sample?.memory, sample?.gpus], () => {
+    const gpuTime = sample?.gpu_sampled_at ? WeviarUI.updated(sample.gpu_sampled_at * 1000) : '';
+    updateList('resource-detail', [id, sample?.cpu, sample?.memory, sample?.gpus, sample?.gpu_status, gpuTime], () => {
         if (!sample) return ['CPU 占用', '可用内存', '可用显存'].map(label => metric(label, '…', '等待资源数据'));
         const {cpu, memory, gpus = []} = sample;
         return [
             metric('CPU 占用', percentOf(cpu?.percent), [cpu?.logical && cpu.logical + ' 核', cpu?.model].filter(Boolean).join('，'), cpu?.percent, 100),
             metric('可用内存', resourceBytes(memory?.available), memoryNote(memory), memory?.used, memory?.total),
             ...gpus.map(gpu => metric('可用显存', resourceBytes(gpu.memory?.available),
-                [gpu.name, Number.isFinite(gpu.percent) && '占用 ' + percentOf(gpu.percent)].filter(Boolean).join('，'), gpu.memory?.used, gpu.memory?.total)),
-            gpus.length ? null : metric('显卡', '没有独立显卡')
+                [gpu.name, Number.isFinite(gpu.percent) && '占用 ' + percentOf(gpu.percent),
+                    sample.gpu_status === 'partial' && '仅列出已识别的显卡', gpuTime].filter(Boolean).join('，'),
+                gpu.memory?.used, gpu.memory?.total)),
+            gpus.length ? null : metric('显卡', sample.gpu_status === 'complete' ? '没有独立显卡' : '未取得显卡信息', gpuTime)
         ];
     });
     updateList('device-disks', [id, source?.connection, canBrowse, sample?.disks, WeviarUI.assistantReady()], () => {
@@ -1025,7 +1031,7 @@ function renderMembers() {
         const local = member.local === true, peer = findPeer(member.endpoint);
         const state = local ? {label: '本机', tone: 'good'} : peer ? peerState(peer) : {label: '受限', tone: 'warn'};
         return {member, local, label: state.label, tone: state.tone, name: devices.get(member.endpoint)?.name || member.name || member.endpoint,
-            phone: !local && isPhone(peer, member), sync: local ? '' : memberProjectSync(mesh.project_sync?.[member.endpoint])};
+            phone: !local && isPhone(peer, member), sync: local ? '' : mesh.sync_errors?.[member.endpoint] || (isPhone(peer, member) ? '' : memberProjectSync(mesh.project_sync?.[member.endpoint]))};
     });
     const conflicts = new Map((mesh.conflicts || []).map(member => [member.member + '/' + member.incarnation,
         {member, conflict: true, local: member.local === true, label: '身份冲突', tone: 'warn', name: member.name || member.endpoint}]));
@@ -1371,12 +1377,14 @@ function transferEnds(job) {
     return [device(job.source), device(job.destination)];
 }
 function transferState(job) {
+    if (job.phase === 'unknown') return ['待核实', 'warn'];
     if (job.phase !== 'running') return job.failure?.code === 'conflict' ? ['有同名文件', 'warn']
         : ({queued: ['排队中', 'none'], complete: ['已完成', 'none'], cancelled: ['已停止', 'none'], error: [job.lifecycle === 'not_started' ? '没有开始' : '失败', 'error']})[job.phase] || [job.phase || '未知', 'none'];
     return job.lifecycle === 'preparing' ? ['准备中', 'busy'] : job.lifecycle === 'unknown' ? ['待核对', 'warn'] : job.lifecycle === 'recovering' ? ['正在核对', 'busy'] : ['传输中', 'busy'];
 }
 const transferRatio = job => job.phase === 'complete' ? 1 : job.total > 0 ? Math.max(0, Math.min(1, (job.bytes || 0) / job.total)) : 0;
 function transferText(job) {
+    if (job.phase === 'unknown') return job.lifecycle_error || '打开文件明细可再次核对远端回执。';
     const helped = job.mode === 'segmented' && job.assisted_bytes > 0 ? '其他设备协助接收 ' + resourceBytes(job.assisted_bytes) : '';
     if (job.phase !== 'running') return job.failure?.message || job.error || (job.phase !== 'complete' ? '' : [job.total > 0 && '共 ' + resourceBytes(job.total), helped].filter(Boolean).join('，'));
     if (job.lifecycle === 'preparing') return (job.preparing ? '正在' + job.preparing + '，' : '') + '还没有开始传输';
@@ -1456,7 +1464,6 @@ function render() {
     // 工作区只属于会话页，中控侧栏在中控页里没有意义。
     if ((WeviarUI.side.key === 'work' && active !== AGENTS) || (WeviarUI.side.key === 'ai' && active === HOME)) WeviarUI.side.close();
     if (active !== AGENTS) agentPage?.suspend();
-    if (typeof createMessages === 'function' && (active === MESSAGES || messagePage)) messagesPage().visible(active === MESSAGES);
     if (active !== DEVICE) leaveManagement();
     if (active !== SETTINGS) shownSetting = '';
     drawActivity();
@@ -1467,6 +1474,7 @@ function render() {
         const page = {[AGENTS]: agentsView, [STORAGE]: () => storageView, [PROJECTS]: () => projectView, [MESSAGES]: messagesPage}[active]();
         page.visit?.(trails[active]);
     }
+    if (typeof createMessages === 'function' && (active === MESSAGES || messagePage)) messagesPage().visible(active === MESSAGES);
     if (active === HOME) homePage()?.show(layout.run);
     else if (active === DEVICE) {
         renderDeviceList();
