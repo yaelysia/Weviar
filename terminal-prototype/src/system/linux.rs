@@ -73,7 +73,18 @@ fn mount_paths(table: &[u8], is_dir: impl Fn(&OsStr) -> bool) -> Vec<(OsString, 
     }
     paths.sort();
     paths.dedup_by(|left, right| left.0 == right.0);
-    paths.truncate(128);
+    // Preserve the root and data volumes ahead of package/container
+    // mounts, which the device panel excludes from storage warnings.
+    if paths.len() > 128 {
+        paths.sort_by_key(|(path, kind)| {
+            let path = Path::new(path);
+            path != Path::new("/") && (matches!(kind.as_str(), "squashfs" | "tmpfs" | "devtmpfs" |
+                "overlay" | "iso9660" | "erofs") || ["/boot", "/snap", "/run", "/dev", "/proc", "/sys",
+                "/var/snap", "/var/lib/docker", "/var/lib/container", "/var/lib/containers", "/var/lib/lxd",
+                "/var/lib/lxc", "/var/lib/kubelet", "/var/lib/snapd"].iter().any(|prefix| path.starts_with(prefix)))
+        });
+        paths.truncate(128);
+    }
     paths
 }
 
@@ -218,6 +229,17 @@ malformed";
         assert_eq!(paths.iter().map(|(path, _)| path).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
         assert_eq!(paths.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>(),
             ["overlay", "bcachefs", "ext4", "ext4", "zfs", "zfs"]);
+    }
+
+    #[test]
+    fn package_mounts_cannot_crowd_out_data_volumes() {
+        let mut table: String = (0..127).map(|id|
+            format!("1 0 7:{id} / /snap/pkg{id} rw - squashfs /dev/loop{id} ro\n")).collect();
+        table.push_str("2 0 8:1 / / rw - ext4 /dev/sda rw\n3 0 8:2 / /srv/data rw - xfs /dev/sdb rw\n");
+        let paths = mount_paths(table.as_bytes(), |_| false);
+        assert_eq!(paths.len(), 128);
+        assert_eq!(paths[0].0, OsStr::new("/"));
+        assert_eq!(paths[1].0, OsStr::new("/srv/data"));
     }
 
     #[test]

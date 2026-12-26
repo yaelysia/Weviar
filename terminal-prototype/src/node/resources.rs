@@ -167,7 +167,13 @@ fn linux_gpu_names(vulkan: &str, listing: &str) -> Vec<Value> {
     for row in listing.lines() {
         let Some((_, description)) = row.split_once(char::is_whitespace) else { continue; };
         let Some((kind, name)) = description.trim_start().split_once(':') else { continue; };
-        if !matches!(kind, "VGA compatible controller" | "3D controller" | "Display controller") { continue; }
+        // -nn prints a numeric PCI class before the colon. Prefer the
+        // class code so a localized description doesn't hide an adapter.
+        let display = match kind.rsplit_once('[').and_then(|(_, code)| code.strip_suffix(']')) {
+            Some(code) => matches!(code, "0300" | "0302" | "0380"),
+            None => matches!(kind, "VGA compatible controller" | "3D controller" | "Display controller"),
+        };
+        if !display { continue; }
         let name = name.trim();
         if let Some((vendor, device)) = pci_identity(name) {
             // A known integrated/virtual adapter must not be reintroduced by
@@ -325,6 +331,11 @@ mod tests {
             json!({"name":"NVIDIA GeForce RTX 3060"}),
             json!({"name":"AMD Radeon RX 7800 XT [1002:747e]"})
         ]);
+        let numbered = pci.replace("VGA compatible controller:", "VGA compatible controller [0300]:")
+            .replace("3D controller:", "3D controller [0302]:");
+        assert_eq!(linux_gpu_names(vulkan, &numbered), linux_gpu_names(vulkan, pci));
+        let only_pci = "01:00.0 Display [0380]: NVIDIA GeForce RTX 3080 [10de:2206]\\n01:00.1 Audio [0403]: NVIDIA GeForce RTX 4090";
+        assert_eq!(linux_gpu_names("", only_pci), [json!({"name":"NVIDIA GeForce RTX 3080 [10de:2206]"})]);
         assert_eq!(gpu_model_key("NVIDIA Corporation GA106 [GeForce RTX 3060] [10de:2504] (rev a1)"),
             gpu_model_key("NVIDIA GeForce RTX 3060"));
     }
