@@ -334,6 +334,7 @@ class WorkbenchCheck(Workbench, unittest.TestCase):
                 stop.set();thread.join(2)
         self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
         self.assertEqual(rs.log_chunk(control,offset)['offset'],offset)
+        self.assertEqual(zlib.decompress(base64.b64decode(rs.log_chunk(control, 0)['chunk'])), raw)
 
     def test_remote_feed_transport_reads_frames_without_invoking_claude(self):
         import base64,zlib

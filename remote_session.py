@@ -473,7 +473,7 @@ def log_tail(path, characters=5000):
     except FileNotFoundError:return ''
 
 
-def log_chunk(control, offset, max_bytes=1024*1024):
+def read_page(control, offset, max_bytes):
     log = control/'stream.jsonl'
     try:
         total = log.stat().st_size
@@ -496,6 +496,10 @@ def session_status(control):
         state = {'phase': 'not_started'}
     return {'state': state, 'alive': alive(control), 'native': native_status(control, state),
             'stderr': log_tail(control/'cli.stderr')}
+
+
+def log_chunk(control, offset, max_bytes=1024*1024):
+    return wire_page(read_page(control, offset, max_bytes))
 
 
 def wire_page(page):
@@ -538,7 +542,7 @@ def output_frames(x, control, wait):
             status, version, heartbeat = comparable, stamp, time.monotonic() + 5
         # Large records must also fit through a slow SSH/Windows stdio path.
         page = (dict(offset=offset, eof=True, chunk=b'') if x.get('control_only')
-                else log_chunk(control, offset, 64*1024))
+                else read_page(control, offset, 64*1024))
         if due or changed or page['offset'] != offset:
             offset = page['offset']
             yield current, changed, page
@@ -1423,9 +1427,9 @@ def dispatch(x):
         return {'stopping': True}
     if op == 'poll':
         offset = int(x.get('offset', 0))
-        page = (dict(offset=offset, eof=True, chunk=b'') if x.get('control_only')
+        page = (wire_page(dict(offset=offset, eof=True, chunk=b'')) if x.get('control_only')
                 else log_chunk(control, offset, x.get('max_bytes', 1024*1024)))
-        return {**session_status(control), **wire_page(page)}
+        return {**session_status(control), **page}
     if op == 'capture':
         if not re.fullmatch(r'[a-z]_[a-f0-9]{24}', x['snapshot']):
             raise ValueError('Invalid snapshot id')
