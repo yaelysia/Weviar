@@ -69,13 +69,7 @@ def configure(route, values):
         raise ValueError('无效的 Claude 权限模式')
     settings = {k:values[k] for k in ('model','effort') if k in values}
     if settings:
-        result = native_runtime.apply(route,settings)['runtime']
-        applied = result.get('applied')
-        if applied is not None and settings.get('model') and applied.get('model') != settings['model']:
-            aliases = model_catalog.status(sessions.project_id(route)).get('models',[])
-            if not any(row.get('value') == settings['model'] and row.get('resolvedModel') == applied.get('model')
-                       and applied.get('model') for row in aliases):
-                raise ValueError('执行端未确认所选模型，请刷新后核对')
+        native_runtime.apply(route,settings)
     if mode:
         with wb.session_start_lock(route):
             state = wb.state(route)
