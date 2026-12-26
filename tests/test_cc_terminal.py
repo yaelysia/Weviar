@@ -239,6 +239,49 @@ class TerminalReattachment(unittest.TestCase):
         self.assertTrue(wb.confirm_awaiting_input(self.route,identifier,self.foreground))
         self.assertFalse(list(wb.awaiting_inputs(self.route)))
 
+    def test_takeover_rechecks_native_receipts_and_only_releases_reviewed_unknowns(self):
+        import activity
+        (self.markers/f'{self.pid}.json').unlink()
+        sid, identifier = self.foreground, str(uuid.uuid4())
+        message = {'id':identifier, 'text':'原指令', 'delivery':'queued'}
+        wb.await_input(self.route, message, {'delivery_state':'submitted','session_id':sid})
+        status = {'delivery_state':'queued','session_id':sid}
+        def take(reviewed):
+            return cc.open_session(self.project,sid,False,30,100,reviewed_inputs=reviewed)
+        with patch.dict(cc.os.environ,{'WEVIA_CLAUDE_STATE':str(wb.STATE)}), \
+                patch.object(cc.sessions,'catalog',return_value={'sessions':[{'session_id':sid}]}), \
+                patch.object(cc,'rpc',return_value={'ended':True,'pid':311,'id':'opened'}), \
+                patch.object(wb,'rpc',return_value={'messages':{identifier:status}}) as receipts, \
+                patch.object(cc,'cli_command',return_value=('claude',[])) as command:
+            with self.assertRaisesRegex(ValueError, '交付状态'):
+                take([identifier])
+            status['delivery_state']='uncertain'
+            self.assertEqual(take([])['input_review'],[{'id':identifier,'preview':'原指令','attachments':0}])
+            with self.assertRaisesRegex(ValueError,'已变化'):
+                take([str(uuid.uuid4())])
+            outbox=wb.folder(self.route)/'outbox'/'pending.json'
+            wb.bridge.save(outbox, message)
+            with self.assertRaisesRegex(ValueError,'交付状态'):
+                take([identifier])
+            outbox.unlink()
+            command.assert_not_called()
+            self.assertEqual(take([identifier])['terminal'],'opened')
+            self.assertTrue(all(call.args[1]=='message_status' for call in receipts.call_args_list))
+        self.assertFalse(list(wb.awaiting_inputs(self.route)))
+        self.assertEqual(wb.read(wb.folder(self.route)/'reviewed-cli'/identifier)['message'],message)
+        self.assertFalse(activity.with_input_receipts(self.route,[message])[0].get('cli_confirmed'))
+
+    def test_takeover_late_receipt_needs_no_manual_review(self):
+        import activity
+        sid, identifier = self.foreground, str(uuid.uuid4())
+        message = {'id':identifier, 'text':'原指令', 'delivery':'queued'}
+        wb.await_input(self.route, message, {'delivery_state':'submitted','session_id':sid})
+        status = {'delivery_state':'confirmed','session_id':sid}
+        with patch.object(wb,'rpc',return_value={'messages':{identifier:status}}):
+            self.assertIsNone(cc.review_stopped_inputs(self.route, sid, []))
+        self.assertTrue(activity.with_input_receipts(self.route,[message])[0]['cli_confirmed'])
+        self.assertFalse(list(wb.awaiting_inputs(self.route)))
+
     def test_terminal_upload_keeps_one_copy_and_discards_only_unclaimed_files(self):
         import io, attachments
         args = dict(terminal=self.terminal,session=self.foreground,action='attachment',name='demo file')

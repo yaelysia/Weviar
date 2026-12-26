@@ -965,7 +965,48 @@ def parked_binding(project, identifier, pids, terminal):
             return info
 
 
-def open_session(project, identifier, fresh, rows, cols, *, continuation=None, terminal=None):
+def review_stopped_inputs(route, sid, reviewed):
+    """Only an interactive user may release unknown receipts. Never mark them sent."""
+    import attachments
+    if not isinstance(reviewed, list):
+        raise ValueError('原会话仍有待交付的消息，请先核对交付状态')
+    # cc-open runs on the execution account. Check for a late native receipt
+    # before offering a review and again before accepting the user's decision.
+    wb.refresh_input_receipts(route, stopped=True)
+    base = wb.folder(route)
+    with wb.LOCK:
+        if any((base/'outbox').glob('*.json')):
+            raise ValueError('原会话仍有待交付的消息，请先核对交付状态')
+        pending = sorted(wb.awaiting_inputs(route))
+        if not pending:
+            return
+        batch = [(path, wb.read(path, {})) for path in pending[:5]]
+        entries = []
+        for path, receipt in batch:
+            if (receipt.get('session_id') or wb.state(route).get('session_id')) != sid:
+                raise ValueError('待核对的消息不属于当前会话，请检查原会话')
+            if receipt.get('delivery_state') not in ('uncertain', 'legacy_unverified'):
+                raise ValueError('原会话仍有待交付的消息，请先在受管会话核对交付状态')
+            message = receipt.get('message', {})
+            text = ' '.join(message.get('text', '').split())
+            entries.append({'id':path.name, 'preview':text[:120] + ('…' if len(text)>120 else ''),
+                            'attachments':len(message.get('attachments', ()))})
+        if not reviewed:
+            return {'input_review':entries}
+        if reviewed != [path.name for path, _ in batch]:
+            raise ValueError('待核对的消息已变化，请重新打开会话')
+        archive = base/'reviewed-cli'
+        archive.mkdir(exist_ok=True)
+        for path, receipt in batch:
+            for item in receipt.get('message', {}).get('attachments', ()):
+                (attachments.path(route, item['id'])/'draft').unlink(missing_ok=True)
+            path.replace(archive/path.name)
+        if len(pending) > len(batch):
+            return {'more_inputs':True}
+        wb.update_state(route, input_receipts_pending=False)
+
+
+def open_session(project, identifier, fresh, rows, cols, *, continuation=None, terminal=None, reviewed_inputs=None):
     import remote_session
     identifier = sessions.validate_id(identifier)
     with wb.session_start_lock('interactive:' + identifier):
@@ -1010,8 +1051,12 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
             if ((control/'session.json').exists() and remote_session.alive(control)
                     or remote_session.legacy_session_running(cwd, identifier)):
                 raise ValueError('该会话仍在原进程中运行，退出后可从这里接续')
-            if any((wb.folder(route)/'outbox').glob('*.json')) or any(wb.awaiting_inputs(route)):
+            if any((wb.folder(route)/'outbox').glob('*.json')):
                 raise ValueError('原会话仍有待交付的消息，请先核对交付状态')
+            if any(wb.awaiting_inputs(route)):
+                review = review_stopped_inputs(route, identifier, reviewed_inputs)
+                if review:
+                    return review
             fresh = bool(state.get('fresh_session') and not sessions.has_conversation(route) and not row)
         cli, prefix = cli_command()
         if not route:

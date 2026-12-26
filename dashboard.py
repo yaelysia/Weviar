@@ -860,9 +860,11 @@ class Handler(HTTPHandler):
             if wb.NODE_STATE and url.path == '/api/cc-open':
                 import cc_terminal
                 result = cc_terminal.open_session(project,value['session'],value.get('new') is True,
-                                                  value.get('rows',32),value.get('cols',100),terminal=value.get('terminal'))
-                result = {k:result[k] for k in ('terminal','session','route')}
-                result['project'] = sessions.project_id(result['route'])
+                                                  value.get('rows',32),value.get('cols',100),terminal=value.get('terminal'),
+                                                  reviewed_inputs=value.get('reviewed_inputs'))
+                if 'input_review' not in result and 'more_inputs' not in result:
+                    result = {k:result[k] for k in ('terminal','session','route')}
+                    result['project'] = sessions.project_id(result['route'])
             elif wb.NODE_STATE and url.path == '/api/cc-stream':
                 import cc_terminal
                 if self.headers.get('Upgrade') != 'weviar-cc-v1':

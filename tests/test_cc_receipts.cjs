@@ -26,3 +26,24 @@ for(const changed of [false,true]){
     assert.equal(context.editor.value,'other');
     context.chat=owner;context.editor.value='sent';
 }
+
+async function reviewBeforeTakeover(){
+    const ui=fs.readFileSync('cc.js','utf8');
+    run(ui.slice(ui.indexOf('async function requestTerminalOpen('),ui.indexOf('async function openSession(')));
+    const requests=[];
+    context.request=async (url,args)=>{
+        assert.equal(url,'/api/cc-open');
+        requests.push([...args.reviewed_inputs]);
+        return !args.reviewed_inputs.length?{input_review:[{id:'receipt',preview:'原消息',attachments:2}]}:{terminal:'live'};
+    };
+    context.confirm=text=>{assert.ok(text.includes('原消息')&&text.includes('附件 2 个'));return false};
+    await assert.rejects(context.requestTerminalOpen({},()=>true),/已保留/);
+    context.confirm=()=>true;
+    assert.equal((await context.requestTerminalOpen({},()=>true)).terminal,'live');
+    assert.deepEqual(requests,[[],[],['receipt']]);
+    let active=true;
+    context.request=async()=>{active=false;return {input_review:[{id:'stale'}]}};
+    context.confirm=()=>assert.fail('stale prompt from another session');
+    await context.requestTerminalOpen({},()=>active);
+}
+reviewBeforeTakeover().catch(error=>{console.error(error);process.exitCode=1});

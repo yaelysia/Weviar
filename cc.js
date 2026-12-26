@@ -281,6 +281,21 @@ function size(){
     return {cols:Math.max(12,Math.min(500,Math.floor(box.clientWidth/(bounds.width/term.cols)))),
         rows:Math.max(4,Math.min(300,Math.floor(box.clientHeight/(bounds.height/term.rows))))};
 }
+async function requestTerminalOpen(args,current){
+    let reviewed_inputs=[];
+    while(current()){
+        const data=await request('/api/cc-open',{...args,reviewed_inputs});
+        if(!current())return;
+        if(data.more_inputs){reviewed_inputs=[];continue}
+        if(!data.input_review)return data;
+        const preview=data.input_review.map(row=>'• '+(row.preview||'消息 '+row.id.slice(0,8))+
+            (row.attachments?'（附件 '+row.attachments+' 个）':'')).join('\n');
+        if(!confirm('上次受管会话已退出，以下消息是否送达仍未确认。\n\n'+preview+
+            '\n\n请核对原会话记录。确认后保留这些消息的原记录并继续打开终端，不会重新发送。'))
+            throw Error('已保留待核对的消息，尚未打开终端');
+        reviewed_inputs=data.input_review.map(row=>row.id);
+    }
+}
 async function openSession(sid,fresh,title,running=null){
     const id=running?.project||project;
     if(!id)return;
@@ -291,7 +306,7 @@ async function openSession(sid,fresh,title,running=null){
     setStatus('正在连接 Claude…');
     let data;
     try{
-        data=await request('/api/cc-open',{id,session:sid,new:fresh,terminal:running?.terminal,...size()});
+        data=await requestTerminalOpen({id,session:sid,new:fresh,terminal:running?.terminal,...size()},()=>seq===selection);
         if(seq!==selection)return;
         if(data.project&&data.project!==id||data.session!==sid)await followSession(data.project||id,data.session,title,seq);
     }
