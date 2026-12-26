@@ -34,8 +34,7 @@ fn phase_active(phase:&Value)->bool{
 }
 fn record(state:&Path,row:&Value)->Result<()>{
     let path=record_path(state,str_field(row,"request_id")?)?;
-    super::super::write_json(&path,row)?;
-    fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
+    crate::node::replace_json(&path, row)?.sync_all()?;
     Ok(())
 }
 fn member(state:&Path,id:&str)->Result<MemberRef>{

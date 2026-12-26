@@ -125,10 +125,8 @@ impl Routes {
         // Unlike a durable receipt this hint may be dropped on contention.
         // Do not stall a live SSH stream retrying a Windows sharing violation.
         if let Some(parent) = self.file.parent() {
-            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
-                if serde_json::to_writer(&mut tmp, &history).is_ok() {
-                    let _ = tmp.persist(&self.file);
-                }
+            if let Ok(tmp) = crate::node::json_temp(parent, &history) {
+                let _ = tmp.persist(&self.file);
             }
         }
     }

@@ -163,8 +163,7 @@ impl Node {
             row = json!({"owner":owner,"peer":peer,"request_id":id,"item":item,"time":now(),
                 "files":files,"delivery":"unknown"});
             // Reserve the ID before dispatch, even across concurrent browser tabs.
-            let mut journal = tempfile::NamedTempFile::new_in(&out)?;
-            serde_json::to_writer(&mut journal, &row)?;
+            let journal = crate::node::json_temp(&out, &row)?;
             journal.as_file().sync_all()?;
             journal.persist_noclobber(&path).context("此消息已经提交或无法持久保存，请查询原回执。")?;
             op

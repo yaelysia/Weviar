@@ -71,12 +71,7 @@ impl Drop for StorageChild {
     }
 }
 
-pub(super) fn persist(path: &Path, value: &Value) -> Result<()> {
-    crate::node::write_json(path,value)?;
-    OpenOptions::new().write(true).open(path)?.sync_all()?;
-    #[cfg(unix)] File::open(path.parent().context("缺少复制记录目录。")?)?.sync_all()?;
-    Ok(())
-}
+pub(super) use crate::node::sync_json as persist;
 
 pub(super) enum Lease<'a> { Stdout, Stderr, Log(&'a File) }
 

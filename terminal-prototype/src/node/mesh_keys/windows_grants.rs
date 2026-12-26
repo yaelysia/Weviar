@@ -238,17 +238,8 @@ pub fn install(state: &Path, owner: &str) -> Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
     io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut staged)?;
     staged.as_file().sync_all()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match staged.persist(&target) {
-            Ok(_) => break,
-            Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < deadline => {
-                staged = error.file;
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => return Err(error.error).context("无法替换受保护的 SSH 授权助手。"),
-        }
-    }
+    node::replace_with_retry(staged, &target, Duration::from_secs(3), Duration::from_millis(100))
+        .context("无法替换受保护的 SSH 授权助手。")?;
     record.revision = PROJECTION_REVISION;
     write_json(&dir.join("binding.json"), &serde_json::to_value(&record)?)?;
     // A retry after interruption verifies the existing service configuration

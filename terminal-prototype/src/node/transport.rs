@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) mod broker;
 
@@ -81,21 +81,8 @@ pub fn atomic(path: &Path, data: &[u8], executable: bool) -> Result<()> {
     }
     #[cfg(windows)]
     let _ = executable;
-    let end = Instant::now() + Duration::from_secs(1);
-    loop {
-        match tmp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(e)
-                if cfg!(windows)
-                    && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
-                    && Instant::now() < end =>
-            {
-                tmp = e.file;
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(e.error.into()),
-        }
-    }
+    super::publish(tmp, path)?;
+    Ok(())
 }
 
 // Invitation import never authorizes a key by itself. This operation is only

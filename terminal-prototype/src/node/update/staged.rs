@@ -34,12 +34,7 @@ pub(crate) fn valid_id(id:&str)->bool{
 fn lock(path:&Path)->Result<File>{
     Ok(OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?)
 }
-fn record(path:&Path,value:&Value)->Result<()>{
-    write_json(path,value)?;
-    OpenOptions::new().write(true).open(path)?.sync_all()?;
-    #[cfg(unix)] File::open(path.parent().context("状态文件缺少目录。")?)?.sync_all()?;
-    Ok(())
-}
+use crate::node::sync_json as record;
 fn now()->u64{
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }

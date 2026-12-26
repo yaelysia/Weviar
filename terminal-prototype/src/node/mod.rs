@@ -125,26 +125,61 @@ pub fn json_file(path: &Path) -> Result<Value> {
     )?)
 }
 
-pub fn write_json(path: &Path, value: &Value) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("状态文件缺少父目录")?)?;
-    serde_json::to_writer(&mut temp, value)?;
-    writeln!(temp)?;
-    temp.flush()?;
-    let deadline = Instant::now() + Duration::from_secs(1);
+/// Keep serialization bounded even for large journals. A failed flush must
+/// leave the previous file intact, so only publish after this returns.
+pub(crate) fn json_to(writer: impl Write, value: &impl serde::Serialize) -> Result<()> {
+    let mut out = io::BufWriter::new(writer);
+    serde_json::to_writer(&mut out, value)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub(crate) fn json_temp(parent: &Path, value: &impl serde::Serialize) -> Result<tempfile::NamedTempFile> {
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    json_to(&mut temp, value)?;
+    Ok(temp)
+}
+
+// Publish the already prepared file. Only the caller knows which ACL, mode
+// and durability its contents require.
+pub(crate) fn publish(temp: tempfile::NamedTempFile, path: &Path) -> Result<File> {
+    replace_with_retry(temp, path, Duration::from_secs(1), Duration::from_millis(20))
+}
+
+fn replace_with_retry(mut temp: tempfile::NamedTempFile, path: &Path,
+                      timeout: Duration, interval: Duration) -> Result<File> {
+    let deadline = Instant::now() + timeout;
     loop {
         match temp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(e)
-                if cfg!(windows)
-                    && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
-                    && Instant::now() < deadline =>
+            Ok(file) => return Ok(file),
+            Err(e) if cfg!(windows) && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
+                && Instant::now() < deadline =>
             {
                 temp = e.file;
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(interval);
             }
             Err(e) => return Err(e.error.into()),
         }
     }
+}
+
+fn replace_json(path: &Path, value: &Value) -> Result<File> {
+    let mut temp = json_temp(path.parent().context("状态文件缺少父目录")?, value)?;
+    writeln!(temp)?;
+    temp.flush()?;
+    publish(temp, path)
+}
+
+pub fn write_json(path: &Path, value: &Value) -> Result<()> {
+    replace_json(path, value)?;
+    Ok(())
+}
+
+pub(crate) fn sync_json(path: &Path, value: &Value) -> Result<()> {
+    replace_json(path, value)?.sync_all()?;
+    #[cfg(unix)]
+    File::open(path.parent().context("状态文件缺少目录。")?)?.sync_all()?;
+    Ok(())
 }
 
 pub fn version(app: &Path) -> Result<String> {
