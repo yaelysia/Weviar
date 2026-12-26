@@ -1266,6 +1266,7 @@ function createAgentPage(request){
             for(const echo of p.echoes){
                 if(result.delivered_id===echo.id)echo.show('已送达','good');
                 else if(result.queued_ids?.includes(echo.id))echo.show('已排队','none');
+                else if(result.failed_input?.id===echo.id)echo.show(result.failed_input.error,'bad');
             }
             if(result.mode)p.mode=result.mode;
             if(result.model)p.currentModel=result.model;
@@ -1294,7 +1295,7 @@ function createAgentPage(request){
                 idle=0;
                 return result.pending?.length?1000:p.tail?.revision!=null?100:600;
             }
-            if(phase==='error' && !p.sendError)note('Claude Code 异常停止。请先在协作台核对。',true);
+            if(phase==='error' && !p.sendError)note(result.error || 'Claude Code 异常停止。请先在协作台核对。',true);
             if(wasActive)feed.refresh(false,p.target.device);
             return [750,1800][idle++]||5000;
         },sent?0:p.reading?200:live?0:historyDelay());

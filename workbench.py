@@ -1451,8 +1451,28 @@ def watch(project_id):
                             feed = None
                         start_remote(project_id)
                         awaiting_start = True
-                    outgoing = {key: value for key, value in message.items() if key not in ('history_offset', 'history_session')}
-                    receipt = rpc(project_id, 'message', message=attachments.wire(project_id, outgoing))
+                    outgoing = {key: value for key, value in message.items()
+                                if key not in ('history_offset', 'history_session', 'attempted')}
+                    try:
+                        payload = attachments.wire(project_id, outgoing)
+                    except (ValueError, FileNotFoundError, KeyError) as error:
+                        # No RPC on this pass. A previous interrupted attempt may
+                        # have reached the CLI, so retain its identity for review.
+                        with LOCK:
+                            reason = '附件无法读取，请重新添加：' + str(error)
+                            if message.get('attempted'):
+                                reason = '上次送达结果未知，请先核对原生会话。' + reason
+                                await_input(project_id, message, {'delivery_state':'uncertain'})
+                            else:
+                                bridge.save(folder(project_id)/'failed-input'/message['id'],
+                                            {'delivery_state':'failed', 'error':reason, 'message':message})
+                            path.unlink()
+                            update_state(project_id, failed_input={'id':message['id'], 'error':reason})
+                            append(project_id, 'event', reason)
+                        continue
+                    if message.get('attachments') and not message.get('attempted'):
+                        bridge.save(path, {**message, 'attempted':True})
+                    receipt = rpc(project_id, 'message', message=payload)
                     if not receipt.get('queued'):
                         raise ValueError('执行端未接受消息，原消息仍在本机队列中')
                     with LOCK:
@@ -1532,7 +1552,10 @@ def watch(project_id):
                 waiting = state(project_id).get('quota_wait')
                 pending = any(outbox.glob('*.json')) and state(project_id).get('phase') != 'stopping'
                 if not waiting and not pending and not value['alive'] and value['eof'] and value['state'].get('phase') not in ('starting', 'not_started'):
-                    update_state(project_id, phase=value['state']['phase'], connected=False)
+                    remote = value['state']
+                    failure = remote.get('error') or value.get('native', {}).get('initialize_error')
+                    update_state(project_id, phase=remote['phase'], connected=False,
+                                 error=str(failure)[:2048] if remote['phase']=='error' and failure else None)
                     return
                 if not waiting and not pending and value['state'].get('phase') == 'not_started':
                     update_state(project_id, phase='stopped', connected=False)

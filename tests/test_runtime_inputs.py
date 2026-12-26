@@ -217,6 +217,34 @@ class RuntimeInputCheck(unittest.TestCase):
         attachments.discard(self.project, draft['id'])
         self.assertFalse(attachments.path(self.project, draft['id']).exists())
 
+    def test_bad_attachment_does_not_block_later_messages_or_hide_worker_error(self):
+        item = self.upload('broken.txt',b'before')
+        with patch.object(wb,'ensure_watch'):
+            first = wb.send(self.project,'first',attachment_ids=[item['id']])
+            second = wb.send(self.project,'second')
+        attachments.get(self.project,item['id'])[1].write_bytes(b'changed')
+        stopped = {'state':{'phase':'error','error':'CLI 文件不存在'},'alive':False,'offset':0,'eof':True,
+                   'chunk':base64.b64encode(zlib.compress(b'')).decode(),'stderr':''}
+        with patch.object(wb,'start_remote'), patch.object(wb,'rpc',side_effect=[{'queued':True},stopped]) as rpc:
+            wb.watch(self.project)
+        self.assertEqual(rpc.call_args_list[0].kwargs['message']['id'],second['id'])
+        self.assertEqual(activity.with_input_receipts(self.project,[first])[0]['delivery_state'],'failed')
+        self.assertEqual(wb.state(self.project)['error'],'CLI 文件不存在')
+        attachments.discard(self.project,item['id'])
+
+    def test_pending_native_index_skips_archived_records(self):
+        control = self.fixture.base/'control'
+        (control/'requests').mkdir(parents=True,exist_ok=True)
+        for n in range(100):
+            rs.native_request_path(control,str(n)).write_text('not read')
+        path = rs.native_request_path(control,'new')
+        record = dict(id='new',generation='current',status='pending')
+        rs.save(path,record)
+        state = dict(generation='current',pending_requests={'new':True})
+        self.assertEqual(rs.native_status(control,state)['requests'],[record])
+        rs.save(path,dict(record,status='answered'))
+        self.assertEqual(rs.native_status(control,state)['requests'],[])
+
     def test_committed_outbox_keeps_attachment_across_interruption_and_delivery(self):
         sent = self.upload('used.txt', b'message bytes')
         save = wb.bridge.save

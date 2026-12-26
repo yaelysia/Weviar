@@ -139,6 +139,8 @@ def live(project,sid,*,after=None,source=None,revision=None):
             'partial':(state.get('partial_text') or '')[-24000:],
             'pending':pending[:8], 'queued':len(queued), 'queued_ids':queued[:80],
             'delivered_id':state.get('last_delivered_message_id'),
+            'failed_input':state.get('failed_input'),
+            'error':state.get('error') if state.get('phase') == 'error' else None,
             # Previously saved turns with 30 IDs may already have lost the start.
             'tool_count':None if len(ids)>=30 else (info['tools'][0]['turn_count'] if info['tools'] else 0),
             'tools':[tool_summary(row) for row in info['tools']],
