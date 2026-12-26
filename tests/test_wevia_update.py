@@ -330,6 +330,8 @@ class WeviaUpdateTest(unittest.TestCase):
                     if accepted:
                         self.assertEqual(update.installed_slot(state, root / 'app'), slot)
                         self.assertEqual(update.node_command(root, state)[0], str(launcher))
+                        # A packaged rollback or restart calls from app/ itself.
+                        self.assertEqual(update.node_command(root / 'app', state)[0], str(launcher))
 
     def test_trial_node_installs_shared_components_only_after_its_slot_is_committed(self):
         with tempfile.TemporaryDirectory() as directory:

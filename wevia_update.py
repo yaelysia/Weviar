@@ -70,7 +70,8 @@ def node_command(root, state, workbench=False, *, action='serve'):
     entry = node_entry(root)
     # The checkout also carries the native release manifest. Only packaged
     # app/ trees have a sibling launcher. Never resolve above a source root.
-    if entry.parent == root / 'app' and read_json(entry.parent / 'wevia-release.json', {}).get('node_runtime') == 'rust':
+    packaged = entry.parent == root / 'app' or (root.name == 'app' and not entry.is_file())
+    if packaged and read_json(entry.parent / 'wevia-release.json', {}).get('node_runtime') == 'rust':
         launcher = entry.parent.parent / ('Wevia.exe' if WINDOWS else 'wevia')
         return [str(launcher), action, '--state', str(state)] + (['--workbench'] if workbench else [])
     runtime = entry.parent / 'runtime/python.exe'
