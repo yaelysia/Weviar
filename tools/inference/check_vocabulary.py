@@ -212,6 +212,8 @@ def main():
     with closing(shard("a")) as a, closing(shard("b")) as b:
         check_rows(a, b)
         check_cold_guesses(a)
+        with patch.object(a, "project_cold", None):
+            check_cold_guesses(a)
         check_bound(a, b)
         check_single_cold(a, b)
         check_refinement(a, b)

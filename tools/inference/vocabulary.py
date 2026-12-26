@@ -5,6 +5,7 @@ token. Its local winner is a useful guess. Only the other shard can compare
 that score with every missing logit. The two sets together contain exactly
 the original input/output matrix.
 """
+import ctypes as C
 import json
 from pathlib import Path
 
@@ -67,6 +68,11 @@ class Partition:
             # The existing pool reserves one BF16 row per context position.
             self.cold_rows = bytearray(self.stride*context)
             self.resident_bytes += len(self.cold_rows)
+            library = C.CDLL(str(Path(kernel).resolve(strict=True)))
+            self.project_cold = getattr(library, "vocabulary_rows", None)
+            if self.project_cold is not None:
+                self.project_cold.argtypes = [C.c_void_p]*3 + [C.c_int]*3
+                self.project_cold.restype = C.c_int
         else:
             self.norms = weight_norms(self.table)
             self.resident_bytes += self.norms.nbytes
@@ -79,7 +85,7 @@ class Partition:
 
     def close(self):
         self.reset()
-        self.cold_rows = None
+        self.cold_rows = self.project_cold = None
         self.table = self.linear = self.ids = self.index = self.partition = self.norms = None
 
     def _row(self, token):
@@ -161,10 +167,19 @@ class Partition:
         # Evaluate these request-local rows too, for drafting only. B still
         # verifies its entire set using the original packed projection.
         if self.cache:
-            # Reuse a bounded activation buffer. Strict comparison preserves
-            # the original winner on ties, including ties spanning two blocks.
+            # Rank the BF16 rows directly. This reduction is for drafts only:
+            # the verifier still computes final logits with the packed table.
             width = self.profile.width
             hidden = np.frombuffer(row, "<f4", width)
+            n = len(self.cold_ids)
+            if self.project_cold is not None and n >= 32:
+                weights = np.frombuffer(self.cold_rows, "<u2", n * width)
+                scores = np.empty(n, np.float32)
+                if self.project_cold(scores.ctypes.data, hidden.ctypes.data, weights.ctypes.data, 1, width, n):
+                    raise ValueError("unsupported native vocabulary shape")
+                j = int(scores.argmax())
+                return (self.cold_ids[j] if scores[j] > top else token), 1.
+            # Small batches and older kernels use bounded expansion.
             rows = memoryview(self.cold_rows)
             block = min(32, len(self.cold_ids))
             scratch = np.empty(block * width, np.float32)
