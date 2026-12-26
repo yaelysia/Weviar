@@ -36,6 +36,7 @@ internal class StorageStore private constructor(private val context: Context) {
     private data class Resolved(val root: JSONObject, val token: String, val locator: String)
     private data class Page(val parent: String, val generation: Long, val parameters: String, val expires: Long, val total: Int, val entries: List<JSONObject>)
     private val directory = File(context.noBackupFilesDir, "storage").apply { mkdirs() }
+    private val importsDir = File(directory, "share-staging").apply { mkdirs() }
     private val stateFile = AtomicFile(File(directory, "state.json"))
     private val resolver = context.contentResolver
     private val pages = linkedMapOf<String, Page>()
@@ -63,7 +64,8 @@ internal class StorageStore private constructor(private val context: Context) {
             val item = inbox.getJSONObject(i)
             if (item.optString("attachment_state") in setOf("pending", "receiving")) item.put("attachment_state", "interrupted")
         }
-        File(roots.getJSONObject("outbox").getString("locator")).listFiles()?.filter { it.name.startsWith(".weviar-import-") && it.name.endsWith(".part") }?.forEach { it.delete() }
+        // Older builds staged in outbox. A name alone cannot prove a file there is ours.
+        importsDir.listFiles()?.forEach { it.delete() }
         state.getJSONArray("outbox").let { records -> for (index in 0 until records.length()) {
             val value = records.getJSONObject(index)
             if (value.optString("state") == "sending" ||
@@ -466,7 +468,7 @@ internal class StorageStore private constructor(private val context: Context) {
                     val stored = locatorTokens[parent.root.getString("id") + ":" + file.absolutePath]?.let { objects.optJSONObject(it) }
                     if ((stored?.optString("display_name", file.name) ?: file.name) != name) continue
                 }
-                if (file.canonicalPath == file.absolutePath && !(parent.root.getString("id") == "outbox" && file.name.startsWith(".weviar-import-") && file.name.endsWith(".part"))) {
+                if (file.canonicalPath == file.absolutePath) {
                     result.add(entry(Resolved(parent.root, token(parent.root, file.absolutePath), file.absolutePath)))
                     if (name != null) break
                 }
@@ -815,7 +817,7 @@ internal class StorageStore private constructor(private val context: Context) {
         // Display names can already consume the provider's entire filename byte
         // limit. Keep the managed filename opaque instead of prepending an ID.
         val target = File(folder, id())
-        val temporary = File(folder, ".weviar-import-" + id() + ".part")
+        val temporary = File.createTempFile("import-", ".part", importsDir)
         try {
             checkCancelled()
             resolver.openInputStream(uri)?.use { source ->

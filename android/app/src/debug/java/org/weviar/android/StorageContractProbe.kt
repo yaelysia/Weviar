@@ -247,7 +247,30 @@ internal object StorageContractProbe {
             val stream = request("storage.open_write", JSONObject().put("intent_id", intent))
             ParcelFileDescriptor.AutoCloseOutputStream(original.openWrite(stream).fd).use { it.write(payload) }
             val before = original.control(request("storage.stat", JSONObject().put("reference", obj)))
+            // Both the former temporary name pattern and its UUID-shaped variant are legal user names.
+            val outboxRoot = original.localStatus().getJSONArray("roots").let { rows ->
+                (0 until rows.length()).map { rows.getJSONObject(it).getJSONObject("object") }
+                    .first { it.getString("root") == "outbox" }
+            }
+            val userName = ".weviar-import-report.part"
+            val userIntent = testId + "-reserved"
+            original.control(request("storage.begin_write", JSONObject().put("parent", outboxRoot)
+                .put("name", userName).put("intent_id", userIntent).put("size", payload.size)))
+            ParcelFileDescriptor.AutoCloseOutputStream(original.openWrite(request("storage.open_write",
+                JSONObject().put("intent_id", userIntent))).fd).use { it.write(payload) }
+            original.control(request("storage.finish", JSONObject().put("intent_id", userIntent)
+                .put("bytes_written", payload.size)))
+            val oldStyle = File(directory, "storage/outbox/.weviar-import-" + "f".repeat(32) + ".part")
+            oldStyle.writeBytes(payload)
+            val unfinished = File(directory, "storage/share-staging/import-unfinished.part").apply { writeBytes(payload) }
             val reopened = constructor.newInstance(isolated)
+            val listed = reopened.control(request("storage.list", JSONObject().put("reference", outboxRoot)))
+                .getJSONArray("entries")
+            val names = (0 until listed.length()).map { listed.getJSONObject(it).getString("name") }
+            check(userName in names && oldStyle.name in names && !unfinished.exists())
+            check(oldStyle.readBytes().contentEquals(payload))
+            check(File(directory, "storage/outbox/$userName").readBytes().contentEquals(payload))
+            assertions.put("shared_root_name_survives_private_staging_cleanup")
             val receipt = reopened.control(request("storage.receipt", JSONObject().put("intent_id", intent)))
             check(receipt.getString("state") == "unknown")
             assertions.put("restart_preserves_unknown")
