@@ -316,13 +316,18 @@ class RuntimeInputCheck(fixtures.ProjectCase):
         with self.assertRaisesRegex(ValueError,'另一个会话'):attachments.select(self.project,[file['id']])
 
     def test_http_binary_preview_and_image_only_messages(self):
-        image=self.upload('截图.png',PNG);file=self.upload('note.txt','中文预览🙂'.encode())
+        image = self.upload('截图.png', PNG)
         with fixtures.console_server() as base:
             query='?id='+self.project+'&session='+self.sid+'&attachment='
             auth=fixtures.CONSOLE_AUTH
             with urlopen(Request(base+'/api/attachment'+query+image['id'],headers=auth)) as response:
                 self.assertEqual(response.read(),PNG);self.assertEqual(response.headers['Content-Type'],'image/png')
-            with urlopen(Request(base+'/api/attachment-preview'+query+file['id'],headers=auth)) as response:self.assertEqual(json.load(response)['text'],'中文预览🙂')
+            prefix = 'x' * 65535
+            for raw, text, truncated in [('中文预览🙂'.encode(), '中文预览🙂', False),
+                                         ((prefix + '🙂').encode(), prefix, True), (b'\xed\xa0', None, False)]:
+                file = self.upload('note.txt', raw)
+                with urlopen(Request(base + '/api/attachment-preview' + query + file['id'], headers=auth)) as response:
+                    self.assertEqual(json.load(response), {'text': text, 'truncated': truncated})
             with patch.object(wb,'ensure_watch'):
                 payload={'id':self.project,'session':self.sid,'text':'','attachments':[image['id']]}
                 headers=fixtures.write_headers(base)
@@ -537,7 +542,8 @@ class RuntimeInputCheck(fixtures.ProjectCase):
                 page=json.load(response)
                 self.assertEqual(page['size'],len(PNG));self.assertEqual(page['next_offset'],8)
             with patch.object(sessions,'catalog',return_value={'sessions':[]}) as catalog:
-                for flag,expected in [('1',True),('true',True),('True',True),('false',False),('0',False)]:
+                for flag,expected in [('1',True),('true',True),('True',True),('false',False),('0',False),
+                                      ('0&refresh=1',False)]:
                     with get('/api/sessions?id='+self.project+'&refresh='+flag) as response:
                         self.assertEqual(json.load(response),{'sessions':[]})
                     self.assertEqual(catalog.call_args.kwargs['refresh'],expected)
