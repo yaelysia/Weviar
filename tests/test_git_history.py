@@ -73,6 +73,15 @@ class GitHistoryCheck(unittest.TestCase):
     def act(self,plan,side,action):
         return sync.git_action(self.project,plan['id'],plan['revision'],side,action)
 
+    def test_describe_combines_idle_checks_and_observes_staged_work(self):
+        with patch.object(history,'run',wraps=history.run) as git:
+            value = history.describe(self.local)
+        self.assertLessEqual(git.call_count,4)
+        self.assertEqual(value['head'],self.base_commit)
+        (self.local/'stage name').write_text('new')
+        history.run(self.local,'add','stage name')
+        self.assertTrue(history.describe(self.local)['staged'])
+
     def coordinator(self):
         controller=ps.Coordinator(self.project)
         def call(op,lease=None,**values):
