@@ -203,7 +203,7 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         ensure!(publishing.try_lock().is_ok(),"原任务仍在退出，请稍后恢复。");
         if job.join("cancel").exists(){fs::remove_file(job.join("cancel"))?;}
         let mut row=json!({"id":id,"name":name,"phase":"running","mode":"native","lifetime_version":1,
-            "lifecycle":"active","created":created,"attempt":attempt,"attempt_started":clock,"source":req["source"],"destination":req["destination"],
+            "lifecycle":"active","created":created,"attempt":attempt,"source":req["source"],"destination":req["destination"],
             "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
             "native_request":request,"owner_device":owner_device});
         // Accounting needs the full log. Live progress only belongs to this launch.
@@ -221,7 +221,7 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
             "name":name,"directory":directory,"source_stat":source_stat,"rclone":exe,
             "cloud_flags":flags,"request_id":id,"attempt":attempt,"saved_stage":saved_stage});
         *publishing_job=true;
-        super::lifetime::persist(&job.join("job.json"),&row)?;
+        publish_attempt(&job,&mut row)?;
         drop(resource_table);
         let launch=(||->Result<()> {
             let launcher=rt.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
@@ -243,6 +243,14 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         Ok(json!({"job":id,"phase":"running","resumed":latest.is_some(),"task_scope":"local","attempt":attempt}))
     })
 }
+
+fn publish_attempt(job:&Path,row:&mut Value)->Result<()> {
+    // Settling previous traffic and pruning history can outlast the launch
+    // grace period. Start that clock only as this attempt becomes visible.
+    row["attempt_started"]=json!(now());
+    super::lifetime::persist(&job.join("job.json"),row)
+}
+
 fn modified(meta:&fs::Metadata)->Value {meta.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok()).map(|v|json!(v.as_nanos().to_string())).unwrap_or(Value::Null)}
 fn file_meta(path:&Path)->Result<Value> {
     let meta=fs::symlink_metadata(path)?;
@@ -716,6 +724,36 @@ mod tests {
         File::options().write(true).open(&replacement)?.set_modified(fs::metadata(&original)?.modified()?)?;
         fs::rename(&replacement,&original)?;
         assert_ne!(stamp,stage_stamp(&original,&folder.join("cancel"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn late_cancel_cannot_stop_a_freshly_published_native_attempt() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
+        let host=ReservationHost {stat:Value::Null};
+        let id="d".repeat(32);
+        let folder=rt.folder().join(&id);
+        fs::create_dir_all(&folder)?;
+        let old=1.0;
+        let mut row=json!({"id":id,"mode":"native","phase":"running","attempt":2,
+            "lifetime_version":1,"created":old,"attempt_started":old});
+        publish_attempt(&folder,&mut row)?;
+        let current=rt.task_record(&id)?.unwrap();
+        assert_eq!(current["phase"],"running");
+        assert_eq!(current["created"],old);
+        assert!(current["attempt_started"].as_f64().unwrap()>old);
+        let mut request=json!({"action":"storage-cancel","job":id,"task_scope":"local","attempt":1});
+        assert!(rt.operate(&host,&request).is_err());
+        let cancel=folder.join("cancel");
+        assert!(!cancel.exists());
+        request["attempt"]=json!(2);
+        assert_eq!(rt.operate(&host,&request)?["accepted"],true);
+        assert!(cancel.exists());
+        fs::remove_file(&cancel)?;
+        request.as_object_mut().unwrap().remove("attempt");
+        assert_eq!(rt.operate(&host,&request)?["accepted"],true);
+        assert!(cancel.exists());
         Ok(())
     }
 

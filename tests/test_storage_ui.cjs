@@ -928,6 +928,10 @@ test('phone transfer controls follow the local attempt and Shift tracks refreshe
     assert.equal(view.jobKey({job:'copy'}), view.jobKey(next));
     assert.equal(view.jobRequest(old).task_scope, 'local');
     assert.equal(view.jobRequest(next).task_scope, 'local');
+    assert.equal(view.jobRequest(next).attempt, 2);
+    assert.equal(view.jobRequest({...old, attempt:undefined}).attempt, 0);
+    assert.equal(view.jobRequest(remote).attempt, undefined);
+    assert.equal(view.jobRequest({id:'plain', attempt:3}).attempt, undefined);
     assert.notEqual(view.jobKey(remote), view.jobKey(next));
     assert.equal(view.jobRequest(remote).task_scope, 'remote');
     assert.equal(view.latestAttempt(old, next), next);

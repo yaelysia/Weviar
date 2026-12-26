@@ -752,8 +752,17 @@ impl Runtime {
             }
             Some("storage-cancel") => {
                 self.verify_transfer_owner(request)?;
+                // A resumed native worker reuses the same directory and clears
+                // the previous cancel marker under this admission lock.
+                let _jobs = self.jobs.lock().unwrap();
                 let job = self.job(&request["job"])?;
-                if receipt(&job)?.context("找不到复制任务。")?["phase"] == "running" {
+                let row = receipt(&job)?.context("找不到复制任务。")?;
+                if !request["attempt"].is_null() {
+                    let attempt = request["attempt"].as_u64().context("复制尝试编号无效。")?;
+                    ensure!(row["mode"] == "native" && row["attempt"].as_u64().unwrap_or(0) == attempt,
+                        "任务已重新启动，请刷新后核对。");
+                }
+                if row["phase"] == "running" {
                     OpenOptions::new()
                         .append(true)
                         .create(true)

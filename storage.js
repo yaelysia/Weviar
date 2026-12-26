@@ -76,7 +76,8 @@ const storageView = (() => {
             owner?.account||'',owner?.member||'',owner?.incarnation||'',job.id ?? job.job]);
     };
     const jobRequest = job => ({job:job.id,task_scope:isDispatch(job)?'remote':'local',
-        ...(ownerOf(job)?{owner:ownerOf(job)}:{})});
+        ...(ownerOf(job)?{owner:ownerOf(job)}:{}),
+        ...(job.mode === 'native' && !isDispatch(job) ? {attempt: job.attempt ?? 0} : {})});
     const awaitingStatus = () => [...submittedJobs.keys()].some(key => !jobs.has(key));
     const busy = (source,destination,executor) => {
         const ids=[source?.source||'',destination?.source||''];
@@ -1778,7 +1779,7 @@ const storageView = (() => {
         cancelling.add(key);
         drawJobs();
         try {
-            const result = await api({action: 'storage-discard', ...jobRequest(job), attempt: job.attempt || 0});
+            const result = await api({action: 'storage-discard', ...jobRequest(job)});
             if (!result.discarded) throw new Error('未确认暂存是否已清除，请刷新后核对。');
             notify('已清除本机暂存 ' + job.name, 'good');
             await refreshStatus();
