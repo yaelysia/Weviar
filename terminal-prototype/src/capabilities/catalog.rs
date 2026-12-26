@@ -317,9 +317,9 @@ fn availability(op: &Operation, row: &Value) -> Value {
         "note":if raw_ssh {"Raw SSH is a candidate; structured execution requires the target account's helper. Actual conditions are checked when called."}else{"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."}})
 }
 fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
-    list_scoped(host,args,operations().iter(),true)
+    list_scoped(host,args,operations().iter(),true,false)
 }
-fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Operation>,public:bool)->Result<Value,String>{
+fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Operation>,public:bool,auto_schema:bool)->Result<Value,String>{
     validate(args, &SCHEMA_LIST, "arguments")?;
     let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
     let normalized = search_words(&q);
@@ -365,8 +365,9 @@ fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Op
     // Sort references and materialize only the requested page. A one-row
     // schema lookup must not clone every matching operation or device report.
     let detail = filter("detail");
+    let with_schema = detail == Some("schema") || (auto_schema && total > 0 && total <= 5);
     let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,_,op,effective)| {
-        let mut row = if detail == Some("brief") { op.brief() } else { op.entry(detail == Some("schema")) };
+        let mut row = if detail == Some("brief") && !with_schema { op.brief() } else { op.entry(with_schema) };
         if let Some(device) = effective {
             row["availability"] = if detail == Some("brief") {
                 let (state,raw_ssh) = support(op, device);
@@ -441,7 +442,7 @@ pub(crate) fn ai_discover(host:&mut impl Host,name:&str,args:&Value,panel:&[Valu
     if name=="list_capabilities" {
         let mut args=args.clone();
         if let Some(map)=args.as_object_mut(){map.entry("detail").or_insert(json!("brief"));}
-        list_scoped(host,&args,ops,false)
+        list_scoped(host,&args,ops,false,true)
     }else{
         if args.get("capability").is_some(){return Err("请选择规范操作 ID".into())}
         let mut value=describe_scoped(args,ops,false)?;
@@ -890,6 +891,56 @@ mod tests {
         }
         let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
         assert!(next.get("groups").is_none());
+    }
+    #[test]
+    fn hub_discovery_includes_schema_for_five_or_fewer_matches() {
+        let allow = |id: &str| !id.starts_with("panel.");
+        let small = ai_discover(
+            &mut Fake,
+            "list_capabilities",
+            &json!({"query":"device.directory.list"}),
+            &[],
+            allow,
+        )
+        .unwrap();
+        assert!(small["total"].as_u64().unwrap() <= 5);
+        let row = small["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "device.directory.list")
+            .unwrap();
+        assert_eq!(
+            row["inputSchema"],
+            find("device.directory.list").unwrap().schema
+        );
+        let brief = ai_discover(
+            &mut Fake,
+            "list_capabilities",
+            &json!({"query":"device.directory.list","detail":"brief"}),
+            &[],
+            allow,
+        )
+        .unwrap();
+        let row = brief["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "device.directory.list")
+            .unwrap();
+        assert!(row["inputSchema"].is_object());
+        let many = ai_discover(
+            &mut Fake,
+            "list_capabilities",
+            &json!({"domain":"storage","limit":6}),
+            &[],
+            allow,
+        )
+        .unwrap();
+        assert!(many["total"].as_u64().unwrap() > 5);
+        assert!(many["matches"][0].get("inputSchema").is_none());
+        let public = call("list_capabilities", json!({"query":"device.directory.list"})).unwrap();
+        assert!(public["matches"][0].get("inputSchema").is_none());
     }
     #[test]
     fn brief_discovery_keeps_ranking_pagination_and_availability() {

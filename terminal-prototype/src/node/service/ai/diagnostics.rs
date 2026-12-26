@@ -8,19 +8,6 @@ fn normalize(name: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-pub(super) fn focus(rows: &[Value], input: &str) -> Option<String> {
-    let clean = normalize(input);
-    let mut targets = rows.iter().filter_map(|r| {
-        let name = normalize(r["name"].as_str()?);
-        let id = r["id"].as_str()?;
-        if id != "local" && !(id.len() == 64 && id.bytes().all(|v| v.is_ascii_hexdigit())) {
-            return None;
-        }
-        (input.contains(id) || (name.chars().count() >= 3 && clean.contains(&name))).then_some(id)
-    });
-    let first = targets.next()?;
-    targets.next().is_none().then(|| first.to_owned())
-}
 pub(super) fn target(rows: &[Value], name: &str, allow_names: bool) -> Result<Value> {
     if let Some(row) = rows
         .iter()

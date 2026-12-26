@@ -155,22 +155,6 @@ pub fn generate(
         .and_then(Value::as_u64)
         .filter(|value| *value > 0);
 
-    let mut body = json!({
-        "model": model,
-        "stream": true,
-        "stream_options": {"include_usage": true},
-    });
-    body["messages"] = Value::Array(messages.to_vec());
-    if let Some(effort) = config["effort"].as_str().filter(|v| !v.is_empty()) {
-        body["reasoning_effort"] = json!(effort);
-    }
-    if let Some(max_tokens) = max_tokens {
-        body["max_tokens"] = json!(max_tokens);
-    }
-    if !tools.is_empty() {
-        body["tools"] = Value::Array(tools.to_vec());
-    }
-
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(timeout)
@@ -178,37 +162,115 @@ pub fn generate(
         .timeout_read(timeout)
         .timeout_write(timeout)
         .build();
-    let mut request = agent
-        .post(url)
-        .set("Content-Type", "application/json")
-        .set("Accept", "text/event-stream");
-    if !key.is_empty() {
-        request = request.set("Authorization", &format!("Bearer {key}"));
-    }
-
-    let response = match request.send_json(body) {
-        Ok(response) => response,
-        Err(ureq::Error::Status(status, response)) => {
+    let send = |messages: &[Value], emit: &mut dyn FnMut(&str)| -> Result<Value> {
+        let mut body = json!({
+            "model": model,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        body["messages"] = Value::Array(messages.to_vec());
+        if let Some(effort) = config["effort"].as_str().filter(|v| !v.is_empty()) {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if let Some(max_tokens) = max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools.to_vec());
+        }
+        let mut request = agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "text/event-stream");
+        if !key.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {key}"));
+        }
+        let response = match request.send_json(body) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let text = read_limited(response, MAX_ERROR_BODY_BYTES);
+                return Err(http_status_error(status, &text));
+            }
+            Err(error) => {
+                check_cancel(cancel)?;
+                if Instant::now() >= deadline {
+                    return Err(timeout_error(timeout));
+                }
+                return Err(anyhow!("retry: request failed: {error}"));
+            }
+        };
+        check_alive(cancel, deadline, timeout)?;
+        let status = response.status();
+        if !(200..300).contains(&status) {
             let text = read_limited(response, MAX_ERROR_BODY_BYTES);
             return Err(http_status_error(status, &text));
         }
-        Err(error) => {
-            check_cancel(cancel)?;
-            if Instant::now() >= deadline {
-                return Err(timeout_error(timeout));
-            }
-            return Err(anyhow!("retry: request failed: {error}"));
-        }
+        read_stream(response, cancel, deadline, timeout, emit)
     };
 
-    check_alive(cancel, deadline, timeout)?;
-    let status = response.status();
-    if !(200..300).contains(&status) {
-        let text = read_limited(response, MAX_ERROR_BODY_BYTES);
-        return Err(http_status_error(status, &text));
+    match send(messages, emit) {
+        Ok(out) => Ok(out),
+        Err(error) if reasoning_conflict(&error) => {
+            let (adjusted, mode) = adjust_reasoning(messages);
+            match mode {
+                Some(mode) => {
+                    let mut out = send(&adjusted, emit)?;
+                    out["reasoning_adjusted"] = json!(mode);
+                    Ok(out)
+                }
+                None => Err(error),
+            }
+        }
+        Err(error) => Err(error),
     }
+}
 
-    read_stream(response, cancel, deadline, timeout, emit)
+fn reasoning_conflict(error: &anyhow::Error) -> bool {
+    let message = error.to_string().to_lowercase();
+    message.starts_with("http 400") && message.contains("reasoning_content")
+}
+
+// Some compatible providers reject the replayed field and others require it on
+// tool-call turns. Change the request only when a concrete adjustment exists.
+fn adjust_reasoning(messages: &[Value]) -> (Vec<Value>, Option<&'static str>) {
+    let carried = messages.iter().any(|m| {
+        m["role"] == "assistant" && m.get("reasoning_content").is_some()
+    });
+    let mut adjusted = messages.to_vec();
+    if carried {
+        let mut changed = false;
+        for m in &mut adjusted {
+            if m["role"] == "assistant" {
+                if let Some(fields) = m.as_object_mut() {
+                    if fields.remove("reasoning_content").is_some() {
+                        changed = true
+                    }
+                }
+            }
+        }
+        if changed {
+            return (adjusted, Some("omit"));
+        }
+    } else {
+        let mut changed = false;
+        for m in &mut adjusted {
+            if m["role"] == "assistant"
+                && m["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+                && !m.get("reasoning_content").is_some_and(Value::is_string)
+            {
+                if let Some(fields) = m.as_object_mut() {
+                    fields.insert("reasoning_content".into(), json!(""));
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            return (adjusted, Some("empty"));
+        }
+    }
+    (adjusted, None)
 }
 
 fn read_stream(
@@ -271,6 +333,7 @@ fn read_stream(
     let StreamState {
         public_summary,
         content,
+        reasoning_content,
         tool_calls,
         usage,
         finish_reason,
@@ -287,6 +350,12 @@ fn read_stream(
         message.insert("content".to_owned(), Value::Null);
     } else {
         message.insert("content".to_owned(), Value::String(content));
+    }
+    if !reasoning_content.is_empty() {
+        message.insert(
+            "reasoning_content".to_owned(),
+            Value::String(reasoning_content),
+        );
     }
     if has_tools {
         let calls = tool_calls
@@ -330,6 +399,7 @@ fn read_stream(
 struct StreamState {
     public_summary: String,
     content: String,
+    reasoning_content: String,
     tool_calls: BTreeMap<u64, ToolCallAccum>,
     usage: Value,
     finish_reason: Option<String>,
@@ -392,10 +462,17 @@ fn handle_event(
         _ => return Ok(false),
     };
 
-    // Only explicit user-facing summaries; private reasoning deltas never enter the UI or history.
+    // Only explicit user-facing summaries; private reasoning deltas never enter the UI.
     if let Some(summary) = delta.get("reasoning_summary").and_then(Value::as_str) {
         let room = 2000usize.saturating_sub(state.public_summary.chars().count());
         state.public_summary.extend(summary.chars().take(room));
+    }
+    if delta.get("reasoning_content").is_some() {
+        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+            push_output(&mut state.reasoning_content, reasoning)?;
+        }
+    } else if let Some(reasoning) = delta.get("reasoning").and_then(Value::as_str) {
+        push_output(&mut state.reasoning_content, reasoning)?;
     }
     if let Some(text) = delta.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
@@ -845,6 +922,124 @@ mod tests {
         (format!("http://{address}/v1/chat/completions"), handle)
     }
 
+    fn mock_exchange(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<Vec<Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if header_end.is_none() {
+                        if let Some(position) = find_bytes(&request, b"\r\n\r\n") {
+                            header_end = Some(position + 4);
+                            let head =
+                                String::from_utf8_lossy(&request[..position]).to_lowercase();
+                            for line in head.split("\r\n") {
+                                if let Some(value) = line.strip_prefix("content-length:") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if request.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+                let end = header_end.expect("headers");
+                requests.push(serde_json::from_slice(&request[end..]).unwrap());
+                let (reason, content_type) = if status == 200 {
+                    ("OK", "text/event-stream")
+                } else {
+                    ("Bad Request", "application/json")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            requests
+        });
+        (format!("http://{address}/v1/chat/completions"), handle)
+    }
+
+    fn stop_sse(content: &str) -> String {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":content},"finish_reason":"stop"}]})
+        )
+    }
+
+    #[test]
+    fn reasoning_conflict_retries_once_with_real_http() {
+        let assistant_with = json!({"role":"assistant","content":null,"reasoning_content":"think","tool_calls":[
+            {"id":"c","type":"function","function":{"name":"step","arguments":"{}"}}
+        ]});
+        let assistant_without = json!({"role":"assistant","content":null,"tool_calls":[
+            {"id":"c","type":"function","function":{"name":"step","arguments":"{}"}}
+        ]});
+        let tool = json!({"role":"tool","tool_call_id":"c","content":"{}"});
+
+        let (url, server) = mock_exchange(vec![
+            (400, r#"{"error":{"message":"reasoning_content is not allowed"}}"#.into()),
+            (200, stop_sse("ok")),
+        ]);
+        let messages = vec![json!({"role":"user","content":"hi"}), assistant_with.clone(), tool.clone()];
+        let out = generate(&config(&url), &messages, &[], &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["messages"][1]["reasoning_content"], "think");
+        assert!(requests[1]["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(out["reasoning_adjusted"], "omit");
+        assert_eq!(out["message"]["content"], "ok");
+
+        let (url, server) = mock_exchange(vec![
+            (400, r#"{"error":{"message":"reasoning_content is required"}}"#.into()),
+            (200, stop_sse("ok")),
+        ]);
+        let messages = vec![json!({"role":"user","content":"hi"}), assistant_without.clone(), tool.clone()];
+        let out = generate(&config(&url), &messages, &[], &AtomicBool::new(false), &mut |_| {})
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0]["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(requests[1]["messages"][1]["reasoning_content"], "");
+        assert_eq!(out["reasoning_adjusted"], "empty");
+
+        // Nothing to adjust: return the original 400 without an extra request.
+        let (url, server) = mock_exchange(vec![(
+            400,
+            r#"{"error":{"message":"reasoning_content is not allowed"}}"#.into(),
+        )]);
+        let error = generate(
+            &config(&url),
+            &[json!({"role":"user","content":"hi"})],
+            &[],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(error.contains("400") && error.contains("reasoning_content"), "{error}");
+    }
+
     #[test]
     fn parses_sse_incrementally() {
         let mut parser = SseParser::new();
@@ -977,6 +1172,35 @@ mod tests {
         );
         assert_eq!(output["finish_reason"], "tool_calls");
         assert_eq!(output["usage"]["total_tokens"], 7);
+    }
+
+    #[test]
+    fn streams_reasoning_content_without_emitting() {
+        let chunks = [
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"先想","content":"答"}}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning":"再想"},"finish_reason":"stop"}]}),
+        ];
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        let (url, server) = mock_server(body);
+        let cancel = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        let output = generate(
+            &config(&url),
+            &[json!({"role":"user","content":"hi"})],
+            &[],
+            &cancel,
+            &mut |text| emitted.push(text.to_owned()),
+        )
+        .unwrap();
+        let _ = server.join();
+        assert_eq!(emitted, vec!["答".to_owned()]);
+        assert_eq!(output["message"]["reasoning_content"], "先想再想");
+        assert_eq!(output["message"]["content"], "答");
+        assert_eq!(output["public_summary"], "");
     }
 
     #[test]

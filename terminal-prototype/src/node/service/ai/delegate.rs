@@ -1,6 +1,7 @@
 //! One model request per signed, bounded, account-bound grant. Never execute a tool here.
 use super::super::super::mesh;
 use super::*;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use weviar_agent::Inference;
 
@@ -46,6 +47,17 @@ impl Job {
         Ok(())
     }
 }
+pub(super) const MAX_WAKE_CHECKS: usize = 16;
+pub(super) struct CheckGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        let mut set = self.set.lock().unwrap_or_else(|error| error.into_inner());
+        set.remove(&self.key);
+    }
+}
 #[derive(Default)]
 pub(in crate::node::service) struct Worker {
     jobs: Mutex<BTreeMap<String, Job>>,
@@ -54,8 +66,27 @@ pub(in crate::node::service) struct Worker {
     pub(super) sync: Mutex<()>,
     pub(super) syncing: AtomicBool,
     pub(super) last_sync: Mutex<Option<Instant>>,
+    checking: Arc<Mutex<HashSet<String>>>,
 }
 impl Worker {
+    pub(super) fn claim_check(&self, ticket: &str) -> Option<CheckGuard> {
+        let mut set = self.checking.lock().unwrap_or_else(|error| error.into_inner());
+        if set.contains(ticket) || set.len() >= MAX_WAKE_CHECKS {
+            return None;
+        }
+        set.insert(ticket.to_owned());
+        Some(CheckGuard {
+            set: self.checking.clone(),
+            key: ticket.to_owned(),
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn checking_len(&self) -> usize {
+        self.checking
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
     pub(super) fn due(&self) -> bool {
         let mut last = self.last.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
@@ -132,6 +163,13 @@ fn signed_bytes(value: &Value) -> Vec<u8> {
     bytes.extend(value.to_string().as_bytes());
     bytes
 }
+fn ensure_wire(value: &Value) -> Result<()> {
+    ensure!(
+        signed_bytes(value).len() <= LIMIT,
+        "overflow: 推理请求超出节点通道上限"
+    );
+    Ok(())
+}
 pub(super) fn packet(state: &Path, value: Value) -> Result<Value> {
     let bytes = signed_bytes(&value);
     ensure!(bytes.len() <= LIMIT, "推理请求超出节点通道上限");
@@ -189,12 +227,13 @@ pub(super) fn submit(
             mesh::enrollments_active(&node.state, &local, peer)?,
             "成员身份已失效"
         );
-        let payload = payload(op, token, data);
+        let wire = payload(op, token, data);
+        ensure_wire(&wire)?;
         let reply = manage::invoke(
             node.as_ref(),
             &peer.endpoint,
             "ai-inference",
-            &packet(&node.state, payload)?,
+            &packet(&node.state, wire)?,
             &pairing,
         )?;
         let response = verify(peer, &reply)?;
@@ -213,7 +252,7 @@ pub(super) fn submit(
     ensure!(!r.cancel.load(Ordering::Acquire), "请求已停止");
     let data = json!({"messages":r.messages,"tools":r.tools,"max_tokens":r.config["max_tokens"],"effort":r.config["effort"]});
     let begin = payload("begin", &"0".repeat(32), data);
-    ensure!(signed_bytes(&begin).len() <= LIMIT, "推理请求超出节点通道上限");
+    ensure_wire(&begin)?;
     let offered = exchange("offer", "", json!({}))?;
     let token = offered["token"].as_str().context("推理接单失败")?;
     if r.cancel.load(Ordering::Acquire) {
@@ -432,6 +471,19 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
     }
     drop(jobs);
     packet(&node.state, response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_inference_packet_reports_overflow() {
+        let big = json!({"op":"begin","token":"t","data":{"messages":[{"role":"user","content":"x".repeat(LIMIT)}]}});
+        let error = ensure_wire(&big).unwrap_err().to_string();
+        assert!(error.starts_with("overflow:"), "{error}");
+        assert!(ensure_wire(&json!({"op":"offer","data":{}})).is_ok());
+    }
 }
 
 #[test]

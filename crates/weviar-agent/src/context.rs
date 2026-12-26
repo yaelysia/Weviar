@@ -1,15 +1,119 @@
 use super::text;
 use anyhow::{ensure, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-// A conservative byte budget, including framing. Do not conflate this with billed usage.
+// Token estimate for context sizing, including framing. Do not conflate with billed usage.
 pub fn estimate(v: &Value) -> usize {
-    v.to_string().len() + 8
+    let raw = v.to_string();
+    let ascii = raw.bytes().filter(u8::is_ascii).count();
+    let other = raw.chars().count() - ascii;
+    (ascii * 3 + other * 7 + 9) / 10 + 8
 }
 
 fn fit(ms: &[Value]) -> usize {
     ms.iter().map(estimate).sum()
 }
+
+// Strip private history fields and attach each user message's situation snapshot
+// once. Parts already sent with the previous snapshot are not repeated. This is
+// the single place that prepares messages for a model request, delegated or not.
+pub(super) fn model_messages(messages: &[Value], worker: &str, reasoning: &str) -> Vec<Value> {
+    let mut result = Vec::with_capacity(messages.len());
+    let mut last_context: Option<Map<String, Value>> = None;
+    for original in messages {
+        let mut msg = original.clone();
+        let source = text(&original["_worker"]).to_owned();
+        if original["role"] == "user" {
+            if let Some(context) = original.get("context").and_then(Value::as_object) {
+                let mut delta = Map::new();
+                if let Some(previous) = &last_context {
+                    for (key, value) in previous {
+                        if !context.contains_key(key) && !value.is_null() {
+                            delta.insert(key.clone(), Value::Null);
+                        }
+                    }
+                }
+                for (key, value) in context {
+                    if last_context.as_ref().and_then(|previous| previous.get(key)) != Some(value) {
+                        delta.insert(key.clone(), value.clone());
+                    }
+                }
+                last_context = Some(context.clone());
+                if !delta.is_empty() {
+                    let suffix = format!(
+                        "\n\n【当前情况】{}",
+                        Value::Object(delta).to_string()
+                    );
+                    if !append_text(&mut msg, &suffix) {
+                        // Unusual content shape: keep the snapshot as an extra text message.
+                        result.push(json!({"role":"user","content":suffix.trim_start_matches('\n')}));
+                    }
+                }
+            }
+        }
+        if original["role"] == "assistant" {
+            match reasoning {
+                "omit" => {
+                    if let Some(fields) = msg.as_object_mut() {
+                        fields.remove("reasoning_content");
+                    }
+                }
+                "empty" => {
+                    let has_tools = msg["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty());
+                    let keep = source == worker
+                        && msg.get("reasoning_content").is_some_and(Value::is_string);
+                    if !keep {
+                        if let Some(fields) = msg.as_object_mut() {
+                            fields.remove("reasoning_content");
+                        }
+                    }
+                    if has_tools && !msg.get("reasoning_content").is_some_and(Value::is_string) {
+                        if let Some(fields) = msg.as_object_mut() {
+                            fields.insert("reasoning_content".into(), json!(""));
+                        }
+                    }
+                }
+                _ => {
+                    if source != worker {
+                        if let Some(fields) = msg.as_object_mut() {
+                            fields.remove("reasoning_content");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fields) = msg.as_object_mut() {
+            fields.retain(|key, _| !key.starts_with('_') && key != "context" && key != "notice");
+        }
+        result.push(msg);
+    }
+    result
+}
+
+fn append_text(msg: &mut Value, suffix: &str) -> bool {
+    match msg.get_mut("content") {
+        Some(Value::String(content)) => {
+            content.push_str(suffix);
+            true
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts.iter_mut() {
+                if part["type"] == "text" {
+                    if let Some(text) = part["text"].as_str() {
+                        part["text"] = json!(format!("{text}{suffix}"));
+                        return true;
+                    }
+                }
+            }
+            parts.insert(0, json!({"type":"text","text":suffix.trim_start_matches('\n')}));
+            true
+        }
+        _ => false,
+    }
+}
+
 fn groups(ms: &[Value]) -> Result<Vec<Vec<Value>>> {
     let mut groups = vec![];
     let mut i = 0;
@@ -37,10 +141,13 @@ fn groups(ms: &[Value]) -> Result<Vec<Vec<Value>>> {
 }
 pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
     let mut gs = groups(history)?;
-    // Repeated catalog pages are bulky. After the model has had a chance to
-    // use a page, keep the discovered IDs and cursor. Keep compact observations
-    // and a retrievable reference for older snapshots. Never trim task receipts.
-    let pressure = gs.iter().map(|g| fit(g)).sum::<usize>() > budget;
+    let initial: usize = gs.iter().map(|g| fit(g)).sum();
+    if initial <= budget {
+        return Ok(json!({"messages":history.to_vec(),"compacted":false,"estimate":initial}));
+    }
+    // Repeated catalog pages are bulky. Over budget, keep the discovered IDs
+    // and cursor; keep retrievable references for older snapshots. Never trim
+    // task receipts.
     let earlier = gs.len().saturating_sub(2);
     for group in &mut gs[..earlier] {
         let (request, replies) = group.split_first_mut().unwrap();
@@ -52,9 +159,6 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
             let Ok(mut page) = serde_json::from_str::<Value>(text(&reply["content"])) else {
                 continue;
             };
-            if !pressure && name != "list_capabilities" {
-                continue;
-            }
             if name == "read_result" && page["text"].is_string() {
                 if let Ok(args) =
                     serde_json::from_str::<Value>(text(&call["function"]["arguments"]))
@@ -64,54 +168,6 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
                     page["excerpt"] = json!(true);
                     reply["content"] = json!(page.to_string());
                 }
-                continue;
-            }
-            if page["result_ref"].is_string()
-                && page["task"].is_null()
-                && !page["operations"].is_array()
-            {
-                if let Some(rows) = page["devices"].as_array_mut() {
-                    for row in rows {
-                        if let Some(fields) = row.as_object_mut() {
-                            fields.retain(|k, _| {
-                                matches!(
-                                    k.as_str(),
-                                    "id" | "name"
-                                        | "local"
-                                        | "reachable"
-                                        | "connection_state"
-                                        | "connection"
-                                )
-                            });
-                        }
-                    }
-                }
-                if let Some(fields) = page.as_object_mut() {
-                    fields.retain(|k, _| {
-                        matches!(
-                            k.as_str(),
-                            "result_ref"
-                                | "id"
-                                | "device"
-                                | "name"
-                                | "devices"
-                                | "reachable"
-                                | "connection_state"
-                                | "connection"
-                                | "version"
-                                | "platform"
-                                | "next_cursor"
-                                | "total"
-                                | "reported"
-                                | "finding"
-                                | "tasks"
-                                | "error"
-                                | "diagnostic"
-                        )
-                    });
-                }
-                page["excerpt"] = json!(true);
-                reply["content"] = json!(page.to_string());
                 continue;
             }
             if name != "list_capabilities" {
@@ -127,8 +183,8 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
         }
     }
     let mut cost: usize = gs.iter().map(|g| fit(g)).sum();
-    let compacted = cost > budget;
-    if compacted {
+    let compacted = true;
+    if cost > budget {
         let n = gs.len();
         for (i, g) in gs.iter_mut().enumerate() {
             if cost <= budget {
@@ -137,7 +193,8 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
             for m in g.iter_mut().skip(1) {
                 let body = text(&m["content"]);
                 if body.len() > 1200 && i + 1 < n {
-                    if serde_json::from_str::<Value>(body).is_ok_and(|v| {
+                    let parsed = serde_json::from_str::<Value>(body).ok();
+                    if parsed.as_ref().is_some_and(|v| {
                         v["task"].is_object()
                             || v["operations"].is_array()
                             || v["summary"].is_object()
@@ -145,10 +202,22 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
                         continue;
                     }
                     let before = estimate(m);
-                    m["content"] = json!(format!(
-                        "历史结果节选，完整内容保存在会话记录。{}",
-                        body.chars().take(240).collect::<String>()
-                    ));
+                    let replacement = if let Some(reference) =
+                        parsed.as_ref().and_then(|v| v["ref"].as_str())
+                    {
+                        json!({
+                            "ref": reference,
+                            "excerpt": true,
+                            "preview": body.chars().take(240).collect::<String>(),
+                        })
+                        .to_string()
+                    } else {
+                        format!(
+                            "历史结果节选，完整内容保存在会话记录。{}",
+                            body.chars().take(240).collect::<String>()
+                        )
+                    };
+                    m["content"] = json!(replacement);
                     cost = cost.saturating_sub(before).saturating_add(estimate(m));
                 }
             }
@@ -161,8 +230,12 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
         let mut tail = vec![];
         let mut used = 0;
         let mut middle = vec![];
+        let user_demand = |g: &[Value]| {
+            let role = text(&g[0]["role"]);
+            role == "system" || (role == "user" && g[0]["notice"] != true)
+        };
         for (i, g) in gs.iter().enumerate() {
-            if matches!(text(&g[0]["role"]), "system" | "user") || i + 1 == gs.len() {
+            if user_demand(g) || i + 1 == gs.len() {
                 used += fit(g)
             }
         }
@@ -173,7 +246,7 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
         let room = budget - used;
         let mut cut = false;
         for (i, g) in gs.iter().enumerate().rev() {
-            let keep = matches!(text(&g[0]["role"]), "system" | "user") || i + 1 == gs.len();
+            let keep = user_demand(g) || i + 1 == gs.len();
             if !keep && (cut || used + fit(g) > budget - room / 4) {
                 cut = true;
                 let line = if g.len() > 1 {
@@ -217,7 +290,7 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
     Ok(json!({"messages":messages,"compacted":compacted,"estimate":size}))
 }
 #[test]
-fn older_discovery_keeps_ids_and_cursor_without_repeating_descriptions() {
+fn older_discovery_is_untouched_within_budget() {
     let page =
         json!({"matches":[{"id":"device.directory.get","description":"details"}],"next_cursor":16});
     let history = vec![
@@ -227,6 +300,11 @@ fn older_discovery_keeps_ids_and_cursor_without_repeating_descriptions() {
         json!({"role":"user","content":"next"}),
     ];
     let view = prepare(&history, 3000).unwrap();
+    assert_eq!(view["messages"], json!(history));
+    // Over budget the older discovery page is still reduced to IDs and cursor.
+    let initial: usize = history.iter().map(estimate).sum();
+    let view = prepare(&history, initial - 8).unwrap();
+    assert_eq!(view["compacted"], true);
     assert_eq!(
         serde_json::from_str::<Value>(text(&view["messages"][1]["content"])).unwrap(),
         json!({"matches":["device.directory.get"],"next_cursor":16})
