@@ -288,7 +288,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             root.toggleAttribute('data-rail', fresh);
             if (fresh) {
                 const nav = make('nav', '', ...[['codex', 'Codex'], ['claude', 'Claude Code']].map(([id, name]) => {
-                    const off = !available.includes(id), item = option('a/' + id, [agentMark(id), create('span', name, 'sr')], () => { query = ''; choosePlace({device: p.target.device, path: p.dir, binding: p.binding}, p, {provider: id}); loadQuota(page()); draw(); }, {role: 'tab', on: id === p.provider, off});
+                    const off = !available.includes(id), item = option('a/' + id, [agentMark(id), create('span', name, 'sr')], () => { query = ''; choosePlace({device: p.target.device, path: p.dir, binding: p.binding, project_id: p.projectId, directory_id: p.directoryId}, p, {provider: id}); loadQuota(page()); draw(); }, {role: 'tab', on: id === p.provider, off});
                     item.title = name + (off ? '：' + deviceName(p.target.device) + ' 上没有安装，或版本太旧' : '');
                     return item;
                 }));
@@ -380,7 +380,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         }];
     }
     const visitNew = p => agentPage.start({device: p.target.device, path: p.dir, binding: p.binding, provider: p.provider, model: modelNow(p)?.slug, modelName: modelNow(p)?.name, effort: effortNow(p) || undefined, perm: permNow(p) || undefined,
-        project_id: p.binding?.project.project_id, directory_id: p.binding?.project.directory_id});
+        project_id: p.binding?.project.project_id || p.projectId, directory_id: p.binding?.project.directory_id || p.directoryId});
 
     for (const name of ['place', 'who', 'can', 'add']) ui(name).addEventListener('click', () => show(name));
     box.addEventListener('keydown', keys);
@@ -786,8 +786,8 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             create('h3', p.label + ' 的剩余额度', 'side-h'), ...quotaView(p)];
     }
     function infoTab(p) {
-        const others = (p.binding?.directories || feed.projectOf(p.target.device, p.dir)?.binding.directories || []).filter(dir => !(dir.deviceId === p.target.device && dir.project.working_directory === p.dir));
-        const facts = [['设备', deviceTag(p.target.device)], ['Agent', p.label], ['运行账户', p.account], ['目录', p.dir && create('span', p.dir, 'mono')], ['项目', p.binding?.name || feed.projectOf(p.target.device, p.dir)?.name],
+        const others = (p.binding?.directories || []).filter(dir => !(dir.deviceId === p.target.device && dir.project.working_directory === p.dir));
+        const facts = [['设备', deviceTag(p.target.device)], ['Agent', p.label], ['运行账户', p.account], ['目录', p.dir && create('span', p.dir, 'mono')], ['项目', p.binding?.name],
             ['其他目录', others.length && make('span', '', ...others.flatMap((dir, i) => [i ? create('br') : '', deviceTag(dir.deviceId), create('span', ' ' + (!dir.target ? '现在用不了' : dir.deviceId === p.target.device ? '已加入' : '按需访问'), 'meta')]))]].filter(([, value]) => value);
         const diagnosis = [['会话 ID', p.thread?.thread_id], ['任务编号', p.task], ['模型', p.live?.model || p.currentModel], ['权限', p.mode], ['启动方式', p.cc && p.thread ? p.thread.managed ? '由织域启动' : '在织域以外启动' : '']].filter(([, value]) => value);
         const list = rows => make('dl', 'facts', ...rows.flatMap(([label, value]) => [create('dt', label), make('dd', typeof value === 'string' && label !== 'Agent' && rows === diagnosis ? 'mono' : '', value)]));
