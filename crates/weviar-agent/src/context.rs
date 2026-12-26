@@ -4,10 +4,22 @@ use serde_json::{json, Map, Value};
 
 // Token estimate for context sizing, including framing. Do not conflate with billed usage.
 pub fn estimate(v: &Value) -> usize {
+    tokens(weight(v))
+}
+
+// Tenths of a token are additive. Round and charge framing only once
+// for the complete JSON value, even when building an array incrementally.
+pub(super) fn tokens(weight: usize) -> usize {
+    weight.div_ceil(10) + 8
+}
+
+pub(super) fn weight(v: &Value) -> usize {
     let raw = v.to_string();
+    if raw.is_ascii() {
+        return 3 * raw.len();
+    }
     let ascii = raw.bytes().filter(u8::is_ascii).count();
-    let other = raw.chars().count() - ascii;
-    (ascii * 3 + other * 7 + 9) / 10 + 8
+    3 * ascii + 7 * (raw.chars().count() - ascii)
 }
 
 fn fit(ms: &[Value]) -> usize {

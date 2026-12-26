@@ -97,51 +97,43 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) -> bool {
     s["context_access"] = context_access;
     changed
 }
-fn existing_memory(db: &Connection, name: &str) -> Result<Option<(String, Option<String>)>> {
-    let row = db
-        .query_row("SELECT kind,device FROM shared_memories WHERE name=?", [name], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?,
-            ))
+
+// Both user and automatic edits inherit omitted fields. Explicitly clearing
+// a device is different from leaving an existing binding unchanged.
+fn memory_fields(
+    db: &Connection, host: &dyn Host, name: &str, edit: &Value,
+) -> Result<(String, Option<String>)> {
+    let (mut kind, device) = db
+        .query_row("SELECT kind,nullif(device,'') FROM shared_memories WHERE name=?", [name], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })
-        .optional()?;
-    Ok(row.map(|(kind, device)| {
-        (
-            if memory_kind(&kind) { kind } else { "fact".to_owned() },
-            device.filter(|d| !d.is_empty()),
-        )
-    }))
-}
-
-fn requested_kind(v: &Value, fallback: String) -> Result<String> {
-    match v.get("kind") {
-        None | Some(Value::Null) => Ok(fallback),
-        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(fallback),
+        .optional()?.unwrap_or_default();
+    if !memory_kind(&kind) {
+        kind = "fact".to_owned();
+    }
+    match edit.get("kind") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw)) if raw.trim().is_empty() => {}
+        Some(Value::String(raw)) if memory_kind(raw.trim()) => kind = raw.trim().to_owned(),
+        _ => bail!("记忆类型无效"),
+    }
+    let device = match edit.get("device") {
+        None => device,
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw.trim().is_empty() => None,
         Some(Value::String(raw)) => {
-            let kind = raw.trim();
-            ensure!(memory_kind(kind), "记忆类型无效");
-            Ok(kind.to_owned())
+            let raw = raw.trim();
+            if raw != "local" && device.as_deref() == Some(raw) {
+                device
+            } else {
+                let id = host.resolve_device_id(raw)?;
+                ensure!(id != "local" && !id.trim().is_empty(), "请使用真实设备 ID");
+                Some(id)
+            }
         }
-        Some(_) => bail!("记忆类型无效"),
-    }
-}
-
-fn resolve_memory_device(
-    host: &dyn Host,
-    existing: Option<&str>,
-    raw: &str,
-) -> Result<Option<String>> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    if existing == Some(raw) && raw != "local" {
-        return Ok(Some(raw.to_owned()));
-    }
-    let id = host.resolve_device_id(raw)?;
-    ensure!(id != "local" && !id.trim().is_empty(), "请使用真实设备 ID");
-    Ok(Some(id))
+        Some(_) => bail!("适用设备必须是文字"),
+    };
+    Ok((kind, device))
 }
 
 fn sensitive_memory(name: &str, detail: &str) -> bool {
@@ -171,25 +163,8 @@ pub(super) fn manage(
                     && (op == "memory-remove" || !value.is_empty()),
                 "记忆名称或内容为空或过长"
             );
-            let (existing_kind, existing_device) =
-                existing_memory(db, name)?.unwrap_or(("fact".to_owned(), None));
-            let kind = if op == "memory-remove" {
-                existing_kind
-            } else {
-                requested_kind(v, existing_kind)?
-            };
-            let device = if op == "memory-remove" {
-                existing_device
-            } else {
-                match v.get("device") {
-                    None => existing_device,
-                    Some(Value::Null) => None,
-                    Some(Value::String(raw)) => {
-                        resolve_memory_device(host, existing_device.as_deref(), raw)?
-                    }
-                    Some(_) => bail!("适用设备必须是文字"),
-                }
-            };
+            let edit = if op == "memory-remove" { &Value::Null } else { v };
+            let (kind, device) = memory_fields(db, host, name, edit)?;
             // A tombstone prevents an old conversation from learning a deleted key again.
             let tx = db.unchecked_transaction()?;
             let updated = now();
@@ -247,17 +222,7 @@ pub(super) fn learn(
         "记忆名称或正文无效"
     );
     ensure!(!sensitive_memory(name, value), "记忆包含密钥或敏感内容，未保存");
-    let (existing_kind, existing_device) =
-        existing_memory(db, name)?.unwrap_or(("fact".to_owned(), None));
-    let kind = requested_kind(args, existing_kind)?;
-    let device = match args.get("device") {
-        None => existing_device,
-        Some(Value::Null) => None,
-        Some(Value::String(raw)) => {
-            resolve_memory_device(host, existing_device.as_deref(), raw)?
-        }
-        Some(_) => bail!("适用设备必须是文字"),
-    };
+    let (kind, device) = memory_fields(db, host, name, args)?;
     let saved = db.execute(
         "INSERT INTO shared_memories(name,detail,source,updated,pinned,kind,device,policy)
         VALUES(?,?,?,?,0,?,?,?)
@@ -269,133 +234,89 @@ pub(super) fn learn(
     Ok(json!({"saved": saved == 1, "user_override": saved == 0}))
 }
 
-struct MemoryEntry {
-    name: String,
-    detail: String,
-    kind: String,
-    device: Option<String>,
-}
-
-fn memory_object(entry: &MemoryEntry, with_detail: bool) -> Value {
-    if entry.kind == "howto" && !with_detail {
-        return json!({"name": entry.name, "device": entry.device});
-    }
-    let mut item = json!({"name": entry.name, "kind": entry.kind});
-    if let Some(device) = &entry.device {
-        item["device"] = json!(device);
-    }
-    if with_detail {
-        item["detail"] = json!(entry.detail);
-    }
-    item
-}
-
 const MEMORY_TOKEN_LIMIT: usize = 2000;
 
 pub(super) fn omitted_memory_note(count: usize) -> String {
     format!("另有 {count} 条未放入，可用 recall 查找")
 }
 
-fn fits_entries(entries: &[Value]) -> bool {
-    context::estimate(&Value::Array(entries.to_vec())) <= MEMORY_TOKEN_LIMIT
-}
-
-fn memory_section(entries: &[Value], omitted: usize) -> Value {
-    let mut object = serde_json::Map::new();
-    if !entries.is_empty() {
-        object.insert("memory".into(), Value::Array(entries.to_vec()));
-    }
-    if omitted > 0 {
-        object.insert(
-            "memory_omitted".into(),
-            json!(omitted_memory_note(omitted)),
-        );
-    }
-    Value::Object(object)
-}
-
-fn push_snapshot_entry(out: &mut Vec<Value>, entry: &MemoryEntry) -> bool {
-    let mut candidate = out.clone();
-    candidate.push(memory_object(entry, true));
-    if fits_entries(&candidate) {
-        *out = candidate;
-        return true;
-    }
-    if entry.kind == "howto" {
-        let mut candidate = out.clone();
-        candidate.push(memory_object(entry, false));
-        if fits_entries(&candidate) {
-            *out = candidate;
-            return true;
-        }
-    }
-    false
-}
-
-pub(super) fn snapshot(db: &Connection, cfg: &Value) -> Result<(Value, usize)> {
-    let cutoff = now().saturating_sub(90 * 86400);
-    let rows = {
-        let mut q = db.prepare(
-            "SELECT name,detail,pinned,kind,device FROM shared_memories
-            WHERE detail!='' AND (pinned=1 OR (policy=? AND (kind='howto' OR updated>=?)))
-            ORDER BY name",
-        )?;
-        let mapped = q.query_map(params![memory_policy(cfg), cutoff], |r| {
-            let kind = r.get::<_, Option<String>>(3)?.unwrap_or_default();
-            Ok((
-                r.get::<_, i64>(2)? != 0,
-                MemoryEntry {
-                    name: r.get(0)?,
-                    detail: r.get(1)?,
-                    kind: if memory_kind(&kind) { kind } else { "fact".to_owned() },
-                    device: r.get::<_, Option<String>>(4)?.filter(|d| !d.is_empty()),
-                },
-            ))
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+// Snapshots prioritize pinned entries, then preferences, facts and how-to
+// notes. Recall searches all ages and keeps a prefix in name order.
+fn visible_memories(db: &Connection, cfg: &Value, query: Option<&str>) -> Result<(Vec<Value>, usize)> {
+    let cutoff = query.is_none().then(|| now().saturating_sub(90 * 86400));
+    let order = if query.is_some() {
+        "name"
+    } else {
+        "CASE WHEN pinned=1 THEN 0 WHEN kind='preference' THEN 1
+              WHEN kind='howto' THEN 3 ELSE 2 END, name"
     };
-    let mut pinned = vec![];
-    let mut preference = vec![];
-    let mut fact = vec![];
-    let mut howto = vec![];
-    for (is_pinned, entry) in rows {
-        if sensitive_memory(&entry.name, &entry.detail) {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT name,detail,kind,nullif(device,'') FROM shared_memories
+         WHERE detail!='' AND (pinned=1 OR
+             (policy=?1 AND (?2 IS NULL OR kind='howto' OR updated>=?2)))
+         ORDER BY {order}"
+    ))?;
+    let mut rows = stmt.query(params![memory_policy(cfg), cutoff])?;
+    let mut items = Vec::new();
+    let mut total = 0;
+    let mut weight = 6; // brackets
+    let mut full = false;
+    while let Some(row) = rows.next()? {
+        let name = row.get_ref(0)?.as_str()?;
+        let detail = row.get_ref(1)?.as_str()?;
+        if let Some(needle) = query {
+            if !name.to_lowercase().contains(needle) && !detail.to_lowercase().contains(needle) {
+                continue;
+            }
+        }
+        if sensitive_memory(name, detail) {
             continue;
         }
-        if is_pinned {
-            pinned.push(entry);
-        } else {
-            match entry.kind.as_str() {
-                "preference" => preference.push(entry),
-                "howto" => howto.push(entry),
-                _ => fact.push(entry),
+        total += 1;
+        if full {
+            continue;
+        }
+        let kind = row.get_ref(2)?.as_str()?;
+        let device = row.get::<_, Option<String>>(3)?;
+        let mut item = json!({"name":name, "detail":detail, "kind":if memory_kind(kind) {kind} else {"fact"}});
+        if let Some(id) = &device {
+            item["device"] = json!(id);
+        }
+        let mut append = |entry| {
+            let next = weight + context::weight(&entry) + 3 * usize::from(!items.is_empty());
+            if context::tokens(next) > MEMORY_TOKEN_LIMIT {
+                return false;
+            }
+            weight = next;
+            items.push(entry);
+            true
+        };
+        if !append(item) {
+            if query.is_some() {
+                full = true;
+            } else if kind == "howto" {
+                append(json!({"name":name, "device":device}));
             }
         }
     }
-    let mut memories = vec![];
-    let mut omitted = 0usize;
-    for entry in pinned
-        .iter()
-        .chain(preference.iter())
-        .chain(fact.iter())
-        .chain(howto.iter())
-    {
-        if !push_snapshot_entry(&mut memories, entry) {
-            omitted += 1;
+    Ok((items, total))
+}
+
+pub(super) fn snapshot(db: &Connection, cfg: &Value) -> Result<(Value, usize)> {
+    let (items, total) = visible_memories(db, cfg, None)?;
+    let mut section = json!({});
+    section["memory"] = Value::Array(items);
+    while let Some(len) = section["memory"].as_array().map(Vec::len).filter(|n| *n > 0) {
+        let omitted = total - len;
+        if omitted != 0 {
+            section["memory_omitted"] = json!(omitted_memory_note(omitted));
         }
+        if context::estimate(&section) <= MEMORY_TOKEN_LIMIT {
+            return Ok((section["memory"].take(), omitted));
+        }
+        section["memory"].as_array_mut().unwrap().pop();
     }
-    while !memories.is_empty()
-        && context::estimate(&memory_section(&memories, omitted)) > MEMORY_TOKEN_LIMIT
-    {
-        memories.pop();
-        omitted += 1;
-    }
-    let value = if memories.is_empty() {
-        Value::Null
-    } else {
-        Value::Array(memories)
-    };
-    Ok((value, omitted))
+    Ok((Value::Null, total))
 }
 
 pub(super) fn recall(db: &Connection, cfg: &Value, args: &Value) -> Result<Value> {
@@ -405,44 +326,12 @@ pub(super) fn recall(db: &Connection, cfg: &Value, args: &Value) -> Result<Value
         !query.is_empty() && query.chars().count() <= 200,
         "请填写要查找的记忆名称或文字"
     );
-    let needle = query.to_lowercase();
-    let rows = {
-        let mut q = db.prepare(
-            "SELECT name,detail,kind,device FROM shared_memories
-             WHERE detail!='' AND (pinned=1 OR policy=?) ORDER BY name",
-        )?;
-        let mapped = q.query_map([memory_policy(cfg)], |r| {
-            let kind = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-            Ok(MemoryEntry {
-                name: r.get(0)?,
-                detail: r.get(1)?,
-                kind: if memory_kind(&kind) { kind } else { "fact".to_owned() },
-                device: r.get::<_, Option<String>>(3)?.filter(|d| !d.is_empty()),
-            })
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut matches = vec![];
-    for entry in rows {
-        if (entry.name.to_lowercase().contains(&needle)
-            || entry.detail.to_lowercase().contains(&needle))
-            && !sensitive_memory(&entry.name, &entry.detail)
-        {
-            matches.push(memory_object(&entry, true));
-        }
-    }
-    let total = matches.len();
-    let mut response = json!({"matches": matches, "total": total, "truncated": false});
+    let (matches, total) = visible_memories(db, cfg, Some(&query.to_lowercase()))?;
+    let mut response = json!({"total":total,"truncated":matches.len() < total});
+    response["matches"] = Value::Array(matches);
     while context::estimate(&response) > MEMORY_TOKEN_LIMIT {
-        let len = response["matches"].as_array().map_or(0, Vec::len);
-        if len == 0 {
-            break;
-        }
-        if let Some(list) = response["matches"].as_array_mut() {
-            list.pop();
-        }
-        let kept = response["matches"].as_array().map_or(0, Vec::len);
-        response["truncated"] = json!(kept < total);
+        response["matches"].as_array_mut().unwrap().pop();
+        response["truncated"] = json!(true);
     }
     Ok(response)
 }
