@@ -422,31 +422,35 @@ pub fn worker(dir:&Path)->Result<()> {
 fn list(v:&Value)->Result<Value> {
     let offset=number(v,"cursor",0,0,9_007_199_254_740_991)?;
     let limit=number(v,"limit",50,1,100)? as usize;
-    let mut rows=Vec::new();
+    // Creation is immutable for a durable job ID. Cache only that sort
+    // key, never a phase, worker handle or output. A freshly created folder
+    // may not have a receipt yet and must be retried on the next listing.
+    use std::{collections::HashMap,sync::{LazyLock,Mutex}};
+    static CREATED: LazyLock<Mutex<HashMap<PathBuf,f64>>> = LazyLock::new(Mutex::default);
+    let mut index=CREATED.lock().map_err(|_|anyhow::anyhow!("任务索引不可用"))?;
+    let mut rows=Vec::with_capacity(index.len());
+    let mut current=HashMap::with_capacity(index.len());
     for entry in fs::read_dir(root()?)? {
         let entry=entry?;
         let id=entry.file_name();
         if !entry.file_type()?.is_dir() || !hex(&id.to_string_lossy(),32) {continue;}
         let dir=entry.path();
-        if !dir.join("status.json").is_file(){continue;}
-        let row=record(&dir).unwrap_or_else(|e|json!({"id":id.to_string_lossy(),"phase":"unknown","message":e.to_string()}));
-        rows.push((dir,row));
+        let created=if let Some(time)=index.get(&dir) {Some(*time)} else {
+            if !dir.join("status.json").is_file(){continue;}
+            record(&dir).ok().and_then(|r|r["created"].as_f64())
+        };
+        if let Some(time)=created {current.insert(dir.clone(),time);}
+        rows.push((dir,created.unwrap_or(0.)));
     }
-    rows.sort_by(|(_,a),(_,b)|b["created"].as_f64().unwrap_or(0.).total_cmp(&a["created"].as_f64().unwrap_or(0.))
-        .then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
+    *index=current;
+    drop(index);
+    rows.sort_unstable_by(|(a,ta),(b,tb)|tb.total_cmp(ta).then_with(||a.cmp(b)));
     let total=rows.len();
     let offset=offset.min(total as u64) as usize;
-    let mut page=Vec::new();
-    for (dir,mut row) in rows.into_iter().skip(offset).take(limit) {
-        if active(&row) {
-            // Resolve only the selected page against the persistent service.
-            row=status_at(&dir).unwrap_or_else(|e|json!({"id":row["id"],"phase":"unknown","message":e.to_string()}));
-        }else{
-            row.as_object_mut().unwrap().remove("worker_key");
-            row["cancel_requested"]=dir.join("cancel").exists().into();
-        }
-        page.push(row);
-    }
+    let page=rows.into_iter().skip(offset).take(limit).map(|(dir,_)|{
+        status_at(&dir).unwrap_or_else(|e|json!({"id":dir.file_name().and_then(|id|id.to_str()),
+            "phase":"unknown","message":e.to_string()}))
+    }).collect::<Vec<_>>();
     Ok(json!({"jobs":page,"total":total,
         "next_cursor":(offset+limit<total).then_some(offset+limit)}))
 }
