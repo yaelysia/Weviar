@@ -25,22 +25,21 @@ pub fn bin(app: &Path, name: &str) -> Result<PathBuf> {
         .find(|p| p.is_file())
         .context("节点包缺少此平台的组件。")
 }
+#[inline]
+pub(crate) fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|st| st.is_file() && st.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    path.is_file()
+}
+
 pub fn executable(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
-    let check = |path: PathBuf| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            path.metadata()
-                .ok()
-                .is_some_and(|st| st.is_file() && st.permissions().mode() & 0o111 != 0)
-                .then_some(path)
-        }
-        #[cfg(windows)]
-        {
-            path.is_file().then_some(path)
-        }
-    };
+    let check = |path: PathBuf| executable_file(&path).then_some(path);
     let locate = |path: PathBuf| {
         // npm installs a Unix shell shim alongside the Windows launcher.
         #[cfg(windows)]
@@ -53,11 +52,13 @@ pub fn executable(name: &str) -> Option<PathBuf> {
         }
         check(path)
     };
-    if p.components().count() > 1 {
+    if p.components().nth(1).is_some() {
         return locate(p.to_owned());
     }
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .find_map(|folder| locate(folder.join(p)))
+    env::split_paths(&env::var_os("PATH").unwrap_or_default()).find_map(|mut folder| {
+        folder.push(p);
+        locate(folder)
+    })
 }
 
 pub fn user_executable(name: &str) -> Option<PathBuf> {

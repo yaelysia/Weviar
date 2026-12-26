@@ -15,26 +15,25 @@ use std::time::{Duration, Instant};
 pub type Env = BTreeMap<String, String>;
 const REPLY: u64 = 8 * 1024 * 1024;
 
-pub fn program(app: &Path) -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "rclone.exe"
-    } else {
-        "rclone"
-    };
-    let packaged = [
-        app.join("tool-bin").join(crate::node::arch()).join(name),
-        app.join("output/rclone")
-            .join(crate::node::arch())
-            .join(name),
-    ];
-    packaged
+pub(crate) fn packaged(app: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let arch = crate::node::arch();
+    ["tool-bin", "output/rclone"]
         .into_iter()
-        .find(|p| executable(p, true))
-        .or_else(|| {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|p| p.join(name))
-                .find(|p| executable(p, false))
-        })
+        .map(move |folder| app.join(folder).join(&arch).join(PROGRAM))
+}
+
+const PROGRAM: &str = if cfg!(windows) {
+    "rclone.exe"
+} else {
+    "rclone"
+};
+
+pub fn program(app: &Path) -> Option<PathBuf> {
+    packaged(app).find(|p| executable(p, true)).or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|p| p.join(PROGRAM))
+            .find(|p| executable(p, false))
+    })
 }
 
 #[cfg(unix)]
