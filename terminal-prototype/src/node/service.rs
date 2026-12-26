@@ -107,11 +107,7 @@ fn recover_device(state: &Path) -> Result<()> {
     if !device.is_object() {
         return Ok(());
     }
-    let valid = |s: &str| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
+    let valid = |s: &str| weviar_core::identity::hex_id(s, 64);
     if device["endpoint"].as_str().is_some_and(valid) {
         return Ok(());
     }
@@ -139,7 +135,7 @@ fn recover_device(state: &Path) -> Result<()> {
             bytes.push((value >> bits) as u8);
         }
     }
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let id = weviar_core::identity::hex(&bytes);
     if transport::logged_endpoint(state).is_none_or(|reported| reported == id) {
         device["endpoint"] = id.into();
         super::write_json(&path, &device)?;
@@ -951,10 +947,7 @@ impl Node {
         let op = action.strip_prefix("terminal-").unwrap_or("");
         if matches!(op, "attach" | "close") {
             ensure!(
-                sid.len() == 16
-                    && sid
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                weviar_core::identity::hex_id(sid, 16),
                 "终端会话 ID 无效。"
             );
         }

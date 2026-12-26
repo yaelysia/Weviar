@@ -178,7 +178,7 @@ fn append_key(path:&Path, key:&str, endpoint:&str, allow_create:bool) -> Result<
 }
 
 pub fn authorize_invitation(state:&Path, endpoint:&str, text:&str, shared_admin:bool) -> Result<serde_json::Value> {
-    ensure!(endpoint.len()==64 && endpoint.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+    ensure!(weviar_core::identity::hex_id(endpoint, 64),
         "邀请设备 ID 无效。");
     let key=invitation_key(text)?;
     ensure!(!fs::read_to_string(state.join("ssh_ed25519.pub")).ok().and_then(|s|invitation_key(s.trim()).ok()).is_some_and(|own|own==key),
@@ -543,10 +543,7 @@ impl Transport {
 
     pub fn ssh(&self, endpoint: &str, user: &str) -> Result<Vec<String>> {
         ensure!(
-            endpoint.len() == 64
-                && endpoint
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            weviar_core::identity::hex_id(endpoint, 64),
             "请输入完整的 Pigeons 设备 ID。"
         );
         ensure!(
@@ -613,8 +610,7 @@ impl Transport {
             let route = self.state.join("mesh").join(format!("legacy-route-{endpoint}"));
             let command = if route.try_exists()? {
                 let from = json_file(&route)?;
-                let from = from.as_str().filter(|id|id.len()==64 && id.bytes().all(|b|
-                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).context("原连接来源无效。")?;
+                let from = from.as_str().filter(|id|weviar_core::identity::hex_id(id, 64)).context("原连接来源无效。")?;
                 format!("{} __legacy-proxy {} {from} {endpoint}", quote_arg(&native(&std::env::current_exe()?))?,
                     quote_arg(&native(&self.state))?)
             } else {
@@ -843,8 +839,7 @@ pub fn roost_endpoint(text: &str) -> Option<String> {
         .filter_map(|tail| {
             let tail = tail.trim_start();
             let id = tail.get(..64)?;
-            (id.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            (weviar_core::identity::hex_id(id, 64)
                 && !tail[64..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
             .then(|| id.to_owned())
         })

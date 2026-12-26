@@ -1,5 +1,6 @@
 //! Caller-side access to the same durable tasks and answer locks as the worker.
 //! Project selection and the authenticated caller session come from the adapter.
+use weviar_core::identity::hex_id;
 use super::store;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
@@ -14,16 +15,10 @@ const BAD_TASK: &str = "无效的 Codex 任务 ID";
 const QUESTION_GONE: &str = "该问题已回答、取消或结束，请查看最新状态";
 const ANSWER_CHANGED: &str = "该提问已过期或已有其他回答，请查看最新状态";
 
-fn hex(id: &str, n: usize) -> bool {
-    id.len() == n
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
 
 fn question_id(id: &Value) -> Result<&str> {
     id.as_str()
-        .filter(|s| hex(s, 32))
+        .filter(|s| hex_id(s, 32))
         .context("无效的 Codex 提问 ID")
 }
 
@@ -43,7 +38,7 @@ struct Task {
 impl Task {
     fn open(base: &Path, id: &str, session: &Value) -> Result<Self> {
         ensure!(
-            id.strip_prefix("codex_").is_some_and(|s| hex(s, 24)),
+            id.strip_prefix("codex_").is_some_and(|s| hex_id(s, 24)),
             BAD_TASK
         );
         let dir = base.join(id);
@@ -325,7 +320,7 @@ pub fn invoke(req: &Value, running: impl Fn(&Path) -> Result<bool>) -> Result<Va
         .unwrap_or((ticket, None));
     if let Some(stage) = suffix {
         ensure!(
-            matches!(op, "ticket" | "ticket_path" | "cancel") && hex(stage, 32),
+            matches!(op, "ticket" | "ticket_path" | "cancel") && hex_id(stage, 32),
             BAD_TASK
         );
     }

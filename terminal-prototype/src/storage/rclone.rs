@@ -68,9 +68,7 @@ fn executable(path: &Path, _packaged: bool) -> bool {
 }
 
 pub fn token() -> Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(weviar_core::identity::random_hex::<16>()?)
 }
 
 pub fn cli(program: &Path, op: &str, paths: &[&str], flags: &[&str]) -> Vec<String> {

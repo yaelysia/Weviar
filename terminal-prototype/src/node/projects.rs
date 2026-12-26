@@ -1,5 +1,6 @@
 //! Project definitions belong to the fabric. Key snapshots by this installation's
 //! enrollment, which survives legacy domain unions and rotates on a fresh join.
+use weviar_core::identity::hex_id;
 use super::{mesh, private_directory};
 use sha2::{Digest, Sha256};
 use anyhow::{bail, ensure, Context, Result};
@@ -99,22 +100,14 @@ struct Directory {
     path: String,
 }
 
-fn hex_id(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
 
 fn registration_id(v: &Value, kind: &str, project: &str, writer: &str) -> Result<String> {
     if let Some(key) = v.get("request_id") {
         let key = key.as_str().filter(|s| hex_id(s, 32)).context("登记请求编号无效。")?;
         let hash = Sha256::digest(serde_json::to_vec(&("weviar-registration-v1", writer, kind, project, key))?);
-        return Ok(hash[..16].iter().map(|b| format!("{b:02x}")).collect());
+        return Ok(weviar_core::identity::hex(&hash[..16]));
     }
-    let mut bytes = [0; 16];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(weviar_core::identity::random_hex::<16>()?)
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {

@@ -557,7 +557,7 @@ impl Runtime {
         let requested_id = if forced_id.is_none() { req["request_id"].as_str().map(str::to_owned) } else { None };
         let original_request = json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]});
         if let Some(id) = &requested_id {
-            ensure!(id.len()==32 && id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
+            ensure!(super::dispatch_receipt::valid_id(id),
                 "复制 request_id 必须为32位小写十六进制。");
             if let Some(reply)=self.replay_copy(id,&original_request)? {
                 return Ok((reply, None));

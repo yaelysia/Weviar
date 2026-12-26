@@ -4,7 +4,7 @@ use super::super::{
     data_home, detached, json_file, private_directory, write_json,
 };
 use crate::agent::transport::ChildGroup;
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -292,9 +292,7 @@ pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str,
     fixed_command(app, kind, action)?;
     let dir = folder(state, kind)?;
     private_directory(&dir)?;
-    let mut key = [0; 16];
-    getrandom::getrandom(&mut key).map_err(|e| anyhow!("{e}"))?;
-    let id: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let id = weviar_core::identity::random_hex::<16>()?;
     let lock = lock(&dir)?;
     lock.try_lock().context("该管理任务正在执行。")?;
     let old = read_status(&dir);

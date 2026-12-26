@@ -21,10 +21,7 @@ pub struct Record {
 }
 
 fn identifier(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    weviar_core::identity::hex_id(id, 64)
 }
 fn capability(id: &str) -> bool {
     (1..=64).contains(&id.len())

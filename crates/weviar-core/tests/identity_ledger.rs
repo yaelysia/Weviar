@@ -10,6 +10,15 @@ const V1_CHECKPOINT: &str = r#"{"domain":"","parents":[],"actor":{"member":"ea4a
 const V1_ID: &str = "f58081f6d60756afe38f10db13a728e9c4d6907b120f69900431e737a78d5d8a";
 const V1_SIGNATURE: &str = "eDrTNtR4eQjwCuhGXDKC7+PCy0b0SqGqpm2GE/hveew/usL2cC0Q0W7/YyyTlRjm4mcAyV4PCWGqRws0XHSpDA==";
 
+#[test]
+fn token_bytes_keep_leading_zeroes_and_lowercase_only() {
+    use weviar_core::identity::{hex, hex_id, random_hex};
+    let bytes: Vec<_> = (0..=255).collect();
+    assert_eq!(hex(&bytes), bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert!(hex_id(&random_hex::<16>().unwrap(), 32));
+    assert!(!hex_id("00aF", 4) && !hex_id("0a", 4) && !hex_id("０a", 4));
+}
+
 fn legacy() -> (Proof, Profile, SigningIdentity) {
     let checkpoint: Checkpoint = serde_json::from_str(V1_CHECKPOINT).unwrap();
     let Change::Create(profile) = &checkpoint.change else { panic!("fixture") };

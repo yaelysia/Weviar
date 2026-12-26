@@ -50,11 +50,7 @@ pub fn version_key(value: &str) -> Result<[u32; 4]> {
 
 pub fn valid_slot(slot: &str, version: &str) -> bool {
     version_key(version).is_ok()
-        && slot.strip_prefix(&format!("v{version}-")).is_some_and(|s| {
-            s.len() == 32
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+        && slot.strip_prefix(&format!("v{version}-")).is_some_and(|s| weviar_core::identity::hex_id(s, 32))
 }
 
 pub(crate) fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<u8>> {
@@ -150,7 +146,7 @@ fn release_asset<'a>(release: &'a Value, config: &Value, target: &str, new: &str
         .as_str()
         .and_then(|hash| hash.strip_prefix("sha256:"))
         .unwrap_or("");
-    ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+    ensure!(weviar_core::identity::hex_id(hash, 64),
         "GitHub 未提供此安装包的 SHA-256。");
     ensure!(asset["size"].as_u64().is_some_and(|n| (1..=MAX_DOWNLOAD).contains(&n)), "安装包大小无效。");
     Ok(asset)
@@ -572,12 +568,7 @@ fn install_archive(app:&Path,state:&Path,pid:u32,workbench:bool,archive:&Path,v:
         .tempdir_in(folder)?;
     let staging = temp.path().join("node");
     unpack(archive, &staging, v, target)?;
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let slot = format!(
-        "v{v}-{}",
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    );
+    let slot = format!("v{v}-{}", weviar_core::identity::random_hex::<16>()?);
     let next = versions.join(&slot);
     fs::rename(&staging, &next)?;
     report(json!({"phase":"switching","latest":v,"slot":slot}))?;

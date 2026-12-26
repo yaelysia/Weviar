@@ -6,6 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use weviar_core::identity::{hex_id, lower_hex_digits};
 mod m1;
 mod m2;
 pub(super) use m2::COMMAND_V2;
@@ -369,7 +370,7 @@ fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
                     || (with_resources && field == "resources"));
                 // Every operation accepts this prefix of the same generation.
                 if let Some(short) = fields.get("connection").and_then(Value::as_str)
-                    .filter(|c| c.len()==32 && hex(c)).map(|c| c[..SHORT_CONNECTION].to_owned()) {
+                    .filter(|c| hex_id(c, 32)).map(|c| c[..SHORT_CONNECTION].to_owned()) {
                     fields.insert("connection".into(), short.into());
                 }
             } else if !with_resources {
@@ -514,9 +515,8 @@ pub(super) fn resolve<'a>(node:&Node, args:&'a Value) -> Result<std::borrow::Cow
 const DEVICE_KEYS: [&str;4] = ["device","owner_device","executor_device","execution_device"];
 const NESTED_KEYS: [&str;4] = ["task","source","destination","location"];
 const SHORT_CONNECTION: usize = 12;
-fn hex(text:&str) -> bool { !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
-fn whole_device(text:&str) -> bool { text.is_empty() || text=="local" || (text.len()==64 && hex(text)) }
-fn part_connection(text:&str) -> bool { (8..32).contains(&text.len()) && hex(text) }
+fn whole_device(text:&str) -> bool { text.is_empty() || text=="local" || hex_id(text, 64) }
+fn part_connection(text:&str) -> bool { (8..32).contains(&text.len()) && lower_hex_digits(text) }
 fn shortened(args:&Value) -> bool {
     args.as_object().is_some_and(|fields| fields.iter().any(|(key,value)| match (key.as_str(),value.as_str()) {
         (key,Some(text)) if DEVICE_KEYS.contains(&key) => !whole_device(text),
@@ -552,7 +552,7 @@ fn device_id<'a>(handle:&str, rows:&'a [Value]) -> Result<&'a str> {
         test(row["name"].as_str().unwrap_or(""),row["id"].as_str().unwrap_or(""))).collect::<Vec<_>>();
     let mut found = select(&|name,_| name==handle);
     if found.is_empty() { found = select(&|name,_| name.to_lowercase()==folded); }
-    if handle.len()>=8 && hex(handle) {
+    if handle.len()>=8 && lower_hex_digits(handle) {
         for row in select(&|_,id| id.starts_with(handle)) {
             if !found.iter().any(|other| other["id"]==row["id"]) { found.push(row); }
         }

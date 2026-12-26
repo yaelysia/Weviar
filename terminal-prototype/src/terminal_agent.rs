@@ -4,6 +4,7 @@
 mod capture;
 pub(crate) use capture::capture_short;
 
+use weviar_core::identity::hex_id;
 use crate::{agent::transport::ChildGroup, node, terminal_client as terminal};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -29,9 +30,6 @@ pub(crate) const MAX_RPC_JSON: usize = 4 * 1024 * 1024;
 const MAX_REQUEST: u64 = (MAX_RPC_JSON.div_ceil(3) * 4 + 2) as u64;
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
-}
-fn hex(id: &str, len: usize) -> bool {
-    id.len() == len && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().context(format!("无效参数 {key}"))
@@ -180,7 +178,7 @@ fn store(name:&str)->Result<PathBuf> {
     Ok(dunce::canonicalize(root)?)
 }
 fn job_dir(id:&str)->Result<PathBuf> {
-    ensure!(hex(id,32),"后台任务 ID 无效");
+    ensure!(hex_id(id,32),"后台任务 ID 无效");
     Ok(root()?.join(id))
 }
 /// Background jobs and short commands share one ID space for queries.
@@ -255,7 +253,7 @@ fn run_short(v:&Value)->Result<Value> {
     let timeout=number(v,"timeout_seconds",15,1,30)?;
     let limit=number(v,"output_limit",32768,1,MAX_OUTPUT)?;
     let Some(id)=v.get("receipt") else {return capture_short(&mut shell(v)?,timeout,limit,||false);};
-    let id=id.as_str().filter(|id|hex(id,32)).context("命令回执 ID 无效")?;
+    let id=id.as_str().filter(|id|hex_id(id,32)).context("命令回执 ID 无效")?;
     let root=store("command-runs")?;
     let dir=root.join(id);
     node::private_directory(&dir)?;
@@ -304,7 +302,7 @@ fn prune_runs(root:&Path,current:&Path) {
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let old=entry.metadata().and_then(|m|m.modified()).ok()
             .and_then(|at|at.elapsed().ok()).is_some_and(|age|age>RUN_KEEP);
-        if old && entry.path()!=current && hex(&entry.file_name().to_string_lossy(),32) {
+        if old && entry.path()!=current && hex_id(&entry.file_name().to_string_lossy(),32) {
             let _=fs::remove_dir_all(entry.path());
         }
     }
@@ -367,9 +365,7 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     terminal::client(&terminal::home()?,"ping","").context("当前执行账户的持久进程服务不可用")?;
     // The durable receipt precedes submission; retry with the same ID never
     // launches a second process even when the transport result is unknown.
-    let mut bytes=[0u8;8];
-    getrandom::getrandom(&mut bytes).map_err(|e|anyhow::anyhow!("{e}"))?;
-    let worker_key:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
+    let worker_key = weviar_core::identity::random_hex::<8>()?;
     let payload=managed_payload(&dir,&worker,&["command-worker",dir.to_str().context("任务目录无法表示")?])?;
     node::write_json(&request,&spec)?;
     let mut initial=json!({"id":id,"phase":"queued","created":now(),"worker_key":worker_key});
@@ -393,7 +389,7 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
 }
 pub fn worker(dir:&Path)->Result<()> {
     let id=dir.file_name().and_then(|s|s.to_str()).context("任务目录无效")?;
-    ensure!(hex(id,32) && dunce::canonicalize(dir)?==job_dir(id)?,"任务目录无效");
+    ensure!(hex_id(id,32) && dunce::canonicalize(dir)?==job_dir(id)?,"任务目录无效");
     let _runner=lock(&dir.join("runner.lock"))?;
     let path=dir.join("status.json");
     let mut record=node::json_file(&path)?;
@@ -423,7 +419,7 @@ fn list(v:&Value)->Result<Value> {
     for entry in fs::read_dir(root()?)? {
         let entry=entry?;
         let id=entry.file_name();
-        if !entry.file_type()?.is_dir() || !hex(&id.to_string_lossy(),32) {continue;}
+        if !entry.file_type()?.is_dir() || !hex_id(&id.to_string_lossy(),32) {continue;}
         let dir=entry.path();
         if !dir.join("status.json").is_file(){continue;}
         let row=record(&dir).unwrap_or_else(|e|json!({"id":id.to_string_lossy(),"phase":"unknown","message":e.to_string()}));
@@ -469,7 +465,7 @@ fn terminal_op(v:&Value,op:&str)->Result<Value> {
     let directory=terminal::home()?;
     let create = matches!(op,"agent-new"|"agent-new-wsl");
     let id=if op=="list" || create {""}else{string(v,"session_id")?};
-    ensure!(op=="list" || create || hex(id,16),"终端会话 ID 无效");
+    ensure!(op=="list" || create || hex_id(id,16),"终端会话 ID 无效");
     let payload=match op {
         "agent-new"|"agent-new-wsl"=>{
             cwd(v)?;

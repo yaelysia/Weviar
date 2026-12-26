@@ -154,7 +154,7 @@ fn digest(values: &[Value]) -> Result<String> {
     hash.update(format!("[{}]", items.join(", ")).as_bytes());
     let mut out = [0; 12];
     hash.finalize_variable(&mut out).unwrap();
-    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(weviar_core::identity::hex(&out))
 }
 
 impl Runtime {

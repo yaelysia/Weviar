@@ -1,5 +1,6 @@
 //! The receiving node validates its own identity before dispatch. Requests
 //! forwarded through the controller are bound to the current pairing.
+use weviar_core::identity::hex_id as valid_id;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs::File;
@@ -307,12 +308,6 @@ pub fn invoke(
         });
     }
     bail!("目标节点缺少账户验证管理中继，请升级后重新探测。")
-}
-fn valid_id(id: &str, len: usize) -> bool {
-    id.len() == len
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn wake(params: &Value) -> Result<Value> {
     let mac = text(params, "mac")?;

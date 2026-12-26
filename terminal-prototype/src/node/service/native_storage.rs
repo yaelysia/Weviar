@@ -195,7 +195,7 @@ impl Node {
             StorageOperation::Copy{request}=>{
                 let fields=request.as_object().context("复制请求格式无效。")?;
                 ensure!(fields.keys().all(|k|matches!(k.as_str(),"source"|"destination"|"directory"|"request_id"|"resume")),"复制请求包含未登记字段。");
-                ensure!(context.request_id.len()==32&&context.request_id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"复制request_id需为32位小写十六进制。");
+                ensure!(weviar_core::identity::hex_id(&context.request_id, 32),"复制request_id需为32位小写十六进制。");
                 ensure!(request["request_id"].is_null()||request["request_id"]==context.request_id,"复制提交ID与外层请求不一致。");
                 let source=self.normalize_native_location(&request["source"])?;
                 let destination=self.normalize_native_location(&request["destination"])?;
@@ -205,7 +205,7 @@ impl Node {
                 Ok(result)
             },
             StorageOperation::TaskGet{id}=>{
-                ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务编号无效。");
+                ensure!(weviar_core::identity::hex_id(&id, 32),"任务编号无效。");
                 let job=self.storage.task_snapshot(&id)?;
                 Ok(json!({"found":job.is_some(),"job":job,"task":{"kind":"transfer","id":id,"owner_device":local.endpoint,"owner_account":self.owner}}))
             },
@@ -306,7 +306,7 @@ impl Node {
                 Ok(json!({"items":items}))
             },
             ContentOperation::MarkRead{item_id:id}=>{
-                ensure!(id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"收件项ID无效。");
+                ensure!(weviar_core::identity::hex_id(&id, 64),"收件项ID无效。");
                 let path=folder.join(format!("{id}.json"));let mut row=node::json_file(&path)?;
                 row["read"]=json!(true);durable(&path,&row)?;Ok(row)
             },

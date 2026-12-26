@@ -255,9 +255,27 @@ pub fn verify_prefixed(member: &str, context: &[u8], data: &[u8], sig: &str) -> 
         .map_err(|_| anyhow!("成员签名校验失败。"))
 }
 
-pub fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(DIGITS[(byte >> 4) as usize] as char);
+        text.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    text
+}
+
+pub fn random_hex<const N: usize>() -> std::io::Result<String> {
+    let mut bytes = [0; N];
+    getrandom::getrandom(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(hex(&bytes))
+}
+
 pub fn hex_id(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == len && lower_hex_digits(s)
+}
+pub fn lower_hex_digits(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 pub fn hash(bytes: &[u8]) -> String { hex(&Sha256::digest(bytes)) }
 fn member_bytes(s: &str) -> Result<[u8;32]> {

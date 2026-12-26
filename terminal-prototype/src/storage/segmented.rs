@@ -515,7 +515,7 @@ pub(super) fn receive(plan: &Plan, folder: &Path, log: &File, activity: Option<&
     ensure!(copy::canonical(parent)? == parent && same_file::Handle::from_path(parent)? == parent_identity,
         "目标目录已变化，请重新选择。");
     publish(candidate, &plan.target, plan.size, digest)?;
-    let hash = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let hash = weviar_core::identity::hex(&digest);
     writeln!(&*log, "{}", json!({"level":"info","object":plan.target.file_name(),"msg":"已复制并校验 SHA-256","sha256":hash}))?;
     Ok(Some(assisted))
 }

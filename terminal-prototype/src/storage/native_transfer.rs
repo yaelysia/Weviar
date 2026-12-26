@@ -1,7 +1,7 @@
 //! Native sequential file worker admitted by the existing storage ledger.
 //! The detached owner retains its lock across control disconnects. Per-file
 //! receipts retain completed files; only an explicit resume retries unfinished work.
-use super::{copy,locations,native_client,native_peer,rclone,runtime::{Host,Runtime,records,now},cloud};
+use super::{copy,dispatch_receipt::valid_id,locations,native_client,native_peer,rclone,runtime::{Host,Runtime,records,now},cloud};
 use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
@@ -9,7 +9,6 @@ use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},
     process::{Command,Stdio},sync::atomic::Ordering};
 use weviar_core::identity::MemberRef;
 
-fn token(value:&str)->bool {value.len()==32&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn original(req:&Value)->Value {json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]})}
 fn fingerprint(req:&Value)->Value {
     let mut value=original(req);
@@ -38,8 +37,8 @@ fn native_identity(member:&MemberRef,location:&Value)->Result<(String,String)> {
 pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
     ensure!(source_member.is_some()!=dest_member.is_some(),"请选择手机与实际执行桌面之间的复制。");
     let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
-    let id=match req["request_id"].as_str() {Some(id)=>{ensure!(token(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},
-        None=>match req["assigned_id"].as_str() {Some(id)=>{ensure!(token(id),"复制任务编号无效。");id.to_owned()},None=>rclone::token()?}};
+    let id=match req["request_id"].as_str() {Some(id)=>{ensure!(valid_id(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},
+        None=>match req["assigned_id"].as_str() {Some(id)=>{ensure!(valid_id(id),"复制任务编号无效。");id.to_owned()},None=>rclone::token()?}};
     let stage=rt.starts.enter(&id);
     stage.at("检查手机与桌面路径");
     let folder=rt.folder(); let job=folder.join(&id); let request=original(req);let request_fingerprint=fingerprint(req);

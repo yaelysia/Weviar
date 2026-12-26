@@ -12,7 +12,7 @@ fn now() -> u64 {
 }
 fn key(v: &Value) -> Result<&str> {
     let id = v["request_id"].as_str().context("缺少消息编号。")?;
-    ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "消息编号无效。");
+    ensure!(weviar_core::identity::hex_id(id, 32), "消息编号无效。");
     Ok(id)
 }
 

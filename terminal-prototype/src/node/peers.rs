@@ -108,9 +108,7 @@ pub struct Peers {
 }
 
 fn random_key() -> Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow!("{e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(weviar_core::identity::random_hex::<16>()?)
 }
 fn now() -> DateTime<Utc> {
     SystemTime::now().into()
@@ -119,10 +117,7 @@ fn stamp() -> String {
     now().to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 fn endpoint(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    weviar_core::identity::hex_id(id, 64)
 }
 fn account(user: &str) -> bool {
     (1..=64).contains(&user.len())

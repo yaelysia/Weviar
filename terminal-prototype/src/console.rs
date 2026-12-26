@@ -1,31 +1,3 @@
-use std::io;
-
-pub fn random(bytes: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")?.read_exact(bytes)
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        };
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status != 0 {
-            return Err(io::Error::other(format!("BCryptGenRandom: {status:#x}")));
-        }
-        Ok(())
-    }
-}
-
 #[cfg(unix)]
 mod native {
     use std::io;

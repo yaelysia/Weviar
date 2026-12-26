@@ -219,9 +219,7 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
         hex(signing.public_key().as_ref())
     } else {local_member(state)?};
     let host_keys = host_keys(ssh_port)?;
-    let mut random = [0u8;16];
-    getrandom::getrandom(&mut random).map_err(|e|anyhow!("{e}"))?;
-    let incarnation = hex(&random);
+    let incarnation = weviar_core::identity::random_hex::<16>()?;
     let dest = identity_path(state,&incarnation)?;
     // Generate and validate the key before publishing the new incarnation.
     // Temporary keypairs self-clean if ssh-keygen or the final write fails.

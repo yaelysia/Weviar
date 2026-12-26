@@ -15,7 +15,7 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
         "event.github.watch"=>{
             let target=select(node,a,"device",true)?;
             let request=a["request_id"].as_str().context("缺少监听提交 ID")?;
-            ensure!(request.len()==32 && request.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
+            ensure!(weviar_core::identity::hex_id(request, 32),
                 "request_id 必须为 32 位小写十六进制");
             let mut params=a.clone();
             for field in ["device","connection","owner_account"] {
@@ -40,7 +40,7 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
                 "请选择原 GitHub 监听任务及执行账户");
             let job=task["id"].as_str().context("缺少监听 ID")?;
             let raw=job.strip_prefix("github_").context("监听 ID 无效")?;
-            ensure!(raw.len()==32 && raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"监听 ID 无效");
+            ensure!(weviar_core::identity::hex_id(raw, 32),"监听 ID 无效");
             let cancel=id=="task.record.cancel";
             let mut selected=task.clone();
             if cancel {selected["connection"]=a["connection"].clone();}

@@ -174,7 +174,7 @@ fn unlabelled_entries(data: &[u8]) -> BTreeSet<String> {
 }
 
 fn hex64(id: &str) -> bool {
-    id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    weviar_core::identity::hex_id(id, 64)
 }
 
 const SHARED_ADMIN_CONFIRMATION: &str = "需要确认使用本机 Windows 管理员共享 SSH 授权文件。";

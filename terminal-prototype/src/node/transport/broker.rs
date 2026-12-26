@@ -14,8 +14,7 @@ fn parse(text: &str) -> Option<(u16, [u8; 32], bool)> {
     let priorities = match fields.next()? { "WVN1" => false, "WVN2" => true, _ => return None };
     let port: u16 = fields.next()?.parse().ok()?;
     let token = fields.next()?;
-    if port == 0 || token.len() != 64 || fields.next().is_some() ||
-        !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None; }
+    if port == 0 || !weviar_core::identity::hex_id(token, 64) || fields.next().is_some() { return None; }
     let mut bytes = [0u8; 32];
     for (i, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&token[i * 2..i * 2 + 2], 16).ok()?;
@@ -102,7 +101,7 @@ fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4], flags
 fn request_with(state:&Path,target:&str,deadline:Instant,magic:&[u8;4],flags:u32,force:Option<&Force>)->Result<Option<TcpStream>> {
     let proxy = match force {Some(Force::Proxy(url))=>Some(proxy_bytes(url)?),_=>None};
     let Some((port, token, supports_class)) = descriptor(state) else { return Ok(None); };
-    ensure!(target.len() == 64 && target.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+    ensure!(weviar_core::identity::hex_id(target, 64),
         "织域设备地址无效。");
     let Ok(mut stream) = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(),
         remaining(deadline)?.min(Duration::from_millis(250))) else { return Ok(None); };

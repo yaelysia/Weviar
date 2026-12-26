@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
+use weviar_core::identity::random_hex as nonce;
 use workbench_terminal_prototype::{Session, Size};
 use workbench_terminal_prototype::terminal_client::{client,home,read_bounded_frame,read_frame,request,write_frame,MAX_FRAME,PROCESS_START_REJECTED,PROTOCOL};
 #[cfg(unix)]
@@ -72,12 +73,6 @@ fn lock_server(directory: &Path) -> io::Result<File> {
         }
     }
     Ok(file)
-}
-
-fn nonce<const N: usize>() -> io::Result<String> {
-    let mut bytes = [0; N];
-    console::random(&mut bytes)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn valid_id(value: &str) -> bool {

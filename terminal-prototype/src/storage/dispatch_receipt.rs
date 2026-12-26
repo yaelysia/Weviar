@@ -9,7 +9,7 @@ const WINDOW: i64 = 24 * 60 * 60;
 const SKEW: i64 = 5 * 60;
 
 pub(crate) fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    weviar_core::identity::hex_id(id, 32)
 }
 
 /// Empty journals and lock files survive completed transfers. This is only

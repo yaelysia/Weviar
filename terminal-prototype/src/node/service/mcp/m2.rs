@@ -246,9 +246,7 @@ fn run(node:&Node,target:&Target,a:&Value)->Result<Value> {
     let mut body=a.clone();
     let receipt=target.command_v2 && !target.local() && a["shell"]!="ssh";
     if receipt {
-        let mut id=[0u8;16];
-        getrandom::getrandom(&mut id).map_err(|e|anyhow::anyhow!("{e}"))?;
-        body["receipt"]=id.iter().map(|b|format!("{b:02x}")).collect::<String>().into();
+        body["receipt"] = weviar_core::identity::random_hex::<16>()?.into();
     }
     let mut result=match target.terminal(node,"run",&body) {
         Err(error) if receipt && error.is::<Lost>()=>{
@@ -319,7 +317,7 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     let kind=task["kind"].as_str().context("缺少任务类型")?;
     let job=task["id"].as_str().context("缺少任务 ID")?;
     let raw=if kind=="codex"{job.strip_prefix("codex_").context("Codex 任务 ID 无效")?}else{job};
-    ensure!(raw.len()==if kind=="codex"{24}else{32} && raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务 ID 无效");
+    ensure!(weviar_core::identity::hex_id(raw, if kind=="codex" {24} else {32}), "任务 ID 无效");
     let cancel=id=="task.record.cancel";
     let mut selected=task.clone();
     if cancel {selected["connection"]=a["connection"].clone();}

@@ -69,11 +69,7 @@ fn verify(plan: &Value, hello: &Value, cancel: &Path) -> Result<bool> {
         );
         let token = proof[1]
             .as_str()
-            .filter(|t| {
-                t.len() == 48
-                    && t.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
+            .filter(|t| weviar_core::identity::hex_id(t, 48))
             .context("路径证明无效。")?;
         let mut cat = make_cat();
         cat.extend([

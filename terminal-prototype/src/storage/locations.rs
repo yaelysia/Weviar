@@ -203,10 +203,7 @@ fn resolve_path(
             key.to_owned()
         }
         "peer"
-            if key.len() == 64
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            if weviar_core::identity::hex_id(key, 64) =>
         {
             let p = host
                 .peers()?

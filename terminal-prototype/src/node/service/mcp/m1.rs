@@ -19,8 +19,7 @@ fn access(node: &Node, action: &str, mut params: Value) -> Result<Value> {
 // them with a newer enrollment, or require the owning device to be online.
 fn project_identity(args: &Value, directory: bool, creates: bool) -> Result<()> {
     let hex = |field: &str, length: usize| -> Result<()> {
-        ensure!(args[field].as_str().is_some_and(|s| s.len() == length
-            && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+        ensure!(args[field].as_str().is_some_and(|s| weviar_core::identity::hex_id(s, length)),
             "{field} 必须是 {length} 位小写十六进制身份或请求 ID");
         Ok(())
     };

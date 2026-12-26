@@ -29,7 +29,7 @@ impl Package{
     }
 }
 pub(crate) fn valid_id(id:&str)->bool{
-    id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+    weviar_core::identity::hex_id(id, 32)
 }
 fn lock(path:&Path)->Result<File>{
     Ok(OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?)

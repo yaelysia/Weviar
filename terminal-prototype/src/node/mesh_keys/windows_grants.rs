@@ -446,9 +446,7 @@ fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<B
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(work.join("ssh-grants.lock"))?;
     lock.lock()?;
-    let mut nonce = [0u8; 32];
-    getrandom::getrandom(&mut nonce).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let id: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let id = weviar_core::identity::random_hex::<32>()?;
     let request = work.join("ssh-grants-request.json");
     let name = state_id(state)?;
     let job = Job { id: id.clone(), wanted, migrated };

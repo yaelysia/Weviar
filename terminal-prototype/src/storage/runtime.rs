@@ -1,5 +1,5 @@
 //! State and integration boundary for the node's storage API.
-use super::{cloud, locations, rclone};
+use super::{cloud, dispatch_receipt::valid_id, locations, rclone};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -84,13 +84,6 @@ pub(super) fn now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 // The worker holds its lock until it has published the terminal receipt.

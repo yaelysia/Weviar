@@ -1,6 +1,7 @@
 //! Execution-account-owned Codex tasks. Reuses the existing native Worker,
 //! question/answer records and persistent terminal process service. The
 //! controlling node holds only a reference; there is no streaming SSH owner.
+use weviar_core::identity::hex_id;
 use super::{store,tasks,worker,transport::ChildGroup};
 use crate::{codex_provider as provider,node,terminal_agent,terminal_client as terminal};
 use anyhow::{bail,ensure,Context,Result};
@@ -8,10 +9,7 @@ use serde_json::{json,Value};
 use std::{fs,fs::{File,OpenOptions},io::{self,Read,Seek,SeekFrom},path::{Path,PathBuf},
     collections::{BTreeSet, HashMap, HashSet}, process::Stdio, sync::{Mutex, OnceLock}, time::{Duration,SystemTime}};
 
-fn hex(s:&str,n:usize)->bool {
-    s.len()==n && s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
-}
-fn id(s:&str)->bool {s.strip_prefix("codex_").is_some_and(|v|hex(v,24))}
+fn id(s:&str)->bool {s.strip_prefix("codex_").is_some_and(|v|hex_id(v,24))}
 fn text<'a>(v:&'a Value,k:&str)->Result<&'a str> {
     v[k].as_str().filter(|s|!s.trim().is_empty()&&!s.contains('\0')).with_context(||format!("参数 {k} 无效"))
 }
@@ -339,7 +337,7 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
         None => v.clone(),
     };
     let key=text(v,"request_id")?;
-    ensure!(hex(key,24),"request_id 必须为 24 位小写十六进制；重试同一提交时复用");
+    ensure!(hex_id(key,24),"request_id 必须为 24 位小写十六进制；重试同一提交时复用");
     let task=format!("codex_{key}");
     let dir=base.join(&task);
     // Avoid leaving a directory and two lock files for every invalid request.
@@ -388,9 +386,7 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
     let program=dunce::canonicalize(program.context("执行账户缺少 Workbench Worker")?)?;
     provider::codex()?;
     terminal::client(&terminal::home()?,"ping","").context("执行账户的持久进程服务不可用")?;
-    let mut bytes=[0u8;8];
-    getrandom::getrandom(&mut bytes).map_err(|e|anyhow::anyhow!("{e}"))?;
-    let worker_key:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
+    let worker_key = weviar_core::identity::random_hex::<8>()?;
     let payload=terminal_agent::managed_payload(&dir,&program,&["codex-task",dir.to_str().context("任务路径编码无效")?,"managed"])?;
     store::save(&receipt,&receipt_value)?;
     store::save(&dir.join("request.json"),&spec)?;
@@ -412,7 +408,7 @@ pub(crate) fn project_receipt(project:&Value, arguments:&Value)->Result<Option<V
 
 fn project_receipt_at(base:&Path, project:&Value, arguments:&Value)->Result<Option<Value>> {
     let key = text(arguments,"request_id")?;
-    ensure!(hex(key,24), "项目启动编号无效");
+    ensure!(hex_id(key,24), "项目启动编号无效");
     let task = format!("codex_{key}");
     let dir = base.join(&task);
     if !dir.join("status.json").try_exists()? { return Ok(None); }

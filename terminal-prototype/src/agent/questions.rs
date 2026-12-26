@@ -170,9 +170,7 @@ impl Questions {
         if self.pending.iter().any(|q| &q["native_id"] == id) {
             return Ok(None);
         }
-        let mut bytes = [0; 16];
-        getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-        record["id"] = Value::String(bytes.iter().map(|b| format!("{b:02x}")).collect());
+        record["id"] = Value::String(weviar_core::identity::random_hex::<16>()?);
         record["native_id"] = id.clone();
         self.pending.push(record);
         self.publish()?;

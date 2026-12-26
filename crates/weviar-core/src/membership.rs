@@ -105,12 +105,10 @@ pub struct Reply {
 }
 
 pub fn nonce() -> Result<String> {
-    let mut bytes = [0;32];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(identity::hex(&bytes))
+    Ok(identity::random_hex::<32>()?)
 }
 
-pub fn hex(v: &str, n: usize) -> bool { identity::hex_id(v, n) }
+pub use identity::hex_id as hex;
 
 pub fn digest(proof: &impl Serialize) -> Result<String> {
     let mut hash = Sha256::new();
