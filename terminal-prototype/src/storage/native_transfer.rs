@@ -623,7 +623,7 @@ pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires WEVIA_TEST_PAIRED_RCLONE"]
+    #[ignore = "requires WEVIA_TEST_NODE_BINARY and WEVIA_TEST_PAIRED_RCLONE"]
     fn staged_cloud_resume_with_local_rclone() -> Result<()> {
         let exe=std::env::var("WEVIA_TEST_PAIRED_RCLONE")?;
         for directory in [false,true] {
