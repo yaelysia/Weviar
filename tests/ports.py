@@ -1,8 +1,32 @@
-"""Loopback ports for fixtures that must name a port before a program listens."""
+"""Disposable loopback HTTP servers and reserved ports for external programs."""
 import atexit
+from contextlib import contextmanager, ExitStack
+from http.server import ThreadingHTTPServer
 from itertools import cycle, islice
 import os
 import socket
+import threading
+
+
+@contextmanager
+def http_server(handler, *, credential=None):
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        if credential is not None:
+            server.console_credential = credential
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+        thread.start()  # Never call shutdown if the thread failed to start.
+        try:
+            yield f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def serve_http(test, handler):
+    """Keep a fixture alive across setUp and the test, including failed assertions."""
+    servers = ExitStack()
+    test.addCleanup(servers.close)
+    return servers.enter_context(http_server(handler))
 
 
 # Systems hand out higher ports to outgoing connections and to port 0. Staying

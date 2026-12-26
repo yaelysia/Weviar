@@ -27,12 +27,24 @@ import uuid
 import live_updates as live
 import sync_merge as sync
 import git_history
+from tests.ports import http_server
 
 REAL_REMOTE_FOLLOW = live.RemoteFollow
 
 
 META = {'io.modelcontextprotocol/protocolVersion': ui.PROTOCOL,
         'io.modelcontextprotocol/clientCapabilities': {'extensions': {ui.TASKS: {}}}}
+
+
+CONSOLE_AUTH = {'X-Wevia-Console': 'fixture-console-credential'}
+
+
+def console_server():
+    return http_server(ui.Handler, credential=CONSOLE_AUTH['X-Wevia-Console'])
+
+
+def write_headers(base):
+    return {**CONSOLE_AUTH, 'X-Workspace-Token': ui.CSRF, 'Origin': base.replace('http:', 'https:')}
 
 
 class WorkbenchCheck(unittest.TestCase):
@@ -250,19 +262,15 @@ class WorkbenchCheck(unittest.TestCase):
         self.assertEqual(sum(row['text']=='一次' for row in wb.messages(self.project_id)),1)
 
     def test_sse_stream_pushes_deltas_and_reconciles_external_job_results(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential='fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        response=urlopen(Request('http://127.0.0.1:'+str(server.server_address[1])+'/api/events?id='+self.project_id,
-                                 headers={'X-Wevia-Console':server.console_credential}),timeout=4)
-        def event():
-            kind=None;value=None
-            while True:
-                line=response.readline().decode().rstrip('\n')
-                if not line:return kind,value
-                if line.startswith('event: '):kind=line[7:]
-                if line.startswith('data: '):value=json.loads(line[6:])
-        try:
+        with console_server() as base, urlopen(Request(
+                base + '/api/events?id=' + self.project_id, headers=CONSOLE_AUTH), timeout=4) as response:
+            def event():
+                kind=None;value=None
+                while True:
+                    line=response.readline().decode().rstrip('\n')
+                    if not line:return kind,value
+                    if line.startswith('event: '):kind=line[7:]
+                    if line.startswith('data: '):value=json.loads(line[6:])
             kind,value=event();self.assertEqual(kind,'snapshot');self.assertEqual(value['csrf'],ui.CSRF)
             started=time.monotonic();wb.update_state(self.project_id,partial_text='即时输出🙂')
             kind,value=event();self.assertEqual(kind,'update')
@@ -275,8 +283,6 @@ class WorkbenchCheck(unittest.TestCase):
             bridge.save(job/'status.json',{'id':job.name,'created_at':wb.now(),'status':'completed','name':'external result','result':{'large':'not in overview'}})
             kind,value=event();self.assertEqual(value['jobs'][0]['name'],'external result')
             self.assertNotIn('result',value['jobs'][0])
-        finally:
-            response.close();server.shutdown();server.server_close();thread.join()
 
     def test_rpc_has_deadline_and_retries_preserve_message_identity(self):
         with patch.object(bridge,'command',side_effect=subprocess.TimeoutExpired(['ssh'],30)) as command:
@@ -1365,17 +1371,12 @@ os.execv(provider, [provider, *command[2:]])
 
     def test_sync_http_preview_resolve_apply_and_push_metadata(self):
         self.merge_inputs('src/doc.md', 'base\n', 'local\n', 'cloud\n')
-        server = ui.ThreadingHTTPServer(('127.0.0.1', 0), ui.Handler)
-        server.console_credential = 'fixture-console-credential'
-        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-        base = 'http://127.0.0.1:' + str(server.server_address[1])
-        headers = {'X-Workspace-Token': ui.CSRF, 'Origin': base.replace('http:', 'https:'),
-                   'X-Wevia-Console': server.console_credential}
-        def call(path, value=None):
-            body = json.dumps(value).encode() if value is not None else None
-            with urlopen(Request(base + path, data=body, headers=headers), timeout=5) as response:
-                return json.load(response)
-        try:
+        with console_server() as base:
+            headers = write_headers(base)
+            def call(path, value=None):
+                body = json.dumps(value).encode() if value is not None else None
+                with urlopen(Request(base + path, data=body, headers=headers), timeout=5) as response:
+                    return json.load(response)
             with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
                 view = live.ProjectView(self.project_id); view.refresh()
                 plan = call('/api/sync-prepare', {'id': self.project_id})['plan']
@@ -1391,8 +1392,6 @@ os.execv(provider, [provider, *command[2:]])
                 self.assertEqual((self.workspace/'src/doc.md').read_text(), 'merged\n')
                 self.assertEqual((self.cloud/'src/doc.md').read_text(), 'merged\n')
                 self.assertEqual(wb.overview(self.project_id)['sync']['status'], 'applied')
-        finally:
-            server.shutdown(); server.server_close(); thread.join()
 
     def test_cancelled_legacy_job_does_not_run_test(self):
         job = self.legacy_job()
@@ -1427,28 +1426,23 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual((wb.folder(self.project_id)/'stream.jsonl').read_bytes(),first+last)
 
     def test_http_authorization_and_project_endpoints(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential='fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True)
-        thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1])
-        def request(path,body=None,headers=None):
-            data=None if body is None else json.dumps(body).encode()
-            try:
-                with urlopen(Request(base+path,data=data,headers={'X-Wevia-Console':server.console_credential,**(headers or {})}),timeout=5) as response:
-                    return response.status,json.load(response)
-            except HTTPError as error:
-                if error.code==304:return 304,{'headers':dict(error.headers),'body':error.read()}
-                return error.code,json.load(error)
-        try:
+        with console_server() as base:
+            def request(path,body=None,headers=None):
+                data=None if body is None else json.dumps(body).encode()
+                try:
+                    with urlopen(Request(base+path,data=data,headers={**CONSOLE_AUTH, **(headers or {})}),timeout=5) as response:
+                        return response.status,json.load(response)
+                except HTTPError as error:
+                    if error.code==304:return 304,{'headers':dict(error.headers),'body':error.read()}
+                    return error.code,json.load(error)
             self.assertEqual(request('/api/projects',headers={'X-Wevia-Console':''})[0],403)
             self.assertEqual(request('/api/projects')[1]['projects'][0]['id'],self.project_id)
             for asset, kind in (('native-commands.zh-CN.js','application/javascript'),('slash-commands.js','application/javascript'),('slash-commands.css','text/css')):
-                with urlopen(Request(base+'/assets/'+asset,headers={'X-Wevia-Console':server.console_credential}),timeout=5) as response:
+                with urlopen(Request(base+'/assets/'+asset,headers=CONSOLE_AUTH),timeout=5) as response:
                     self.assertTrue(response.headers['Content-Type'].startswith(kind))
                     self.assertTrue(response.read())
             self.assertEqual(request('/api/project?id='+self.project_id)[0],200)
-            with urlopen(Request(base+'/api/project?id='+self.project_id,headers={'X-Wevia-Console':server.console_credential}),timeout=5) as response:
+            with urlopen(Request(base+'/api/project?id='+self.project_id,headers=CONSOLE_AUTH),timeout=5) as response:
                 tag=response.headers['ETag'];response.read()
             wb.update_state(self.project_id,last_poll_at='2026-11-09T06:00:00+00:00')
             code,cached=request('/api/project?id='+self.project_id,headers={'If-None-Match':tag})
@@ -1499,20 +1493,13 @@ os.execv(provider, [provider, *command[2:]])
             body={'jsonrpc':'2.0','id':3,'method':'server/discover','params':{'_meta':META}}
             self.assertEqual(request(mcp,body)[0],404)
             self.assertEqual(request('/api/artifact?id='+self.project_id+'&kind=../../private')[0],400)
-            mcp_server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.MCPHandler)
-            mcp_thread=threading.Thread(target=mcp_server.serve_forever,daemon=True)
-            mcp_thread.start()
-            self.addCleanup(mcp_server.server_close)
-            self.addCleanup(mcp_server.shutdown)
-            base='http://127.0.0.1:'+str(mcp_server.server_port)
-            self.assertEqual(request('/api/projects')[0],405)
-            self.assertEqual(request('/api/message',{},headers)[0],404)
-            self.assertEqual(request(mcp,body)[0],401)
-            auth={'Authorization':'Bearer '+wb.token(self.project_id)}
-            self.assertEqual(request(mcp,body,auth)[1]['result']['supportedVersions'],[ui.PROTOCOL])
-            self.assertEqual(request(mcp,body,{**auth,'Origin':'https://example.com'})[0],403)
-        finally:
-            server.shutdown();server.server_close();thread.join()
+            with http_server(ui.MCPHandler) as base:
+                self.assertEqual(request('/api/projects')[0],405)
+                self.assertEqual(request('/api/message',{},headers)[0],404)
+                self.assertEqual(request(mcp,body)[0],401)
+                auth={'Authorization':'Bearer '+wb.token(self.project_id)}
+                self.assertEqual(request(mcp,body,auth)[1]['result']['supportedVersions'],[ui.PROTOCOL])
+                self.assertEqual(request(mcp,body,{**auth,'Origin':'https://example.com'})[0],403)
 
     def test_native_worker_keeps_input_open_between_messages(self):
         project=self.base/'remote-project';control=self.base/'remote-control'

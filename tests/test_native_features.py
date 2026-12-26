@@ -14,7 +14,6 @@ import uuid
 import activity
 import base64
 import bridge
-import dashboard as ui
 import live_updates as live
 import native_features as nf
 import remote_session as rs
@@ -246,13 +245,8 @@ class NativeCheck(unittest.TestCase):
     def test_http_session_views_and_messages_are_isolated(self):
         route=sessions.create(self.project);sid=wb.state(route)['session_id']
         wb.append(self.project,'assistant','原会话内容')
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential = 'fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        host = '127.0.0.1:' + str(server.server_address[1])
-        base = 'http://' + host
-        headers = {'X-Wevia-Console':server.console_credential,'X-Workspace-Token':ui.CSRF,'Origin':'https://' + host}
-        try:
+        with fixtures.console_server() as base:
+            headers = fixtures.write_headers(base)
             with urlopen(Request(base+'/api/project?id='+self.project+'&session='+sid, headers=headers)) as response:value=json.load(response)
             self.assertEqual(value['id'],self.project);self.assertEqual(value['route_id'],route);self.assertEqual(value['messages'],[])
             with patch.object(wb,'ensure_watch'):
@@ -260,7 +254,6 @@ class NativeCheck(unittest.TestCase):
             self.assertEqual(sent['session_id'],sid)
             self.assertEqual(wb.messages(self.project)[-1]['text'],'原会话内容')
             self.assertEqual(wb.messages(route)[-1]['text'],'仅发送到新会话')
-        finally:server.shutdown();server.server_close();thread.join()
 
 
 if __name__=='__main__':unittest.main()

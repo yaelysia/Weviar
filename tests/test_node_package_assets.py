@@ -1,9 +1,9 @@
 """The package smoke must follow actual HTTP assets, including missing CSS routes."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from tests.ports import serve_http
 import importlib.util
 from pathlib import Path
 import tempfile
-import threading
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -51,17 +51,8 @@ class PackageAssetsTest(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.close_server)
-        self.origin = f'http://127.0.0.1:{self.server.server_port}'
+        self.origin = serve_http(self, Handler)
         self.opener = build_opener(ProxyHandler({}))
-
-    def close_server(self):
-        self.server.shutdown()
-        self.thread.join()
-        self.server.server_close()
 
     def test_follows_local_scripts_and_styles_from_the_page(self):
         package.verify_page_assets(self.opener, self.origin, self.assets)

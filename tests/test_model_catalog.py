@@ -1,6 +1,5 @@
 """Model metadata lifecycle: isolated fixtures, no network or inference."""
 import json
-import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -81,18 +80,15 @@ class ModelCatalogCheck(unittest.TestCase):
         self.assertEqual(catalog.status(self.project)['models'],self.models)
         self.assertIn('有效模型',catalog.status(self.project)['error'])
     def test_http_metadata_refresh_requires_csrf_and_does_not_send_or_stop(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1]);payload=json.dumps({'id':self.project,'force':True}).encode()
-        server.console_credential='fixture-console-credential'
-        headers={'X-Wevia-Console':server.console_credential,'Origin':base.replace('http:','https:')}
-        try:
+        with fixtures.console_server() as base:
+            payload=json.dumps({'id':self.project,'force':True}).encode()
+            headers={**fixtures.CONSOLE_AUTH, 'Origin':base.replace('http:','https:')}
             with patch.object(catalog,'refresh',return_value={'models':self.models}) as refresh,patch.object(wb,'send') as send,patch.object(wb,'stop') as stop:
                 with self.assertRaises(HTTPError) as error:urlopen(Request(base+'/api/models-refresh',data=payload,headers=headers))
                 self.assertEqual(error.exception.code,403);refresh.assert_not_called()
                 with urlopen(Request(base+'/api/models-refresh',data=payload,headers={**headers,'X-Workspace-Token':ui.CSRF})) as response:value=json.load(response)
                 self.assertEqual(value['model_catalog']['models'],self.models);refresh.assert_called_once_with(self.project,force=True)
                 send.assert_not_called();stop.assert_not_called()
-        finally:server.shutdown();server.server_close();thread.join()
 
 
 if __name__=='__main__':unittest.main()

@@ -13,18 +13,13 @@ import threading
 import time
 import unittest
 
-from tests.ports import free_port
+from tests.ports import free_port, serve_http
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
     @classmethod
     def serve(cls, test):
-        server = ThreadingHTTPServer(('127.0.0.1', 0), cls)
-        test.addCleanup(server.server_close)
-        # shutdown() would wait forever if the serving thread failed to start.
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        test.addCleanup(server.shutdown)
-        return f'http://127.0.0.1:{server.server_port}'
+        return serve_http(test, cls)
 
     def read_body(self):
         return self.rfile.read(int(self.headers['Content-Length']))

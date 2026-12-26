@@ -1,5 +1,5 @@
 """Authenticated node MCP discovery, task dispatch and detached worker ownership."""
-from http.server import ThreadingHTTPServer
+from tests.ports import serve_http
 import json
 import os
 import subprocess
@@ -28,12 +28,8 @@ class NodeDispatchTest(unittest.TestCase):
         ctx = patch.object(wb, 'NODE_STATE', str(wb.STATE))
         ctx.start()
         self.addCleanup(ctx.stop)
-        server = ThreadingHTTPServer(('127.0.0.1', 0), dashboard.OwnerHandler)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
         self.node = Mock()
-        self.node.component_url.return_value = 'http://127.0.0.1:' + str(server.server_port)
+        self.node.component_url.return_value = serve_http(self, dashboard.OwnerHandler)
 
     def request(self, method, route=None, key=None, **params):
         route = route or self.route

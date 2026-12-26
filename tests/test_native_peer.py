@@ -149,7 +149,8 @@ class NativeRegistryTest(unittest.TestCase):
             self.assertIs(node.directory_snapshot(local), snap)
 
     def test_mcp_uses_component_token_and_preserves_session_http_status(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
+        from tests.ports import serve_http
         from urllib.error import HTTPError
         from unittest.mock import Mock
         import wevia_capabilities as caps
@@ -189,14 +190,8 @@ class NativeRegistryTest(unittest.TestCase):
                         return self.reply(403, {'error':'请求来源校验失败'})
                     received.append((self.path,self.headers['Origin'],self.headers['X-Workspace-Token'],value))
                     self.reply(200, {'ok':True})
-        server = ThreadingHTTPServer(('127.0.0.1',0),Component)
-        self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever,daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        node=Mock()
-        base=f'http://127.0.0.1:{server.server_port}'
+        base = serve_http(self, Component)
+        node = Mock()
         binding = {'url':base, 'owner_url':base, 'pairing':'first'}
         node.component_url.return_value = binding
         def invoke(op, arguments, device='local'):

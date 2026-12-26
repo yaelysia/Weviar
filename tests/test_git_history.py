@@ -5,7 +5,6 @@ import json
 import shutil
 import sys
 import subprocess
-import threading
 import unittest
 from unittest.mock import patch
 from urllib.request import Request,urlopen
@@ -17,7 +16,6 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 import project_context
 import remote_session
-import dashboard as ui
 import sync_tasks
 import project_sync as ps
 
@@ -965,21 +963,16 @@ history.action(repo, 'align', json.loads(sys.stdin.read()), target)
 
     def test_dashboard_git_endpoint_exchanges_and_fast_forwards_native_history(self):
         cloud=self.commit(self.cloud,'cloud','src/cloud.txt','cloud\n');plan=sync.prepare(self.project)
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential='fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1])
-        def request(plan,action):
-            value={'id':self.project,'plan':plan['id'],'revision':plan['revision'],'side':'local','action':action}
-            req=Request(base+'/api/sync-git',data=json.dumps(value).encode(),headers={'Content-Type':'application/json',
-                'X-Workspace-Token':ui.CSRF,'Origin':base.replace('http:','https:'),'X-Wevia-Console':server.console_credential})
-            with urlopen(req) as response:return json.load(response)
-        try:
+        with fixtures.console_server() as base:
+            def request(plan,action):
+                value={'id':self.project,'plan':plan['id'],'revision':plan['revision'],'side':'local','action':action}
+                req=Request(base+'/api/sync-git',data=json.dumps(value).encode(),headers={'Content-Type':'application/json',
+                    **fixtures.write_headers(base)})
+                with urlopen(req) as response:return json.load(response)
             result=request(plan,'exchange');self.assertTrue(result['ok']);self.assertTrue(result['plan']['git']['exchanged'])
             result=request(result['plan'],'ff');self.assertTrue(result['ok'])
             self.assertEqual(history.output(self.local,'rev-parse','HEAD'),cloud)
             self.assertEqual(result['plan']['status'],'git_changed')
-        finally:server.shutdown();server.server_close();thread.join()
 
 
 if __name__=='__main__':unittest.main()
