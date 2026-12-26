@@ -99,3 +99,17 @@ checkLateReceipt({});
 checkLateReceipt({next:'另一条'});
 checkLateReceipt({external:'另一窗口的草稿'});
 checkLateReceipt({external:'已受理'});
+
+// Git's NUL-delimited status keeps raw names. Diff headers quote special
+// characters, and deleted file contents can look like another header.
+{
+    const tools=fs.readFileSync('agent-tools.js','utf8');
+    const changes=vm.runInNewContext('('+tools.slice(tools.indexOf('function changes(status, text)'),tools.indexOf('function diffTab(p)')).trim()+')');
+    const diff='diff --git "a/name\\twith\\nline" "b/name\\twith\\nline"\n--- "a/name\\twith\\nline"\n+++ "b/name\\twith\\nline"\n@@ -1 +1 @@\n-old\n+new\n'+
+        'diff --git a/gone b/gone\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n--- a/ghost\n'+
+        'diff --git a/old "b/space \\\"dst\\\""\nrename from old\nrename to "space \\\"dst\\\""\n';
+    const files=changes([' M name\twith\nline',' D gone','R  space "dst"'],diff);
+    assert.deepEqual(Array.from(files,file=>[file.name,file.plus,file.minus]),[
+        ['name\twith\nline',1,1],['gone',0,1],['space "dst"',0,0]
+    ]);
+}

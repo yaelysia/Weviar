@@ -745,10 +745,22 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         if (Array.isArray(status)) {
             for (const line of status) files.set(line.slice(3), {fresh: line.startsWith('??'), plus: 0, minus: 0, text: ''});
         } else for (const line of status.split('\n').filter(Boolean)) files.set(line.slice(3).replace(/^"|"$/g, '').replace(/^.* -> /, ''), {fresh: line.startsWith('??'), plus: 0, minus: 0, text: ''});
+        // core.quotePath=false still quotes control characters, quotes and backslashes.
+        const unquote = path => {
+            if (!path?.startsWith('"') || !path.endsWith('"')) return path;
+            const escapes = {a:'\x07', b:'\b', t:'\t', n:'\n', v:'\v', f:'\f', r:'\r'};
+            return path.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, c) =>
+                c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : escapes[c] || c);
+        };
         for (const part of text.split(/^(?=diff --git )/m)) {
-            const name = (/^\+\+\+ b\/(.*)$/m.exec(part)?.[1] || /^--- a\/(.*)$/m.exec(part)?.[1] || /^rename to (.*)$/m.exec(part)?.[1] || /^diff --git a\/(.*) b\//.exec(part)?.[1])?.replace(/\t$/, '');
+            const hunk = part.search(/^@@/m), header = hunk < 0 ? part : part.slice(0, hunk);
+            const path = prefix => unquote(prefix?.[1].replace(/\t$/, ''));
+            const to = path(/^\+\+\+ (.*)$/m.exec(header)), from = path(/^--- (.*)$/m.exec(header));
+            const name = path(/^rename to (.*)$/m.exec(header)) || path(/^copy to (.*)$/m.exec(header)) ||
+                (to && to !== '/dev/null' ? to : from)?.replace(/^[ab]\//, '') ||
+                /^diff --git a\/(.+) b\/\1$/m.exec(header)?.[1];
             if (!name) continue;
-            const body = part.split('\n').slice(part.split('\n').findIndex(line => line.startsWith('@@'))), row = files.get(name) || {};
+            const body = hunk < 0 ? [] : part.slice(hunk).split('\n'), row = files.get(name) || {};
             files.set(name, {...row, text: body.join('\n').trimEnd(), plus: body.filter(line => /^\+/.test(line)).length, minus: body.filter(line => /^-/.test(line)).length});
         }
         return [...files].map(([name, row]) => ({name, ...row}));
