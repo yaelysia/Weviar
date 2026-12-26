@@ -89,9 +89,9 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
         })
     };
     let row = read();
-    if row.as_ref().is_some_and(|value| value["phase"] != "running" && value["lifetime_version"] != 1
-        && value["failure"]["code"] != "interrupted"
-        && value["error"] != "复制进程已中断。已写入的文件保留，可查看文件明细。") { return Ok(row); }
+    if row.as_ref().is_some_and(|v| v["lifetime_version"] != 1 && !super::lifetime::legacy_candidate(v)) {
+        return Ok(row);
+    }
     let lock = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -122,7 +122,7 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
                 && (row["started"].as_bool() == Some(true)
                     || row["created"].as_f64().is_some_and(|t| now() - t > 15.0))
             {
-                let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
+                let message = super::lifetime::INTERRUPTED;
                 row["phase"] = json!(if folder.join("cancel").exists() { "cancelled" } else { "error" });
                 row["error"] = json!(message);
                 row["failure"] = json!({"code":"interrupted","message":message});
@@ -143,12 +143,13 @@ fn record_at(folder:&Path,id:&str)->Result<Option<Value>>{
     let Some(mut row) = receipt(&folder.join(id))? else { return Ok(None); };
     if row["phase"] == "error" && row.get("failure").is_none() {
         let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
+        use super::transfer::{CONFLICT, HOST_KEY, UNSUPPORTED};
         let code = match message {
-            "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
+            CONFLICT => "conflict",
             "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。"
-            | "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。" => "host_key",
-            "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
-            "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
+            | HOST_KEY => "host_key",
+            UNSUPPORTED => "unsupported_version",
+            super::lifetime::INTERRUPTED => "interrupted",
             _ => "transfer_failed",
         };
         row["failure"] = json!({"code":code,"message":message});
@@ -300,10 +301,7 @@ impl Runtime {
             let (Some(endpoint),Some(connection)) = (receipt["endpoint"].as_str(),receipt["connection"].as_str()) else { continue };
             // Host::ssh checks current pairing/member authorization, so a
             // retained receipt can never revive a revoked device connection.
-            let Ok(mut ssh) = host.ssh(endpoint, connection) else { continue };
-            let Some(destination) = ssh.pop() else { continue };
-            if ssh.pop().as_deref() != Some("-tt") { continue; }
-            ssh.extend(["-T".into(),"-o".into(),"StrictHostKeyChecking=yes".into(),destination]);
+            let Ok(ssh) = host.ssh(endpoint, connection).and_then(rclone::transfer_ssh) else { continue };
             requests.push((folder,ssh,receipt));
             if requests.len() == 2 { break; }
         }

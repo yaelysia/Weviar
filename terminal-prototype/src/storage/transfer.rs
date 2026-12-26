@@ -219,6 +219,11 @@ fn failure(log: &Path) -> Value {
     failure_bytes(&bytes)
 }
 
+// Also recognized when reading older receipts that stored only the message.
+pub(super) const CONFLICT: &str = "目标已有同名文件，原文件已保留。可改用其他目标目录。";
+pub(super) const HOST_KEY: &str = "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。";
+pub(super) const UNSUPPORTED: &str = "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。";
+
 pub(super) fn failure_bytes(bytes: &[u8]) -> Value {
     let mut messages = Vec::new();
     for line in String::from_utf8_lossy(bytes).lines() {
@@ -243,19 +248,13 @@ pub(super) fn failure_bytes(bytes: &[u8]) -> Value {
             "已达到本次复制的流量额度，已完成的文件保留。",
         )
     } else if reason.contains("unknown flag: --inplace") {
-        ("unsupported_version", "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。")
+        ("unsupported_version", UNSUPPORTED)
     } else if reason.contains("immutable file modified") {
-        (
-            "conflict",
-            "目标已有同名文件，原文件已保留。可改用其他目标目录。",
-        )
+        ("conflict", CONFLICT)
     } else if reason.contains("host key verification failed")
         || reason.contains("remote host identification has changed")
     {
-        (
-            "host_key",
-            "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。",
-        )
+        ("host_key", HOST_KEY)
     } else {
         (
             "transfer_failed",

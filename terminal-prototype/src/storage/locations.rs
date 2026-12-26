@@ -8,15 +8,6 @@ pub(super) fn home() -> Result<PathBuf> {
     std::env::home_dir().context("无法取得主目录。")
 }
 
-// Use one representation both when configuring Rclone and when checking
-// whether a cached REALPATH session is bound to that same SSH command.
-pub(super) fn sftp_command(mut ssh: Vec<String>) -> Result<String> {
-    let dest = ssh.pop().context("缺少 SSH 目标。")?;
-    ensure!(ssh.pop().as_deref() == Some("-tt"), "SSH 参数无效。");
-    ssh.extend(["-T".into(), "-o".into(), "StrictHostKeyChecking=yes".into(), dest]);
-    Ok(ssh.iter().map(|s| format!("\"{}\"", s.replace('"', "\"\""))).collect::<Vec<_>>().join(" "))
-}
-
 fn drive(s: &str) -> Option<(char, &str)> {
     let s = s.strip_prefix('/').unwrap_or(s);
     let b = s.as_bytes();
@@ -219,7 +210,7 @@ fn resolve_path(
             let alias = format!("wevia_{}_{}", rt.alias_prefix()?, key);
             let prefix = format!("RCLONE_CONFIG_{}_", alias.to_ascii_uppercase());
             if !env.contains_key(&format!("{prefix}TYPE")) {
-                let ssh = sftp_command(host.ssh(key, &p.connection)?)?;
+                let ssh = rclone::sftp_command(host.ssh(key, &p.connection)?)?;
                 env.insert(format!("{prefix}TYPE"), "sftp".into());
                 env.insert(format!("{prefix}SSH"), ssh);
                 env.insert(

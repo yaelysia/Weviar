@@ -746,15 +746,14 @@ impl Runtime {
         };
         let src = json!({"source":source.source,"name":label(&source),"path":source.path});
         let dst = json!({"source":dest.source,"name":label(&dest),"path":dest.path});
+        let ordinary_local = |identity: &PathIdentity, location: &Location, env: &Env| {
+            identity.0 == "physical:local" && native::standard_local(&exe, env)
+                && native::plain_local_path(Path::new(&location.path))
+        };
         let mut segments = None;
         if max_file_bytes.is_none() && !directory && dest.source == "local"
             && source.peer.as_ref().is_some_and(|peer| peer.mesh_incarnation.is_some())
-            && target_identity.0 == "physical:local" && native::standard_local(&exe, &env)
-            && native::plain_local_path(Path::new(&target.path))
-            && !std::env::vars_os().any(|(key, _)| {
-                let key = key.to_string_lossy();
-                key.starts_with("RCLONE_") && key != "RCLONE_CONFIG"
-            })
+            && ordinary_local(&target_identity, &target, &env) && rclone::helper_allowed()
         {
             if let Some(size) = actual["Size"].as_u64().filter(|size| *size >= super::segmented::MIN_SIZE) {
                 if actual["ModTime"].as_str().is_some_and(|value| !value.is_empty()) {
@@ -780,9 +779,7 @@ impl Runtime {
                 Some("copy")
             } else if source.source == "local"
                 && directory
-                && source_identity.0 == "physical:local"
-                && native::standard_local(&exe, &env)
-                && native::plain_local_path(Path::new(&source.path))
+                && ordinary_local(&source_identity, &source, &env)
                 && canonical(Path::new(&source.path))
                     .is_ok_and(|p| p == Path::new(&source_identity.1))
             {
@@ -790,26 +787,13 @@ impl Runtime {
             } else {
                 None
             };
-            let options = std::env::vars_os().any(|(k, _)| {
-                let k = k.to_string_lossy();
-                k.starts_with("RCLONE_") && k != "RCLONE_CONFIG"
-            });
-            if let Some(op) = op.filter(|_| !options) {
-                let mut ssh = dest_ssh.context("缺少目标设备的 SSH 连接。")?;
-                let destination = ssh.pop().context("缺少 SSH 目标。")?;
-                ensure!(ssh.pop().as_deref() == Some("-tt"), "SSH 参数无效。");
-                ssh.extend([
-                    "-T".into(),
-                    "-o".into(),
-                    "StrictHostKeyChecking=yes".into(),
-                    destination,
-                ]);
+            if let Some(op) = op.filter(|_| rclone::helper_allowed()) {
+                let ssh = rclone::transfer_ssh(dest_ssh.context("缺少目标设备的 SSH 连接。")?)?;
                 plan = json!({"op":op,"ssh":ssh,"endpoint":p.endpoint,"connection":p.connection,"platform":p.platform,"native_helper":p.native_helper,"rclone":exe,"remote":dest.argument.split(':').next(),
                     "source":source.path,"folder":dest.path,"target":target.path,"directory":directory,
                     "sourceStat":{"IsDir":actual["IsDir"],"Size":actual["Size"],"ModTime":actual["ModTime"]}});
             }
         }
-        let op = if directory { "copy" } else { "copyto" };
         let folder = self.folder();
         let task_owner=host.resource_member().ok().flatten();
         stage.at("确认读写位置");
@@ -840,18 +824,13 @@ impl Runtime {
         let direct_limit = max_file_bytes.filter(|_| !directory && !uses_remote
             && source.peer.is_some() && grants.managed()
             && source_identity.0.starts_with("sftp:")
-            && target_identity.0 == "physical:local"
-            && native::standard_local(&exe, &env)
-            && native::plain_local_path(Path::new(&target.path))
-            && rclone::pool_allowed(&env));
+            && ordinary_local(&target_identity, &target, &env));
         // Rclone copy --create-empty-src-dirs still needs an explicit mkdir
         // for an entirely empty root. For an ordinary local target that
         // already exists after a successful copy, that second process is
         // redundant. Leave remote and custom local paths unchanged.
         let mkdir_if_missing = (directory && dest.source == "local"
-            && target_identity.0 == "physical:local"
-            && native::standard_local(&exe, &env)
-            && native::plain_local_path(Path::new(&target.path)))
+            && ordinary_local(&target_identity, &target, &env))
             .then(|| PathBuf::from(&target_identity.1));
         let mut inline = None;
         stage.at("启动复制");
@@ -891,22 +870,8 @@ impl Runtime {
                 }
             }
             if proof_parent.is_some() { plan["proof_notice"] = json!(true); }
-            let now = now();
-            // Internal reads share admission and accounting with copies, but
-            // never evict a user's twelve transfer-history rows.
-            let old = history_to_remove(&jobs, max_file_bytes.is_some());
-            let mut ledger=self.ledger.lock().unwrap();ledger.retain(&old,&folder,now)?;
-            let cloud_flags=ledger.flags(&remotes,&jobs,&folder,now,if directory{None}else{actual["Size"].as_u64()},
-                &std::env::var("RCLONE_DISABLE").unwrap_or_default(),max_file_bytes)?;drop(ledger);
-            let mut command_flags=flags(directory);
-            // WSL's UNC provider can expose the allocation unit as the file
-            // length. Keep Rclone's actual length and checksum verification.
-            if cfg!(windows) && dest.source=="local" && super::dispatch::wsl_share(&dest.path).is_some() {
-                command_flags.push("--local-no-preallocate");
-            }
-            command_flags.extend(cloud_flags.iter().map(String::as_str));
-            let mut commands=vec![rclone::cli(&exe,op,&[&source_arg,&target_arg],&command_flags)];
-            if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target_arg],&["--dry-run=false","--use-json-log"]));}
+            let expected = if directory { None } else { actual["Size"].as_u64() };
+            let (now, old, cloud_flags) = self.copy_budget(&folder, &jobs, &remotes, expected, max_file_bytes)?;
             self.remove_history(&old)?;
             let job=folder.join(&id);
             ensure!(!job.try_exists()?,"复制任务编号已存在。");
@@ -943,15 +908,44 @@ impl Runtime {
                 let args = rclone::cli(&exe, "cat", &[&source_arg], &flags);
                 inline = Some(super::transfer::InlineRead {
                     folder: job, row, lock, args, env,
-                    limit, expected: actual["Size"].as_u64().context("正文大小未知。")?,
+                    limit, expected: expected.context("正文大小未知。")?,
                 });
-                return Ok(json!({"job":id,"task_owner":task_owner}));
+            } else {
+                let op = if directory { "copy" } else { "copyto" };
+                let mut command_flags = flags(directory);
+                // WSL may expose allocation length on UNC. Keep length and checksum verification.
+                if cfg!(windows) && dest.source == "local" && super::dispatch::wsl_share(&dest.path).is_some() {
+                    command_flags.push("--local-no-preallocate");
+                }
+                command_flags.extend(cloud_flags.iter().map(String::as_str));
+                let mut commands = vec![rclone::cli(&exe, op, &[&source_arg, &target_arg], &command_flags)];
+                if directory {
+                    commands.push(rclone::cli(&exe, "mkdir", &[&target_arg], &["--dry-run=false", "--use-json-log"]));
+                }
+                self.launch_transfer(&job, row, &env, json!({"commands":commands,"peer":plan,
+                    "segments":segments,"mkdir_if_missing":mkdir_if_missing}))?;
             }
-            self.launch_transfer(&job, row, &env, json!({"commands":commands,"peer":plan,
-                "segments":segments,"mkdir_if_missing":mkdir_if_missing}))?;
             Ok(json!({"job":id,"task_owner":task_owner}))
         })?;
         Ok((reply, inline))
+    }
+
+    // Called under the job admission lock. Settle old cloud receipts before pruning
+    // even for a local copy. Internal reads never evict user history.
+    pub(super) fn copy_budget(
+        &self, folder: &Path, jobs: &[Value], scopes: &[(&str, &str)],
+        expected: Option<u64>, read_limit: Option<u64>,
+    ) -> Result<(f64, Vec<Value>, Vec<String>)> {
+        let clock = now();
+        let old = history_to_remove(jobs, read_limit.is_some());
+        if old.is_empty() && scopes.is_empty() && read_limit.is_none() {
+            return Ok((clock, old, Vec::new()));
+        }
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.retain(&old, folder, clock)?;
+        let flags = ledger.flags(scopes, jobs, folder, clock, expected,
+            &std::env::var("RCLONE_DISABLE").unwrap_or_default(), read_limit)?;
+        Ok((clock, old, flags))
     }
 
     fn replay_copy(&self, id: &str, request: Option<&Value>) -> Result<Option<Value>> {
@@ -962,7 +956,7 @@ impl Runtime {
     }
 }
 
-pub(super) fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
+fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
     if reading {
         return Vec::new();
     }

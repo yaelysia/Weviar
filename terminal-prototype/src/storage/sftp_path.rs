@@ -434,7 +434,7 @@ impl Runtime {
             let mut state = self.sftp_paths.0.lock().unwrap();
             state.reap();
             let entry = state.entries.get(&peer.endpoint)?;
-            if entry.binding != binding || super::locations::sftp_command(entry.ssh.clone()).ok()? != *ssh {
+            if entry.binding != binding || super::rclone::sftp_command(entry.ssh.clone()).ok()? != *ssh {
                 return None;
             }
             entry.session.clone()

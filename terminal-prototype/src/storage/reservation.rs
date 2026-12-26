@@ -582,7 +582,7 @@ pub(crate) fn ssh_override(ssh:&[String],ticket:&str,stream_port:Option<u16>,sta
     let data=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"stream_port":stream_port,"executor_state":state,"owner_member":owner}))?);
     let exe=std::env::current_exe()?;
     let args=[exe.to_string_lossy().into_owned(),"__storage-ssh".into(),data];
-    Ok(args.iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" "))
+    Ok(rclone::ssh_setting(&args))
 }
 
 pub(crate) fn archive_stream_config(ssh:&[String],ticket:&str,port:u16,state:&Path,owner:&str)->Result<String>{

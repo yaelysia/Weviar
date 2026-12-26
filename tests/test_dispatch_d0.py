@@ -282,14 +282,13 @@ class WindowsNativeStreamTest(unittest.TestCase):
             grant = uuid.uuid4().hex
             executor_state=root/"executor"
             executor_state.mkdir()
-            git=shutil.which("git")
-            candidates=[shutil.which("openssl")]
-            roots=[Path(os.environ.get("ProgramFiles",r"C:\Program Files"))/"Git"]
+            git = shutil.which("git")
+            roots = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git"]
             if git:
                 roots.extend(Path(git).resolve().parents)
-            for root in roots:
-                candidates.extend(str(root/name) for name in ("usr/bin/openssl.exe","mingw64/bin/openssl.exe"))
-            openssl=next((str(p) for p in candidates if p and Path(p).is_file()),None)
+            openssl = shutil.which("openssl") or next(
+                (str(exe) for base in roots for exe in (base / "usr/bin/openssl.exe", base / "mingw64/bin/openssl.exe")
+                 if exe.is_file()), None)
             self.assertIsNotNone(openssl,"OpenSSL from Git for Windows is required for the synthetic signing peer")
             signer=root/"fixture-signer.der"
             signer.write_bytes(bytes.fromhex("302e020100300506032b657004220420")+bytes(range(1,33)))

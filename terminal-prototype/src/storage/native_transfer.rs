@@ -1,7 +1,7 @@
 //! Native sequential file worker admitted by the existing storage ledger.
 //! The detached owner retains its lock across control disconnects. Per-file
 //! receipts retain completed files; only an explicit resume retries unfinished work.
-use super::{copy,locations,native_client,native_peer,rclone,runtime::{Host,Runtime,records,now},cloud};
+use super::{copy,locations,native_client,native_peer,rclone,runtime::{Host,Runtime,records},cloud};
 use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
@@ -109,13 +109,8 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         if let Some(table) = &resource_table {
             table.check(&local_claims, None)?;
         }
-        let clock=now();
-        let old=copy::history_to_remove(&jobs,false);
-        let mut ledger=rt.ledger.lock().unwrap();
-        ledger.retain(&old,&folder,clock)?;
-        let flags=ledger.flags(&cloud_scopes,&jobs,&folder,clock,
-            if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?;
-        drop(ledger);
+        let expected = if directory { None } else { source_stat["size"].as_u64() };
+        let (clock, old, flags) = rt.copy_budget(&folder, &jobs, &cloud_scopes, expected, None)?;
         stage.check()?;
         rt.remove_history(&old)?;
         crate::node::private_directory(&job)?;
@@ -563,60 +558,45 @@ mod tests {
 
     #[test]
     fn copy_admission_reads_owner_before_host_lock() -> Result<()> {
-        struct LockedHost { admission: std::sync::Mutex<()>, endpoint: String }
-        impl Host for LockedHost {
-            fn native_control(&self,_:&str,_:&str,_:&str,_:Value)->Result<Value> {
-                Ok(json!({"directory":true}))
-            }
-            fn device(&self)->Value {
-                let _guard=self.admission.try_lock()
-                    .expect("device lookup re-entered copy admission");
-                json!({"endpoint":self.endpoint})
-            }
-            fn peers(&self)->Result<Vec<super::super::runtime::Peer>> {Ok(vec![])}
-            fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {unreachable!("no transport in admission test")}
-            fn mkdir_on_peer(&self,_:&str,_:&str,_:&str,_:&str)->Result<()> {unreachable!("no transport in admission test")}
-            fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {
-                let _guard=self.admission.lock().unwrap();
-                start()
-            }
-        }
         let temp=tempfile::tempdir()?;
         let source=temp.path().join("source.bin");fs::write(&source,b"fixture")?;
         let target=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
-        let host=LockedHost {admission:std::sync::Mutex::new(()),endpoint:"d".repeat(64)};
+        let host=ReservationHost::new(json!({"directory":true}));
         // No install directory: persist admission, then fail before spawning a worker.
         let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
         let id="1234567890abcdef1234567890abcdef";
         let request=json!({"request_id":id,"directory":false,
             "source":{"source":"local","path":source},
-            "destination":{"source":format!("peer/{}",target.endpoint),"connection":"fixture",
-                "object":{"owner":target,"root":"inbox","grant_version":1,"object_id":"root"}}});
+            "destination":reserved_native_location(&target)});
         assert!(start(&rt,&host,&request,None,Some(target)).is_err());
         let row:Value=serde_json::from_slice(&fs::read(rt.folder().join(id).join("job.json"))?)?;
-        assert_eq!(row["owner_device"],host.endpoint);
+        assert_eq!(row["owner_device"],host.device()["endpoint"]);
         assert_eq!(row["phase"],"error");
         Ok(())
     }
 
-    struct ReservationHost { stat:Value }
+    struct ReservationHost { stat:Value, admission:std::sync::Mutex<()> }
+    impl ReservationHost {
+        fn new(stat:Value)->Self {Self {stat,admission:std::sync::Mutex::new(())}}
+    }
     impl Host for ReservationHost {
         fn native_control(&self,_:&str,_:&str,_:&str,_:Value)->Result<Value> {Ok(self.stat.clone())}
-        fn device(&self)->Value {json!({"endpoint":"d".repeat(64)})}
+        fn device(&self)->Value {
+            let _guard=self.admission.try_lock().expect("device lookup re-entered copy admission");
+            json!({"endpoint":"d".repeat(64)})
+        }
         fn peers(&self)->Result<Vec<super::super::runtime::Peer>> {Ok(vec![])}
         fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {unreachable!("native admission does not use SSH")}
         fn mkdir_on_peer(&self,_:&str,_:&str,_:&str,_:&str)->Result<()> {unreachable!("native admission does not use SSH")}
-        fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {start()}
+        fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {
+            let _guard=self.admission.lock().unwrap();
+            start()
+        }
     }
     fn reserved_local_path(state:&Path,path:&Path,write:bool)->Result<PathBuf> {
-        use base64::{Engine,engine::general_purpose::STANDARD};
         use weviar_core::{identity::{Profile,SigningIdentity,SshAccess},ledger::Proof};
         let signer=SigningIdentity::generate()?;
-        let mut key=Vec::new();
-        for field in [b"ssh-ed25519".as_slice(),&[1;32]] {
-            key.extend_from_slice(&(field.len() as u32).to_be_bytes());key.extend_from_slice(field);
-        }
-        let key=format!("ssh-ed25519 {}",STANDARD.encode(key));
+        let key=crate::node::mesh::fixture::key(1);
         let profile=Profile {endpoint:"d".repeat(64),member:signer.member(),incarnation:"a".repeat(32),
             name:"reservation fixture".into(),ssh_access:Some(SshAccess {user:"fixture".into(),
                 public_key:key.clone(),host_keys:vec![key],control_port:49101}),native_access:None};
@@ -632,7 +612,7 @@ mod tests {
         let receipt=folder.join("grant.json");
         super::super::lifetime::persist(&receipt,&json!({
             "id":id,"request_id":"b".repeat(32),"executor":owner,"owner":owner,
-            "claims":[claim],"created":now(),"phase":"reserved"}))?;
+            "claims":[claim],"created":super::super::runtime::now(),"phase":"reserved"}))?;
         Ok(receipt)
     }
     fn reserved_native_location(member:&MemberRef)->Value {
@@ -648,7 +628,7 @@ mod tests {
         let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
         let reserved=reserved_local_path(&rt.state,&target,true)?;
         let member=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
-        let host=ReservationHost {stat:json!({"name":"source.bin","directory":false,"size":7})};
+        let host=ReservationHost::new(json!({"name":"source.bin","directory":false,"size":7}));
         let id="1234567890abcdef1234567890abcdef";
         let request=json!({"request_id":id,"directory":false,
             "source":reserved_native_location(&member),"destination":{"source":"local","path":destination}});
@@ -670,7 +650,7 @@ mod tests {
             let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
             let reserved=reserved_local_path(&rt.state,if shared_read{&source}else{&separate},!shared_read)?;
             let member=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
-            let host=ReservationHost {stat:json!({"directory":true})};
+            let host=ReservationHost::new(json!({"directory":true}));
             let id="1234567890abcdef1234567890abcdef";
             let request=json!({"request_id":id,"directory":false,
                 "source":{"source":"local","path":source},"destination":reserved_native_location(&member)});
