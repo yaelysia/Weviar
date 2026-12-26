@@ -7,9 +7,9 @@ use iroh::{Watcher, Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, Tra
     endpoint::{presets, Connection, PortmapperConfig, ReadError, RecvStream, RelayMode, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router}};
 use std::{collections::{BTreeSet, HashMap}, io::{self, Write}, net::{Ipv4Addr, SocketAddr}, path::{Path, PathBuf},
-    pin::Pin, sync::{Arc, Mutex as SyncMutex, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}}, task::{Context as TaskContext, Poll},
+    sync::{Arc, Mutex as SyncMutex, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::{Duration, Instant}};
-use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+use tokio::{io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream}, sync::{Mutex, Semaphore}};
 use tokio_stream::StreamExt as LanStreamExt;
 
@@ -70,6 +70,14 @@ struct Peer {
     health: Health,
     legacy_until: Option<Instant>,
 }
+impl Peer {
+    fn remember(&mut self, connection: Connection) {
+        self.health = Health::default();
+        self.health.observed(&connection);
+        self.connection = Some(connection);
+    }
+}
+
 // Observations are connection-local and never confer membership. Sampling
 // at stream boundaries keeps idle nodes free of timer-driven probe traffic.
 #[derive(Default)]
@@ -86,6 +94,9 @@ impl Health {
         let rtt = connection.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt()).unwrap_or_default();
         if !self.rtt.is_zero() { self.jitter = (self.jitter * 3 + self.rtt.abs_diff(rtt)) / 4; }
         self.rtt = rtt;
+        // READY and SESSION verify each reused stream on the wire. Only
+        // peers without that acknowledgement consult the last trust sample.
+        if matches!(connection.alpn(), READY | SESSION) { return; }
         self.route = route(connection);
         self.lost = connection.stats().lost_packets;
         self.confirmed = Some(Instant::now());
@@ -129,10 +140,7 @@ struct Slot {
 
 impl Slot {
     async fn adopt(&self, direct: &Connection) {
-        let mut peer = self.peer.lock().await;
-        peer.health = Health::default();
-        peer.health.observed(direct);
-        peer.connection = Some(direct.clone());
+        self.peer.lock().await.remember(direct.clone());
     }
 
     /// Keep a newer connection that a caller has dialled in the meantime.
@@ -170,32 +178,27 @@ impl Demand {
         self.kept
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RouteKind { Proxy, Relay, Direct }
+// The validated forced route also identifies its isolated endpoint cache.
+// Only the wire decoder constructs proxy keys from untrusted input.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RouteKey { Proxy(String), Relay, Direct }
 
-impl RouteKind {
-    fn label(self) -> u8 {
+impl RouteKey {
+    fn label(&self) -> u8 {
         match self {
-            Self::Proxy => b'P',
+            Self::Proxy(_) => b'P',
             Self::Relay => b'R',
             Self::Direct => b'D',
         }
     }
 
     /// The transport path a request on this route is allowed to use.
-    fn selected(self) -> u8 {
+    fn selected(&self) -> u8 {
         match self {
-            Self::Proxy | Self::Relay => b'R',
+            Self::Proxy(_) | Self::Relay => b'R',
             Self::Direct => b'D',
         }
     }
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum RouteKey {
-    Proxy(String),
-    Relay,
-    Direct,
 }
 
 struct RouteEntry {
@@ -223,18 +226,9 @@ impl RoutePools {
     /// Return the reusable isolated pool for this egress. Each created pool
     /// owns a fresh random endpoint key. Eviction only drops idle pools, so
     /// an active stream keeps its endpoint alive until its bridge ends.
-    async fn pool(&self, kind: RouteKind, proxy: Option<&str>) -> Result<Arc<Pool>> {
-        let proxy = match kind {
-            RouteKind::Proxy => Some(parse_proxy_url(proxy.context("missing proxy URL")?.as_bytes())?),
-            RouteKind::Relay | RouteKind::Direct => None,
-        };
-        let key = match kind {
-            RouteKind::Proxy => RouteKey::Proxy(proxy.clone().context("missing proxy URL")?),
-            RouteKind::Relay => RouteKey::Relay,
-            RouteKind::Direct => RouteKey::Direct,
-        };
+    async fn pool(&self, key: &RouteKey) -> Result<Arc<Pool>> {
         let mut entries = self.entries.lock().await;
-        if let Some(entry) = entries.get_mut(&key) {
+        if let Some(entry) = entries.get_mut(key) {
             entry.last = Instant::now();
             return Ok(entry.pool.clone());
         }
@@ -249,12 +243,12 @@ impl RoutePools {
                 tokio::spawn(async move { endpoint.close().await });
             }
         }
-        let relay_map = matches!(kind, RouteKind::Proxy | RouteKind::Relay)
+        let relay_map = matches!(key, RouteKey::Proxy(_) | RouteKey::Relay)
             .then(|| RelayMap::try_from_iter(RELAYS).context("invalid Pigeons relay map"))
             .transpose()?;
-        let endpoint = route_endpoint(kind, proxy.as_deref(), relay_map.as_ref()).await?;
+        let endpoint = route_endpoint(key, relay_map).await?;
         let pool = Arc::new(Pool::isolated(endpoint));
-        entries.insert(key, RouteEntry { last: Instant::now(), pool: pool.clone() });
+        entries.insert(key.clone(), RouteEntry { last: Instant::now(), pool: pool.clone() });
         Ok(pool)
     }
 }
@@ -313,13 +307,13 @@ impl Pool {
             session: false, routes: RoutePools::default() }
     }
 
-    async fn open_route(self:&Arc<Self>, kind: RouteKind, proxy: Option<&str>, target: EndpointId, class: u8)
+    async fn open_route(self:&Arc<Self>, key: &RouteKey, target: EndpointId, class: u8)
         -> Result<(Arc<Pool>, Opened)>
     {
         // A fresh UDP socket cannot necessarily reproduce a punched NAT path.
         // Use the resident stream if already direct. Never redirect it to a
         // different path or tear it down on behalf of a comparison request.
-        if kind == RouteKind::Direct {
+        if key == &RouteKey::Direct {
             let slot = self.peers.lock().await.get(&target).map(|(_,s)|s.clone());
             if let Some(slot) = slot {
                 let current = slot.peer.lock().await.connection.clone();
@@ -330,14 +324,14 @@ impl Pool {
                 }
             }
         }
-        let route = self.routes.pool(kind, proxy).await?;
-        let address = match kind {
-            RouteKind::Proxy | RouteKind::Relay => {
+        let route = self.routes.pool(key).await?;
+        let address = match key {
+            RouteKey::Proxy(_) | RouteKey::Relay => {
                 let relay_map = RelayMap::try_from_iter(RELAYS).context("invalid Pigeons relay map")?;
                 EndpointAddr::from_parts(target,
                     relay_map.urls::<Vec<_>>().into_iter().map(TransportAddr::Relay))
             }
-            RouteKind::Direct => {
+            RouteKey::Direct => {
                 let mut ips = BTreeSet::new();
                 direct_ips(&self.endpoint.endpoint, target, &mut ips).await;
                 direct_ips(&route.endpoint.endpoint, target, &mut ips).await;
@@ -444,14 +438,15 @@ impl Pool {
     /// Follow a successful open by a local caller. Newer peers acknowledge
     /// every stream and never close an idle connection; they need no keeper.
     async fn note_use(self: &Arc<Self>, opened: &Opened, class: u8) {
+        let alpn = opened.connection.alpn();
+        if alpn == LEGACY || (alpn != MULTI && self.endpoint.direct.is_none()) { return; }
         let target = opened.connection.remote_id();
         let Some(slot) = self.peers.lock().await.get(&target).map(|(_, slot)| slot.clone()) else { return };
-        if self.endpoint.direct.is_some() && opened.connection.alpn() != LEGACY && distant(&opened.connection)
+        if self.endpoint.direct.is_some() && distant(&opened.connection)
             && !slot.improving.swap(true, Ordering::AcqRel) {
             tokio::spawn(improve(Arc::downgrade(self), Arc::downgrade(&slot), target));
         }
-        if opened.connection.alpn() != MULTI { return; }
-        if slot.demand.lock().unwrap().note(class, Instant::now()) {
+        if alpn == MULTI && slot.demand.lock().unwrap().note(class, Instant::now()) {
             tokio::spawn(keep(Arc::downgrade(self), Arc::downgrade(&slot), target));
         }
     }
@@ -498,9 +493,7 @@ impl Pool {
         if peer.connection.as_ref().is_none_or(|c| c.close_reason().is_some()) {
             let dialled = tokio::time::timeout(DIAL_TIMEOUT, self.negotiate(EndpointAddr::new(target))).await;
             let Ok(Ok((connection, true))) = dialled else { return };
-            peer.health = Health::default();
-            peer.health.observed(&connection);
-            peer.connection = Some(connection);
+            peer.remember(connection);
         }
         let connection = peer.connection.clone();
         drop(peer);
@@ -515,9 +508,7 @@ impl Pool {
         let opened = Opened::start(connection, target, false, class).await?;
         if multi {
             peer.legacy_until = None;
-            peer.health = Health::default();
-            peer.health.observed(&opened.connection);
-            peer.connection = Some(opened.connection.clone());
+            peer.remember(opened.connection.clone());
         } else {
             peer.legacy_until = Some(Instant::now() + LEGACY_HINT);
         }
@@ -568,30 +559,20 @@ fn parse_proxy_url(raw: &[u8]) -> Result<String> {
     Ok(value)
 }
 
-async fn route_endpoint(kind: RouteKind, proxy: Option<&str>, relay_map: Option<&RelayMap>)
-    -> Result<Endpoint>
-{
-    let mut builder = match kind {
-        RouteKind::Proxy => proxy_builder(proxy.context("missing proxy URL")?)?,
-        RouteKind::Relay | RouteKind::Direct => Endpoint::builder(presets::Minimal),
-    };
-    builder = builder
-        .secret_key(SecretKey::generate())
+async fn route_endpoint(key: &RouteKey, relay_map: Option<RelayMap>) -> Result<Endpoint> {
+    let builder = match key {
+        RouteKey::Proxy(url) => proxy_builder(url)?,
+        RouteKey::Relay | RouteKey::Direct => Endpoint::builder(presets::Minimal),
+    }.secret_key(SecretKey::generate())
         .transport_config(lan_hints::transport())
         .portmapper_config(PortmapperConfig::Disabled);
-    builder = match kind {
-        RouteKind::Proxy => {
-            let relay_map = relay_map.context("missing relay map")?;
-            // Clearing IP transports removes every UDP/direct path; the proxy
-            // endpoint can then reach peers only through a relay over HTTPS
-            // CONNECT. Iroh's proxy setting alone would still permit UDP.
-            builder.relay_mode(RelayMode::Custom(relay_map.clone())).clear_ip_transports()
-        }
-        RouteKind::Relay => {
-            let relay_map = relay_map.context("missing relay map")?;
-            builder.relay_mode(RelayMode::Custom(relay_map.clone())).clear_ip_transports()
-        }
-        RouteKind::Direct => builder.relay_mode(RelayMode::Disabled),
+    let builder = match key {
+        RouteKey::Direct => builder.relay_mode(RelayMode::Disabled),
+        // A proxy setting alone would still permit UDP. Both kinds of relay
+        // routes must clear every IP transport, including direct candidates.
+        RouteKey::Relay | RouteKey::Proxy(_) => builder
+            .relay_mode(RelayMode::Custom(relay_map.context("missing relay map")?))
+            .clear_ip_transports(),
     };
     Ok(builder.bind().await?)
 }
@@ -655,9 +636,7 @@ async fn keep(pool: Weak<Pool>, slot: Weak<Slot>, target: EndpointId) {
         if peer.connection.as_ref().is_some_and(|c| c.close_reason().is_none()) { continue; }
         let dialled = tokio::time::timeout(DIAL_TIMEOUT, pool.negotiate(EndpointAddr::new(target))).await;
         if let Ok(Ok((connection, true))) = dialled {
-            peer.health = Health::default();
-            peer.health.observed(&connection);
-            peer.connection = Some(connection);
+            peer.remember(connection);
         } else {
             *slot.demand.lock().unwrap() = Demand::default();
             return;
@@ -708,34 +687,22 @@ async fn improve(pool_ref: Weak<Pool>, slot_ref: Weak<Slot>, target: EndpointId)
 }
 
 struct BiStream { send: SendStream, recv: RecvStream }
-impl AsyncRead for BiStream {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut ReadBuf<'_>)
-        -> Poll<io::Result<()>> {
-        AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf)
-    }
-}
-impl AsyncWrite for BiStream {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, data: &[u8])
-        -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, data)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+impl BiStream {
+    // v3 drives each half separately. Only plain byte tunnels need a duplex adapter.
+    fn duplex(self) -> tokio::io::Join<RecvStream, SendStream> {
+        tokio::io::join(self.recv, self.send)
     }
 }
 
-async fn bridge(mut socket: TcpStream, mut stream: BiStream) -> Result<()> {
-    socket.set_nodelay(true)?;
+async fn bridge(mut socket: TcpStream, stream: BiStream) -> Result<()> {
+    let mut stream = stream.duplex();
     // Preserve independent EOF in both directions. A closed stream does not
     // close the shared QUIC connection or any sibling stream.
     tokio::io::copy_bidirectional_with_sizes(&mut socket, &mut stream, 32768, 32768).await?;
     // In the single-stream compatibility case the last Connection can be
     // dropped immediately after this call. Wait briefly for delivery of FIN
     // and queued bytes rather than equating flush with delivery.
-    let _ = tokio::time::timeout(Duration::from_secs(3), stream.send.stopped()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.writer().stopped()).await;
     Ok(())
 }
 
@@ -772,6 +739,7 @@ impl ProtocolHandler for Ingress {
                 }
                 if let Ok(socket) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
                     if framed && header[0] & 4 != 0 && send.write_all(&[header[0] & !4]).await.is_err() { return; }
+                    if socket.set_nodelay(true).is_err() { return; }
                     let _ = bridge(socket, BiStream { send, recv }).await;
                 }
             };
@@ -815,67 +783,88 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await??;
     let different = header[4..36].iter().zip(secret).fold(0u8, |a, (b, s)| a | (*b ^ s));
     ensure!(different == 0, "invalid local broker request");
-    let requested = match &header[..4] {
-        m if m == PROXY_MAGIC => Some(RouteKind::Proxy),
-        m if m == RELAY_MAGIC => Some(RouteKind::Relay),
-        m if m == DIRECT_MAGIC => Some(RouteKind::Direct),
-        _ => None,
-    };
-    if let Some(kind) = requested {
-        return isolated_stream(socket, pool, kind, &header).await;
-    }
-    let class = match &header[..4] {
-        b"WVQ1" => 3, b"WVH1" => 1, b"WVB1" => 2, m if m == MAGIC => 0,
+    let magic: &[u8; 4] = header[..4].try_into().unwrap();
+    let ordinary_class = match magic {
+        b"WVH1" => 1,
+        b"WVB1" => 2,
+        b"WVQ1" => 3,
+        MAGIC | PROXY_MAGIC | RELAY_MAGIC | DIRECT_MAGIC => 0,
         _ => bail!("invalid local broker request"),
     };
     let target: EndpointId = std::str::from_utf8(&header[36..100])?.parse()?;
     ensure!(target != pool.endpoint.id(), "local broker target is self");
-    if class == 3 {
+    if ordinary_class == 3 {
         // Lets a caller leave a session that began on a longer path.
         let near = pool.near(target).await;
         return Ok(socket.write_all(&[b'O', if near { b'W' } else { b'?' }, b'0']).await?);
     }
+    let forced = match magic {
+        DIRECT_MAGIC => Some(RouteKey::Direct),
+        RELAY_MAGIC => Some(RouteKey::Relay),
+        PROXY_MAGIC => {
+            let size = tokio::time::timeout(PROXY_READ, socket.read_u16()).await?? as usize;
+            ensure!((1..=MAX_PROXY_URL).contains(&size), "invalid proxy URL length");
+            let mut raw = vec![0u8; size];
+            tokio::time::timeout(PROXY_READ, socket.read_exact(&mut raw)).await??;
+            Some(RouteKey::Proxy(parse_proxy_url(&raw)?))
+        }
+        _ => None,
+    };
     let deadline = u32::from_be_bytes(header[100..].try_into().unwrap());
-    let millis = deadline & !ASKS_PATH;
-    ensure!(millis > 0, "empty broker deadline");
-    let budget = Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT);
-    // A caller with a shorter relay deadline or a closed local connection
-    // must not leave an abandoned network dial running in the broker, except
-    // for one that can lead to a direct path.
+    let (class, budget) = if forced.is_some() {
+        forced_deadline(deadline)?
+    } else {
+        (ordinary_class, dial_budget(deadline & !ASKS_PATH)?)
+    };
+    let dial = async {
+        if let Some(key) = &forced {
+            return pool.open_route(key, target, class).await;
+        }
+        let opened = pool.open_class(EndpointAddr::new(target), class).await?;
+        Ok((pool.clone(), opened))
+    };
+    // A caller with a shorter deadline or early application bytes cancels
+    // the dial. Only ordinary demand can keep seeking a better path.
     let mut early = [0u8; 1];
     let result = tokio::select! {
-        result = tokio::time::timeout(budget, pool.open_class(EndpointAddr::new(target), class)) => result,
+        result = tokio::time::timeout(budget, dial) => result,
         _ = socket.read(&mut early) => {
-            tokio::spawn(pool.clone().seek(target));
+            if forced.is_none() { tokio::spawn(pool.clone().seek(target)); }
             bail!("local broker client closed or sent early bytes")
         }
     };
-    let opened = match result {
-        Ok(Ok(opened)) => opened,
-        _ => {
-            let _ = socket.write_all(b"E??").await;
-            bail!("peer connection failed");
-        }
+    let Ok(Ok((owner, opened))) = result else {
+        let _ = socket.write_all(b"E??").await;
+        bail!("peer connection failed");
     };
-    let path = if deadline & ASKS_PATH != 0 && carried(&opened.connection) { b'W' } else { route(&opened.connection) };
+    let path = match &forced {
+        Some(kind) if route(&opened.connection) != kind.selected() => {
+            let _ = socket.write_all(b"E??").await;
+            bail!("isolated route left its selected transport");
+        }
+        Some(kind) => kind.label(),
+        None if deadline & ASKS_PATH != 0 && carried(&opened.connection) => b'W',
+        None => route(&opened.connection),
+    };
     socket.write_all(&[b'O', path, if opened.reused { b'1' } else { b'0' }]).await?;
-    pool.note_use(&opened, class).await;
-    // Retain connection ownership until forwarding completes, even if the
-    // cached reference was evicted in the meantime.
+    if forced.is_none() { owner.note_use(&opened, class).await; }
+    // Keep this endpoint and connection alive through eviction and half-close.
     if let Some(ticket) = opened.ticket {
-        return session::outgoing(socket, pool, opened.connection, opened.stream, ticket, class).await;
+        return session::outgoing(socket, owner, opened.connection, opened.stream, ticket, class).await;
     }
-    let _connection = opened.connection;
     bridge(socket, opened.stream).await
+}
+
+fn dial_budget(millis: u32) -> Result<Duration> {
+    ensure!(millis > 0, "empty broker deadline");
+    Ok(Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT))
 }
 
 // Existing forced-route headers, with no class bits, remain normal priority.
 fn forced_deadline(deadline: u32) -> Result<(u8, Duration)> {
     let class = ((deadline & FORCE_CLASS_MASK) >> FORCE_CLASS_SHIFT) as u8;
     ensure!(class <= 2, "invalid forced route class");
-    let millis = deadline & !(ASKS_PATH | FORCE_CLASS_MASK);
-    ensure!(millis > 0, "empty broker deadline");
-    Ok((class, Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT)))
+    Ok((class, dial_budget(deadline & !(ASKS_PATH | FORCE_CLASS_MASK))?))
 }
 
 #[test]
@@ -887,52 +876,6 @@ fn forced_route_deadline_preserves_priority_and_timeout() {
     assert!(forced_deadline(2000 | FORCE_CLASS_MASK).is_err());
     assert!(forced_deadline(1 << FORCE_CLASS_SHIFT).is_err());
     assert_eq!(forced_deadline(60_000).unwrap().1, DIAL_TIMEOUT);
-}
-
-async fn isolated_stream(mut socket: TcpStream, pool: Arc<Pool>, kind: RouteKind,
-    header: &[u8; 104]) -> Result<()> {
-    let target: EndpointId = std::str::from_utf8(&header[36..100])?.parse()?;
-    ensure!(target != pool.endpoint.id(), "local broker target is self");
-    let proxy = if kind == RouteKind::Proxy {
-        let mut size = [0u8; 2];
-        tokio::time::timeout(PROXY_READ, socket.read_exact(&mut size)).await??;
-        let size = usize::from(u16::from_be_bytes(size));
-        ensure!((1..=MAX_PROXY_URL).contains(&size), "invalid proxy URL length");
-        let mut raw = vec![0u8; size];
-        tokio::time::timeout(PROXY_READ, socket.read_exact(&mut raw)).await??;
-        Some(parse_proxy_url(&raw)?)
-    } else { None };
-    let deadline = u32::from_be_bytes(header[100..].try_into().unwrap());
-    let (class, budget) = forced_deadline(deadline)?;
-    // As with ordinary requests, a closed local caller or early application
-    // bytes cancel the dial instead of letting it run unattended.
-    let mut early = [0u8; 1];
-    let result = tokio::select! {
-        result = tokio::time::timeout(budget, pool.open_route(kind, proxy.as_deref(), target, class)) => result,
-        _ = socket.read(&mut early) => {
-            bail!("local broker client closed or sent early bytes")
-        }
-    };
-    let (route_pool, opened) = match result {
-        Ok(Ok(pair)) => pair,
-        _ => {
-            let _ = socket.write_all(b"E??").await;
-            bail!("peer connection failed");
-        }
-    };
-    if route(&opened.connection) != kind.selected() {
-        let _ = socket.write_all(b"E??").await;
-        bail!("isolated route left its selected transport");
-    }
-    socket.write_all(&[b'O', kind.label(), if opened.reused { b'1' } else { b'0' }]).await?;
-    // Keep the isolated endpoint and connection alive for the whole bridge,
-    // even if the route cache evicts this entry in the meantime.
-    if let Some(ticket) = opened.ticket {
-        return session::outgoing(socket, route_pool, opened.connection, opened.stream, ticket, class).await;
-    }
-    let _route_pool = route_pool;
-    let _connection = opened.connection;
-    bridge(socket, opened.stream).await
 }
 
 /// Only negotiates a path. The members' own handlers serve what runs on it.
@@ -1074,11 +1017,12 @@ mod tests {
         (router, server, echo)
     }
 
-    async fn roundtrip(mut opened: Opened, bytes: &[u8]) {
-        opened.stream.write_all(bytes).await.unwrap();
-        opened.stream.shutdown().await.unwrap();
+    async fn roundtrip(opened: Opened, bytes: &[u8]) {
+        let mut stream = opened.stream.duplex();
+        stream.write_all(bytes).await.unwrap();
+        stream.shutdown().await.unwrap();
         let mut reply = Vec::new();
-        opened.stream.read_to_end(&mut reply).await.unwrap();
+        stream.read_to_end(&mut reply).await.unwrap();
         assert_eq!(reply, bytes);
     }
 
@@ -1279,6 +1223,15 @@ mod tests {
         }).await.unwrap();
     }
 
+    fn broker_request(magic: &[u8; 4], token: [u8; 32], target: EndpointId, flags: u32) -> [u8; 104] {
+        let mut request = [0u8; 104];
+        request[..4].copy_from_slice(magic);
+        request[4..36].copy_from_slice(&token);
+        request[36..100].copy_from_slice(target.to_string().as_bytes());
+        request[100..].copy_from_slice(&(5000 | flags).to_be_bytes());
+        request
+    }
+
     /// A phone that can be reached on a direct path of ours as well.
     struct Reachable { pool: Arc<Pool>, ours: Arc<direct::Direct>, target: EndpointId, listener: TcpListener, _phone: [Router; 2] }
 
@@ -1308,11 +1261,7 @@ mod tests {
         async fn ask(&self, magic: &[u8; 4], flags: u32) -> (TcpStream, tokio::task::JoinHandle<Result<()>>) {
             let mut caller = TcpStream::connect(self.listener.local_addr().unwrap()).await.unwrap();
             let (socket, _) = self.listener.accept().await.unwrap();
-            let mut request = [0u8; 104];
-            request[..4].copy_from_slice(magic);
-            request[4..36].fill(7);
-            request[36..100].copy_from_slice(self.target.to_string().as_bytes());
-            request[100..].copy_from_slice(&(5000 | flags).to_be_bytes());
+            let request = broker_request(magic, [7; 32], self.target, flags);
             caller.write_all(&request).await.unwrap();
             (caller, tokio::spawn(local_stream(socket, self.pool.clone(), [7; 32])))
         }
@@ -1479,40 +1428,42 @@ mod tests {
         }).await.unwrap();
     }
 
+    async fn broker_reuse(server: &Endpoint, magic: &[u8; 4], payload: &[u8]) -> Arc<Pool> {
+        use iroh::address_lookup::memory::MemoryLookup;
+        let lookup = MemoryLookup::from_endpoint_info([server.addr()]);
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled).address_lookup(lookup).bind().await.unwrap();
+        let pool = Arc::new(Pool::new(endpoint));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        for reused in [b'0', b'1'] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let task = tokio::spawn(local_stream(socket, pool.clone(), [7; 32]));
+            let request = broker_request(magic, [7; 32], server.id(), 0);
+            let start = Instant::now();
+            client.write_all(&request).await.unwrap();
+            let mut ack = [0u8; 3];
+            client.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack[0], b'O');
+            assert_eq!(ack[2], reused);
+            if magic == DIRECT_MAGIC { assert_eq!(ack[1], b'D'); }
+            println!("loopback broker reused={} open_us={}", reused == b'1', start.elapsed().as_micros());
+            client.write_all(payload).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, payload);
+            task.await.unwrap().unwrap();
+        }
+        pool
+    }
+
     #[tokio::test]
     async fn local_broker_roundtrip_reports_reuse() {
-        use iroh::address_lookup::memory::MemoryLookup;
         tokio::time::timeout(Duration::from_secs(15), async {
             let (router, server, echo) = fixture(true).await;
-            let lookup = MemoryLookup::from_endpoint_info([server.addr()]);
-            let endpoint = Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled).address_lookup(lookup).bind().await.unwrap();
-            let pool = Arc::new(Pool::new(endpoint.clone()));
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            for reused in [b'0', b'1'] {
-                let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-                let (socket, _) = listener.accept().await.unwrap();
-                let task = tokio::spawn(local_stream(socket, pool.clone(), [7; 32]));
-                let mut request = [0u8; 104];
-                request[..4].copy_from_slice(MAGIC);
-                request[4..36].fill(7);
-                request[36..100].copy_from_slice(server.id().to_string().as_bytes());
-                request[100..].copy_from_slice(&5000u32.to_be_bytes());
-                let start = Instant::now();
-                client.write_all(&request).await.unwrap();
-                let mut ack = [0u8; 3];
-                client.read_exact(&mut ack).await.unwrap();
-                assert_eq!(ack[0], b'O');
-                assert_eq!(ack[2], reused);
-                println!("loopback broker reused={} open_us={}", reused == b'1', start.elapsed().as_micros());
-                client.write_all(b"broker payload").await.unwrap();
-                client.shutdown().await.unwrap();
-                let mut reply = Vec::new();
-                client.read_to_end(&mut reply).await.unwrap();
-                assert_eq!(reply, b"broker payload");
-                task.await.unwrap().unwrap();
-            }
-            endpoint.close().await;
+            let pool = broker_reuse(&server, MAGIC, b"broker payload").await;
+            pool.endpoint.close().await;
             router.shutdown().await.unwrap();
             echo.abort();
         }).await.unwrap();
@@ -1561,7 +1512,7 @@ mod tests {
             let relay_map = RelayMap::try_from_iter([relay_text.as_str()]).unwrap();
             let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-            let endpoint = route_endpoint(RouteKind::Proxy, Some(&proxy_url), Some(&relay_map))
+            let endpoint = route_endpoint(&RouteKey::Proxy(parse_proxy_url(proxy_url.as_bytes()).unwrap()), Some(relay_map.clone()))
                 .await.unwrap();
             assert!(endpoint.bound_sockets().is_empty(), "proxy route must not bind UDP sockets");
             let target = SecretKey::generate().public();
@@ -1598,19 +1549,19 @@ mod tests {
     async fn isolated_route_pools_are_bounded_reused_and_use_fresh_keys() {
         tokio::time::timeout(Duration::from_secs(40), async {
             let routes = RoutePools::with_limit(2);
-            let first = routes.pool(RouteKind::Proxy, Some("http://127.0.0.1:1")).await.unwrap();
+            let first = routes.pool(&RouteKey::Proxy("http://127.0.0.1:1".into())).await.unwrap();
             let first_id = first.endpoint.id();
             drop(first);
             tokio::time::sleep(Duration::from_millis(10)).await;
-            let relay = routes.pool(RouteKind::Relay, None).await.unwrap();
+            let relay = routes.pool(&RouteKey::Relay).await.unwrap();
             let relay_id = relay.endpoint.id();
             assert_ne!(relay_id, first_id);
             drop(relay);
-            let again = routes.pool(RouteKind::Relay, None).await.unwrap();
+            let again = routes.pool(&RouteKey::Relay).await.unwrap();
             assert_eq!(again.endpoint.id(), relay_id);
             drop(again);
             tokio::time::sleep(Duration::from_millis(10)).await;
-            let direct = routes.pool(RouteKind::Direct, None).await.unwrap();
+            let direct = routes.pool(&RouteKey::Direct).await.unwrap();
             let direct_id = direct.endpoint.id();
             assert_ne!(direct_id, first_id);
             assert_ne!(direct_id, relay_id);
@@ -1623,13 +1574,13 @@ mod tests {
             }
             // A held pool is busy and cannot be evicted; a new egress must fail
             // while every cached pool is in use.
-            let relay_hold = routes.pool(RouteKind::Relay, None).await.unwrap();
+            let relay_hold = routes.pool(&RouteKey::Relay).await.unwrap();
             let direct_hold = direct.clone();
             drop(direct);
-            assert!(routes.pool(RouteKind::Proxy, Some("http://127.0.0.1:2")).await.is_err());
+            assert!(routes.pool(&RouteKey::Proxy("http://127.0.0.1:2".into())).await.is_err());
             drop(relay_hold);
             drop(direct_hold);
-            let second = routes.pool(RouteKind::Proxy, Some("http://127.0.0.1:2")).await.unwrap();
+            let second = routes.pool(&RouteKey::Proxy("http://127.0.0.1:2".into())).await.unwrap();
             assert_ne!(second.endpoint.id(), first_id);
             {
                 let entries = routes.entries.lock().await;
@@ -1647,48 +1598,22 @@ mod tests {
 
     #[tokio::test]
     async fn forced_direct_route_reuses_isolated_connection_and_key() {
-        use iroh::address_lookup::memory::MemoryLookup;
         tokio::time::timeout(Duration::from_secs(20), async {
             let (router, server, echo) = fixture(true).await;
-            let lookup = MemoryLookup::from_endpoint_info([server.addr()]);
-            let endpoint = Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled).address_lookup(lookup).bind().await.unwrap();
-            let main_id = endpoint.id();
-            let pool = Arc::new(Pool::new(endpoint.clone()));
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            for expected in [b'0', b'1'] {
-                let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-                let (socket, _) = listener.accept().await.unwrap();
-                let task = tokio::spawn(local_stream(socket, pool.clone(), [7; 32]));
-                let mut request = [0u8; 104];
-                request[..4].copy_from_slice(DIRECT_MAGIC);
-                request[4..36].fill(7);
-                request[36..100].copy_from_slice(server.id().to_string().as_bytes());
-                request[100..].copy_from_slice(&5000u32.to_be_bytes());
-                client.write_all(&request).await.unwrap();
-                let mut ack = [0u8; 3];
-                client.read_exact(&mut ack).await.unwrap();
-                assert_eq!(&ack, &[b'O', b'D', expected]);
-                client.write_all(b"direct").await.unwrap();
-                client.shutdown().await.unwrap();
-                let mut reply = Vec::new();
-                client.read_to_end(&mut reply).await.unwrap();
-                assert_eq!(reply, b"direct");
-                task.await.unwrap().unwrap();
-            }
+            let pool = broker_reuse(&server, DIRECT_MAGIC, b"direct").await;
             let route_id = {
                 let entries = pool.routes.entries.lock().await;
                 let entry = entries.get(&RouteKey::Direct).expect("direct route pool");
                 assert_eq!(entries.len(), 1);
                 entry.pool.endpoint.id()
             };
-            assert_ne!(route_id, main_id);
+            assert_ne!(route_id, pool.endpoint.id());
             let warm = pool.open(server.addr()).await.unwrap();
-            let (selected, direct) = pool.open_route(RouteKind::Direct, None, server.id(), 0).await.unwrap();
+            let (selected, direct) = pool.open_route(&RouteKey::Direct, server.id(), 0).await.unwrap();
             assert!(Arc::ptr_eq(&pool, &selected));
             assert!(direct.reused);
             assert_eq!(direct.connection.stable_id(), warm.connection.stable_id());
-            endpoint.close().await;
+            pool.endpoint.close().await;
             router.shutdown().await.unwrap();
             echo.abort();
         }).await.unwrap();
@@ -1699,17 +1624,12 @@ mod tests {
         let endpoint = endpoint().await;
         let pool = Arc::new(Pool::new(endpoint.clone()));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let target = SecretKey::generate().public().to_string();
+        let target = SecretKey::generate().public();
         async fn rejected(pool: Arc<Pool>, listener: &TcpListener, magic: &[u8; 4],
-            token: [u8; 32], target: &str, extension: Vec<u8>) -> bool {
+            token: [u8; 32], target: EndpointId, extension: Vec<u8>) {
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let (socket, _) = listener.accept().await.unwrap();
-            let mut header = [0u8; 104];
-            header[..4].copy_from_slice(magic);
-            header[4..36].copy_from_slice(&token);
-            header[36..100].copy_from_slice(target.as_bytes());
-            header[100..].copy_from_slice(&5000u32.to_be_bytes());
-            client.write_all(&header).await.unwrap();
+            client.write_all(&broker_request(magic, token, target, 0)).await.unwrap();
             if !extension.is_empty() { client.write_all(&extension).await.unwrap(); }
             let _ = client.shutdown().await;
             let task = tokio::spawn(local_stream(socket, pool.clone(), [7; 32]));
@@ -1717,21 +1637,20 @@ mod tests {
             assert!(result.is_err());
             assert!(pool.routes.entries.lock().await.is_empty());
             assert!(pool.peers.lock().await.is_empty());
-            true
         }
         fn framed(url: &str) -> Vec<u8> {
             let mut bytes = (url.len() as u16).to_be_bytes().to_vec();
             bytes.extend_from_slice(url.as_bytes());
             bytes
         }
-        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [9; 32], &target,
-            framed("http://127.0.0.1:8080")).await);
-        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], &target, [0, 0].to_vec()).await);
-        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], &target, [2, 1].to_vec()).await);
-        assert!(rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], &target,
-            framed("http://u:p@127.0.0.1:8080")).await);
-        assert!(rejected(pool.clone(), &listener, RELAY_MAGIC, [9; 32], &target, Vec::new()).await);
-        assert!(rejected(pool.clone(), &listener, DIRECT_MAGIC, [9; 32], &target, Vec::new()).await);
+        rejected(pool.clone(), &listener, PROXY_MAGIC, [9; 32], target,
+            framed("http://127.0.0.1:8080")).await;
+        rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], target, [0, 0].to_vec()).await;
+        rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], target, [2, 1].to_vec()).await;
+        rejected(pool.clone(), &listener, PROXY_MAGIC, [7; 32], target,
+            framed("http://u:p@127.0.0.1:8080")).await;
+        rejected(pool.clone(), &listener, RELAY_MAGIC, [9; 32], target, Vec::new()).await;
+        rejected(pool.clone(), &listener, DIRECT_MAGIC, [9; 32], target, Vec::new()).await;
         assert!(pool.routes.entries.lock().await.is_empty());
         assert!(pool.peers.lock().await.is_empty());
         endpoint.close().await;
