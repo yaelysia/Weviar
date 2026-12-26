@@ -375,7 +375,7 @@ checkAsync('Device changes, native controls and membership writes keep the selec
     const body=source.slice(source.indexOf("const DRAFTS="),source.indexOf('const recoveries='));
     const store=new Map(), warnings=[];
     const storage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)};
-    const tab=Function("localStorage","WeviarUI","page","ui",body+"\nreturn {readDraft,draftKey,remember,files}");
+    const tab=Function("localStorage","WeviarUI","page","ui",body+"\nreturn {readDraft,draftKey,remember,drafts,clearDraft}");
     const a={target:{device:'A'},provider:'codex',dir:'project',files:['a.txt']};
     const b={...a,provider:'claude',files:[]};
     const text={value:'x'.repeat(32000)+'🧶请勿提交'}, other={value:'另一个草稿'};
@@ -385,7 +385,8 @@ checkAsync('Device changes, native controls and membership writes keep the selec
     assert.notEqual(key,x.draftKey({...a,target:{device:'B'}}));
     x.readDraft(key);y.readDraft(y.draftKey(b));
     x.remember();y.remember();
-    assert.equal(x.files.get(x.draftKey(b)),undefined);
+    assert.deepEqual(x.drafts.get(key).files, a.files);
+    assert.equal(x.drafts.get(x.draftKey(b))?.files,undefined);
     assert.equal(y.readDraft(key),text.value);
     assert.equal(x.readDraft(x.draftKey(b)),other.value);
     const z=open(a,other);
@@ -393,6 +394,10 @@ checkAsync('Device changes, native controls and membership writes keep the selec
     assert.equal(warnings.length,1);
     assert.equal(y.readDraft(key),text.value);
     assert.equal(z.readDraft(key),other.value);
+    storage.removeItem=()=>{throw Error('quota')};
+    x.clearDraft(key);
+    assert.equal(x.readDraft(key),text.value);
+    assert.equal(warnings.length,2);
 }
 
 // An obsolete deep link must not read or redirect to another conversation.

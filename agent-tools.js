@@ -621,7 +621,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             steps.replaceChildren(make('details', 'sub agent-steps', make('summary','line'), make('ol'), create('p','','meta')));
         }
         const [summary, rows, notice] = steps.firstChild.children;
-        const next = new Map(), running = [], failures = [];
+        const next = new Map(), nodes = [], running = [], failures = [];
         for (const [i, row] of list.entries()) {
             const key = row.id || '#' + i;
             let view = p.toolRows.get(key);
@@ -631,9 +631,9 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             if (state[1] === 'error') failures.push(row);
             view.update(row, state);
             next.set(key, view);
-            if (rows.children[i] !== view.node) rows.insertBefore(view.node, rows.children[i] || null);
+            nodes.push(view.node);
         }
-        while (rows.children.length > list.length) rows.lastChild.remove();
+        WeviarUI.placeChildren(rows, nodes);
         p.toolRows = next;
         const latest = running[0] || list[0], [label, tone] = toolState(latest, active);
         const phase = running.length > 1 ? running.length + ' 项进行中' : running.length ? label :

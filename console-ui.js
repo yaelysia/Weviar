@@ -63,7 +63,16 @@ function consoleElements(doc) {
     }
     const btn = (label, callback, kind = '') => button(label, callback, ('btn ' + kind).trim());
     const link = (href, cls, ...children) => Object.assign(make('a', cls, ...children), {href});
-    return {create, make, button, btn, link};
+    // 只移动次序变化的元素，保留展开项、焦点和已有事件绑定。
+    function placeChildren(host, nodes) {
+        let i = 0;
+        for (const node of nodes) {
+            const slot = host.children[i++];
+            if (node !== slot) host.insertBefore(node, slot || null);
+        }
+        while (host.children.length > i) host.lastElementChild.remove();
+    }
+    return {create, make, button, btn, link, placeChildren};
 }
 
 // 推送和目录读取总是替换整组记录。索引跟随数组释放，重复键仍取 find 原来会命中的第一项。

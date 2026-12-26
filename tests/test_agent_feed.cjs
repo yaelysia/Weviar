@@ -1,14 +1,14 @@
 'use strict';
 const fs=require('node:fs'), vm=require('node:vm'), assert=require('node:assert/strict');
+const {checkAsync,loadScripts}=require('./frontend.cjs');
 const src=fs.readFileSync('agents.js','utf8');
-const context={deviceRows:()=>[{id:'local'}],deviceName:id=>id,agentProviders:()=>[['codex','Codex']],
-    agentTarget:id=>({device:id,account:'local',identity:[],caps:[],local:true}),queueMicrotask,clearTimeout,
+const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+const context={deviceRows:()=>[{id:'local'}],deviceName:id=>id,WeviarUI:{prefs:{load:()=>[]}},
+    agentTarget:id=>({device:id,account:'local',identity:[],caps:['agent.codex.history.v1'],local:true}),queueMicrotask,clearTimeout,
     setTimeout:callback=>{callback();return 1},LOCAL:'local',page:null};
-vm.createContext(context);
-const run=body=>vm.runInContext(body,context);
-run(src.slice(src.indexOf('function createSessionFeed('),src.indexOf('const agentRecents=')));
+const run=loadScripts(context,'agents.js');
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
-async function test(){
+checkAsync('会话分页、连接代次和项目绑定保留各自的读取结果',async()=>{
     const calls=[];
     const feed=context.feed=context.createSessionFeed({invoke:async(source,op,options)=>{
         calls.push(options);
@@ -45,14 +45,35 @@ async function test(){
     assert.deepEqual(Array.from(delayed.rows(),row=>row.id),['first']);
     assert.equal(delayed.status().more,false);
 
+    // 切换连接后可以看旧列表，旧请求的失败和下一页游标都不能进入新连接。
+    let reject, connection='old';
+    const target=context.agentTarget;
+    context.agentTarget=id=>({...target(id),connection,caps:['agent.codex.history.v1','agent.codex.owned.v1']});
+    const tasks=[];
+    context.nodeManagement={readTasks:()=>new Promise(done=>tasks.push(done))};
+    const changed=context.createSessionFeed({invoke:async(s,op,{cursor})=>cursor?
+        new Promise((_,fail)=>{reject=fail}):{sessions:[{thread_id:'base'}],next_cursor:'second'}},()=>{});
+    changed.refresh();tasks.shift()({});await flush();
+    const pending=changed.more();
+    connection='new';changed.sync();
+    reject(Error('old'));await pending;
+    assert.equal(changed.rows()[0].id,'base');
+    assert.equal(changed.status().more,false);
+    assert.equal(changed.status().failed.length,0);
+    changed.refreshActive();changed.refresh(true);
+    const jobs=id=>({jobs:[{id,title:id}]});
+    tasks.pop()(jobs('new'));await flush();
+    tasks.pop()(jobs('old'));await flush();
+    assert.equal(changed.rows().find(row=>row.task).task.id,'new');
+    context.agentTarget=target;
+
     const project={project_id:'project',directory_id:'dir',working_directory:'/same'};
     let resolve;
     context.projectView={agentDirectories:()=>new Promise(done=>{resolve=done})};
     const loading=feed.loadGroups();
-    run(src.slice(src.indexOf('    function bindingOf('),src.indexOf('    function choosePlace(')));
-    Object.assign(context,{agentRecents:{find(){}},conversation:(target,provider)=>({target,provider}),
+    Object.assign(context,{conversation:(target,provider)=>({target,provider}),
         controls(){},drawNew(){},scheduleModels(){},inspectGit(){},tools:{choices(){}},note(){}});
-    run(src.slice(src.indexOf('    function choosePlace('),src.indexOf('    function places(')));
+    run(part('    function bindingOf(','    function places('));
     const registered={device:'local',path:'/same',project_id:'project',directory_id:'dir'};
     assert.equal(context.bindingOf(registered),null);
     const cold=context.choosePlace(registered,null);
@@ -66,8 +87,7 @@ async function test(){
     assert.equal(context.bindingOf(registered).project,project);
     assert.equal(context.bindingOf({device:'local',path:'/same'}),null);
     assert.equal(context.bindingOf({...registered,directory_id:'revoked'}),null);
-}
-test().catch(error=>{console.error(error);process.exitCode=1});
+});
 
 // Switch away, then reopen the same composer before the old write returns.
 // A newer draft may exist in another tab or alongside the pending attempt.
@@ -79,7 +99,6 @@ function checkLateReceipt({next='',external=null}){
     const ctx=vm.createContext({page:composer(),ui:name=>controls[name],setInterval:()=>0,clearInterval(){},make:element,
         create:element,badge:element,layoutPage(){},drawOptions(){},note(){},toEnd(){},tools:{files(){},close(){}},
         localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)}});
-    const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
     vm.runInContext(part("    const DRAFTS=","    const reading=")+part("    function beginSend","    function historyRows"),ctx);
     const key=vm.runInContext('draftKey(page)',ctx), name='weviar.sessions.drafts/'+key;
     prompt.value='已受理';

@@ -1706,10 +1706,6 @@ const storageView = (() => {
         return pages.length ? [...lines, make('div', 'line', ...pages)] : lines;
     }
 
-    function place(host, nodes) {
-        nodes.forEach((node, i) => { if (host.children[i] !== node) host.insertBefore(node, host.children[i] || null); });
-        while (host.childElementCount > nodes.length) host.lastElementChild.remove();
-    }
     function drawJobs() {
         drawActivity();
         if (!activity) return;
@@ -1724,9 +1720,9 @@ const storageView = (() => {
             if (held === row.stop && row.stop.hidden) row.expand.focus({preventScroll: true});
         }
         for (const [key, row] of rows) if (!live.has(key)) { rows.delete(key); row.root.remove(); }
-        place(going, now);
+        WeviarUI.placeChildren(going, now);
         const shown = activity.all ? done : done.slice(0, PAST);
-        place(past, shown);
+        WeviarUI.placeChildren(past, shown);
         activity.more.hidden = shown.length === done.length;
         put(activity.more, '显示更早的 ' + (done.length - shown.length) + ' 项');
         const phase = snapshot?.update?.phase, updating = ['downloading', 'switching'].includes(phase), waits = layout.active === HOME ? 0 : homePage()?.waiting?.() || 0;

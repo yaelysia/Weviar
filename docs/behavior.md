@@ -41,7 +41,7 @@
 | 预算、上下文与运行轨迹 | 识别重复失败、预留回答预算，可追加预算或只收尾。修复轮次不提交工具，新输入恢复正常调用。授权收紧隔离旧结果、摘要与原权限下的自动记忆，公开轨迹遮蔽敏感字段。本机仍能查原始记录 | `weviar-agent`、`ai_autonomy`、`console_ui` |
 | 图片输入与模型视觉 | 选择或粘贴图片、仅图片输入、追加与纠正。检查格式、大小、张数、模型能力及授权。有效回复后清除已消费内容，暂停恢复保留尚未确认的输入。工具图像与文字降级保持配对 | `weviar-agent`、`capabilities::media`、`ai_autonomy`、`console_ui` |
 | 任务与会话跟踪 | 按目标成员、项目、执行账户与具体任务或会话核对，等待、超时、重启、同一条件只唤醒一次。停止跟踪不终止下游任务。组件刷新后以实际会话复查 | `node::service::ai::sessions`、`ai_autonomy`、`console_ui` |
-| 会话、项目 Agent | 跨设备列表、搜索和归档、分组、历史、续接与分叉、项目绑定和普通目录、工作树、模型/强度/权限、审批、队列、附件、文件引用、斜杠、分账户及多标签页草稿与工具详情 | `project_agents_mcp`、`session_drafts`、`model_catalog`、`runtime_inputs`、`console_ui` |
+| 会话、项目 Agent | 跨设备列表、搜索和归档、分组、历史、续接与分叉、项目绑定和普通目录、工作树、模型/强度/权限、审批、队列、附件、文件引用、斜杠、分账户及多标签页草稿与工具详情。重连可显示同一身份的旧列表，旧游标和迟到的任务不能覆盖新结果。另一窗口重写同文草稿后，旧收据不能将其清除 | `agent_feed`、`nodes_panel`、`project_agents_mcp`、`session_drafts`、`model_catalog`、`runtime_inputs`、`console_ui` |
 | Codex 派单与任务 | 设备公布、只读查询、App Server、受管和继承模式、工作区与评审、问题和终止、后台输出和回执；重启后按原执行节点、账户和任务号继续 | `native_codex`、`node_codex_dispatch`、`codex_delegation`、`codex_worktrees`、`agent_lifecycle` |
 | Claude Code 协作台 | 原生历史及旧记录迁移、项目与会话隔离、SDK/CLI 检测、WebSocket/请求降级、证书与账户、终端接回、按键与读屏、消息确认和未确认草稿、通知、权限、附件与扩展；未确认输入不自动重发 | `cc_terminal`、`cc_history_migration`、`console_proxy`、`input_delivery`、`agent_recovery`、`runtime_switch` |
 | 额度、组件更新和事件 | 账本、用量、额度恢复、重置卡浏览器、CLI/SDK 更新及空闲续接，GitHub 接收器、Webhook 验签、持续监听、去重、补发和取消 | `usage_ledger`、`reset_cards`、`cli_updates`、`agent_component_update`、`github_events` |
