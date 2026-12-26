@@ -743,12 +743,15 @@ const nodeManagement = (() => {
                     if(!entry&&entries.some(e=>e.tool.id===value.id)){message('工具 ID 已登记，请编辑原记录。');return;}
                     return action('external-tools-put',{revision:data.revision,tool:value});
                 });
+                const reconfirm=entry && tool.availability!=='unknown'
+                    ? control('再次确认'+(tool.availability==='available'?'可用':'不可用'),()=>
+                        action('external-tools-put',{revision:data.revision,tool,reconfirm:true}),{soft:true}) : null;
                 const remove=entry?control('移除登记',()=>action('external-tools-remove',{revision:data.revision,id:tool.id}),
                     {soft:true,impact:'仅移除登记，不卸载工具或删除文件。'}):null;
                 return el('details','fold sect',create('summary',entry?tool.name+' · '+tool.id+' · '+states[tool.availability]:'登记外部工具'),
                     ...Object.values(fields),el('label','management-field','手动可用性',status),
                     entry?create('p','最近登记：'+time(entry.updated_at * 1000)+'；状态确认：'+(entry.availability_reported_at==null?'未确认':time(entry.availability_reported_at * 1000)),'sub'):null,
-                    el('div','line manage-foot',save,remove));
+                    el('div','line manage-foot',save,reconfirm,remove));
             }
             body.replaceChildren(create('p','只登记已经存在的工具及其 Skill；不会安装、探测或执行工具。请勿填写凭据。','sub'),
                 ...entries.map(editor),entries.length<64?editor(null):create('p','已达登记数量上限。','sub'));

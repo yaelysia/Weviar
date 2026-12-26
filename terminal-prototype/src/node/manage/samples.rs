@@ -139,7 +139,7 @@ impl Snapshots {
             &self.processes,
             Value::Null,
             force,
-            |v| q.is_empty() && v.stamp.is_some_and(|t| jobs::now() - t >= 5.),
+            |v| v.stamp.is_some_and(|t| jobs::now() - t >= 5.),
             rows,
         );
         let mut matches: Vec<_> = value

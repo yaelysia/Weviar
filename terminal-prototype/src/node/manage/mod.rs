@@ -80,6 +80,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "terminal-list"
         | "terminal-new" => &[],
         "external-tools-list" => &["query", "cursor", "limit"],
+        "external-tools-put" if params.get("reconfirm").is_some() => &["revision","tool","reconfirm"],
         "external-tools-put" => &["revision", "tool"],
         "external-tools-remove" => &["revision", "id"],
         "storage-mkdir" => &["parent", "name"],
