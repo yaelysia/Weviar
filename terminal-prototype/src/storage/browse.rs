@@ -543,17 +543,32 @@ mod tests {
     fn native_limit_keeps_the_first_unreturned_entry_for_the_next_page() {
         let loc = Location { source:"local".into(),path:"/".into(),argument:String::new(),
             name:String::new(),parent:String::new(),peer:None };
-        let entries: Vec<Entry> = (0..101).map(|n| Entry {
+        let entries: Vec<Entry> = (0..201).map(|n| Entry {
             name:format!("{n:03}"), folded:format!("{n:03}"),directory:false,extension:String::new(),
             size:0,modified:None,object_id:String::new(),ambiguous:false,modified_key:Default::default()
         }).collect();
         let rows:Vec<_> = entries.iter().collect();
-        let (first,cursor)=render(&rows,Column::Name,&loc,"view",true,None,0,100);
-        assert_eq!(first.len(),100);
-        assert_eq!(cursor,json!([false,"099"]));
-        let (last,end)=render(&rows[100..],Column::Name,&loc,"view",true,None,0,100);
-        assert_eq!(last[0]["name"],"100");
-        assert!(end.is_null());
+        for limit in [1,100,200] {
+            for legacy in [true,false] {
+                let mut offset=0;
+                while offset<rows.len() {
+                    let stop=rows.len().min(offset+limit+1);
+                    let (page,cursor)=render(&rows[offset..stop],Column::Name,&loc,"view",legacy,None,0,limit);
+                    assert_eq!(page.len(),limit.min(rows.len()-offset));
+                    for entry in page {
+                        assert_eq!(entry["name"],format!("{offset:03}"));
+                        offset+=1;
+                    }
+                    if offset==rows.len() {
+                        assert!(cursor.is_null());
+                    } else {
+                        let last=&rows[offset-1].name;
+                        if legacy {assert_eq!(cursor,json!([false,last]));}
+                        else {assert_eq!(cursor["name"],json!(last));}
+                    }
+                }
+            }
+        }
     }
 
     #[test]
