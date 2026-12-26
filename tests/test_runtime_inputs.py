@@ -232,6 +232,25 @@ class RuntimeInputCheck(unittest.TestCase):
         self.assertEqual(wb.state(self.project)['error'],'CLI 文件不存在')
         attachments.discard(self.project,item['id'])
 
+    def test_missing_body_and_malformed_metadata_do_not_stall_other_messages(self):
+        removed = self.upload('missing.txt', b'x')
+        broken = self.upload('metadata.txt', b'x')
+        with patch.object(wb,'ensure_watch'):
+            first = wb.send(self.project,'first',attachment_ids=[removed['id']])
+            second = wb.send(self.project,'second',attachment_ids=[broken['id']])
+            last = wb.send(self.project,'last')
+        attachments.get(self.project,removed['id'])[1].unlink()
+        wb.bridge.save(attachments.path(self.project,broken['id'])/'metadata.json', ['unexpected'])
+        stopped = {'state':{'phase':'idle'},'alive':False,'offset':0,'eof':True,
+                   'chunk':base64.b64encode(zlib.compress(b'')).decode(),'stderr':''}
+        with patch.object(wb,'start_remote'), patch.object(wb,'rpc',side_effect=[{'queued':True}, stopped]) as rpc:
+            wb.watch(self.project)
+        self.assertEqual(rpc.call_args_list[0].kwargs['message']['id'],last['id'])
+        for item in (first, second):
+            self.assertEqual(activity.with_input_receipts(self.project,[item])[0]['delivery_state'],'failed')
+        attachments.discard(self.project, removed['id'])
+        self.assertFalse(attachments.path(self.project,removed['id']).exists())
+
     def test_pending_native_index_skips_archived_records(self):
         control = self.fixture.base/'control'
         (control/'requests').mkdir(parents=True,exist_ok=True)

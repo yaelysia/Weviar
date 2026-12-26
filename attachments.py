@@ -102,11 +102,14 @@ def claim_terminal_files(route, text, session):
                 (folder/'draft').unlink(missing_ok=True)
 
 
-def get(route, identifier):
+def get(route, identifier, *, allow_missing_file=False):
     folder = path(route, identifier)
     value = wb().read(folder / 'metadata.json')
-    file = terminal_path(folder,value['name']) if value and value.get('terminal_upload') else folder/'data'
-    if not value or not file.is_file():
+    if (not isinstance(value, dict) or value.get('id') != identifier or 'session_id' not in value
+            or not isinstance(value.get('name'), str)):
+        raise ValueError('没有找到附件或附件信息已损坏')
+    file = terminal_path(folder, value['name']) if value.get('terminal_upload') else folder/'data'
+    if not allow_missing_file and not file.is_file():
         raise ValueError('没有找到附件')
     return value, file
 
@@ -128,7 +131,7 @@ def discard(route, identifier):
             message = message.get('message', message)
             if any(item['id'] == identifier for item in message.get('attachments', ())):
                 raise ValueError('该附件已用于消息，无法移除')
-        meta, file = get(route, identifier)
+        meta, file = get(route, identifier, allow_missing_file=True)
         if meta.get('session_id') != w.state(route).get('session_id'):
             raise ValueError('附件属于另一个会话')
         # Older terminal uploads kept an additional copy under upload/.
@@ -138,7 +141,7 @@ def discard(route, identifier):
             terminal_path(folder,meta['name']).unlink(missing_ok=True)
             (folder/'upload').rmdir()
         if not meta.get('terminal_upload'):
-            file.unlink()
+            file.unlink(missing_ok=True)
         (folder / 'metadata.json').unlink()
         (folder / 'draft').unlink()
         folder.rmdir()

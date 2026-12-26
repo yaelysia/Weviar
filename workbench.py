@@ -1468,7 +1468,7 @@ def watch(project_id):
                                 if key not in ('history_offset', 'history_session', 'attempted')}
                     try:
                         payload = attachments.wire(project_id, outgoing)
-                    except (ValueError, FileNotFoundError, KeyError) as error:
+                    except (ValueError, FileNotFoundError, PermissionError, IsADirectoryError, KeyError) as error:
                         # No RPC on this pass. A previous interrupted attempt may
                         # have reached the CLI, so retain its identity for review.
                         with LOCK:
