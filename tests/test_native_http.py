@@ -853,6 +853,17 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             self.assertEqual(data['endpoint'], info['endpoint'])
             return data['result']
 
+        self.assertIn('node.management.windows-probe.v1', info['capabilities'])
+        for _ in range(2):
+            conn.request('GET', '/api/node-info', headers=headers)
+            reply = conn.getresponse()
+            self.assertEqual(json.loads(reply.read())['endpoint'], info['endpoint'])
+            self.assertIs(conn.sock, original)
+            conn.request('POST', '/api/directory', json.dumps({
+                'recipient': info['endpoint'], 'devices': []}), headers)
+            reply = conn.getresponse()
+            self.assertEqual(json.loads(reply.read())['endpoint'], info['endpoint'])
+            self.assertIs(conn.sock, original)
         manage('status')
         manage('rename', {'name': 'resident fixture'})
         self.assertEqual(manage('status')['name'], 'resident fixture')

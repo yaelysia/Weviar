@@ -328,7 +328,10 @@ impl Node {
             let version = self.owner_pipe_version.load(Ordering::Acquire);
             if version >= 1 { caps.push(crate::peer_control::WINDOWS_MANAGEMENT_PIPE); }
             if version >= 2 { caps.push(crate::peer_control::WINDOWS_NATIVE_MANAGEMENT_PIPE); }
-            if version >= 3 { caps.push(crate::peer_control::WINDOWS_MANAGEMENT_FORWARD); }
+            if version >= 3 {
+                caps.push(crate::peer_control::WINDOWS_MANAGEMENT_FORWARD);
+                caps.push(crate::peer_control::WINDOWS_PROBE_FORWARD);
+            }
         }
         if !endpoint.is_empty() && ssh_enabled {
             caps.push("terminal.ssh");
