@@ -133,7 +133,7 @@ fn run(cmd:&mut Command, out:&File, err:&File, timeout:Option<Duration>, cancel:
         }
     }
 }
-pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<Value> {
+pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str, live:bool)->Result<Value> {
     let size=file.metadata()?.len();
     ensure!(offset<=size,"输出位置超出已有内容");
     file.seek(SeekFrom::Start(offset))?;
@@ -141,14 +141,17 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
     file.take(limit.min(size-offset)).read_to_end(&mut bytes)?;
     // Keep complete UTF-8 sequences together when a text page ends inside
     // one. Binary output can always be paged at exact byte offsets in Base64.
-    if format=="text" && offset+(bytes.len() as u64)<size {
+    let at_end=offset+bytes.len() as u64==size;
+    let mut waiting=false;
+    if format=="text" && (!at_end || live) {
         let mut rest=bytes.as_slice();
         while let Err(error)=std::str::from_utf8(rest) {
             if let Some(invalid)=error.error_len() {
                 rest=&rest[error.valid_up_to()+invalid..];
             } else {
                 let end=bytes.len()-rest.len()+error.valid_up_to();
-                ensure!(end>0,"文本分页大小不足以容纳一个字符，请增大 limit 或选择 base64");
+                waiting=at_end;
+                ensure!(end>0 || waiting,"文本分页大小不足以容纳一个字符，请增大 limit 或选择 base64");
                 bytes.truncate(end);
                 break;
             }
@@ -161,7 +164,7 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
         _=>bail!("输出格式无效"),
     };
     Ok(json!({"data":data,"encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},
-        "offset":offset,"next_offset":next,"bytes":bytes.len(),"size":size,"more":next<size}))
+        "offset":offset,"next_offset":next,"bytes":bytes.len(),"size":size,"more":!waiting && next<size}))
 }
 /// Short commands keep their result this long. A reply lost on the way is
 /// fetched again under the same ID instead of running the command twice.
@@ -179,7 +182,7 @@ fn store(name:&str)->Result<PathBuf> {
     terminal::check_directory(&root)?;
     Ok(dunce::canonicalize(root)?)
 }
-fn job_dir(id:&str)->Result<PathBuf> {
+pub(crate) fn job_dir(id:&str)->Result<PathBuf> {
     ensure!(hex(id,32),"后台任务 ID 无效");
     Ok(root()?.join(id))
 }
@@ -458,7 +461,7 @@ fn output(v:&Value)->Result<Value> {
     ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let path=dir.join(format!("{stream}.log"));
     let mut result=match File::open(path) {
-        Ok(mut file)=>page(&mut file,offset,limit,format)?,
+        Ok(mut file)=>page(&mut file,offset,limit,format,active(&status))?,
         Err(e) if e.kind()==io::ErrorKind::NotFound && offset==0=>json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false}),
         Err(e)=>return Err(e.into()),
     };
@@ -472,7 +475,9 @@ fn terminal_op(v:&Value,op:&str)->Result<Value> {
     ensure!(op=="list" || create || hex(id,16),"终端会话 ID 无效");
     let payload=match op {
         "agent-new"|"agent-new-wsl"=>{
-            cwd(v)?;
+            if op!="agent-new-wsl" || !v["cwd"].as_str().is_some_and(|p|p.starts_with('/')) {
+                cwd(v)?;
+            }
             let mut options=json!({"cwd":v["cwd"],"rows":number(v,"rows",30,1,300)?,"cols":number(v,"cols",100,1,500)?});
             if op=="agent-new-wsl" {
                 let name=string(v,"wsl_distribution")?;
@@ -577,15 +582,32 @@ mod tests {
     fn text_pages_preserve_multibyte_boundaries_and_binary_offsets() {
         let mut log=tempfile::tempfile().unwrap();
         log.write_all("a中文".as_bytes()).unwrap();
-        let first=page(&mut log,0,3,"text").unwrap();
+        let first=page(&mut log,0,3,"text",false).unwrap();
         assert_eq!(first["data"],"a");
         assert_eq!(first["next_offset"],1);
-        let second=page(&mut log,1,4,"text").unwrap();
+        let second=page(&mut log,1,4,"text",false).unwrap();
         assert_eq!(second["data"],"中");
         assert_eq!(second["next_offset"],4);
-        assert_eq!(page(&mut log,4,3,"text").unwrap()["data"],"文");
-        assert!(page(&mut log,1,1,"text").is_err());
-        assert_eq!(page(&mut log,1,1,"base64").unwrap()["next_offset"],2);
+        assert_eq!(page(&mut log,4,3,"text",false).unwrap()["data"],"文");
+        assert!(page(&mut log,1,1,"text",false).is_err());
+        assert_eq!(page(&mut log,1,1,"base64",false).unwrap()["next_offset"],2);
+    }
+
+    #[test]
+    fn live_output_waits_for_complete_character_without_advancing() {
+        for ch in ["中","😀"] {
+            let bytes=ch.as_bytes();
+            let mut log=tempfile::tempfile().unwrap();
+            log.write_all(&bytes[..2]).unwrap();
+            let wait=page(&mut log,0,32,"text",true).unwrap();
+            assert_eq!(wait["data"],"");
+            assert_eq!(wait["next_offset"],0);
+            assert_eq!(wait["more"],false);
+            assert_eq!(page(&mut log,0,32,"base64",true).unwrap()["next_offset"],2);
+            assert_eq!(page(&mut log,0,32,"text",false).unwrap()["data"],"�");
+            log.write_all(&bytes[2..]).unwrap();
+            assert_eq!(page(&mut log,0,32,"text",true).unwrap()["data"],ch);
+        }
     }
 
     #[test]

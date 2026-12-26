@@ -678,7 +678,7 @@ fn output(base:&Path,v:&Value)->Result<Value> {
     let format=v["format"].as_str().unwrap_or("text");
     ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let mut result=match File::open(path) {
-        Ok(mut f)=>terminal_agent::page(&mut f,offset,limit,format)?,
+        Ok(mut f)=>terminal_agent::page(&mut f,offset,limit,format,status["status"]=="working")?,
         Err(e) if e.kind()==io::ErrorKind::NotFound=>{
             ensure!(offset==0,"输出位置超出已有内容");
             json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false})
