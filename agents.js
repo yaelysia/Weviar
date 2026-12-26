@@ -513,6 +513,9 @@ function createAgentPage(request){
             const raw=localStorage.getItem(prefix+key);
             // Old unscoped "new" drafts cannot be assigned to a device.
             const text=raw==null?new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]).get(key):JSON.parse(raw).text;
+            // Reloading after another tab edited this draft changes its owner,
+            // even if the replacement happens to have the same text.
+            if(saved.has(key) && saved.get(key)!==raw)draftOwners.delete(key);
             saved.set(key,raw);
             if(typeof text==='string' && text)drafts.set(key,text);else drafts.delete(key);
         }catch{ /* 隐私模式下保留当前窗口的内容。 */ }
@@ -553,7 +556,11 @@ function createAgentPage(request){
         if(!page)return;
         const key=page.sending?.key||draftKey(page), text=ui('prompt').value||page.sending?.draft||'';
         if(page.sending && !ui('prompt').value)draftOwners.set(key,page.sending);
-        else if(!draftOwners.has(key) || drafts.get(key)!==text)draftOwners.delete(key);
+        else {
+            const prior=draftOwners.get(key);
+            if(prior && (page.sending || prior.draft!==text || prior.attachments.length!==page.files.length ||
+                prior.attachments.some((file,i)=>page.files[i]!==file)))draftOwners.delete(key);
+        }
         const value=text.trim()?text:'';
         if((drafts.get(key)||'')!==value){
             if(value)drafts.set(key,value);else drafts.delete(key);
@@ -567,10 +574,10 @@ function createAgentPage(request){
     function stashRecovery(p){
         const {sending,unconfirmed}=p;
         const otherDraft=sending && ui('prompt').value?
-            {text:sending.draft,files:p.files,original:true}:p.otherDraft;
+            {text:sending.draft,files:p.files,original:true,attempt:sending}:p.otherDraft;
         if(!otherDraft && !unconfirmed)return;
         const sendError=p.sendError || (unconfirmed?'发送结果待核对，请先查看原会话。':'');
-        recoveries.set(recoveryKey(p),{otherDraft,unconfirmed,sendError});
+        recoveries.set(recoveryKey(p),{otherDraft,unconfirmed,sendError,uncertainAttempt:unconfirmed && (sending||p.uncertainAttempt)});
         if(recoveries.size>40)recoveries.delete(recoveries.keys().next().value);
     }
     function restoreRecovery(p){
@@ -909,12 +916,13 @@ function createAgentPage(request){
         if(p.otherDraft)tags.push([p.otherDraft.original?'取回上一条':'切回下一条草稿',null,()=>{
             if(p.sending)return;
             const field=ui('prompt'), restore=p.otherDraft;
-            p.otherDraft=field.value||p.files.length?{text:field.value,files:p.files,original:!restore.original}:null;
+            p.otherDraft=field.value||p.files.length?{text:field.value,files:p.files,original:!restore.original,attempt:draftOwners.get(draftKey(p))}:null;
             field.value=restore.text;
             p.files=restore.files;
             p.recall=0;
             tools.files(p);
             remember();
+            if(restore.attempt)draftOwners.set(draftKey(p),restore.attempt);
             controls();
             field.focus({preventScroll:true});
         }]);
@@ -1132,8 +1140,9 @@ function createAgentPage(request){
         };
         const timer=setInterval(()=>progress(phase),1000);
         const key=draftKey(p);
-        const pending=p.sending={draft,timer,key};
+        const pending=p.sending={draft,timer,key,attachments:[...p.files]};
         p.controlsKey=undefined;
+        delete p.uncertainAttempt;
         p.recall=0;
         remember();
         input.value='';
@@ -1150,9 +1159,23 @@ function createAgentPage(request){
         return {progress,acceptAway(){
             clearInterval(timer);
             const saved=recoveries.get(recoveryKey(p));
-            if(saved?.otherDraft?.original && saved.otherDraft.files===p.files)delete saved.otherDraft;
+            for(const holder of [saved,page]){
+                if(!holder)continue;
+                if(holder.otherDraft?.attempt===pending){
+                    delete holder.otherDraft;
+                    if(holder===page)drawOptions(page);
+                }
+                if(holder.uncertainAttempt===pending && !holder.sending){
+                    delete holder.uncertainAttempt;
+                    holder.unconfirmed=null;
+                    holder.sendError='';
+                    if(holder===page)note('');
+                }
+            }
             if(draftOwners.get(key)!==pending)return;
-            const reopen=page && !page.sending && draftKey(page)===key && input.value===(drafts.get(key)||'') && (!page.files.length || page.files===p.files);
+            const reopen=page && !page.sending && draftKey(page)===key;
+            if(reopen && (input.value!==draft || pending.attachments.length!==page.files.length ||
+                pending.attachments.some((file,i)=>page.files[i]!==file)))return;
             clearDraft(key);
             if(reopen){
                 input.value='';

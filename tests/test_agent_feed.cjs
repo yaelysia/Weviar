@@ -53,3 +53,34 @@ async function test(){
     assert.equal(context.bindingOf({...registered,directory_id:'revoked'}),null);
 }
 test().catch(error=>{console.error(error);process.exitCode=1});
+
+// Switch away, then reopen the same composer before the old write returns.
+// A newer draft may exist in another tab or alongside the pending attempt.
+function checkLateReceipt({next='',external=null}){
+    const storage=new Map();
+    const element=()=>({value:'',dataset:{},setAttribute(){},replaceChildren(){},querySelector(){},append(){},focus(){}});
+    const prompt=element(), controls={prompt,items:element(),files:element()};
+    const composer=()=>({target:{device:'local'},dir:'/repo',owner:['local','me'],provider:'codex',files:[]});
+    const ctx=vm.createContext({page:composer(),ui:name=>controls[name],setInterval:()=>0,clearInterval(){},make:element,
+        create:element,badge:element,layoutPage(){},drawOptions(){},note(){},toEnd(){},tools:{files(){},close(){}},
+        localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)}});
+    const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+    vm.runInContext(part("    const DRAFTS=","    const reading=")+part("    function beginSend","    function historyRows"),ctx);
+    const key=vm.runInContext('draftKey(page)',ctx), name='weviar.sessions.drafts/'+key;
+    prompt.value='已受理';
+    const send=ctx.beginSend(ctx.page,prompt.value);
+    prompt.value=next;
+    ctx.stashRecovery(ctx.page);ctx.remember();
+    if(external!==null)storage.set(name,JSON.stringify({text:external,at:1}));
+    ctx.page=composer();
+    prompt.value=ctx.readDraft(key);
+    ctx.restoreRecovery(ctx.page);
+    send.acceptAway();
+    assert.equal(ctx.page.otherDraft,undefined);
+    assert.equal(prompt.value,external??next);
+    assert.equal(ctx.readDraft(key),external??next);
+}
+checkLateReceipt({});
+checkLateReceipt({next:'另一条'});
+checkLateReceipt({external:'另一窗口的草稿'});
+checkLateReceipt({external:'已受理'});
