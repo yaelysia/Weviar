@@ -50,6 +50,16 @@ internal object StorageContractProbe {
             ParcelFileDescriptor.AutoCloseOutputStream(ParcelFileDescriptor.adoptFd(descriptor.fd)).use {
                 it.write(payload); it.flush()
             }
+            fun closeWitness(key: String, stream: String, bytes: ByteArray) {
+                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                val operation = JSONObject().put("method", "storage.write_closed").put("intent_id", key)
+                    .put("bytes", bytes.size).put("digest", digest)
+                val result = bridge.control(JSONObject().put("caller", caller).put("request_id", stream)
+                    .put("operation", operation).toString())
+                check(JSONObject(result).getBoolean("ok"))
+            }
+            if (realSaf) closeWitness(intent, testId + "-stream", payload)
             expect("invalid_state") { store.openWrite(envelope) }
             expect("incomplete") { control("storage.finish", JSONObject().put("intent_id", intent).put("bytes_written", payload.size - 1)) }
             val completed = control("storage.finish", JSONObject().put("intent_id", intent).put("bytes_written", payload.size))
@@ -87,6 +97,25 @@ internal object StorageContractProbe {
             val unmatched = control("storage.list", JSONObject().put("reference", parent).put("query", "absent-file"))
             check(unmatched.getInt("total") == 1 && unmatched.getInt("matched") == 0 && unmatched.getJSONArray("entries").length() == 0)
             assertions.put("directory_total_and_matched")
+            if (realSaf) {
+                val partial = testId + "-partial"
+                val started = control("storage.begin_write", JSONObject().put("parent", parent)
+                    .put("name", "partial.bin").put("intent_id", partial).put("size", payload.size + 1))
+                val stream = testId + "-part"
+                val writer = store.openWrite(JSONObject().put("caller", caller).put("request_id", stream)
+                    .put("operation", JSONObject().put("method", "storage.open_write").put("intent_id", partial)))
+                ParcelFileDescriptor.AutoCloseOutputStream(writer.fd).use { it.write(payload) }
+                closeWitness(partial, stream, payload)
+                val persisted = JSONObject(File(context.noBackupFilesDir, "storage/state.json").readText())
+                val path = persisted.getJSONObject("objects").getJSONObject(
+                    started.getJSONObject("object").getString("object_id")).getString("locator")
+                val uri = android.net.Uri.parse(path)
+                val replacement = payload.clone().also { it[0] = 1 }
+                requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(replacement) }
+                expect("conflict") { control("storage.abort", JSONObject().put("intent_id", partial)) }
+                requireNotNull(context.contentResolver.openInputStream(uri)).use { check(it.readBytes().contentEquals(replacement)) }
+                assertions.put("interrupted_document_preserves_same_size_user_edit")
+            }
             return JSONObject().put("ok", true).put("provider", if (realSaf) "real_saf" else "app_managed").put("not_native_network", true)
                 .put("assertions", assertions).put("bytes", payload.size).put("cleanup", "fixture_files_removed")
         } finally {

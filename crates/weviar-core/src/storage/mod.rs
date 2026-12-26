@@ -186,6 +186,10 @@ pub trait StorageProvider: Send + Sync + 'static {
     /// A write starts once at offset zero. Providers must not reopen/truncate an
     /// already streaming, completed or uncertain intent, including after restart.
     fn open_write(&self, context: StorageContext, request: WriteRequest) -> StorageFuture<WriteStream>;
+    /// Local witness for external document providers. Only the bytes actually
+    /// accepted by the stream are counted, even on disconnect or cancellation.
+    fn witness_write(&self, _context: StorageContext, _intent_id: String)
+        -> Option<Box<dyn FnOnce(u64, String) -> StorageFuture<()> + Send>> { None }
     /// Providers opt in separately. Open the existing private object without
     /// truncation and verify the complete prefix on the same descriptor.
     fn resume_write(&self, _context: StorageContext, _request: WriteRequest, _previous: String,

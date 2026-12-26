@@ -47,12 +47,13 @@ struct Files {
     granted:AtomicBool,
     opened:Notify,
     held:Mutex<Vec<DuplexStream>>,
+    closed:Mutex<Option<(u64,String)>>,
 }
 #[derive(Clone)]
 struct Provider(Arc<Files>);
 impl Provider {
     fn new(directory:PathBuf,owner:MemberRef)->Self {Self(Arc::new(Files {directory,owner,intents:Mutex::new(BTreeMap::new()),
-        calls:AtomicUsize::new(0),writes:AtomicUsize::new(0),granted:AtomicBool::new(true),opened:Notify::new(),held:Mutex::new(Vec::new())}))}
+        calls:AtomicUsize::new(0),writes:AtomicUsize::new(0),granted:AtomicBool::new(true),opened:Notify::new(),held:Mutex::new(Vec::new()),closed:Mutex::new(None)}))}
     fn object(&self,id:&str)->ObjectRef {ObjectRef {owner:self.0.owner.clone(),root:"fixture-root".into(),
         grant_version:1,object_id:id.into(),version:None}}
     fn context(&self,member:MemberRef,id:&str)->StorageContext {StorageContext {member,owner_account:"fixture-account".into(),
@@ -151,6 +152,15 @@ impl StorageProvider for Provider {
             weviar_core::storage::fd::NativeFd {fd:file.into_raw_fd(),offset:request.offset,length:request.length}
                 .into_verified_append(request.offset,&hash).await
         })
+    }
+    fn witness_write(&self, context:StorageContext, intent_id:String)
+        -> Option<Box<dyn FnOnce(u64, String) -> StorageFuture<()> + Send>> {
+        if intent_id != "item" || context.request_id != "part-one" { return None; }
+        let files=self.0.clone();
+        Some(Box::new(move |bytes,digest| Box::pin(async move {
+            *files.closed.lock().unwrap()=Some((bytes,digest));
+            Ok(())
+        })))
     }
     fn open_write(&self,context:StorageContext,request:WriteRequest)->StorageFuture<WriteStream> {
         let files=self.0.clone();
@@ -344,6 +354,7 @@ async fn interrupted_upload_resumes_only_the_verified_prefix_in_the_original_int
     storage.changed();
     let _=sending.await.unwrap();
     settle(server).await;
+    assert_eq!(provider.0.closed.lock().unwrap().as_ref(),Some(&(5,format!("{:x}", Sha256::digest(b"start")))));
     assert!(!temp.path().join("test.bin").exists());
     let (client,server)=data_client(&fixture,storage.clone(),fixture.trust()).await;
     let second=DataRequest::new("part-two".into(),DataOperation::ResumeWrite{

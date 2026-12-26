@@ -11,6 +11,7 @@ use hyper::{body::{Body, Frame, Incoming, SizeHint}, client::conn::http1::SendRe
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{error::Error, io, pin::Pin, sync::{Arc, atomic::{AtomicU64, Ordering}},
     task::{Context, Poll}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -200,6 +201,11 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
             let provider = storage.provider.clone();
             let opened_context = context.clone();
             let opened_intent = intent_id.clone();
+            // Managed appends already verify the prefix. A provider may
+            // request evidence for a new write without changing wire receipts.
+            let witness = if offset == 0 { provider.witness_write(context.clone(), intent_id.clone()) } else { None };
+            let mut digest = witness.as_ref().map(|_| Sha256::new());
+            let observed = &mut digest;
             let transfer = async move {
                 let request_info = WriteRequest { intent_id:opened_intent,offset,length };
                 let mut writer = if let Some((previous,hash)) = resume {
@@ -216,6 +222,7 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                     while !chunk.is_empty() {
                         let size = writer.write(chunk).await.map_err(|e| RpcError::unknown(ErrorCode::Internal,format!("文件写入失败：{e}")))?;
                         if size == 0 { return Err(RpcError::unknown(ErrorCode::Internal,"文件写入提前结束。")); }
+                        if let Some(hash) = observed.as_mut() { hash.update(&chunk[..size]); }
                         counted.fetch_add(size as u64,Ordering::Relaxed);
                         chunk = &chunk[size..];
                     }
@@ -236,6 +243,10 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 }
             }).await.unwrap_or_else(|_| Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件数据流超时。")));
             drop(permit);
+            let outcome = if let (Some(finish), Some(hash)) = (witness, digest) {
+                let closed = finish(bytes.load(Ordering::Relaxed), format!("{:x}", hash.finalize())).await;
+                outcome.and(closed)
+            } else { outcome };
             let state = match &outcome {
                 Ok(()) => DataState::Completed,
                 Err(error) if error.code == ErrorCode::Cancelled => DataState::Cancelled,

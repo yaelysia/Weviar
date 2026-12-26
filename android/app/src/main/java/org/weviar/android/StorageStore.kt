@@ -172,6 +172,10 @@ internal class StorageStore private constructor(private val context: Context) {
             "storage.mkdir" -> begin(request, directory = true)
             "storage.receipt" -> receipt(intent(op.getString("intent_id"), caller))
             "storage.finish" -> finish(op, caller, completedStreamVerified)
+            "storage.write_closed" -> {
+                if (!completedStreamVerified) fail("invalid_request", "仅接受本机写入流关闭通知。")
+                writeClosed(op, caller, request.getString("request_id"))
+            }
             "storage.abort" -> abort(op, caller)
             "content.receive" -> receive(request)
             "content.receipt" -> contentReceipt(op.getString("item_id"), caller)
@@ -263,6 +267,11 @@ internal class StorageStore private constructor(private val context: Context) {
         if (record.getString("state") != "ready") fail("invalid_state", "文件没有处于可开始写入的状态。")
         if (op.optLong("offset", 0) != 0L) fail("unsupported_capability", "未完成的文件需要从头传输。")
         if (managed) record.put("stream_id", request.getString("request_id"))
+        else {
+            // A previously created URI can now point at a different document.
+            verifyEmptyDocument(record, resolved, entry(resolved))
+            record.put("saf_stream", request.getString("request_id"))
+        }
         record.put("state", "streaming"); save()
         return try {
             val fd = if (resolved.root.getString("kind") == "saf") {
@@ -337,6 +346,76 @@ internal class StorageStore private constructor(private val context: Context) {
         }
     }
 
+    private fun verifyEmptyDocument(record: JSONObject, resolved: Resolved, current: JSONObject) {
+        val version = record.optJSONObject("object")?.stringOr("version", "")
+        val empty = when {
+            !current.isNull("size") -> current.getLong("size") == 0L
+            else -> resolver.openInputStream(Uri.parse(resolved.locator))?.use { it.read() == -1 } == true
+        }
+        if (record.optString("state") != "ready" || !empty ||
+            (!version.isNullOrBlank() && current.stringOr("version", "") != version) ||
+            current.getString("name") != record.getJSONObject("request").getString("name")) {
+            fail("conflict", "无法确认空文件仍属于本次创建，已保留原对象。")
+        }
+    }
+
+    // The core calls this after dropping the stream, including on cancellation.
+    // It is never reconstructed from a document that may have changed later.
+    private fun writeClosed(op: JSONObject, caller: JSONObject, stream: String): JSONObject {
+        val record = intent(op.getString("intent_id"), caller)
+        if (record.optString("saf_stream") != stream || record.optString("state") != "streaming" ||
+            record.has("closed")) return JSONObject()
+        val resolved = resolve(record.getJSONObject("object"), write = true, checkVersion = false)
+        val current = entry(resolved)
+        record.put("closed", JSONObject().put("stream", stream).put("bytes", op.getLong("bytes"))
+            .put("digest", op.getString("digest")).put("version", current.opt("version"))
+            .put("stamp", fileStamp(Uri.parse(resolved.locator))))
+        save()
+        return JSONObject()
+    }
+
+    // Filesystem-backed SAF providers expose an inode and nanosecond change
+    // time. A pipe/virtual document must be verified by content instead.
+    private fun fileStamp(uri: Uri): String? = runCatching {
+        resolver.openFileDescriptor(uri, "r")?.use { file ->
+            val stat = Os.fstat(file.fileDescriptor)
+            if (OsConstants.S_ISREG(stat.st_mode))
+                "${stat.st_dev}:${stat.st_ino}:${stat.st_ctim.tv_sec}:${stat.st_ctim.tv_nsec}:${stat.st_size}"
+            else null
+        }
+    }.getOrNull()
+
+    private fun verifyDocument(record: JSONObject, resolved: Resolved, current: JSONObject, deleting: Boolean) {
+        val closed = record.optJSONObject("closed")
+        val uri = Uri.parse(resolved.locator)
+        fun changed(): Nothing = fail("conflict", "未完成文件已变化或无法确认归属，已保留原对象。")
+        if (closed == null || closed.getString("stream") != record.optString("saf_stream") ||
+            current.getString("name") != record.getJSONObject("request").getString("name") ||
+            closed.stringOr("version", "") != current.stringOr("version", "")) changed()
+        val stamp = closed.stringOr("stamp", "")
+        if (stamp.isNotEmpty() && fileStamp(uri) != stamp) changed()
+        if (!deleting && stamp.isNotEmpty() && record.getString("state") == "streaming") return
+        // Recovery, deletion and providers without a stable file identity:
+        // metadata alone cannot distinguish a same-size edit under a reused ID.
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val expected = closed.getLong("bytes")
+        var read = 0L
+        resolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                read += count
+                if (read > expected) changed()
+                digest.update(buffer, 0, count)
+            }
+        } ?: changed()
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (read != expected || actual != closed.getString("digest") ||
+            (stamp.isNotEmpty() && fileStamp(uri) != stamp) ||
+            entry(resolved).stringOr("version", "") != current.stringOr("version", "")) changed()
+    }
+
     private fun finish(op: JSONObject, caller: JSONObject, completedStreamVerified: Boolean): JSONObject {
         val record = intent(op.getString("intent_id"), caller)
         val status = record.getString("state")
@@ -350,6 +429,7 @@ internal class StorageStore private constructor(private val context: Context) {
         if (expected is Number && expected.toLong() != bytes) fail("incomplete", "写入长度与请求不一致。")
         val resolved = resolve(record.getJSONObject("object"), write = true, checkVersion = false)
         val metadata = entry(resolved)
+        if (resolved.root.getString("kind") == "saf") verifyDocument(record, resolved, metadata, deleting = false)
         val observed = metadata.opt("size")
         if (observed is Number && observed.toLong() != bytes) fail("incomplete", "提供方报告的文件长度与已写入字节不一致。")
         record.put("state", "completed").put("bytes_written", bytes)
@@ -365,6 +445,11 @@ internal class StorageStore private constructor(private val context: Context) {
         if (record.getString("state") in setOf("completed", "aborted")) return receipt(record)
         val obj = record.optJSONObject("object") ?: fail("result_unknown", "创建结果未知，未猜测或删除其他对象。", "unknown")
         val resolved = resolve(obj, write = true, checkVersion = false)
+        if (resolved.root.getString("kind") == "saf") {
+            val current = entry(resolved)
+            if (record.has("saf_stream")) verifyDocument(record, resolved, current, deleting = true)
+            else verifyEmptyDocument(record, resolved, current)
+        }
         deleteCreated(resolved)
         record.put("state", "aborted").put("completed_at_ms", System.currentTimeMillis())
         pages.clear(); save()
