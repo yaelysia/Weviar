@@ -63,7 +63,7 @@ CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Nod
 - 本地 HTTP 夹具由 `tests/ports.py` 管理回环端口、线程和关闭顺序。协作台测试复用 `tests/test_dashboard.py` 的 `console_server`、`CONSOLE_AUTH` 和 `write_headers`，实际校验控制台实例凭据、HTTPS 来源和 CSRF。
 - 控制台 TLS 与定位测试使用 `tests/ports.py` 的 `console_identity()` 或 `console_home()` 隔离用户目录。`tools/test-node.py` 会给两个桌面平台传入本次构建的会话服务路径，验证浏览器和 Agent 能续接同一会话。
 - 协作台项目测试复用 `tests/test_dashboard.py` 的 `ProjectCase`，只在个别用例中需要项目时调用 `workbench(self)`。同步测试可用 `SyncCase` 或在指定步骤进入 `fixture.local_transfers()`。这些夹具在登记项目之前就注册清理，初始化失败也会还原状态和传输函数。
-- Linux 成员和会话测试通过 `tests/ssh_fixture.py` 启动回环 OpenSSH，限定测试账户、公钥和本机转发。成员测试保持 PAM、交互终端和 SFTP，支持免密 `sudo` 的 CI 使用特权监控进程，其他环境直接验证当前账户。会话测试保留严格文件权限检查和独立的临时公钥文件。
+- Linux 成员和会话测试通过 `tests/ssh_fixture.py` 启动回环 OpenSSH，限定测试账户、公钥和本机转发。成员测试保持 PAM、交互终端和 SFTP，支持免密 `sudo` 的 CI 使用特权监控进程，其他环境直接验证当前账户。会话测试保留严格文件权限检查和独立的临时公钥文件。完整 Linux 套件另含 `account_boundaries`，需能用 `sudo -n -u nobody` 启动其他 UID 的临时对端。
 - 用例会同时运行。夹具需要先定端口时使用 `tests/ports.py` 的 `free_port`，不要依赖进程在极短时间内启动。
 - 编译缓存只由 `master` 写入，PR 只读。仓库缓存上限为 10 GB，超过后 GitHub 会先删最久未用的缓存。
 

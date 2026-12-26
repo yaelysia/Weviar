@@ -145,6 +145,11 @@ def main():
     env = inherited()
     if args.group == 'node':
         env, missing = programs(arch)
+        # Only the cross-UID tests need to launch a process as another user.
+        if not args.tests and 'account_boundaries' in names and not arch.startswith('windows-'):
+            if not shutil.which('sudo') or subprocess.run(
+                    ['sudo', '-n', '-u', 'nobody', '--', 'true'], capture_output=True).returncode:
+                parser.error('完整 Linux 套件的 account_boundaries 需要 sudo -n -u nobody 来验证跨账户隔离。')
         if missing and not args.tests:
             parser.error('缺少 ' + '、'.join(missing) + '。先构建发行包，或用 tools/prepare-node-release.py restore 取出已有 ZIP 的组件。')
     order = {name: index for index, name in enumerate(FIRST)}
