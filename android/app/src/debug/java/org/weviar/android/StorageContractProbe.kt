@@ -3,6 +3,7 @@ package org.weviar.android
 import android.content.Context
 import android.content.ContextWrapper
 import android.database.sqlite.SQLiteDatabase
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
@@ -210,16 +211,39 @@ internal object StorageContractProbe {
 
             val shared = File(directory, "shared-source.txt").apply { writeText("unicode share") }
             val displayName = "测".repeat(80) + ".txt"
-            val imported = original.importShare(android.net.Uri.fromFile(shared), displayName, "text/plain")
+            val oversized = "f".repeat(32)
+            original.beginShareImport(oversized)
+            try {
+                expect("payload_too_large") {
+                    original.enqueueShare(JSONObject().put("kind", "text").put("text", "x\n".repeat(21_800)),
+                        emptyList(), oversized)
+                }
+                expect("not_found") { original.outboxRecord(oversized) }
+            } finally { original.endShareImport(oversized) }
+            assertions.put("escaped_body_fits_but_full_request_too_large")
+
+            val sendId = java.util.UUID.randomUUID().toString().replace("-", "")
+            val beforeBatch = original.revision
+            check(original.beginShareImport(sendId) == null)
+            val parts = List(2) {
+                original.stageShare(sendId, android.net.Uri.fromFile(shared), displayName, "text/plain", CancellationSignal()) { false }
+            }
+            val draft = try {
+                original.enqueueShare(JSONObject().put("kind", "text").put("text", "fixture"), parts, sendId)
+            } finally { original.endShareImport(sendId) }
+            // One metadata write and one row commit regardless of file count.
+            check(original.revision == beforeBatch + 2)
+            check(original.beginShareImport(sendId)?.optString("state") == "pending")
+            val ref = draft.getJSONObject("content").getJSONArray("files").getJSONObject(0)
+            val imported = original.control(request("storage.stat", JSONObject().put("reference", ref)))
             check(imported.getString("name") == displayName)
             val importedBytes = ParcelFileDescriptor.AutoCloseInputStream(original.openRead(request("storage.open_read",
-                JSONObject().put("reference", imported.getJSONObject("object")))).fd).use { it.readBytes() }
+                JSONObject().put("reference", ref))).fd).use { it.readBytes() }
             check(importedBytes.contentEquals(shared.readBytes()))
-            // Exercise the real store with two attachments. A missing receipt,
-            // a partial download or a restart must never look like completion.
-            val ref = imported.getJSONObject("object")
-            val sendId = java.util.UUID.randomUUID().toString().replace("-", "")
-            original.enqueueShare(JSONObject().put("kind", "text").put("text", "fixture"), listOf(ref, ref), sendId)
+            original.setEnabled("outbox", false)
+            expect("permission_denied") { original.prepareSend(sendId, JSONObject().put("member", caller)) }
+            original.setEnabled("outbox", true)
+            assertions.put("batched_share_visibility_and_grant_check")
             val db = File(directory, "storage/history.db")
             val copyId = "a".repeat(32)
             SQLiteDatabase.openDatabase(db.path, null, SQLiteDatabase.OPEN_READWRITE).use { connection ->
@@ -239,6 +263,9 @@ internal object StorageContractProbe {
             expect("not_found") { original.taskRecord(copyId) }
             assertions.put("failed_durable_submission_does_not_change_live_state")
             val envelope = original.prepareSend(sendId, JSONObject().put("member", caller))
+            val refreshed = envelope.getJSONObject("content").getJSONArray("files").getJSONObject(0)
+            check(refreshed.getLong("grant_version") == ref.getLong("grant_version") + 2)
+            original.control(request("storage.stat", JSONObject().put("reference", refreshed)))
             check(!original.outboxRecord(sendId).has("request"))
             original.completeSend(sendId, null)
             fun reply(row: JSONObject) = JSONObject().put("response", JSONObject().put("status", "ok").put("result", row))
@@ -283,16 +310,19 @@ internal object StorageContractProbe {
             }
             check(ExchangeProvider.mime("test.mp3", "application/octet-stream") == "audio/mpeg")
             assertions.put("exchange_receipt_miss_duplicate_resume_bytes_read_mime")
-            original.discardImported(listOf(imported.getJSONObject("object")))
             assertions.put("long_unicode_share_name_preserves_content")
             val beforeCancelledImport = File(directory, "storage/outbox").list()!!.toSet()
             shared.writeBytes(ByteArray(256 * 1024) { 7 })
             var cancellationChecks = 0
-            expect("cancelled") {
-                original.importShare(android.net.Uri.fromFile(shared), "cancelled.bin", "application/octet-stream") {
-                    ++cancellationChecks >= 4
+            val cancelled = "c".repeat(32)
+            original.beginShareImport(cancelled)
+            try {
+                expect("cancelled") {
+                    original.stageShare(cancelled, android.net.Uri.fromFile(shared), "cancelled.bin",
+                        "application/octet-stream", CancellationSignal()) { ++cancellationChecks >= 4 }
                 }
-            }
+            } finally { original.endShareImport(cancelled) }
+            check(!File(directory, "storage/share-staging/$cancelled").exists())
             check(File(directory, "storage/outbox").list()!!.toSet() == beforeCancelledImport)
             assertions.put("cancelled_share_import_removes_partial_file")
 
@@ -338,7 +368,19 @@ internal object StorageContractProbe {
             val oldStyle = File(directory, "storage/outbox/.weviar-import-" + "f".repeat(32) + ".part")
             oldStyle.writeBytes(payload)
             val unfinished = File(directory, "storage/share-staging/import-unfinished.part").apply { writeBytes(payload) }
+            val interrupted = "d".repeat(32)
+            original.beginShareImport(interrupted)
+            val partial = original.stageShare(interrupted, android.net.Uri.fromFile(shared), "partial",
+                "application/octet-stream", CancellationSignal()) { false }.staged
+            val published = File(directory, "storage/outbox/" + partial.name)
+            android.system.Os.link(partial.path, published.path)
+            val second = File(partial.parentFile, "e".repeat(32)).apply { writeBytes(payload) }
+            val unrelated = File(published.parentFile, second.name).apply { writeText("other") }
             val reopened = constructor.newInstance(isolated)
+            check(!partial.exists() && !published.exists() && !second.exists() && unrelated.readText() == "other")
+            check(reopened.beginShareImport(interrupted) == null)
+            reopened.endShareImport(interrupted)
+            assertions.put("interrupted_batch_cleans_only_uncommitted_links")
             val listed = reopened.control(request("storage.list", JSONObject().put("reference", outboxRoot)))
                 .getJSONArray("entries")
             val names = (0 until listed.length()).map { listed.getJSONObject(it).getString("name") }

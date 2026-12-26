@@ -61,7 +61,10 @@ internal class StorageStore private constructor(private val context: Context) {
         ensureManaged("outbox", "待发送文件")
         directory.listFiles()?.filter { it.name.matches(Regex("receive-[a-f0-9]{32}[.]part")) }?.forEach { it.delete() }
         // Older builds staged in outbox. A name alone cannot prove a file there is ours.
-        importsDir.listFiles()?.forEach { it.delete() }
+        importsDir.listFiles()?.forEach {
+            if (it.isDirectory && it.name.matches(Regex("[a-f0-9]{32}"))) endShareImport(it.name)
+            else if (it.isFile) it.delete()
+        }
         intents.keys().forEach { key -> intents.getJSONObject(key).let {
             if (it.optString("state") in setOf("streaming", "creating", "created")) it.put("state", "unknown")
         } }
@@ -816,7 +819,7 @@ internal class StorageStore private constructor(private val context: Context) {
     }
 
     private fun validateContent(item: JSONObject) {
-        if (item.toString().toByteArray(Charsets.UTF_8).size > 64 * 1024) fail("payload_too_large", "内容超过控制消息上限。")
+        if (item.toString().toByteArray(Charsets.UTF_8).size > 64 * 1024) fail("payload_too_large", "消息编码后超过 64 KiB，请缩短文字、减少附件或改发文件。")
         when (item.getString("kind")) {
             "text" -> if (item.stringOr("text", "").isEmpty() || item.stringOr("text", "").toByteArray(Charsets.UTF_8).size > 48 * 1024) fail("invalid_request", "文本不能为空或超过 48 KiB。")
             "link" -> {
@@ -831,82 +834,122 @@ internal class StorageStore private constructor(private val context: Context) {
     }
 
 
+    data class SharePart(val staged: File, val name: String, val mime: String)
+
     @Synchronized fun beginShareImport(requestId: String): JSONObject? {
         require(requestId.matches(Regex("[a-f0-9]{32}"))) { "分享请求编号无效。" }
         history.get("outbox", requestId)?.let { return it }
-        val imports = state.optJSONObject("imports") ?: JSONObject().also { state.put("imports", it) }
-        if (imports.has(requestId)) fail("result_unknown", "上次分享导入未确认完成，请重新从来源应用分享。", "unknown")
-        imports.put(requestId, JSONObject().put("state", "importing").put("started_at_ms", System.currentTimeMillis()))
-        save()
+        // A legacy import had no per-file ownership evidence. Never infer it
+        // from the names of files already in the user-visible directory.
+        if (state.optJSONObject("imports")?.has(requestId) == true)
+            fail("result_unknown", "上次分享导入未确认完成，请重新从来源应用分享。", "unknown")
+        if (!File(importsDir, requestId).mkdir()) fail("unavailable", "分享正在导入或暂存目录不可用。")
         return null
     }
 
-    @Synchronized fun discardImported(references: List<JSONObject>, requestId: String? = null) {
-        if (requestId != null) state.optJSONObject("imports")?.remove(requestId)
-        references.forEach { reference ->
-            val token = reference.optString("object_id")
-            val stored = objects.optJSONObject(token)
-            if (stored?.optString("root") == "outbox") {
-                val file = managedFile(Resolved(roots.getJSONObject("outbox"), token, stored.getString("locator")))
-                if (file.delete()) { objects.remove(token); locatorTokens.remove("outbox:" + stored.getString("locator")) }
+    // A batch directory doubles as its recovery record. Keep private hard
+    // links until the outbox row commits. Never unlink a replacement file.
+    @Synchronized fun endShareImport(requestId: String) {
+        val batch = File(importsDir, requestId)
+        val committed = history.get("outbox", requestId) != null
+        var dirty = false
+        for (part in batch.listFiles().orEmpty()) {
+            val target = File(roots.getJSONObject("outbox").getString("locator"), part.name)
+            if (!committed && target.isFile && java.nio.file.Files.isSameFile(part.toPath(), target.toPath())) {
+                if (!target.delete()) continue
+                locatorTokens.remove("outbox:" + target.absolutePath)?.let { objects.remove(it); dirty = true }
             }
+            part.delete()
         }
-        save()
+        batch.delete()
+        if (dirty) save()
     }
 
+    private fun managedIdentity(file: File): String = Os.stat(file.path).let {
+        "${it.st_dev}:${it.st_ino}:${it.st_mtim.tv_sec}:${it.st_mtim.tv_nsec}:${it.st_size}"
+    }
 
-    @Synchronized fun enqueueShare(item: JSONObject, references: List<JSONObject>, requestId: String): JSONObject {
+    @Synchronized fun enqueueShare(item: JSONObject, parts: List<SharePart>, requestId: String,
+        cancelled: () -> Boolean = { false }): JSONObject {
+        val root = roots.getJSONObject("outbox")
+        val references = parts.map { part ->
+            if (cancelled()) fail("cancelled", "分享导入已取消。")
+            require(part.staged.parentFile == File(importsDir, requestId))
+            val target = File(root.getString("locator"), part.staged.name)
+            Os.link(part.staged.path, target.path)
+            val objectId = token(root, target.absolutePath)
+            objects.getJSONObject(objectId).put("display_name", part.name).put("mime_type", part.mime)
+                .put("bytes", target.length()).put("imported_identity", managedIdentity(target))
+            entry(Resolved(root, objectId, target.absolutePath)).getJSONObject("object")
+        }
         if (references.isNotEmpty()) item.put("kind", "files").put("files", JSONArray(references))
         validateContent(item)
+        contentRequest(requestId, item)
         val record = JSONObject().put("request_id", requestId).put("content", item).put("created_at_ms", System.currentTimeMillis())
             .put("state", "pending").put("executor", JSONObject.NULL).put("task", JSONObject.NULL)
+        if (references.isNotEmpty()) save()
+        if (cancelled()) fail("cancelled", "分享导入已取消。")
         saveRecord("outbox", record)
-        state.optJSONObject("imports")?.remove(requestId)
-        return JSONObject(record.toString())
+        return record
     }
 
-    fun importShare(uri: Uri, label: String?, mime: String?, cancelled: () -> Boolean = { false }): JSONObject {
-        fun checkCancelled() { if (cancelled()) fail("cancelled", "分享导入已取消。") }
-        val root = synchronized(this) { roots.getJSONObject("outbox") }
-        val folder = File(root.getString("locator")).canonicalFile
+    fun stageShare(requestId: String, uri: Uri, label: String?, mime: String?, signal: android.os.CancellationSignal,
+        cancelled: () -> Boolean): SharePart {
+        fun checkCancelled() { if (cancelled() || signal.isCanceled) fail("cancelled", "分享导入已取消。") }
+        checkCancelled()
         val name = (label ?: "shared-file").replace(Regex("[\\\\/:\u0000-\u001f]"), "_").take(160).ifEmpty { "shared-file" }
         val actualMime = ExchangeProvider.mime(name, resolver.getType(uri)?.takeUnless { '*' in it } ?: mime.orEmpty())
-        // Display names can already consume the provider's entire filename byte
-        // limit. Keep the managed filename opaque instead of prepending an ID.
-        val target = File(folder, id())
-        val temporary = File.createTempFile("import-", ".part", importsDir)
-        try {
-            checkCancelled()
-            resolver.openInputStream(uri)?.use { source ->
-                temporary.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
+        val temporary = File(File(importsDir, requestId), id())
+        checkCancelled()
+        resolver.openAssetFileDescriptor(uri, "r", signal)?.use { asset ->
+            asset.createInputStream().use { source ->
+                signal.setOnCancelListener { runCatching { source.close() } }
+                try {
+                    temporary.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            checkCancelled()
+                            val count = source.read(buffer)
+                            if (count < 0) break
+                            checkCancelled()
+                            output.write(buffer, 0, count)
+                        }
                         checkCancelled()
-                        val count = source.read(buffer)
-                        if (count < 0) break
-                        checkCancelled()
-                        output.write(buffer, 0, count)
+                        output.fd.sync()
                     }
-                    checkCancelled()
-                    output.fd.sync()
-                }
-            } ?: fail("unavailable", "分享文件暂时不可读取。")
-            checkCancelled()
-            if (uri.authority == context.packageName + ".exchange" && temporary.length() == 0L)
-                fail("unavailable", "相机没有返回照片。")
-            if (!temporary.renameTo(target)) fail("unavailable", "分享文件保存失败。")
-            return synchronized(this) {
-            checkCancelled()
-            val objectId = token(root, target.absolutePath)
-            objects.getJSONObject(objectId).put("display_name", name).put("mime_type", actualMime).put("bytes", target.length())
-            val result = entry(Resolved(root, objectId, target.absolutePath))
-            result.put("name", name).put("mime_type", actualMime)
-            save()
-            result
+                } finally { signal.setOnCancelListener(null) }
             }
-        } catch (error: Exception) { temporary.delete(); target.delete(); throw error }
+        } ?: fail("unavailable", "分享文件暂时不可读取。")
+        checkCancelled()
+        if (uri.authority == context.packageName + ".exchange" && temporary.length() == 0L)
+            fail("unavailable", "相机没有返回照片。")
+        return SharePart(temporary, name, actualMime)
     }
 
+    private fun contentRequest(requestId: String, item: JSONObject): JSONObject {
+        val request = JSONObject().put("protocol", 1).put("request_id", requestId)
+            .put("deadline_unix_ms", System.currentTimeMillis() + 30_000)
+            .put("operation", JSONObject().put("method", "content").put("operation",
+                JSONObject().put("method", "content.receive").put("item", item)))
+        if (request.toString().toByteArray(Charsets.UTF_8).size > 64 * 1024)
+            fail("payload_too_large", "消息编码后超过 64 KiB，请缩短文字、减少附件或改发文件。")
+        return request
+    }
+
+    private fun refreshDraftFiles(item: JSONObject, first: Boolean) {
+        val files = item.optJSONArray("files") ?: return
+        val root = roots.getJSONObject("outbox")
+        for (index in 0 until files.length()) {
+            val ref = files.getJSONObject(index)
+            if (ref.optString("root") != "outbox" || ref.isNull("version"))
+                fail("stale_reference", "附件缺少原始版本，请重新选择。")
+            if (first) ref.put("grant_version", root.getLong("grant_version"))
+            val resolved = resolve(ref)
+            val stored = objects.getJSONObject(resolved.token)
+            if (stored.has("imported_identity") && stored.getString("imported_identity") != managedIdentity(managedFile(resolved)))
+                fail("conflict", "附件已改变，请重新选择。")
+        }
+    }
 
     @Synchronized fun authorizationFingerprint(): String = roots.keys().asSequence().sorted().joinToString("|") {
         val root = roots.getJSONObject(it)
@@ -918,10 +961,9 @@ internal class StorageStore private constructor(private val context: Context) {
         if (record.getString("state") != "pending") fail("result_unknown", "此内容已提交，请查询原接收端回执。", "unknown")
         val selected = record.optJSONObject("executor")
         if (selected != null && canonical(selected) != canonical(target)) fail("request_conflict", "内容已经绑定原接收端。")
-        val request = JSONObject().put("protocol", 1).put("request_id", requestId)
-            .put("deadline_unix_ms", System.currentTimeMillis() + 30_000)
-            .put("operation", JSONObject().put("method", "content").put("operation",
-                JSONObject().put("method", "content.receive").put("item", record.getJSONObject("content"))))
+        val item = record.getJSONObject("content")
+        refreshDraftFiles(item, selected == null)
+        val request = contentRequest(requestId, item)
         record.put("executor", target).put("state", "sending")
             .put("sent_at_ms", System.currentTimeMillis())
         saveRecord("outbox", record)

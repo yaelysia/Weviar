@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.BatteryManager
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -418,38 +419,71 @@ class CoreService : Service() {
         else rpc(target, JSONObject().put("method", if (operation.getString("method").startsWith("content.")) "content" else "storage").put("operation", operation))
     }
 
-    private fun importShare(request: JSONObject): JSONObject {
+    // A cloud provider can block even while being cancelled. Give each
+    // connection generation its own queue, separate from core lifecycle work.
+    private class ImportQueue {
+        val worker = Executors.newSingleThreadExecutor { Thread(it, "weviar-share") }
+        @Volatile var active: CancellationSignal? = null
+        fun cancel() {
+            worker.shutdown()
+            active?.let { signal ->
+                Thread({ signal.cancel() }, "weviar-share-cancel").start()
+            }
+        }
+    }
+
+    @Volatile private var imports = ImportQueue()
+
+    private fun submitImport(request: JSONObject, done: (JSONObject) -> Unit) {
+        val queue = imports
+        val signal = CancellationSignal()
+        fun cancelled() = closed.get() || stopRequested.get() || imports !== queue || instance !== this
+        try {
+            queue.worker.execute {
+                queue.active = signal
+                try {
+                    check(!cancelled()) { "分享导入已取消。" }
+                    val (row, fresh) = importShare(request, signal, ::cancelled)
+                    val target = request.optJSONObject("target")
+                    if (fresh && target != null && !cancelled()) {
+                        // Queue only the RPC on the service worker. An older
+                        // generation may retain a draft, but can never send it.
+                        enqueue(JSONObject().put("op", "content_send").put("target", target)
+                            .put("request_id", row.getString("request_id")), done, queue)
+                    } else main.post { done(JSONObject().put("ok", true).put("result", row)) }
+                } catch (error: Exception) {
+                    main.post { done(failure(if (cancelled()) "分享导入已取消。" else error.message ?: "分享导入失败。")) }
+                } finally { queue.active = null }
+            }
+        } catch (_: RejectedExecutionException) { done(failure("分享导入已取消。")) }
+    }
+
+    private fun importShare(request: JSONObject, signal: CancellationSignal,
+        cancelled: () -> Boolean): Pair<JSONObject, Boolean> {
         val importId = request.optString("request_id", java.util.UUID.randomUUID().toString().replace("-", ""))
         val text = request.optString("text")
         val uris = request.optJSONArray("uris") ?: org.json.JSONArray()
         val link = uris.length() == 0 && !request.optBoolean("plain_text") && ExchangePolicy.isWebLink(text.trim())
         ExchangePolicy.inputError(text, uris.length(), link)?.let { error(it) }
-        store.beginShareImport(importId)?.let { return it }
-        val references = mutableListOf<JSONObject>()
-        val imported = try {
-            for (index in 0 until uris.length()) {
+        store.beginShareImport(importId)?.let { return it to false }
+        try {
+            val parts = (0 until uris.length()).map { index ->
+                check(!cancelled()) { "分享导入已取消。" }
                 val uri = android.net.Uri.parse(uris.getString(index))
                 require(uri.scheme == "content") { "只接受系统分享的内容 URI。" }
-                val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                    null, null, null, signal)?.use {
                     if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
                 }
-                references.add(store.importShare(uri, name, request.optString("mime_type", "").ifEmpty { null }) {
-                    closed.get() || stopRequested.get()
-                }.getJSONObject("object"))
+                store.stageShare(importId, uri, name, request.optString("mime_type", "").ifEmpty { null }, signal, cancelled)
             }
-            check(!closed.get() && !stopRequested.get()) { "分享导入已取消。" }
-            val item = if (link) {
-                JSONObject().put("kind", "link").put("url", text.trim())
-            } else JSONObject().put("kind", "text").put("text", text)
-            store.enqueueShare(item, references, importId)
-        } catch (error: Exception) { store.discardImported(references, importId); throw error }
-        finally {
+            val item = if (link) JSONObject().put("kind", "link").put("url", text.trim())
+                else JSONObject().put("kind", "text").put("text", text)
+            return store.enqueueShare(item, parts, importId, cancelled) to true
+        } finally {
+            store.endShareImport(importId)
             for (index in 0 until uris.length()) ExchangeProvider.clearCapture(this, android.net.Uri.parse(uris.optString(index)))
         }
-        // Only the first successful import may dispatch. Reopening an old request
-        // returns its stored row. Never discard a durable draft on a send failure.
-        val target = request.optJSONObject("target") ?: return imported
-        return sendContent(importId, target)
     }
 
     private fun sendContent(id: String, target: JSONObject): JSONObject {
@@ -529,7 +563,9 @@ class CoreService : Service() {
         sample()
     }
 
-    internal fun submit(request: JSONObject, done: (JSONObject) -> Unit) {
+    internal fun submit(request: JSONObject, done: (JSONObject) -> Unit) = enqueue(request, done, null)
+
+    private fun enqueue(request: JSONObject, done: (JSONObject) -> Unit, source: ImportQueue?) {
         if (closed.get()) { done(failure("service_stopped")); return }
         val operation = request.optString("op")
         if (operation == "stop") {
@@ -538,6 +574,7 @@ class CoreService : Service() {
                 return
             }
             ComputerUse.changed()
+            imports.cancel()
             // Persist the user's stop before waiting for an already running bounded call.
             continuous = false
             preferences.edit().putBoolean("continuous", false).apply()
@@ -547,6 +584,7 @@ class CoreService : Service() {
             done(failure("连接正在停止，请完成后再操作。"))
             return
         }
+        if (operation == "content_import") return submitImport(request, done)
         if (request.optString("op") == "persistent") {
             main.post {
                 try {
@@ -569,6 +607,10 @@ class CoreService : Service() {
             try {
                 worker.execute {
                     if (closed.get()) { done(failure("service_stopped")); return@execute }
+                    if (source != null && imports !== source) {
+                        main.post { done(failure("连接已停止，消息已保留在待发送中。")) }
+                        return@execute
+                    }
                     if (stopRequested.get() && operation != "stop" && operation != "status") {
                         done(failure("连接正在停止，请完成后再操作。")); return@execute
                     }
@@ -594,7 +636,6 @@ class CoreService : Service() {
                                 receiver.start(request.getString("item_id"))
                                 JSONObject()
                             }
-                            "content_import" -> importShare(request)
                             "content_send" -> sendContent(request.getString("request_id"), request.getJSONObject("target"))
                             "content_receipt" -> contentReceipt(request)
                             "copy_submit" -> submitCopy(request)
@@ -622,6 +663,7 @@ class CoreService : Service() {
                                         stopForeground(STOP_FOREGROUND_REMOVE)
                                         stopSelf()
                                         phase = "stopped"
+                                        imports = ImportQueue()
                                         stopRequested.set(false)
                                         publish()
                                     }
@@ -716,6 +758,7 @@ class CoreService : Service() {
         ComputerUse.changed()
         if (instance === this) instance = null
         closed.set(true)
+        imports.cancel()
         receipts.shutdown()
         main.removeCallbacks(liveCheck)
         main.removeCallbacks(storageUpdate)
