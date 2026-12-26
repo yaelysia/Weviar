@@ -222,10 +222,22 @@ def native_workspace(route):
     cwd = info.get('native_cwd')
     if not cwd and info:
         state = w.state(route)
-        if state.get('inherited_history'):
+        identifier = state.get('session_id')
+        terminal = w.read_cached(w.folder(route) / 'interactive-terminal.json', {})
+        if terminal.get('route') == route and terminal.get('session') == identifier:
+            cwd = terminal.get('cwd')
+        if not cwd and state.get('inherited_history'):
             cached = w.read_cached(w.folder(project) / 'session-catalog.json', {})
             cwd = next((row.get('cwd') for row in cached.get('sessions', ())
-                        if row['session_id'] == state.get('session_id')), None)
+                        if row['session_id'] == identifier), None)
+            if not cwd and identifier:
+                # A previous release may have created the route without first
+                # visiting the catalog. Prefer the native transcript to guessing
+                # that the session belongs to the parent directory.
+                from pathlib import Path
+                log = native_features.project_transcript(Path(root), identifier)
+                if log:
+                    cwd = (native_features._transcript_entry(log, log.stat()) or {}).get('cwd')
     return str(native_features.validated_workspace(root, cwd)) if cwd else None
 
 

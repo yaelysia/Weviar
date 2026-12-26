@@ -261,6 +261,16 @@ class TerminalReattachment(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'已用于消息'):
             attachments.discard(self.route,item['id'])
 
+    def test_old_managed_route_uses_the_original_terminal_tree_without_catalog(self):
+        tree=self.workspace.parent/'old-tree'
+        tree.mkdir()
+        wb.bridge.save(cc.record(self.route),dict(self.info,cwd=str(tree)))
+        with patch('native_features._project_directories',return_value={tree,self.workspace}):
+            self.assertEqual(cc.sessions.native_workspace(self.route),str(tree))
+            tree.rmdir()
+            with self.assertRaisesRegex(ValueError,'工作树'):
+                cc.sessions.native_workspace(self.route)
+
     def test_worktree_file_suggestions_share_the_verified_launch_directory(self):
         import native_runtime
         tree=self.workspace.parent/'other'
@@ -1181,6 +1191,20 @@ class TerminalReattachment(unittest.TestCase):
             self.assertIn('新的摘要',json.loads(emit.call_args.args[0])['hookSpecificOutput']['additionalContext'])
             context['directories'].append(dict(path=str(self.run),access='local',native_available=True))
             cc_hook.project_context(self.run,self.foreground)
+            self.assertEqual(json.loads(emit.call_args.args[0])['decision'],'block')
+
+    def test_project_hook_blocks_a_broken_definition_or_incomplete_response(self):
+        from http.client import IncompleteRead
+        import cc_hook, weviar_project_session as projects
+        self.run.mkdir()
+        settings=self.run/'project.json'
+        wb.bridge.save(settings, dict(session=self.foreground, binding={}, extra=[], app=str(wb.ROOT)))
+        with patch.object(projects,'current',side_effect=IncompleteRead(b'')), patch('builtins.print') as emit, patch.object(sys,'path',sys.path[:]):
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertEqual(json.loads(emit.call_args.args[0])['decision'],'block')
+            settings.write_text('{')
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertEqual(emit.call_count,2)
             self.assertEqual(json.loads(emit.call_args.args[0])['decision'],'block')
 
     def test_hook_copied_to_session_state_runs_without_the_installation(self):

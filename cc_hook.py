@@ -33,11 +33,12 @@ def project_context(run, sid):
     path = run / 'project.json'
     if not path.is_file():
         return
-    spec = json.loads(path.read_text(encoding='utf-8'))
-    if sid != spec['session']:
-        return
+    from http.client import HTTPException
     # Native CLI additional directories are fixed at launch.
     try:
+        spec = json.loads(path.read_text(encoding='utf-8'))
+        if sid != spec['session']:
+            return
         sys.path.insert(0, spec['app'])
         import weviar_project_session as projects
         context = projects.current(spec['binding'])
@@ -45,7 +46,7 @@ def project_context(run, sid):
             raise ValueError('项目目录已变更')
         response = {'hookSpecificOutput':{'hookEventName':'UserPromptSubmit',
                                           'additionalContext':projects.render(context)}}
-    except (ImportError, OSError, ValueError, KeyError):
+    except (ImportError, OSError, HTTPException, ValueError, KeyError, TypeError):
         response = {'decision':'block', 'reason':'项目目录已变化或暂不可用，请核对项目并重新接续。'}
     print(json.dumps(response))
 
