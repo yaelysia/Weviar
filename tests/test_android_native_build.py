@@ -20,6 +20,9 @@ case "$1" in
         printf 'synthetic library' > "$CARGO_TARGET_DIR/aarch64-linux-android/release/libweviar_core.so"
         ;;
     run)
+        while [ "$1" != "--library" ]; do shift; done
+        shift
+        test -s "$1"
         while [ "$1" != "--out-dir" ]; do shift; done
         shift
         mkdir -p "$1/org/weviar/core"
@@ -45,7 +48,7 @@ class AndroidNativeBuildTest(unittest.TestCase):
             raise unittest.SkipTest("A POSIX shell is required; never substitute WSL.")
         (ROOT / ".cache").mkdir(exist_ok=True)
 
-    def check_flags(self, plain, encoded):
+    def check_flags(self, plain, encoded, relative_out=False, relative_target=False):
         with tempfile.TemporaryDirectory(prefix="native flags ", dir=ROOT / ".cache") as directory:
             base = Path(directory)
             repo, cargo_home, target = [base / name for name in
@@ -70,6 +73,11 @@ class AndroidNativeBuildTest(unittest.TestCase):
                        WEVIAR_ANDROID_ABI="arm64-v8a", WEVIAR_ANDROID_PROFILE="release",
                        WEVIAR_ANDROID_OUT=shell_path(base / "output with spaces"),
                        WEVIAR_TEST_LOG=shell_path(logs), RUSTFLAGS=plain)
+            if relative_out:
+                env["WEVIAR_ANDROID_OUT"] = "../output with spaces"
+            if relative_target:
+                env.update(CARGO_TARGET_DIR="../target with spaces", CARGO_HOME="../cargo with spaces",
+                           CARGO="../fake cargo", ANDROID_NDK_HOME="../ndk with spaces")
             if encoded is None:
                 env.pop("CARGO_ENCODED_RUSTFLAGS", None)
                 expected = plain.split()
@@ -79,6 +87,7 @@ class AndroidNativeBuildTest(unittest.TestCase):
             result = subprocess.run([self.shell, shell_path(script)], cwd=repo, env=env,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((base / "output with spaces/kotlin/org/weviar/core/weviar_core.kt").is_file())
             flags = (logs / "build.encoded").read_text(encoding="utf-8").split(SEPARATOR)
             remaps = [f"--remap-path-prefix={shell_path(path)}=/weviar/{name}"
                       for path, name in ((repo, "source"), (cargo_home, "cargo"), (target, "target"))]
@@ -86,6 +95,11 @@ class AndroidNativeBuildTest(unittest.TestCase):
             self.assertEqual((logs / "run.encoded").read_text(encoding="utf-8"), encoded or "")
             self.assertEqual((logs / "run.present").read_text(), "" if encoded is None else "x")
             self.assertEqual((logs / "run.plain").read_text(encoding="utf-8"), plain)
+
+    def test_relative_outputs_and_caches_resolve_before_changing_directory(self):
+        for out, target in [(True, False), (False, True), (True, True)]:
+            with self.subTest(out=out, target=target):
+                self.check_flags("", None, relative_out=out, relative_target=target)
 
     def test_plain_flags_and_paths_with_spaces(self):
         self.check_flags("--cfg existing\n-C\topt-level=1", None)

@@ -8,6 +8,7 @@ if [ -z "$ndk_dir" ]; then
     echo 'Set ANDROID_NDK_HOME to an installed Linux Android NDK.' >&2
     exit 2
 fi
+ndk_dir=$(CDPATH= cd -- "$ndk_dir" && pwd -P)
 compiler_dir="$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin"
 abi=${WEVIAR_ANDROID_ABI:-x86_64}
 case "$abi" in
@@ -33,6 +34,10 @@ if [ ! -x "$compiler" ]; then
 fi
 
 cargo_bin=${CARGO:-cargo}
+case "$cargo_bin" in
+    /*) ;;
+    */*) cargo_bin="$(pwd -P)/$cargo_bin" ;;
+esac
 profile=${WEVIAR_ANDROID_PROFILE:-release}
 case "$profile" in
     release) artifact_profile=release ;;
@@ -44,9 +49,11 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$repo_dir/android/build/cargo"}
 # Keep private source/cache directories out of Rust panic locations in the APK.
 # Encoded flags preserve a remap path containing spaces as one rustc argument.
 cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
-mkdir -p "$cargo_home" "$CARGO_TARGET_DIR"
+mkdir -p "$cargo_home" "$CARGO_TARGET_DIR" "$output_dir"
 cargo_home=$(CDPATH= cd -- "$cargo_home" && pwd -P)
 cargo_target_dir=$(CDPATH= cd -- "$CARGO_TARGET_DIR" && pwd -P)
+output_dir=$(CDPATH= cd -- "$output_dir" && pwd -P)
+export CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$cargo_target_dir"
 flag_separator=$(printf '\037')
 if [ "${CARGO_ENCODED_RUSTFLAGS+x}" = x ]; then
     native_rustflags=$CARGO_ENCODED_RUSTFLAGS
