@@ -986,9 +986,13 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
             row = next((r for r in listing['sessions'] if r['session_id'] == identifier), None)
             if not route and not row:
                 raise ValueError('当前项目找不到所选会话，请刷新历史')
-            if row and row.get('cwd'):
+            pinned = sessions.native_workspace(route) if route else None
+            native_cwd = (row or {}).get('cwd') or pinned
+            if native_cwd:
                 import native_features
-                cwd = native_features.validated_workspace(cwd,row['cwd'])
+                cwd = native_features.validated_workspace(cwd,native_cwd)
+                if pinned and str(cwd) != pinned:
+                    raise ValueError('原会话工作树已变化，请重新核对')
         if route:
             state = wb.state(route)
             control = remote_session.session_paths({'root':state['remote_root'], 'control_id':state.get('control_id')})[2]
@@ -1000,12 +1004,24 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
             fresh = bool(state.get('fresh_session') and not sessions.has_conversation(route) and not row)
         cli, prefix = cli_command()
         if not route:
-            route = sessions.create(project, identifier, fresh=fresh)
+            route = sessions.create(project, identifier, fresh=fresh, native_cwd=str(cwd))
         intent = wb.read(record(route), {})
         run = Path(intent['run']) if intent.get('run') and not intent.get('terminal') else wb.folder(route) / 'terminal-runs' / uuid.uuid4().hex
         run.mkdir(parents=True, exist_ok=True, mode=0o700)
         bridge.save(run/'settings.json', hook_settings(run))
         args = ['--session-id' if fresh else '--resume', identifier, '--settings', str(run/'settings.json')]
+        binding = (sessions.route_info(route) or {}).get('weviar_project')
+        if binding:
+            import weviar_project_session as projects
+            binding = {**binding, 'working_directory': str(cwd)}
+            context = projects.current(binding)
+            extra = projects.native_dirs(context)
+            for directory in extra:
+                args.extend(['--add-dir',directory])
+            # Keep the hook independent of the dashboard process. It checks
+            # the binding on every submit, including after a context reset.
+            bridge.save(run/'project.json', {'session':identifier, 'binding':binding, 'extra':extra,
+                                            'app':str(Path(__file__).resolve().parent)})
         if continuation is not None:
             args.extend(['--',continuation])
         intent = {'route':route,'session':identifier,'run':str(run)}

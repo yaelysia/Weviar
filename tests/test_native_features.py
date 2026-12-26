@@ -56,6 +56,30 @@ class NativeProjectDiscoveryTest(unittest.TestCase):
                 self.assertEqual(sessions.history(project, identifier, 0)['messages'][0]['native_uuid'], message.uuid)
                 start.assert_not_called()
 
+    def test_managed_resume_preserves_the_verified_worktree(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            state = base/'console'
+            main, branch = base/'main', base/'branch'
+            for path in (state, main, branch):
+                path.mkdir()
+            sid = str(uuid.uuid4())
+            sdk = Mock()
+            sdk.list_sessions.return_value=[SimpleNamespace(session_id=sid, cwd=str(branch), first_prompt='branch')]
+            sdk.get_session_messages.return_value=[]
+            with patch.multiple(wb, STATE=state, NODE_STATE=str(state)), patch.dict(rs.os.environ, {'WEVIA_CLAUDE_STATE':str(state)}), \
+                 patch.object(nf,'sdk',return_value=sdk), patch.object(nf,'_project_directories',return_value={branch,main}), \
+                 patch.object(wb,'start_remote'), patch.object(wb,'ensure_watch'):
+                project = wb.register(str(main))['id']
+                route = sessions.activate(project,sid)['route_id']
+                self.assertEqual(sessions.native_workspace(route), str(branch))
+                request = dict(root=wb.state(route)['remote_root'], control_id=route, native_cwd=sessions.native_workspace(route))
+                self.assertEqual(rs.session_paths(request)[1], branch)
+                branch.rmdir()
+                with self.assertRaisesRegex(ValueError,'工作树'):
+                    rs.session_paths(request)
+
     def test_legacy_session_claim_is_bound_to_a_live_matching_worker(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)

@@ -1149,6 +1149,18 @@ class TerminalReattachment(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cc.submit_message(self.info,'中止粘贴\x1b[201~\r')
 
+    def test_project_hook_updates_context_and_rejects_changed_dirs(self):
+        import cc_hook, weviar_project_session as projects
+        self.run.mkdir()
+        wb.bridge.save(self.run/'project.json', dict(session=self.foreground, binding={}, extra=[], app=str(wb.ROOT)))
+        context=dict(working_directory=str(self.workspace),project={'name':'新的摘要'},directories=[])
+        with patch.object(projects,'current',return_value=context), patch('builtins.print') as emit, patch.object(sys,'path',sys.path[:]):
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertIn('新的摘要',json.loads(emit.call_args.args[0])['hookSpecificOutput']['additionalContext'])
+            context['directories'].append(dict(path=str(self.run),access='local',native_available=True))
+            cc_hook.project_context(self.run,self.foreground)
+            self.assertEqual(json.loads(emit.call_args.args[0])['decision'],'block')
+
     def test_hook_copied_to_session_state_runs_without_the_installation(self):
         self.run.mkdir()
         settings = cc.hook_settings(self.run)

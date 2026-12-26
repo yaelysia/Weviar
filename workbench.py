@@ -1080,9 +1080,10 @@ def start_remote(project_id):
 def _start_remote(project_id):
     import native_runtime
     c, s = config(project_id), state(project_id)
+    native_cwd = sessions.native_workspace(project_id) if NODE_STATE else None
     if NODE_STATE and s.get('session_id') and not s.get('fresh_session'):
         import remote_session
-        if remote_session.legacy_session_running(Path(c['workspace']), s['session_id']):
+        if remote_session.legacy_session_running(Path(native_cwd or c['workspace']), s['session_id']):
             raise ValueError('此会话正在项目同步协作台运行，请在那里继续。')
     prepare(project_id)
     ensure_tunnel()
@@ -1107,7 +1108,7 @@ def _start_remote(project_id):
         sync_source=(ROOT / 'sync_runtime.py').read_text(encoding='utf-8'),
         mcp_url=mcp_url,
         mcp_token=token(project_id),
-        weviar_project=binding,
+        weviar_project=binding, native_cwd=native_cwd,
         project_snapshot=read(folder(project_id) / 'project-snapshot.json', None) if binding else None)
     if result.get('started'):
         update_state(project_id, active_prompt=c['system_prompt'], **selection, launch_pending=False,launch_permission=None)

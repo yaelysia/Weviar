@@ -66,6 +66,9 @@ def session_paths(request):
         if not isinstance(lane, str) or not re.fullmatch(r'v_[a-f0-9]{32}', lane):
             raise ValueError('Invalid session runtime')
         control = control / 'sessions' / lane
+        if os.environ.get('WEVIA_CLAUDE_STATE') and request.get('native_cwd'):
+            import native_features
+            project = native_features.validated_workspace(project, request['native_cwd'])
     return root, project, control
 
 

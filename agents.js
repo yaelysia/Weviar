@@ -113,7 +113,7 @@ function agentSessionClient(request) {
             id=result.id;
             opened={session_id:result.session};
             clearAgentReceipt(receipt);
-        } else if (!id || p.project.workspace!==workspace) {
+        } else if (!id || (!p.thread && p.project.workspace!==workspace)) {
             progress('正在登记目录');
             const project=await invoke(p,'register_project',{workspace});
             if (!project.id) throw Error('没有收到目录编号。');
@@ -263,7 +263,7 @@ function createSessionFeed(client,changed){
         }
     }
     const codexRow=thread=>({id:thread.thread_id,title:thread.title,workspace:thread.workspace,time:millis(thread.updated_at),phase:thread.status,model:thread.model});
-    const claudeRow=(session,project)=>({id:session.session_id,title:session.title||session.summary||session.first_prompt,workspace:project.workspace,time:millis(session.last_modified),
+    const claudeRow=(session,project)=>({id:session.session_id,title:session.title||session.summary||session.first_prompt,workspace:session.cwd||project.workspace,time:millis(session.last_modified),
         phase:session.phase,managed:!!session.route_id,project:{id:project.id,workspace:project.workspace},text:[session.summary,session.first_prompt]});
     async function readClaude(source,force,current){
         const result=await client.invoke(source,'projects',{},force);
@@ -394,7 +394,10 @@ function createSessionFeed(client,changed){
             const {device}=source.target, prefix=device+'/'+source.provider+'/';
             const add=row=>{
                 const key=prefix+(row.id||'task/'+row.task.id);
-                if(!out.has(key))out.set(key,{...row,key,device,provider:source.provider,label:source.label,offline:source.offline});
+                const old=out.get(key);
+                // Prefer the live route, then the owning worktree, regardless of response order.
+                const rank=item=>(item.managed?2:0)+(item.project?.workspace===item.workspace?1:0);
+                if(!old || (source.provider==='claude' && rank(row)>rank(old)))out.set(key,{...row,key,device,provider:source.provider,label:source.label,offline:source.offline});
             };
             const match=row=>!text || [row.title,row.workspace,row.id,deviceName(device),source.label,...(row.text||[])].some(value=>typeof value==='string' && value.toLowerCase().includes(text));
             const base=[...source.parts.values()].flat(), oldest=Math.min(...(source.parts.get('threads')||[]).map(row=>row.time));
