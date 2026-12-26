@@ -706,6 +706,7 @@ function createAgentPage(request){
         if(!place)place=agentRecents.all().find(row=>(!device||row.device===device) && usable(row)) || places().find(row=>(!device||row.device===device) && row.usable) || {device:device||LOCAL,path:''};
         choosePlace(place,null,{provider,model,modelName,effort,perm});
         const key=draftKey(page), savedText=readDraft(key);
+        page.restoredDraft=text!=null || !!savedText;
         ui('prompt').value=text??savedText;
         page.files=text==null?files.get(key)||[]:[];
         if(text==null)restoreRecovery(page);
@@ -748,7 +749,9 @@ function createAgentPage(request){
         const moving=swapping && !from.binding && !from.projectId && !from.thread && !from.task &&
             from.provider===p.provider && JSON.stringify(from.owner)===JSON.stringify(p.owner) &&
             !from.files.length && !from.sending && !from.unconfirmed && !from.otherDraft &&
-            !drafts.has(draftKey(from)) && ui('prompt').value && !files.has(draftKey(p)) && !readDraft(draftKey(p));
+            !from.restoredDraft && ui('prompt').value && !files.has(draftKey(p)) && !readDraft(draftKey(p));
+        if(moving && drafts.get(draftKey(from))===ui('prompt').value)clearDraft(draftKey(from));
+        if(from && !swapping)p.restoredDraft=from.restoredDraft;
         if(swapping && !moving){stashRecovery(from);remember();}
         if(from){stopFollowing();clearTimeout(from.modelTimer);}
         page=p;
@@ -768,6 +771,7 @@ function createAgentPage(request){
         if(swapping && !moving){
             p.files=files.get(draftKey(p))||[];
             ui('prompt').value=readDraft(draftKey(p));
+            p.restoredDraft=!!ui('prompt').value;
             restoreRecovery(p);
             tools.files(p);
         }
@@ -781,7 +785,11 @@ function createAgentPage(request){
         const out=new Map();
         const add=(row)=>{
             const key=[row.device,row.path,row.project_id||''].join('\n'), old=out.get(key);
-            if(old){old.last=Math.max(old.last||0,row.last||0);return;}
+            if(old){
+                old.last=Math.max(old.last||0,row.last||0);
+                if(row.binding && row.directory_id===old.directory_id)old.binding=row.binding;
+                return;
+            }
             out.set(key,{...row,key,usable:usable(row)});
         };
         for(const row of agentRecents.all())add({device:row.device,path:row.path,project_id:row.project_id||'',directory_id:row.directory_id,name:row.name||folderName(row.path),project:row.project_id?row.name:'',last:row.at,provider:row.provider});
