@@ -257,7 +257,10 @@ impl Peers {
             Some(request("/api/node-info",None,probe_remaining(deadline)?))
         };
         let (status, value, route, shared) = match shared {
-            Some(Ok(Reply(status, raw, route, _))) => (status, as_json(&raw)?, route.to_owned(), true),
+            // A downgraded Windows owner pipe may still authenticate but
+            // reject GET as a management-only request. Rediscover via curl.
+            Some(Ok(Reply(status, raw, route, _))) if !windows || !matches!(status,403|404) =>
+                (status, as_json(&raw)?, route.to_owned(), true),
             Some(Err(peer_control::Error::Busy | peer_control::Error::Closed)) => {
                 bail!("目标节点控制通道繁忙或已关闭。");
             }
