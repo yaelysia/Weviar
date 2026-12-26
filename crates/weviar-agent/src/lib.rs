@@ -153,14 +153,27 @@ fn count(s: &Value, k: &str) -> u64 {
     s[k].as_u64().unwrap_or_default()
 }
 impl Inner {
-    fn load(&self, id: &str) -> Result<Value> {
-        let body: String = self
-            .db
-            .query_row("SELECT body FROM sessions WHERE id=?", [id], |r| r.get(0))
+    fn version(&self, id: &str) -> Result<i64> {
+        self.db.query_row("SELECT version FROM session_list WHERE id=?", [id], |r| r.get(0))
+            .context("未找到会话")
+    }
+    fn snapshot(&self, id: &str) -> Result<(i64, Value)> {
+        let (version, body): (i64, String) = self.db
+            .query_row("SELECT rowid,body FROM sessions WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
             .context("未找到会话")?;
         let mut s = serde_json::from_str(&body)?;
         budget::recover_final(&mut s);
-        Ok(s)
+        Ok((version, s))
+    }
+    fn load(&self, id: &str) -> Result<Value> {
+        Ok(self.snapshot(id)?.1)
+    }
+    fn pause(&mut self, s: &mut Value, reason: String) -> Result<()> {
+        s["state"] = json!("Paused");
+        s["error"] = json!(reason);
+        self.save(s)?;
+        self.jobs.remove(text(&s["id"]));
+        Ok(())
     }
     fn save(&self, s: &Value) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
@@ -281,9 +294,7 @@ impl Runtime {
             return continuity::manage(&inner.db, &config, req);
         }
         if op == "get" {
-            let version: i64 = inner.db.query_row(
-                "SELECT version FROM session_list WHERE id=?", [&id], |r| r.get(0)
-            ).context("未找到会话")?;
+            let version = inner.version(&id)?;
             let draft = inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("");
             if req["known_version"] == version {
                 return Ok(json!({"id":id,"version":version,"same":true,"draft":draft}));
@@ -675,13 +686,6 @@ impl Runtime {
         // Do not include a partial turn in the summary input.
         source.truncate(boundary);
         let id = text(&s["id"]);
-        {
-            let g = self.lock()?;
-            check(cancel)?;
-            let mut live = g.load(id)?;
-            live["summaries"] = json!(1);
-            g.save(&live)?;
-        }
         let mut cfg = config.clone();
         cfg["max_tokens"] = json!(512.min(count(config, "max_tokens")));
         let prompt = [
@@ -700,6 +704,8 @@ impl Runtime {
         let g = self.lock()?;
         check(cancel)?;
         let mut live = g.load(id)?;
+        // No available worker also counts as this turn's single summary attempt.
+        live["summaries"] = json!(1);
         if out.is_object() {
             budget::charge(&mut live, &out, &prompt, &[]);
         }
@@ -722,10 +728,10 @@ impl Runtime {
         let mut retries = 0;
         loop {
             host.validate()?;
-            let mut s = {
+            let (version, mut s) = {
                 let g = self.lock()?;
                 check(cancel)?;
-                g.load(id)?
+                g.snapshot(id)?
             };
             if s["stopping"] == true {
                 let mut g = self.lock()?;
@@ -762,6 +768,8 @@ impl Runtime {
             let mut working = self.history(&s, config, budget, cancel, host)?;
             s["environment"] = host.environment();
             skills::inject(&s, &mut working, &tools);
+            // Environment facts belong to this prompt, never to the persisted history.
+            s.as_object_mut().unwrap().remove("environment");
             progress::guide(&s, &mut working);
             if config["memory"] == true {
                 let g = self.lock()?;
@@ -787,7 +795,7 @@ impl Runtime {
                 blocks.extend_from_slice(images);
                 messages.push(json!({"role":"user","content":blocks}));
             }
-            let response = self.infer(id, config, &messages, &tools, cancel, host, Some((s, prepared)), &mut |chunk| {
+            let response = self.infer(id, config, &messages, &tools, cancel, host, Some((version, s, prepared)), &mut |chunk| {
                 if let Ok(mut g) = self.lock() {
                     if !cancel.load(Ordering::Acquire) {
                         if let Some(job) = g.jobs.get_mut(id) {
@@ -829,16 +837,18 @@ impl Runtime {
                 }
             };
             retries = 0;
-            host.validate()?;
+            let authorization = host.validate();
             let mut g = self.lock()?;
             check(cancel)?;
             let mut s = g.load(id)?;
             let closing = s["closing"].is_string();
             budget::charge(&mut s, &out, &messages, if closing { &[] } else { &tools });
-            // Even a truncated completion costs tokens. It must not run a partial tool.
+            // Keep the charge and pause atomic. No tool is accepted on either path.
+            if let Err(error) = authorization {
+                return g.pause(&mut s, error.to_string());
+            }
             if out["finish_reason"] == "length" {
-                g.save(&s)?;
-                bail!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens"))
+                return g.pause(&mut s, format!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens")));
             }
             let malformed = budget::malformed(text(&out["message"]["content"]));
             let unexpected = closing
@@ -868,8 +878,7 @@ impl Runtime {
                     g.save(&s)?;
                     continue;
                 }
-                g.save(&s)?;
-                bail!("模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。")
+                return g.pause(&mut s, "模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。".into());
             }
             // Validation failures must still settle provider usage. Avoid
             // writing a second full snapshot on every successful response.
@@ -901,10 +910,7 @@ impl Runtime {
             })();
             let msg = match validated {
                 Ok(message) => message,
-                Err(error) => {
-                    g.save(&s)?;
-                    return Err(error);
-                }
+                Err(error) => return g.pause(&mut s, error.to_string()),
             };
             let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty());
             s["calls"] = json!(count(&s, "calls") + 1);

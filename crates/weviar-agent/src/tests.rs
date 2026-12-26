@@ -712,12 +712,45 @@ fn restart_invalidates_cached_running_state_and_lists_repairable_answers() -> Re
 fn appended_requirement_preempts_a_prepared_model_attempt() -> Result<()> {
     let rt = Runtime::open(Path::new(":memory:"))?;
     let prepared = fixture();
+    rt.lock()?.save(&prepared)?;
+    let version = rt.lock()?.version("a")?;
     let mut current = prepared.clone();
     event(&mut current, "user", "先等等");
     rt.lock()?.save(&current)?;
     let result = rt.infer("a", &json!({}), &[], &[json!({})], &AtomicBool::new(false),
-        &Dummy, Some((prepared, json!({}))), &mut |_| {})?;
+        &Dummy, Some((version, prepared, json!({}))), &mut |_| {})?;
     assert!(result.is_none());
     assert_eq!(rt.lock()?.load("a")?, current);
+    Ok(())
+}
+
+#[test]
+fn rejected_responses_charge_and_pause_in_one_commit() -> Result<()> {
+    struct Empty;
+    impl Host for Empty {
+        fn candidates(&self) -> Vec<String> { vec!["fixture".into()] }
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("unexpected tool") }
+        fn environment(&self) -> Value { json!({"device":"local"}) }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            Ok(json!({"finish_reason":"stop","message":{"role":"assistant","content":""},"usage":{"total_tokens":17}}))
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:"))?;
+    let cfg = json!({"model":"fixture","url":"http://localhost","remote_only":true,"max_tokens":4096});
+    let id = rt.request(&json!({"op":"start","text":"你好"}), Arc::new(Empty), cfg)?["id"].clone();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (version, s) = rt.lock()?.snapshot(text(&id))?;
+        if s["state"] == "Paused" {
+            assert_eq!(s["tokens"], 17);
+            assert_eq!(s["error"], "模型返回空内容");
+            assert!(s["environment"].is_null());
+            assert_eq!(version, 3); // start, dispatch, rejected response
+            break;
+        }
+        ensure!(std::time::Instant::now() < until, "fixture timeout: {s}");
+        thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }
