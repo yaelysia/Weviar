@@ -471,43 +471,29 @@ def rpc(project_id, op, **values):
         return remote_session.dispatch({'root': current['remote_root'], 'control_id': current.get('control_id'),
                                         'op': op, **values})
     import local_rpc
-    delegated=local_rpc.request(project_id,op,values)
-    if delegated is not None:return delegated['result']
     if op in ('message', 'message_status'):
         channel = live.control_channel(project_id)
-        if channel and (channel.status or {}).get('rpc_api_version',0) >= 7 and channel.frames.empty():
-            return channel.roundtrip({'op':op,**values}, timeout=30)
-    if op.startswith('project_sync_'):
-        channel=live.control_channel(project_id)
-        if channel is None or (channel.status or {}).get('rpc_api_version',0)<4:
+        if channel and (channel.status or {}).get('rpc_api_version', 0) >= 7 and channel.frames.empty():
+            return channel.roundtrip({'op': op, **values}, timeout=30)
+    elif required := local_rpc.broker_version(op, values):
+        delegated = local_rpc.request(project_id, op, values)
+        if delegated is not None:
+            return delegated['result']
+        channel = live.control_channel(project_id)
+        if channel is not None and (required == 1 or (channel.status or {}).get('rpc_api_version', 0) >= required):
+            request = {'op': op, **values}
+            if op == 'capture' or op.startswith('project_sync_'):
+                return channel.roundtrip(request, timeout=90)
+            return channel.roundtrip(request)
+        if op.startswith('project_sync_'):
             raise subprocess.SubprocessError('项目同步连接正在恢复')
-        return channel.roundtrip({'op':op,**values},timeout=90)
-    if op in ('control_roundtrip','runtime_settings','capture','release') or (op=='git_sync_action' and values.get('action') in ('check','describe')):
-        channel=live.control_channel(project_id)
-        min_version = 3 if op in ('capture', 'git_sync_action') else 2
-        if op == 'capture' and values.get('worktree') is not None:
-            min_version = 6
-        if channel is not None and (op in ('control_roundtrip','runtime_settings') or (channel.status or {}).get('rpc_api_version',0)>=min_version):
-            return channel.roundtrip({'op':op,**values},timeout=90) if op=='capture' else channel.roundtrip({'op':op,**values})
-    message = {'root': state(project_id)['remote_root'], 'op': op, 'control_id': state(project_id).get('control_id'), **values}
-    message['_source'] = (ROOT / 'remote_session.py').read_text(encoding='utf-8')
-    if op in ('session_operation','task_output','runtime_settings','control_roundtrip','recover_workbench_mcp'):
-        message['_features_source'] = (ROOT / 'native_features.py').read_text(encoding='utf-8')
-    if op=='message' and values['message'].get('attachments'):
-        message['_attachments_source'] = (ROOT / 'attachments.py').read_text(encoding='utf-8')
-    if op in ('capture','sync_apply') or op.startswith('git_sync_'):message['_git_source']=(ROOT/'git_history.py').read_text(encoding='utf-8')
-    if op.startswith('cli_update_'):message['_updates_source'] = (ROOT / 'cli_updates.py').read_text(encoding='utf-8')
-    bootstrap = ("import json,sys; x=json.load(sys.stdin); source=x.pop('_source'); "
-                 "import types; m=types.ModuleType('native_features'); exec(x.pop('_features_source',''),m.__dict__); sys.modules['native_features']=m; "
-                 "a=types.ModuleType('attachments'); exec(x.pop('_attachments_source',''),a.__dict__); sys.modules['attachments']=a; "
-                 "u=types.ModuleType('cli_updates'); exec(x.pop('_updates_source',''),u.__dict__); sys.modules['cli_updates']=u; "
-                 "g=types.ModuleType('git_history'); exec(x.pop('_git_source',''),g.__dict__); sys.modules['git_history']=g; "
-                 "scope={'__name__':'remote_session'}; exec(compile(source,'remote_session.py','exec'),scope); "
-                 "print(json.dumps(scope['dispatch'](x),ensure_ascii=False))")
+    current = state(project_id)
+    message = {'root': current['remote_root'], 'op': op, 'control_id': current.get('control_id'),
+               **values, **live.worker_sources(ROOT, op, values)}
     try:
         transport=live.control_ssh() if op in ('control_roundtrip','runtime_settings','recover_workbench_mcp') else bridge.SSH
         if op.startswith('git_sync_'):transport=[*transport,'-C']
-        result = bridge.command(transport + [config(project_id)['host'], 'python3 -c ' + shlex.quote(bootstrap)],
+        result = bridge.command(transport + [config(project_id)['host'], 'python3 -c ' + shlex.quote(live.SINGLE)],
                                 data=json.dumps(message, ensure_ascii=False).encode(), timeout=180 if op.startswith('git_sync_') else 90 if op in ('capture','cli_update_health','cli_update_models') else 45 if op.startswith('cli_update_') or op=='runtime_settings' else 30)
     except subprocess.TimeoutExpired:
         raise subprocess.SubprocessError('SSH ' + op + ' 请求超时，正在重新连接') from None

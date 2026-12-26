@@ -471,6 +471,20 @@ def log_chunk(control, offset, max_bytes=1024*1024):
             'chunk':base64.b64encode(zlib.compress(data)).decode()}
 
 
+# 本地代理允许转发的操作和常驻 SSH 通道所需的最低协议版本。
+# 消息只能由持有会话输出队列的进程发送，不经本地代理。
+def broker_version(op, values):
+    if op in ('runtime_settings', 'control_roundtrip'):
+        return 1
+    if op == 'release':
+        return 2
+    if op == 'capture':
+        return 6 if values.get('worktree') is not None else 3
+    if op == 'git_sync_action' and values.get('action') in ('check', 'describe'):
+        return 3
+    return 4 if op.startswith('project_sync_') else 0
+
+
 def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
     _root,_project,control = session_paths(x)
     offset = int(x.get('offset',0))
@@ -498,10 +512,11 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
             try:
                 message=json.loads(line)
                 request=message['request']
-                if request.get('op') not in ('message','message_status','control_roundtrip','runtime_settings','capture','release','git_sync_action') and not request.get('op','').startswith('project_sync_'):
+                op = request.get('op', '')
+                if op not in ('message', 'message_status') and not broker_version(op, request):
+                    if op == 'git_sync_action':
+                        raise ValueError('Git mutations require a separate request')
                     raise ValueError('Unsupported live control operation')
-                if request.get('op')=='git_sync_action' and request.get('action') not in ('check','describe'):
-                    raise ValueError('Git mutations require a separate request')
                 value=dispatch({**request,'root':x['root'],'control_id':x.get('control_id'),'_sync_live':True})
                 emit('rpc',{'request_id':message['request_id'],
                             'chunk':base64.b64encode(zlib.compress(json.dumps(value,ensure_ascii=False).encode())).decode()})
@@ -978,36 +993,37 @@ def dispatch(x):
             return native_features.recover_node_mcp(control,x['session_id'],x['expected_generation'],
                                                     PORT,x.get('known_revision'))
         return native_features.recover_workbench_mcp(control, x['session_id'], x['expected_generation'])
-    if op == 'runtime_settings':
-        import native_features
-        if not alive(control):raise ValueError('此会话没有正在运行的 CLI')
-        state=json.loads((control/'session.json').read_text())
-        if x.get('expected_generation') and state.get('generation')!=x['expected_generation']:
-            raise ValueError('CLI 进程已变化，请重新读取当前设置')
-        applied=native_features.control_roundtrip(control,{'subtype':'apply_flag_settings','settings':x['settings']},x.get('session_id'))
-        settings=native_features.control_roundtrip(control,{'subtype':'get_settings'},x.get('session_id'))
-        if json.loads((control/'session.json').read_text()).get('generation')!=state.get('generation'):
-            raise ValueError('切换期间 CLI 进程已变化，请重新读取当前设置')
-        return {'application':applied,'settings':{'applied':{key:value for key,value in settings.get('applied',{}).items() if key in ('model','effort')}}}
-    if op == 'control_roundtrip':
+    if op in ('runtime_settings', 'control_roundtrip'):
         import native_features
         if not alive(control):
             raise ValueError('此会话没有正在运行的 CLI')
-        mode=x['request'].get('subtype')=='set_permission_mode'
-        if mode and x['request'].get('mode') not in ('default','auto','acceptEdits','plan'):
-            raise ValueError('无效的权限模式')
-        if not mode and x['request'].get('subtype') not in ('get_context_usage','background_tasks','stop_task','get_settings','apply_flag_settings',
-                'mcp_status','mcp_reconnect','get_skills_dialog','reload_skills','reload_plugins'):
+        applying = op == 'runtime_settings'
+        request = {'subtype': 'apply_flag_settings', 'settings': x['settings']} if applying else x['request']
+        kind = request.get('subtype')
+        if kind == 'set_permission_mode':
+            if request.get('mode') not in ('default', 'auto', 'acceptEdits', 'plan'):
+                raise ValueError('无效的权限模式')
+        elif kind not in ('get_context_usage', 'background_tasks', 'stop_task', 'get_settings', 'apply_flag_settings',
+                          'mcp_status', 'mcp_reconnect', 'get_skills_dialog', 'reload_skills', 'reload_plugins'):
             raise ValueError('Unknown native operation')
-        expected=x.get('expected_generation')
-        if expected and json.loads((control/'session.json').read_text()).get('generation')!=expected:
+
+        def generation():
+            return json.loads((control / 'session.json').read_text()).get('generation')
+
+        expected = x.get('expected_generation')
+        current = generation() if expected or applying else None
+        if expected and current != expected:
             raise ValueError('CLI 进程已变化，请重新读取当前设置')
-        value=native_features.control_roundtrip(control, x['request'], x.get('session_id'))
-        if expected and json.loads((control/'session.json').read_text()).get('generation')!=expected:
-            raise ValueError('CLI 进程已变化，请重新读取当前设置')
-        if x['request'].get('subtype')=='get_settings':
-            return {'applied':{key:item for key,item in value.get('applied',{}).items() if key in ('model','effort')}}
-        return value
+        identity = {'session_id': x.get('session_id'), 'expected_generation': current}
+        value = native_features.control_roundtrip(control, request, **identity)
+        if applying:
+            applied = value
+            value = native_features.control_roundtrip(control, {'subtype': 'get_settings'}, **identity)
+        if (expected or applying) and generation() != current:
+            raise ValueError('切换期间 CLI 进程已变化，请重新读取当前设置' if applying else 'CLI 进程已变化，请重新读取当前设置')
+        if applying or kind == 'get_settings':
+            value = {'applied': {k: v for k, v in value.get('applied', {}).items() if k in ('model', 'effort')}}
+        return {'application': applied, 'settings': value} if applying else value
     if op == 'project_files':
         if 'cwd' in x:
             if not os.environ.get('WEVIA_CLAUDE_STATE'):

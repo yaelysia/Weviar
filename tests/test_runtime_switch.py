@@ -44,6 +44,21 @@ class RuntimeSwitchCheck(fixtures.ProjectCase):
         self.assertLess(len(json.dumps(result)),200,'Unused settings and environment never travel in a UI reply')
         self.assertEqual(json.loads((control/'session.json').read_text())['generation'],'same')
 
+    def test_restarted_cli_never_receives_settings_for_the_previous_generation(self):
+        control = self.fixture.base / 'control'
+        control.mkdir()
+        send = native_features.control_roundtrip
+        def restart(*args, **kwargs):
+            bridge.save(control / 'session.json', {'generation': 'new', 'session_id': 'fixture'})
+            return send(*args, timeout=0, **kwargs)
+        bridge.save(control / 'session.json', {'generation': 'old', 'session_id': 'fixture'})
+        with patch.object(remote, 'session_paths', return_value=(self.fixture.base, self.fixture.cloud, control)), \
+                patch.object(remote, 'alive', return_value=True), patch.object(native_features, 'control_roundtrip', restart):
+            with self.assertRaisesRegex(ValueError, '会话已变化'):
+                remote.dispatch({'root':'fixture', 'op':'runtime_settings', 'session_id':'fixture',
+                                 'expected_generation':'old', 'settings':{'effortLevel':'high'}})
+        self.assertFalse(list((control / 'native-inbox').glob('*.json')))
+
     def test_worker_does_not_inject_pins_and_preserves_native_environment(self):
         control=self.fixture.base/'worker';control.mkdir();(control/'stream.jsonl').touch()
         config={'root':'fixture','model':'haiku','effort':'medium','system_prompt':'','mcp_url':'http://localhost/fixture','mcp_token':'test','tmux_session':'fixture'}

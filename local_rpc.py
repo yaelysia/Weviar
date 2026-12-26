@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import threading
 
+from remote_session import broker_version
+
 SERVER = None
 SERVER_STATE = None
 CONSOLE_DESCRIPTOR = None
@@ -19,11 +21,6 @@ INSIDE = threading.local()
 def wb():
     import workbench
     return workbench
-
-
-def eligible(operation, values):
-    return operation.startswith('project_sync_') or operation in ('capture','release','runtime_settings','control_roundtrip') or (
-        operation=='git_sync_action' and values.get('action') in ('check','describe'))
 
 
 def address():
@@ -65,7 +62,7 @@ def check_peer(stream):
 
 def request(project, operation, values):
     """Fallback only before sending; never replay a request with an uncertain result."""
-    if not eligible(operation,values) or getattr(INSIDE,'active',False) or SERVER_STATE==str(wb().STATE.absolute()):return None
+    if not broker_version(operation, values) or getattr(INSIDE,'active',False) or SERVER_STATE==str(wb().STATE.absolute()):return None
     path=address()
     try:check_private_path(path)
     except FileNotFoundError:return None
@@ -122,7 +119,7 @@ class Handler(socketserver.StreamRequestHandler):
                 result=CONSOLE_DESCRIPTOR
             else:
                 project=value['project'];values=value['values']
-                if not isinstance(values,dict) or not eligible(operation,values):raise ValueError('未知的本地连接代理操作')
+                if not isinstance(values,dict) or not broker_version(operation, values):raise ValueError('未知的本地连接代理操作')
                 wb().folder(project)
                 INSIDE.active=True
                 result=wb().rpc(project,operation,**values)

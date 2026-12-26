@@ -1,5 +1,6 @@
 """Live output transport and local view updates. Uses the existing SSH connection settings."""
 from collections import deque
+from functools import lru_cache
 import base64
 import json
 import os
@@ -63,6 +64,51 @@ def close_channels():
     for feed in feeds:feed.close()
 
 
+# 控制台和远端可能没有共享安装。启动脚本只从本次随附的固定模块加载代码。
+_LOAD = ("source=x.pop('_source'); "
+         "m=types.ModuleType('native_features'); exec(x.pop('_features_source',''),m.__dict__); sys.modules['native_features']=m; "
+         "a=types.ModuleType('attachments'); exec(x.pop('_attachments_source',''),a.__dict__); sys.modules['attachments']=a; "
+         "g=types.ModuleType('git_history'); exec(x.pop('_git_source',''),g.__dict__); sys.modules['git_history']=g; "
+         "scope={'__name__':'remote_session','_worker_source':source}; exec(compile(source,'remote_session.py','exec'),scope); ")
+SINGLE = ("import json,sys,types; x=json.load(sys.stdin); "
+          "u=types.ModuleType('cli_updates'); exec(x.pop('_updates_source',''),u.__dict__); sys.modules['cli_updates']=u; "
+          + _LOAD + "print(json.dumps(scope['dispatch'](x),ensure_ascii=False))")
+FOLLOW = ("import json,sys,types,base64,zlib; x=json.loads(sys.stdin.readline()); "
+          "x.update(json.loads(zlib.decompress(base64.b64decode(x.pop('_bundle'))))); "
+          "s=types.ModuleType('sync_runtime'); s.SOURCE=x.pop('_sync_source'); exec(s.SOURCE,s.__dict__); sys.modules['sync_runtime']=s; "
+          + _LOAD + "scope['follow'](x,request_stream=sys.stdin)")
+
+
+@lru_cache(maxsize=1)
+def _bundle(files):
+    data = json.dumps(dict(files), ensure_ascii=False).encode()
+    return base64.b64encode(zlib.compress(data)).decode()
+
+
+def frame_value(frame):
+    return json.loads(zlib.decompress(base64.b64decode(frame['chunk']))) if 'chunk' in frame else frame['value']
+
+
+def worker_sources(root, op=None, values=None):
+    def read(name):
+        return (root / name).read_text(encoding='utf-8')
+
+    sources = {'_source': read('remote_session.py')}
+    if op is None:
+        sources['_sync_source'] = read('sync_runtime.py')
+    if op is None or op == 'message' and values['message'].get('attachments'):
+        sources['_attachments_source'] = read('attachments.py')
+    if op in (None, 'session_operation', 'task_output', 'runtime_settings', 'control_roundtrip', 'recover_workbench_mcp'):
+        sources['_features_source'] = read('native_features.py')
+    if op in (None, 'capture', 'sync_apply') or op.startswith('git_sync_'):
+        sources['_git_source'] = read('git_history.py')
+    if op is None:
+        return {'_bundle': _bundle(tuple(sources.items()))}
+    if op.startswith('cli_update_'):
+        sources['_updates_source'] = read('cli_updates.py')
+    return sources
+
+
 class RemoteFollow:
     """Read durable remote log offsets over one SSH process, independently of CLI stdin."""
     def __init__(self, project_id, offset, wake, control_only=False):
@@ -79,33 +125,18 @@ class RemoteFollow:
         self.project_id = project_id
         self.control_only=control_only
         self.identity_fd = None
-        bootstrap = ("import json,sys,base64,zlib; x=json.loads(sys.stdin.readline()); "
-                     "x.update(json.loads(zlib.decompress(base64.b64decode(x.pop('_bundle'))))); source=x.pop('_source'); "
-                     "import types; s=types.ModuleType('sync_runtime'); s.SOURCE=x.pop('_sync_source'); exec(s.SOURCE,s.__dict__); sys.modules['sync_runtime']=s; "
-                     "import types; m=types.ModuleType('native_features'); exec(x.pop('_features_source'),m.__dict__); sys.modules['native_features']=m; "
-                     "a=types.ModuleType('attachments'); exec(x.pop('_attachments_source'),a.__dict__); sys.modules['attachments']=a; "
-                     "g=types.ModuleType('git_history'); exec(x.pop('_git_source'),g.__dict__); sys.modules['git_history']=g; "
-                     "scope={'__name__':'remote_session','_worker_source':source}; exec(compile(source,'remote_session.py','exec'),scope); "
-                     "scope['follow'](x,request_stream=sys.stdin)")
-        message = {'root':wb.state(project_id)['remote_root'], 'offset':offset,
-                   'control_only':control_only,
-                   'control_id':wb.state(project_id).get('control_id'),
-                   '_source':(wb.ROOT/'remote_session.py').read_text(encoding='utf-8'),
-                   '_sync_source':(wb.ROOT/'sync_runtime.py').read_text(encoding='utf-8'),
-                   '_attachments_source':(wb.ROOT/'attachments.py').read_text(encoding='utf-8'),
-                   '_features_source':(wb.ROOT/'native_features.py').read_text(encoding='utf-8'),
-                   '_git_source':(wb.ROOT/'git_history.py').read_text(encoding='utf-8')}
-        sources={key:message.pop(key) for key in list(message) if key.endswith('_source')}
-        message['_bundle']=base64.b64encode(zlib.compress(json.dumps(sources,ensure_ascii=False).encode(),6)).decode()
+        state = wb.state(project_id)
+        message = {'root': state['remote_root'], 'offset': offset, 'control_only': control_only,
+                   'control_id': state.get('control_id'), **worker_sources(wb.ROOT)}
         host = wb.config(project_id)['host']
         command = [*control_ssh(), host]
-        recovery = wb.state(project_id).get('connection_recovery') or {}
+        recovery = state.get('connection_recovery') or {}
         if (not wb.NODE_STATE and not control_only and bridge.SSH[0] == str(bridge.WINDOWS_SSH)
                 and host == wb.legacy_ssh_host(wb.STATE) and recovery.get('status') in ('connecting','retrying')
                 and recovery.get('attempt',0) % 2 == 1):
             command, self.identity_fd = direct_ssh.recovery_command(control_ssh(), host)
-        launch = ([sys.executable, '-u', '-c', bootstrap] if wb.NODE_STATE else
-                  [*command, 'python3 -u -c '+shlex.quote(bootstrap)])
+        launch = ([sys.executable, '-u', '-c', FOLLOW] if wb.NODE_STATE else
+                  [*command, 'python3 -u -c '+shlex.quote(FOLLOW)])
         try:
             self.process = subprocess.Popen(launch,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -153,7 +184,7 @@ class RemoteFollow:
                     if frame.get('type')=='rpc':
                         value=frame['value']
                         if 'chunk' in value:
-                            value={**value,'result':json.loads(zlib.decompress(base64.b64decode(value['chunk'])))}
+                            value = {**value, 'result': frame_value(value)}
                         with self.pending_lock:
                             pending=self.pending.get(value.get('request_id'))
                             if pending is not None:pending['value']=value;pending['ready'].set()
@@ -162,11 +193,11 @@ class RemoteFollow:
                         # transfer waits. Heartbeats must not fill the log queue
                         # and block the reader in front of a pending RPC reply.
                         if frame.get('type')=='status':
-                            self.status=json.loads(zlib.decompress(base64.b64decode(frame['chunk']))) if 'chunk' in frame else frame['value']
+                            self.status = frame_value(frame)
                         elif frame.get('type')!='data':raise ValueError('SSH 控制通道状态帧无效')
                         self.wake.set()
                     else:self._put(frame)
-        except (OSError, ValueError, zlib.error) as error:
+        except (OSError, KeyError, TypeError, ValueError, zlib.error) as error:
             self._put(error)
         finally:
             self._fail_pending('同步控制连接已断开，恢复后重新核对' if getattr(self,'control_only',False) else 'SSH 长连接已断开；设置结果尚未确认，请重新读取当前设置')
@@ -218,8 +249,8 @@ class RemoteFollow:
             raise subprocess.SubprocessError(str(frame) + (': '+detail if detail else ''))
         if frame.get('type') == 'status':
             try:
-                self.status = json.loads(zlib.decompress(base64.b64decode(frame['chunk']))) if 'chunk' in frame else frame['value']
-            except (KeyError,ValueError,zlib.error) as error:
+                self.status = frame_value(frame)
+            except (KeyError, TypeError, ValueError, zlib.error) as error:
                 raise subprocess.SubprocessError('SSH 状态帧无效，正在重新连接：'+str(error)) from error
         elif frame.get('type') == 'data' and self.status is not None:
             return {**self.status, **frame['value']}
