@@ -242,7 +242,7 @@ impl Runtime {
     pub(super) fn remove_history(&self,old:&[Value])->Result<()> {
         for row in old {
             let id=row["id"].as_str().filter(|id|valid_id(id)).context("复制任务编号无效。")?;
-            ensure!(row["phase"]!="running" && (row["mode"]!="native" || row["phase"]=="complete"),
+            ensure!(row["phase"]!="running" && (row["mode"]!="native" || row["phase"]=="complete" || row["checkpoint_discarded"]==true),
                 "未完成原生任务仍需保留恢复数据。");
             if row["mode"]=="native" || row["original_request"].is_object() {
                 let folder=self.state.join("storage-transfer-receipts");
@@ -745,6 +745,10 @@ impl Runtime {
             Some("storage-status") => self.status(),
             Some("storage-transfer-record") => self.transfer_record(request),
             Some("storage-results") => {self.verify_transfer_owner(request)?;self.results(request)},
+            Some("storage-discard") => {
+                self.verify_transfer_owner(request)?;
+                super::native_transfer::discard(self,request)
+            }
             Some("storage-cancel") => {
                 self.verify_transfer_owner(request)?;
                 let job = self.job(&request["job"])?;

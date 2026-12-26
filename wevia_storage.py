@@ -1153,7 +1153,8 @@ class Storage:
             terminal = [row for row in records if row['phase'] != 'running'
                         and row.get('purpose') != 'read' and not row.get('dispatch_request_id')
                         and (row.get('mode') in (None, 'segmented')
-                             or row.get('mode') == 'native' and row['phase'] == 'complete')]
+                             or row.get('mode') == 'native' and
+                             (row['phase'] == 'complete' or row.get('checkpoint_discarded') is True))]
             expired = terminal[max(0, 11 - running):]
             self.cloud.retain(expired, folder)
             now = time.time()

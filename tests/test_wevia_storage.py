@@ -344,13 +344,16 @@ class StorageTest(unittest.TestCase):
             cancelled = create(0, mode='native', phase='cancelled')
             done = create(1, mode='native', native_request={'source': 'existing'})
             other = create(2, mode='future-worker')
-            for i in range(3, 14):
+            discarded = create(14, mode='native', phase='cancelled', checkpoint_discarded=True)
+            for i in range(15, 26):
                 create(i)
             with patch.object(storage.subprocess, 'Popen', side_effect=OSError('test')), self.assertRaises(OSError):
                 api.start_copy(['rclone'], {}, 'test', '/test', None)
             for task in (cancelled, other):
                 self.assertTrue((task / 'checkpoint').exists())
             self.assertFalse(done.exists())
+            self.assertFalse(discarded.exists())
+            self.assertTrue(json.loads((state / 'storage-transfer-receipts' / (discarded.name + '.json')).read_text())['checkpoint_discarded'])
             receipt = json.loads((state / 'storage-transfer-receipts' / (done.name + '.json')).read_text())
             self.assertTrue(receipt['history_pruned'])
             self.assertEqual(receipt['native_request']['source'], 'existing')

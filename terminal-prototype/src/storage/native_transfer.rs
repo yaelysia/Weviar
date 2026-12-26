@@ -35,6 +35,40 @@ fn native_identity(member:&MemberRef,location:&Value)->Result<(String,String)> {
     Ok((format!("native:{}/{}/{}/{}",member.member,member.incarnation,object.root,object.grant_version),"/".into()))
 }
 
+fn resumable(row:&Value)->bool {
+    row["checkpoint_discarded"]!=true && row["discarding"]!=true
+}
+
+// Mark the intent before touching private staging. A crash during removal may
+// leave some bytes to clean, but must never authorize resuming a partial tree.
+pub(super) fn discard(rt:&Runtime,request:&Value)->Result<Value> {
+    ensure!(request["task_scope"]=="local","只能在执行桌面放弃恢复。");
+    let id=request["job"].as_str().filter(|s|token(s)).context("复制任务编号无效。")?;
+    let attempt=request["attempt"].as_u64().context("缺少复制尝试编号。")?;
+    let _jobs=rt.jobs.lock().unwrap();
+    let mut row=rt.task_record(id)?.context("找不到复制任务。")?;
+    ensure!(row["mode"]=="native" && matches!(row["phase"].as_str(),Some("cancelled"|"error"))
+        && row["attempt"].as_u64().unwrap_or(0)==attempt,"任务状态已变化，请刷新后核对。");
+    if row["checkpoint_discarded"]==true {return Ok(json!({"discarded":true}));}
+    let folder=rt.folder().join(id);
+    let worker=OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(folder.join("worker.lock"))?;
+    ensure!(worker.try_lock().is_ok(),"原任务仍在退出，请稍后重试。");
+    let file=folder.join("job.json");
+    row["discarding"]=json!(true);
+    super::lifetime::persist(&file,&row)?;
+    for name in ["files","cloud-source"] {
+        let path=folder.join(name);
+        if path.try_exists()? {fs::remove_dir_all(path)?;}
+    }
+    let ready=folder.join("cloud-ready.json");
+    if ready.try_exists()? {fs::remove_file(ready)?;}
+    row.as_object_mut().unwrap().remove("discarding");
+    row["checkpoint_discarded"]=json!(true);
+    super::lifetime::persist(&file,&row)?;
+    Ok(json!({"discarded":true}))
+}
+
 pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
     ensure!(source_member.is_some()!=dest_member.is_some(),"请选择手机与实际执行桌面之间的复制。");
     let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
@@ -46,6 +80,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
     let existing=rt.task_record(&id)?;
     if let Some(old)=&existing {
         ensure!(fingerprint(&old["native_request"])==request_fingerprint,"同一复制请求ID不能用于不同来源或目标。");
+        ensure!(req["resume"]!=true || resumable(old),"此任务已放弃恢复，请新建复制任务。");
         if req["resume"]!=true || old["phase"]=="running" || old["phase"]=="complete" {
             return Ok(json!({"job":id,"task_scope":"local","phase":old["phase"],"replayed":true}));
         }
@@ -112,6 +147,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let latest=rt.task_record(&id)?;
         if let Some(current)=&latest {
             ensure!(fingerprint(&current["native_request"])==request_fingerprint,"同一请求ID参数冲突。");
+            ensure!(req["resume"]!=true || resumable(current),"此任务已放弃恢复，请新建复制任务。");
             if current["phase"]=="running" || current["phase"]=="complete" || req["resume"]!=true {
                 return Ok(json!({"job":id,"task_scope":"local","phase":current["phase"],"replayed":true}));
             }
@@ -606,6 +642,40 @@ mod tests {
             assert!(prepare_cloud(&plan,folder,&destination,&log).is_err());
             fs::remove_file(destination.join("b"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn discard_only_removes_the_selected_inactive_private_checkpoint() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
+        let id="c".repeat(32);
+        let folder=rt.folder().join(&id);
+        let target=temp.path().join("published");
+        fs::write(&target,b"keep")?;
+        for name in ["files","cloud-source"] {
+            fs::create_dir_all(folder.join(name))?;
+            fs::write(folder.join(name).join("chunk"),b"private")?;
+        }
+        let row=json!({"id":id,"mode":"native","phase":"cancelled","attempt":2,"target":target});
+        super::super::lifetime::persist(&folder.join("job.json"),&row)?;
+        let mut req=json!({"job":id,"attempt":1,"task_scope":"local"});
+        assert!(discard(&rt,&req).is_err());
+        req["attempt"]=json!(2);
+        let worker=File::create(folder.join("worker.lock"))?;
+        worker.lock()?;
+        assert!(discard(&rt,&req).is_err());
+        drop(worker);
+        assert!(resumable(&rt.task_record(&id)?.unwrap()));
+        assert!(folder.join("files/chunk").exists());
+        discard(&rt,&req)?;
+        assert!(!folder.join("files").exists() && !folder.join("cloud-source").exists());
+        assert_eq!(fs::read(target)?,b"keep");
+        let row=rt.task_record(&id)?.unwrap();
+        assert!(!resumable(&row));
+        rt.remove_history(&[row])?;
+        assert!(!resumable(&rt.task_record(&id)?.unwrap()));
+        discard(&rt,&req)?;
         Ok(())
     }
 

@@ -988,7 +988,7 @@ pub(super) fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
     }
     let running = jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] == "running").count();
     jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] != "running"
-        && (row["mode"]!="native" || row["phase"]=="complete"))
+        && (row["mode"]!="native" || row["phase"]=="complete" || row["checkpoint_discarded"]==true))
         .skip(11usize.saturating_sub(running)).cloned().collect()
 }
 

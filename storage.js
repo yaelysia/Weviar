@@ -1624,6 +1624,10 @@ const storageView = (() => {
         const strand = make('span', 'strand', make('i')), text = make('span', 'sub grow'), files = make('div', 'job-files');
         const target = () => jobs.get(key), queued = () => queue.find(row => row.key === key);
         const stop = textButton('停止', () => { const job = target(); if (job) cancelJob(job); }, 'btn plain');
+        const discard = textButton('放弃恢复', () => {
+            const job = target();
+            if (job) discardCheckpoint(job);
+        }, 'btn plain');
         const expand = textButton('文件明细', () => {
             if (detail?.key === key) { detail = null; drawJobs(); }
             else if (target()) loadDetails(target());
@@ -1646,8 +1650,8 @@ const storageView = (() => {
         }, 'btn plain');
         strand.setAttribute('role', 'progressbar');
         strand.setAttribute('aria-label', '复制进度');
-        const root = make('div', 'job', make('div', 'line', name, state), ends, path, make('div', 'line', text, stop, expand, again, drop), files);
-        return {root, name, state, ends, path, strand, text, stop, expand, again, drop, files, endStamp: '', detail: null, loading: null};
+        const root = make('div', 'job', make('div', 'line', name, state), ends, path, make('div', 'line', text, stop, discard, expand, again, drop), files);
+        return {root, name, state, ends, path, strand, text, stop, discard, expand, again, drop, files, endStamp: '', detail: null, loading: null};
     }
     function drawJob(row, item, key) {
         const waiting = !item.phase, job = waiting ? {name: item.item.name, source: item.item.source, destination: item.destination} : item;
@@ -1675,6 +1679,9 @@ const storageView = (() => {
             : transferNote(job));
         row.stop.hidden = waiting || job.phase !== 'running';
         row.stop.disabled = cancelling.has(key);
+        row.discard.hidden = waiting || job.mode !== 'native' || isDispatch(job) ||
+            !['cancelled','error'].includes(job.phase) || job.checkpoint_discarded === true;
+        row.discard.disabled = cancelling.has(key);
         row.expand.hidden = waiting;
         row.again.hidden = !waiting || !item.error;
         row.drop.hidden = !waiting || !!item.submitting;
@@ -1757,6 +1764,22 @@ const storageView = (() => {
         try {
             await api({action: 'storage-cancel', ...jobRequest(job)});
             notify('正在停止复制 ' + job.name);
+            await refreshStatus();
+        } catch (error) { notify(error.message, 'danger'); }
+        finally { cancelling.delete(key); drawJobs(); }
+    }
+
+    async function discardCheckpoint(job) {
+        const key = jobKey(job);
+        if (cancelling.has(key) || !await WeviarUI.confirm({title: '放弃恢复“' + job.name + '”？',
+            description: '清除本机暂存的分块和云盘下载。已复制到目标的文件会保留。之后需要新建复制任务。',
+            confirmLabel: '放弃恢复'})) return;
+        cancelling.add(key);
+        drawJobs();
+        try {
+            const result = await api({action: 'storage-discard', ...jobRequest(job), attempt: job.attempt || 0});
+            if (!result.discarded) throw new Error('未确认暂存是否已清除，请刷新后核对。');
+            notify('已清除本机暂存 ' + job.name, 'good');
             await refreshStatus();
         } catch (error) { notify(error.message, 'danger'); }
         finally { cancelling.delete(key); drawJobs(); }
