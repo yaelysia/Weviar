@@ -23,7 +23,7 @@ pub(crate) fn digest(value: &impl Serialize) -> Result<String> {
     let mut value = serde_json::to_value(value)?;
     // Preserve the v1 digest even if a consumer selects preserve_order.
     value.sort_all_objects();
-    Ok(identity::hash(&serde_json::to_vec(&value)?))
+    identity::json_hash(&value)
 }
 
 fn read_record(path: &Path) -> Result<Option<Record>> {

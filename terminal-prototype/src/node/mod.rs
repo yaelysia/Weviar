@@ -1,7 +1,6 @@
 //! Node installation layout and lifecycle shared by the launcher and updater.
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -365,13 +364,13 @@ impl LocalNode {
 pub fn state_id(path: &Path) -> Result<String> {
     let normalized = dunce::canonicalize(path)?;
     #[cfg(windows)]
-    let bytes = normalized.to_string_lossy().to_lowercase().into_bytes();
+    let bytes = &normalized.to_string_lossy().to_lowercase().into_bytes();
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
         normalized.as_os_str().as_bytes()
     };
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(weviar_core::identity::hash(bytes))
 }
 
 pub fn read_pid(state: &Path) -> Result<Option<u32>> {

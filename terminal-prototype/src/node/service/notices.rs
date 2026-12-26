@@ -4,7 +4,6 @@
 use super::{dispatch::terminal_record, manage::Host, mcp, Node};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -83,7 +82,7 @@ impl Notices {
         self.resume(node);
         task["id"].as_str().context("任务缺少 ID")?;
         // The same request ID can belong to unrelated devices or task kinds.
-        let id = format!("{:x}", Sha256::digest(serde_json::to_vec(task)?));
+        let id = weviar_core::identity::json_hash(task)?;
         let mut pending = self.pending.lock().unwrap();
         let pending = pending.as_mut().context("完成通知尚未就绪")?;
         let path = self.directory.join(format!("{id}.json"));

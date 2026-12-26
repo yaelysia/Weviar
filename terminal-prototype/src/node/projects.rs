@@ -26,9 +26,7 @@ pub(super) struct CatalogSnapshot {
 }
 impl CatalogSnapshot {
     fn new(table: Catalog) -> Result<Arc<Self>> {
-        let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &table)?;
-        let digest = format!("{:x}", hash.finalize());
+        let digest = weviar_core::identity::json_hash(&table)?;
         Ok(Arc::new(Self { table, digest }))
     }
 }

@@ -7,7 +7,6 @@ use crate::{node::{self, json_file, mesh, state_id, windows_ssh::{interactive_de
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString, c_void},
@@ -417,7 +416,7 @@ struct Job {
 
 impl Job {
     fn digest(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(&self.wanted, &self.migrated))?)))
+        weviar_core::identity::json_hash(&(&self.wanted, &self.migrated))
     }
     fn status_file(&self) -> &'static str {
         if self.wanted.is_some() { "status.json" } else { "check.json" }

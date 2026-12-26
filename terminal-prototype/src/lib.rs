@@ -274,6 +274,7 @@ impl Drop for Session {
 pub mod system;
 
 mod panel;
+mod python_json;
 
 pub mod agent;
 pub mod peer_control;

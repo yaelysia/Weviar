@@ -7,7 +7,7 @@ use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},
     sync::atomic::Ordering};
-use weviar_core::identity::MemberRef;
+use weviar_core::identity::{json_hash, MemberRef};
 
 fn fingerprint(req:&Value)->Value {
     let mut value=copy::original(req);
@@ -20,7 +20,6 @@ fn fingerprint(req:&Value)->Value {
     }
     value
 }
-fn key(value:&Value)->Result<String> {Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))}
 fn child_name(name:&str)->Result<()> {
     ensure!(!name.is_empty()&&!matches!(name,"."|"..")&&!name.contains(['/','\\','\0'])
         && !name.chars().any(char::is_control),"来源名称不能成为一个目标文件名。");
@@ -285,7 +284,7 @@ impl Worker<'_> {
     }
     async fn pull_file(&mut self,entry:&Value,target:&Path)->Result<()> {
         self.check()?;let refvalue=&entry["object"];
-        let file_key=key(&json!([refvalue,target]))?;let mut receipt=self.load(&file_key)?;
+        let file_key=json_hash(&json!([refvalue,target]))?;let mut receipt=self.load(&file_key)?;
         if receipt["state"]=="completed" {
             ensure!(file_meta(target)?==receipt["target"],"已完成目标被改动，未覆盖。");self.bytes+=receipt["bytes"].as_u64().unwrap_or(0);return Ok(());
         }
@@ -370,7 +369,7 @@ impl Worker<'_> {
         ensure!(file_meta(path)?==*meta, "校验期间来源已变化，未续写。");
         let request=native_client::data_request(&rclone::token()?,json!({"method":"resume_write",
             "intent_id":intent,"previous":previous,"offset":offset,"length":size-offset,
-            "prefix_sha256":format!("{:x}",hash.finalize())}))?;
+            "prefix_sha256":weviar_core::identity::hex(&hash.finalize())}))?;
         let base=self.bytes+offset;
         let log=self.log;
         let mut progress=|bytes|log_event(log,&path.to_string_lossy(),"正在续写文件",base+bytes);
@@ -384,7 +383,7 @@ impl Worker<'_> {
     }
     async fn push_file(&mut self,path:&Path,parent:&Value)->Result<()> {
         self.check()?;let meta=file_meta(path)?;let name=path.file_name().and_then(|v|v.to_str()).context("来源文件名无效。")?;child_name(name)?;
-        let file_key=key(&json!([path,parent]))?;let mut saved=self.load(&file_key)?;
+        let file_key=json_hash(&json!([path,parent]))?;let mut saved=self.load(&file_key)?;
         if !saved.is_null(){ensure!(saved["source"]==meta,"恢复时来源已变化，请新建复制任务。");}
         if saved["state"]=="completed"{
             self.verify_completed(&saved["object"],meta["size"].as_u64().unwrap()).await?;
@@ -444,7 +443,7 @@ impl Worker<'_> {
             self.check()?;ensure!(depth<=64,"目录层级超过支持范围。");
             if !directory{self.push_file(&path,&parent).await?;continue}
             let name=path.file_name().and_then(|v|v.to_str()).context("来源目录名无效。")?;child_name(name)?;
-            let id=format!("d-{}-{}",&self.id,&key(&json!([&path,&parent]))?[..16]);
+            let id=format!("d-{}-{}",&self.id,&json_hash(&json!([&path,&parent]))?[..16]);
             let made=self.control(&id,json!({"method":"storage.mkdir","parent":parent,"name":name})).await?;
             ensure!(made["object"].is_object(),"提供方未返回已创建目录。");
             for child in fs::read_dir(path)? {

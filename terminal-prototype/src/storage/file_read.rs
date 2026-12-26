@@ -5,7 +5,6 @@ use super::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -42,7 +41,7 @@ struct Snapshot {
 impl Snapshot {
     fn capture(mut bytes: Vec<u8>, metadata: Value, sampled_at: f64) -> Result<Self> {
         let size = bytes.len();
-        let revision = format!("{:x}", Sha256::digest(&bytes));
+        let revision = weviar_core::identity::hash(&bytes);
         let (text, encoding) = match bytes.as_slice() {
             [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
                 ensure!(rest.len() % 2 == 0, "UTF-16 文件在字符中途结束。");

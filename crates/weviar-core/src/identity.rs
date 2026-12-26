@@ -260,13 +260,18 @@ pub fn verify_prefixed(member: &str, context: &[u8], data: &[u8], sig: &str) -> 
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
+    push_hex(&mut text, bytes);
+    text
+}
+
+#[inline]
+pub fn push_hex(text: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8] = b"0123456789abcdef";
     for &byte in bytes {
         text.push(DIGITS[(byte >> 4) as usize] as char);
         text.push(DIGITS[(byte & 15) as usize] as char);
     }
-    text
 }
 
 pub fn random_hex<const N: usize>() -> std::io::Result<String> {
@@ -282,6 +287,14 @@ pub fn lower_hex_digits(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 pub fn hash(bytes: &[u8]) -> String { hex(&Sha256::digest(bytes)) }
+
+/// Hash the serialized bytes in the caller's field order without building a second copy.
+pub fn json_hash(value: &impl Serialize) -> Result<String> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, value)?;
+    Ok(hex(&digest.finalize()))
+}
+
 fn member_bytes(s: &str) -> Result<[u8;32]> {
     ensure!(hex_id(s,64), "成员公钥无效。");
     let mut out = [0;32];

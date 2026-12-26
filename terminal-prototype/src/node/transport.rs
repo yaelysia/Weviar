@@ -239,7 +239,7 @@ pub(crate) fn ssh_binding(local:&super::mesh::Profile,target:&super::mesh::Profi
         digest.update(&profile.member);
         digest.update(&profile.incarnation);
     }
-    format!("{:x}",digest.finalize())
+    weviar_core::identity::hex(&digest.finalize())
 }
 
 pub(crate) fn member_known_hosts(state: &Path, endpoint: &str, incarnation: &str) -> PathBuf {
@@ -451,7 +451,7 @@ impl Transport {
                     .take((32 << 20) + 1)
                     .read_to_end(&mut data)?;
                 ensure!(
-                    format!("{:x}", Sha256::digest(&data)) == checksum,
+                    weviar_core::identity::hash(&data) == checksum,
                     "官方 Pigeons 安装包的 SHA-256 不一致。"
                 );
                 let mut image = Vec::new();

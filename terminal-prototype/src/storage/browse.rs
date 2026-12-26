@@ -141,22 +141,9 @@ impl Cache {
     }
 }
 
-fn digest(values: &[Value]) -> Result<String> {
-    // Existing Python cursors use JSON ensure_ascii=True with a space after each comma.
-    let mut items = Vec::new();
-    for value in values {
-        let mut s = String::new();
-        for c in serde_json::to_string(value)?.chars() {
-            if (c as u32) < 127 {
-                s.push(c);
-            } else {
-                for cp in c.encode_utf16(&mut [0; 2]) {
-                    s.push_str(&format!("\\u{cp:04x}"));
-                }
-            }
-        }
-        items.push(s);
-    }
+fn digest(values: &[Option<&str>]) -> Result<String> {
+    // Existing Python cursors include a space after each comma.
+    let items = values.iter().map(crate::python_json::ascii).collect::<Result<Vec<_>, _>>()?;
     let mut hash = Blake2sVar::new(12).unwrap();
     hash.update(format!("[{}]", items.join(", ")).as_bytes());
     let mut out = [0; 12];
@@ -238,14 +225,9 @@ impl Runtime {
             vec![]
         };
         let loc = locations::resolve(self, host, v, &mut env, &names)?;
-        let connection = loc.peer.as_ref().map(|p| p.connection.clone());
+        let connection = loc.peer.as_ref().map(|p| p.connection.as_str());
         let id = digest(&[
-            json!(loc.source),
-            json!(loc.path),
-            json!(query),
-            json!(sort),
-            json!(order),
-            json!(connection),
+            Some(&loc.source), Some(&loc.path), Some(&query), Some(sort), Some(order), connection,
         ])?;
         let legacy = col == Column::Name && !desc && query.is_empty();
         let a = &req["after"];

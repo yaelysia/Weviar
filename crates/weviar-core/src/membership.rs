@@ -5,7 +5,6 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const MAGIC: &[u8; 4] = b"WVM1";
@@ -108,13 +107,7 @@ pub fn nonce() -> Result<String> {
     Ok(identity::random_hex::<32>()?)
 }
 
-pub use identity::hex_id as hex;
-
-pub fn digest(proof: &impl Serialize) -> Result<String> {
-    let mut hash = Sha256::new();
-    serde_json::to_writer(&mut hash, proof)?;
-    Ok(format!("{:x}", hash.finalize()))
-}
+pub use identity::{hex_id as hex, json_hash as digest};
 
 pub fn transcript(role: &str, h: &Hello, n: &str, hash: &str, proof_hash: &str) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&("wevia-member-stream-v1",role,h,n,hash,proof_hash))?)

@@ -8,7 +8,6 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -216,8 +215,7 @@ const PROBE_WRITE_INTERVAL: Duration = Duration::from_secs(2);
 const RETIRED_LIMIT: usize = 4096;
 const RETIRED_BATCH: usize = 96;
 fn retirement_digest(ids: &BTreeSet<String>) -> String {
-    let bytes = serde_json::to_vec(ids).expect("serializable retirement IDs");
-    format!("{:x}", Sha256::digest(bytes))
+    weviar_core::identity::json_hash(ids).expect("serializable retirement IDs")
 }
 
 fn retirement_ids(value: &Value, limit: usize) -> Result<BTreeSet<String>> {

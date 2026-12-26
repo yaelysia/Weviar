@@ -4,9 +4,8 @@ use super::Node;
 use crate::node::{self,mesh};
 use anyhow::{anyhow,bail,ensure,Context,Result};
 use serde_json::{json,Value};
-use sha2::{Digest,Sha256};
 use std::{fs,path::{Path,PathBuf},sync::{Arc,Weak}};
-use weviar_core::{identity::MemberRef,content::ContentOperation,
+use weviar_core::{identity::{MemberRef, json_hash},content::ContentOperation,
     rpc::{RpcError,ErrorCode},
     storage::{StorageDispatcher,StorageProvider,StorageContext,StorageOperation,StorageFuture,
         ObjectRef,ReadRequest,WriteRequest,ReadStream,WriteStream}};
@@ -22,7 +21,6 @@ fn control_failure(error: anyhow::Error) -> RpcError {
     failure(error)
 }
 
-fn digest(value:&Value)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))}
 fn durable(path:&Path,value:&Value)->Result<()> {mesh::durable_replace(path,&serde_json::to_vec(value)?)}
 
 // Keep the original transfer IDs with the message. Querying a receipt never
@@ -74,7 +72,7 @@ impl Node {
     fn reference_for(&self,location:&Value,version:Option<String>)->Result<ObjectRef>{
         let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
         let owner=MemberRef::from(&profile);
-        let object_id=digest(&json!([owner,location]))?;
+        let object_id=json_hash(&json!([owner,location]))?;
         let path=self.native_object_folder()?.join(format!("{object_id}.json"));
         if !path.exists(){durable(&path,&json!({"owner":owner,"location":location}))?;}
         Ok(ObjectRef{owner,root:"desktop".into(),grant_version:1,object_id,version})
@@ -90,7 +88,7 @@ impl Node {
         Ok(entry["location"].clone())
     }
     pub(super) fn native_entry(&self,location:&Value,mut entry:Value)->Result<Value>{
-        let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
+        let version=if entry["directory"]==false{Some(json_hash(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
         entry["object"]=json!(self.reference_for(location,version.clone())?);
         entry["version"]=json!(version);
         // Desktop paths already belong to the existing fixed-account storage
@@ -270,7 +268,7 @@ impl Node {
         let folder=self.state.join("native-content");node::private_directory(&folder)?;
         let item_id=|id:&str|->Result<PathBuf>{
             ensure!(!id.is_empty()&&id.len()<=128&&id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),"内容ID无效。");
-            Ok(folder.join(format!("{}.json",digest(&json!([context.member,id]))?)))
+            Ok(folder.join(format!("{}.json",json_hash(&json!([context.member,id]))?)))
         };
         match operation {
             ContentOperation::Receive{item}=>{

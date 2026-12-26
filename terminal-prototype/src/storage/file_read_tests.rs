@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use super::super::runtime::Peer;
 #[cfg(unix)]
 use super::super::cloud;

@@ -1,9 +1,7 @@
 //! Public device metadata, separate from authenticated SSH pairing state.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod ffi;
@@ -163,19 +161,9 @@ impl Directory {
 
     pub fn snapshot(&self, changed: bool) -> Snapshot<'_> {
         let rows: Vec<_> = self.rows.values().collect();
-        // Python's protocol uses json.dumps(..., sort_keys=True, ensure_ascii=True).
-        let utf8 = serde_json::to_string(&rows).expect("serializable records");
-        let mut canonical = String::with_capacity(utf8.len());
-        for c in utf8.chars() {
-            if c.is_ascii() {
-                canonical.push(c);
-            } else {
-                for unit in c.encode_utf16(&mut [0; 2]).iter() {
-                    let _ = write!(canonical, "\\u{unit:04x}");
-                }
-            }
-        }
-        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        // Field order matches sort_keys=True. The directory uses compact separators.
+        let canonical = crate::python_json::ascii(&rows).expect("serializable records");
+        let digest = weviar_core::identity::hash(canonical.as_bytes());
         Snapshot {
             rows,
             digest,
