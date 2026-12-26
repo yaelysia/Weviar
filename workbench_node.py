@@ -145,6 +145,12 @@ def save(path, value):
     atomic(path, (json.dumps(value, ensure_ascii=False) + '\n').encode())
 
 
+def save_receiver(path, enabled, port):
+    settings = load(path, {})
+    settings.update(enabled=enabled, port=port)
+    save(path, settings)
+
+
 def peer_input(endpoint, user):
     if not isinstance(endpoint, str) or not ENDPOINT.fullmatch(endpoint):
         raise ValueError('请输入完整的 Pigeons 设备 ID。')
@@ -585,6 +591,10 @@ class Node:
                     stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10, **BACKGROUND,
                 )
 
+    def set_disabled_port(self, port):
+        save_receiver(self.receiver, False, port)
+        self.listen_port = port
+
     def start_receiver(self, port):
         if self.roost and self.roost.poll() is None:
             if self.listen_port == port:
@@ -610,7 +620,7 @@ class Node:
             if self.receiver_status()[1]:
                 self.receiver_enabled = True
                 self.receiver_backoff = 2
-                save(self.receiver, {'enabled': True, 'port': port})
+                save_receiver(self.receiver, True, port)
                 return
             if self.roost.poll() is not None:
                 break
@@ -637,7 +647,7 @@ class Node:
         self.close_receiver()
         if WINDOWS:
             (self.state / 'roost.pid').unlink(missing_ok=True)
-        save(self.receiver, {'enabled': False, 'port': self.listen_port})
+        self.set_disabled_port(self.listen_port)
 
     def detect_agents(self):
         def responds(command):
@@ -1566,7 +1576,7 @@ def main():
     if args.ssh_port is not None:
         if not 1 <= args.ssh_port <= 65535:
             parser.error('--ssh-port must be between 1 and 65535')
-        save(state / 'receiver.json', {'enabled': True, 'port': args.ssh_port})
+        save_receiver(state / 'receiver.json', True, args.ssh_port)
     if args.offer is not None:
         save(state / 'providers.json', args.offer)
     if args.action == 'terminal':
