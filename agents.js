@@ -742,7 +742,14 @@ function createAgentPage(request){
             perm:want.perm??sameAgent?.perm??(provider==='codex'?'auto':'')});
         if(p.cc)p.project=feed.source(place.device,'claude')?.projects?.find(row=>row.workspace===p.dir)||null;
         const swapping=from && draftKey(from)!==draftKey(p);
-        if(swapping){stashRecovery(from);remember();}
+        // Keep an in-progress prompt while its author chooses a working
+        // folder in this composer. Never carry a restored draft, attachment,
+        // project-bound prompt or a prompt across owners/providers.
+        const moving=swapping && !from.binding && !from.projectId && !from.thread && !from.task &&
+            from.provider===p.provider && JSON.stringify(from.owner)===JSON.stringify(p.owner) &&
+            !from.files.length && !from.sending && !from.unconfirmed && !from.otherDraft &&
+            !drafts.has(draftKey(from)) && ui('prompt').value && !files.has(draftKey(p)) && !readDraft(draftKey(p));
+        if(swapping && !moving){stashRecovery(from);remember();}
         if(from){stopFollowing();clearTimeout(from.modelTimer);}
         page=p;
         if(p.projectId && !place.binding){
@@ -758,7 +765,7 @@ function createAgentPage(request){
                 tools.choices(p);
             });
         }
-        if(swapping){
+        if(swapping && !moving){
             p.files=files.get(draftKey(p))||[];
             ui('prompt').value=readDraft(draftKey(p));
             restoreRecovery(p);
@@ -970,15 +977,24 @@ function createAgentPage(request){
             const text={'':'全部',wait:'等你确认',busy:'处理中'}[state]+(count?' '+count:'');
             if(control.textContent!==text)control.textContent=text;
         }
+        // A directory can have a project label without granting the
+        // conversation access to other project directories.
+        const directories=new Map();
+        for(const group of feed.groups())for(const dir of group.directories){
+            if(!dir.target)continue;
+            const key=JSON.stringify([dir.deviceId,dir.project.working_directory]);
+            directories.set(key,directories.has(key)?null:group.name);
+        }
+        const directoryName=row=>directories.get(JSON.stringify([row.device,row.workspace]));
         const rows=picked.filter(row=>!view.state||kind(row)===view.state), groups=new Map();
-        const label=view.by==='device'?row=>deviceName(row.device):view.by==='project'?row=>row.binding?.name||'没有关联项目':row=>dayGroup(row.time);
+        const label=view.by==='device'?row=>deviceName(row.device):view.by==='project'?row=>row.binding?.name||directoryName(row)||'没有关联项目':row=>dayGroup(row.time);
         for(const row of rows){const key=label(row);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(row);}
         const nodes=[], used=new Set();
         for(const [name,list] of groups){
             used.add('g/'+name);
             nodes.push(keep('g/'+name,name,()=>create('p','','group'),node=>{node.textContent=name;}));
             for(const row of list){
-                const state=sessionState(row), project=row.binding?.name, place=project||folderName(row.workspace), when=WeviarUI.when(row.time);
+                const state=sessionState(row), project=row.binding?.name, place=project||(directoryName(row)?directoryName(row)+' 目录':folderName(row.workspace)), when=WeviarUI.when(row.time);
                 used.add(row.key);
                 nodes.push(keep(row.key,JSON.stringify([row.title,row.label,place,state,when,deviceName(row.device),row.offline,row.id]),()=>link('','item'),node=>{
                     node.href='#/sessions/'+[row.device,...(row.id?[row.provider,row.id]:['task',row.task.id])].map(encodeURIComponent).join('/');
