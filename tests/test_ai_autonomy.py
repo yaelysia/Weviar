@@ -1,7 +1,6 @@
 """Synthetic AI provider, real owner HTTP, isolated stores and signed member identities."""
 import json
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -722,9 +721,7 @@ class AssistantTest(unittest.TestCase):
 
     def paired(self):
         from tests.test_native_mesh import CatalogNode
-        routes = tempfile.TemporaryDirectory()
-        self.addCleanup(routes.cleanup)
-        self.a, b = [CatalogNode(self, routes.name, label) for label in "ab"]
+        self.a, b = CatalogNode.group(self, "ab")
         self.a.forward_to(b)
         self.a.create_mesh(b)
         b.wait_for_mesh(lambda m: len(m["members"]) == 2)
@@ -831,9 +828,7 @@ class AssistantTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
     def test_shared_holder_survives_owner_shutdown(self):
         from tests.test_native_mesh import CatalogNode
-        routes = tempfile.TemporaryDirectory()
-        self.addCleanup(routes.cleanup)
-        self.a, b, c = [CatalogNode(self, routes.name, label) for label in "abc"]
+        self.a, b, c = CatalogNode.group(self, "abc")
         self.a.forward_to(b)
         c.forward_to(b)
         self.a.create_mesh(b, c)

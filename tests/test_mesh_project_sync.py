@@ -1,9 +1,7 @@
 """Real signed member traffic with faults only in the fixture byte relay."""
 import json
 import os
-from pathlib import Path
 import sys
-import tempfile
 import unittest
 
 from tests import wait_for
@@ -68,87 +66,84 @@ class ProjectSyncTest(unittest.TestCase):
         return json.loads(body)['mesh']
 
     def test_interrupted_return_retries_without_blocking_member_revocation(self):
-        with tempfile.TemporaryDirectory() as directory:
-            routes = Path(directory)
-            a, b, c = (CatalogNode(self, routes, letter) for letter in 'abc')
-            a.op('mesh-create')
-            for node in (b, c):
-                a.op('mesh-accept', code=node.op('mesh-join-request')['code'])
-            wait_for(lambda: all(len(self.mesh(n)['members']) == 3 for n in (a, b, c)))
-            def settled():
-                return all(row['phase'] == 'applied' for node in (a, b, c)
-                           for row in self.mesh(node)['project_sync'].values())
-            wait_for(settled)
+        a, b, c = CatalogNode.group(self, 'abc')
+        routes = a.routes
+        a.create_mesh(b, c)
+        wait_for(lambda: all(len(self.mesh(n)['members']) == 3 for n in (a, b, c)))
+        def settled():
+            return all(row['phase'] == 'applied' for node in (a, b, c)
+                       for row in self.mesh(node)['project_sync'].values())
+        wait_for(settled)
 
-            script = PIGEONS.replace('        sources = [s, 0]',
-                                     PROJECT_FAULT + '\n        sources = [s, 0]').replace(
-                "elif sys.argv[1:3] == ['fly','--stdio']:",
-                "elif sys.argv[1:3] == ['fly','--stdio']:\n" + BLOCK_DIRECTION)
-            for node in (a, b, c):
-                (node.state / 'pigeons').write_text('#!' + sys.executable + '\n' + script)
-            control = routes / ('project-once-' + a.endpoint + '-' + b.endpoint)
-            reached = control.with_suffix('.reached')
-            blocked = [routes / ('project-block-' + source.endpoint + '-' + target.endpoint)
-                       for source in (a, b, c) for target in (a, b, c)
-                       if source is not target and (source, target) != (a, b)]
-            def arm(mode):
-                # Once existing exchanges have finished, isolate A -> B until
-                # the fault is reached. Otherwise B can obtain the same table
-                # via B -> A or C first, legitimately skipping table transfer.
-                wait_for(settled)
+        script = PIGEONS.replace('        sources = [s, 0]',
+                                 PROJECT_FAULT + '\n        sources = [s, 0]').replace(
+            "elif sys.argv[1:3] == ['fly','--stdio']:",
+            "elif sys.argv[1:3] == ['fly','--stdio']:\n" + BLOCK_DIRECTION)
+        for node in (a, b, c):
+            (node.state / 'pigeons').write_text('#!' + sys.executable + '\n' + script)
+        control = routes / ('project-once-' + a.endpoint + '-' + b.endpoint)
+        reached = control.with_suffix('.reached')
+        blocked = [routes / ('project-block-' + source.endpoint + '-' + target.endpoint)
+                   for source in (a, b, c) for target in (a, b, c)
+                   if source is not target and (source, target) != (a, b)]
+        def arm(mode):
+            # Once existing exchanges have finished, isolate A -> B until
+            # the fault is reached. Otherwise B can obtain the same table
+            # via B -> A or C first, legitimately skipping table transfer.
+            wait_for(settled)
+            for path in blocked:
+                path.touch()
+            control.write_text(mode)
+        def fault_reached():
+            try:
+                wait_for(reached.exists)
+            except AssertionError as error:
+                error.add_note(json.dumps({n.endpoint[0]: self.mesh(n)['project_sync']
+                                           for n in (a, b, c)}))
+                raise
+            finally:
                 for path in blocked:
-                    path.touch()
-                control.write_text(mode)
-            def fault_reached():
-                try:
-                    wait_for(reached.exists)
-                except AssertionError as error:
-                    error.add_note(json.dumps({n.endpoint[0]: self.mesh(n)['project_sync']
-                                               for n in (a, b, c)}))
-                    raise
-                finally:
-                    for path in blocked:
-                        path.unlink(missing_ok=True)
-            arm('drop')
-            profile = a.profile()
-            created = a.mcp('create_project', {
-                'name':'interrupted', 'device_id':a.endpoint, 'path':str(a.home),
-                'local_incarnation':profile['incarnation'], 'member':profile['member'],
-                'incarnation':profile['incarnation'], 'request_id':'7' * 32,
-            })
-            pid = created['project_id']
-            fault_reached()
-            self.assertTrue(any(p['id'] == pid for p in b.op('project-list')['projects']))
-            wait_for(lambda: self.mesh(a)['project_sync'][b.endpoint]['phase'] == 'error')
-            view = self.mesh(a)
-            self.assertNotIn(b.endpoint, view['pending_sync'])
-            self.assertTrue(view['project_sync'][b.endpoint]['error'])
-            self.assertGreater(view['project_sync'][b.endpoint]['retry_seconds'], 0)
-            # Only the return direction was lost. The next bounded retry is
-            # idempotent and independently confirms the project digest.
-            wait_for(lambda: self.mesh(a)['project_sync'][b.endpoint]['phase'] == 'applied', seconds=20)
-            self.assertEqual([p['id'] for p in b.op('project-list')['projects']], [pid])
-            reached.unlink()
-            arm('hold')
-            a.mcp('call_capability', {'id':'project.workspace.rename', 'arguments':{
-                'project_id':pid, 'name':'held return', 'local_incarnation':profile['incarnation'],
-            }})
-            fault_reached()
-            held_pid = int(reached.read_text())
-            self.assertEqual(self.mesh(a)['project_sync'][b.endpoint]['phase'], 'in_flight')
-            retired = c.profile()
-            a.op('mesh-retire', endpoint=c.endpoint, member=retired['member'], incarnation=retired['incarnation'])
-            wait_for(lambda: self.mesh(c)['left'] is True, seconds=10)
-            # Another member's retirement completed while this transfer still
-            # occupied its outbound slot. It did not hold membership busy.
-            os.kill(held_pid, 0)
-            retired = b.profile()
-            a.op('mesh-retire', endpoint=b.endpoint, member=retired['member'], incarnation=retired['incarnation'])
-            def closed():
-                try:
-                    os.kill(held_pid, 0)
-                    return False
-                except ProcessLookupError:
-                    return True
-            wait_for(closed, seconds=4)
-            self.assertNotIn(b.endpoint, self.mesh(a)['project_sync'])
+                    path.unlink(missing_ok=True)
+        arm('drop')
+        profile = a.profile()
+        created = a.mcp('create_project', {
+            'name':'interrupted', 'device_id':a.endpoint, 'path':str(a.home),
+            'local_incarnation':profile['incarnation'], 'member':profile['member'],
+            'incarnation':profile['incarnation'], 'request_id':'7' * 32,
+        })
+        pid = created['project_id']
+        fault_reached()
+        self.assertTrue(any(p['id'] == pid for p in b.op('project-list')['projects']))
+        wait_for(lambda: self.mesh(a)['project_sync'][b.endpoint]['phase'] == 'error')
+        view = self.mesh(a)
+        self.assertNotIn(b.endpoint, view['pending_sync'])
+        self.assertTrue(view['project_sync'][b.endpoint]['error'])
+        self.assertGreater(view['project_sync'][b.endpoint]['retry_seconds'], 0)
+        # Only the return direction was lost. The next bounded retry is
+        # idempotent and independently confirms the project digest.
+        wait_for(lambda: self.mesh(a)['project_sync'][b.endpoint]['phase'] == 'applied', seconds=20)
+        self.assertEqual([p['id'] for p in b.op('project-list')['projects']], [pid])
+        reached.unlink()
+        arm('hold')
+        a.mcp('call_capability', {'id':'project.workspace.rename', 'arguments':{
+            'project_id':pid, 'name':'held return', 'local_incarnation':profile['incarnation'],
+        }})
+        fault_reached()
+        held_pid = int(reached.read_text())
+        self.assertEqual(self.mesh(a)['project_sync'][b.endpoint]['phase'], 'in_flight')
+        retired = c.profile()
+        a.op('mesh-retire', endpoint=c.endpoint, member=retired['member'], incarnation=retired['incarnation'])
+        wait_for(lambda: self.mesh(c)['left'] is True, seconds=10)
+        # Another member's retirement completed while this transfer still
+        # occupied its outbound slot. It did not hold membership busy.
+        os.kill(held_pid, 0)
+        retired = b.profile()
+        a.op('mesh-retire', endpoint=b.endpoint, member=retired['member'], incarnation=retired['incarnation'])
+        def closed():
+            try:
+                os.kill(held_pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+        wait_for(closed, seconds=4)
+        self.assertNotIn(b.endpoint, self.mesh(a)['project_sync'])

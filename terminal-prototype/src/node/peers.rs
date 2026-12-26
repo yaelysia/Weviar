@@ -1300,14 +1300,28 @@ pub(super) fn stale(row: &Value, seconds: i64) -> bool {
 mod tests {
     use super::*;
 
+    // The registry retains its real receipts. No probe should be attempted in these cases.
+    fn without_probes(entries: &Value) -> (tempfile::TempDir, Arc<Peers>) {
+        let dir = tempfile::tempdir().unwrap();
+        write_json(&dir.path().join("nodes.json"), entries).unwrap();
+        let peers = Peers::open(dir.path().into(), 18769, Arc::new(|_, _| unreachable!())).unwrap();
+        (dir, peers)
+    }
+
+    fn open_offline(dir: &tempfile::TempDir) -> Arc<Peers> {
+        Peers::open(dir.path().into(), 18769, Arc::new(|_, _| bail!("synthetic offline"))).unwrap()
+    }
+
+    fn local_node() -> Value {
+        json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]})
+    }
+
     #[test]
     fn locked_legacy_config_does_not_keep_other_retired_connections_live() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = temp.path();
         let ids = ["a".repeat(64), "b".repeat(64)];
         let accounts = ids.iter().map(|id| json!({"endpoint":id,"ssh_user":"owner","name":"old"})).collect::<Vec<_>>();
-        write_json(&state.join("nodes.json"), &json!(accounts)).unwrap();
-        let peers = Peers::open(state.into(), 18769, Arc::new(|_,_|unreachable!())).unwrap();
+        let (temp, peers) = without_probes(&json!(accounts));
+        let state = temp.path();
         let blocked = state.join(format!("peer-{}-owner.conf",ids[0]));
         let other = state.join(format!("peer-{}-owner.conf",ids[1]));
         fs::create_dir(&blocked).unwrap();
@@ -1323,12 +1337,10 @@ mod tests {
 
     #[test]
     fn suspended_access_hides_but_preserves_pending_migration_until_recovery() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = temp.path();
         let id = "b".repeat(64);
         let old = json!([{"endpoint":id,"ssh_user":"owner","name":"old"}]);
-        write_json(&state.join("nodes.json"), &old).unwrap();
-        let peers = Peers::open(state.into(), 18769, Arc::new(|_,_|unreachable!())).unwrap();
+        let (temp, peers) = without_probes(&old);
+        let state = temp.path();
         let (original,_) = peers.pairing(&id).unwrap();
         peers.suspend_members();
         assert!(peers.panel().is_empty());
@@ -1344,7 +1356,6 @@ mod tests {
 
     #[test]
     fn periodic_probes_refresh_reachable_members_and_legacy_pairs() {
-        let temp = tempfile::tempdir().unwrap();
         let reachable = "b".repeat(64);
         let recent = "c".repeat(64);
         let offline = "d".repeat(64);
@@ -1355,16 +1366,15 @@ mod tests {
                 "last_checked":checked,"result":{"node":node}})
         };
         let info = |id: &str| json!({"endpoint":id,"name":"peer","platform":"linux","capabilities":[]});
-        write_json(&temp.path().join("nodes.json"), &json!([
+        let (_temp, peers) = without_probes(&json!([
             member(&reachable, &old, info(&reachable)),
             member(&recent, &stamp(), info(&recent)),
             member(&offline, &old, Value::Null),
             {"endpoint":legacy,"ssh_user":"fixture"}
-        ])).unwrap();
-        let peers = Peers::open(temp.path().into(), 18769, Arc::new(|_, _| unreachable!())).unwrap();
+        ]));
         // Leave the selected probes in the queue so the test needs no SSH process.
         peers.stopped.store(true, Ordering::Release);
-        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        let local = local_node();
         peers.tick(&local).unwrap();
         let queued: Vec<_> = lock(&peers.inner).pending.iter().cloned().collect();
         assert_eq!(queued, vec![legacy, reachable, offline]);
@@ -1372,10 +1382,10 @@ mod tests {
 
     #[test]
     fn failed_desktop_rejoins_the_queue_and_success_resets_backoff() {
-        let temp=tempfile::tempdir().unwrap();
-        let id="d".repeat(64);
-        write_json(&temp.path().join("nodes.json"),&json!([{"endpoint":id,"ssh_user":"owner","mesh_incarnation":"fixture"}])).unwrap();
-        let peers=Peers::open(temp.path().to_owned(),18769,Arc::new(|_,_| unreachable!())).unwrap();
+        let id = "d".repeat(64);
+        let (_temp, peers) = without_probes(&json!([
+            {"endpoint":id,"ssh_user":"owner","mesh_incarnation":"fixture"}
+        ]));
         let generation=peers.pairing(&id).unwrap().0;
         for state in ["suspect","suspect","offline"] {
             peers.finish_probe(&id,&generation,Err(anyhow::anyhow!("offline fixture")));
@@ -1542,7 +1552,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let id = "b".repeat(64);
         let other = "c".repeat(64);
-        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        let local = local_node();
         let disk = tmp.path().join("nodes.json");
         write_json(&disk, &json!([
             {"endpoint":id,"ssh_user":"fixture"},
@@ -1589,8 +1599,7 @@ mod tests {
         let raw = json!([{"endpoint":peer,"name":"别名","ssh_user":"fixture","extension":"preserved",
                         "last_checked":"bad","last_node":{"name":"对端","platform":"darwin","capabilities":[]}}]);
         write_json(&tmp.path().join("nodes.json"), &raw).unwrap();
-        let factory: SshFactory = Arc::new(|_, _| bail!("synthetic offline"));
-        let peers = Peers::open(tmp.path().into(), 18769, factory.clone()).unwrap();
+        let peers = open_offline(&tmp);
         let (generation, entry) = peers.pairing(&peer).unwrap();
         assert!(entry["last_checked"].is_null());
         assert_eq!(entry["extension"], "preserved");
@@ -1632,17 +1641,14 @@ mod tests {
         assert!(peers.pairing(&peer).is_err());
         assert_eq!(peers.directory(&local, None).unwrap().0.len(), 2);
         peers.close();
-        assert!(Peers::open(tmp.path().into(), 18769, factory)
-            .unwrap()
-            .panel()
-            .is_empty());
+        assert!(open_offline(&tmp).panel().is_empty());
     }
     #[test]
     fn failed_retirement_write_preserves_the_pairing_and_shared_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let peer = "b".repeat(64);
         let replacement = "c".repeat(64);
-        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        let local = local_node();
         let node = json!({"name":"peer","platform":"linux","capabilities":[]});
         let disk = tmp.path().join("nodes.json");
         let original = tmp.path().join("original-nodes.json");
@@ -1652,8 +1658,7 @@ mod tests {
             {"endpoint":replacement,"ssh_user":"fixture","name":"","last_node":node,"last_checked":stamp(),"result":{"node":node}}
         ])).unwrap();
         fs::write(&ssh_config, "original config").unwrap();
-        let factory: SshFactory = Arc::new(|_, _| bail!("synthetic offline"));
-        let peers = Peers::open(tmp.path().into(), 18769, factory.clone()).unwrap();
+        let peers = open_offline(&tmp);
         let (generation, _) = peers.pairing(&peer).unwrap();
         let (replacement_generation, _) = peers.pairing(&replacement).unwrap();
         let directory = peers.directory(&local, None).unwrap();
@@ -1674,7 +1679,7 @@ mod tests {
         peers.close();
         fs::remove_dir(&disk).unwrap();
         fs::rename(&original, &disk).unwrap();
-        let reopened = Peers::open(tmp.path().into(), 18769, factory).unwrap();
+        let reopened = open_offline(&tmp);
         assert!(reopened.pairing(&peer).is_ok());
         assert!(reopened.retirements(&local).unwrap().0.is_empty());
         reopened.close();
@@ -1684,7 +1689,7 @@ mod tests {
     fn retirement_survives_cache_cleanup_failures_and_restart() {
         let tmp = tempfile::tempdir().unwrap();
         let peer = "b".repeat(64);
-        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        let local = local_node();
         let node = json!({"name":"peer","platform":"linux","capabilities":[]});
         write_json(&tmp.path().join("nodes.json"), &json!([
             {"endpoint":peer,"ssh_user":"fixture","name":"old","last_node":node}
@@ -1692,8 +1697,7 @@ mod tests {
         fs::create_dir(tmp.path().join(format!("peer-{peer}-fixture.conf"))).unwrap();
         let index = tmp.path().join("agent-devices.tsv");
         fs::create_dir(&index).unwrap();
-        let factory: SshFactory = Arc::new(|_, _| bail!("synthetic offline"));
-        let peers = Peers::open(tmp.path().into(), 18769, factory.clone()).unwrap();
+        let peers = open_offline(&tmp);
         let (generation, _) = peers.pairing(&peer).unwrap();
         assert_eq!(peers.operate_bound(&json!({"action":"retire","endpoint":peer}), &local,
             Some(&json!(generation))).unwrap()["accepted"], true);
@@ -1703,7 +1707,7 @@ mod tests {
         peers.close();
 
         fs::remove_dir(&index).unwrap();
-        let reopened = Peers::open(tmp.path().into(), 18769, factory).unwrap();
+        let reopened = open_offline(&tmp);
         assert!(reopened.pairing(&peer).is_err());
         reopened.install_devices().unwrap();
         assert_eq!(fs::read_to_string(&index).unwrap(), "");
@@ -1723,8 +1727,7 @@ mod tests {
             {"endpoint":old,"ssh_user":"fixture","name":"old remark","last_node":node},
             {"endpoint":new,"ssh_user":"fixture","name":"","last_node":node,"last_checked":stamp(),"result":{"node":node}}
         ])).unwrap();
-        let factory:SshFactory=Arc::new(|_,_|bail!("synthetic offline"));
-        let peers=Peers::open(tmp.path().into(),18769,factory.clone()).unwrap();
+        let peers = open_offline(&tmp);
         let (old_generation,_)=peers.pairing(&old).unwrap();
         let (new_generation,_)=peers.pairing(&new).unwrap();
         let (_,before)=peers.retirements(&local).unwrap();
@@ -1740,7 +1743,7 @@ mod tests {
         let gossip=json!([{"id":old,"name":"stale","platform":"linux","capabilities":[],"revision":99999999}]);
         assert!(!peers.directory(&local,Some(&gossip)).unwrap().0.iter().any(|row|row["id"]==old));
         peers.close();
-        let restored=Peers::open(tmp.path().into(),18769,factory).unwrap();
+        let restored = open_offline(&tmp);
         assert!(!restored.directory(&local,Some(&gossip)).unwrap().0.iter().any(|row|row["id"]==old));
         // An authenticated remote retirement is discovery metadata only.
         restored.exchange_retirements(&local,&json!([new,owner])).unwrap();

@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 import unittest
 import uuid
 
@@ -57,122 +56,121 @@ for line in sys.stdin:
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux account-local node fixture')
 class ProjectAgentMcpTest(unittest.TestCase):
     def test_project_codex_start_resume_fork_receipt_and_ui_policy(self):
-        with tempfile.TemporaryDirectory() as routes:
-            node = CatalogNode(self,routes,'a')
-            node.reap()
-            cli = node.home/'codex'
-            cli.write_text('#!'+sys.executable+'\n'+APP_SERVER,encoding='utf-8')
-            cli.chmod(0o700)
-            worker = node.app/'terminal-bin'/ARCH/'workbench'
-            worker.parent.mkdir(parents=True)
-            native = os.environ.get('WEVIA_TEST_NODE_BINARY')
-            shutil.copy2(Path(native).with_name('workbench') if native else
-                         Path(__file__).resolve().parents[1]/'terminal-prototype/target/release/workbench',worker)
-            node.start_terminal_fixture()
-            node.restart()
-            self.assertIn('project.agent.mcp.v1',node.mcp('get_device_status',{'device':'local'})['capabilities'])
-            node.op('mesh-create')
-            created = node.op('project-create',name='合成项目',device_id=node.endpoint,path=str(node.home))
-            project_id = created['project_id']
-            directory_id = created['directory_id']
-            context = node.mcp('call_capability',{'id':'project.workspace.get','arguments':{
-                'project_id':project_id,'directory_id':directory_id}})
-            directory = next(d for d in context['directories'] if d['id']==directory_id)
-            selected = {'project_id':project_id,'directory_id':directory_id,
-                        'working_directory':directory['path'],
-                        **{key:directory[key] for key in ('member','incarnation')}}
-            arguments = {'device':'local','request_id':uuid.uuid4().hex[:24],'task':'first turn',
-                         'weviar_project':selected,'skip_git_repo_check':True,'model':'fixture-model',
-                         'reasoning_effort':'high','web_search':'disabled','output_schema':{'type':'object'}}
+        (node,) = CatalogNode.group(self, 'a')
+        node.reap()
+        cli = node.home/'codex'
+        cli.write_text('#!'+sys.executable+'\n'+APP_SERVER,encoding='utf-8')
+        cli.chmod(0o700)
+        worker = node.app/'terminal-bin'/ARCH/'workbench'
+        worker.parent.mkdir(parents=True)
+        native = os.environ.get('WEVIA_TEST_NODE_BINARY')
+        shutil.copy2(Path(native).with_name('workbench') if native else
+                     Path(__file__).resolve().parents[1]/'terminal-prototype/target/release/workbench',worker)
+        node.start_terminal_fixture()
+        node.restart()
+        self.assertIn('project.agent.mcp.v1',node.mcp('get_device_status',{'device':'local'})['capabilities'])
+        node.op('mesh-create')
+        created = node.op('project-create',name='合成项目',device_id=node.endpoint,path=str(node.home))
+        project_id = created['project_id']
+        directory_id = created['directory_id']
+        context = node.mcp('call_capability',{'id':'project.workspace.get','arguments':{
+            'project_id':project_id,'directory_id':directory_id}})
+        directory = next(d for d in context['directories'] if d['id']==directory_id)
+        selected = {'project_id':project_id,'directory_id':directory_id,
+                    'working_directory':directory['path'],
+                    **{key:directory[key] for key in ('member','incarnation')}}
+        arguments = {'device':'local','request_id':uuid.uuid4().hex[:24],'task':'first turn',
+                     'weviar_project':selected,'skip_git_repo_check':True,'model':'fixture-model',
+                     'reasoning_effort':'high','web_search':'disabled','output_schema':{'type':'object'}}
 
-            def wait(task):
-                return node.await_task(task, interval=.05, terminal=('error','cancelled','unknown'))
+        def wait(task):
+            return node.await_task(task, interval=.05, terminal=('error','cancelled','unknown'))
 
-            def requests():
-                return [json.loads(line) for line in (node.home/'requests.jsonl').read_text().splitlines()]
+        def requests():
+            return [json.loads(line) for line in (node.home/'requests.jsonl').read_text().splitlines()]
 
-            def submit(options):
-                receipt = node.mcp('delegate_to_codex',options)
-                self.addCleanup(node.mcp,'cancel_task',{'task':receipt['task']})
-                return receipt['task'],wait(receipt['task'])
+        def submit(options):
+            receipt = node.mcp('delegate_to_codex',options)
+            self.addCleanup(node.mcp,'cancel_task',{'task':receipt['task']})
+            return receipt['task'],wait(receipt['task'])
 
-            task, first = submit(arguments)
-            self.assertEqual(task['owner_device'],node.endpoint)
-            self.assertTrue(task['owner_account'])
-            self.assertNotIn('connection',task)
-            record = first['record']
-            self.assertEqual(record['project_binding']['id'],project_id)
-            self.assertEqual(record['project_binding']['incarnation'],directory['incarnation'])
-            shown=node.op('node-manage',endpoint='local',connection=None,operation='codex-task-progress',params={'id':task['id']})
-            self.assertEqual(shown['id'],task['id'])
-            self.assertEqual(shown['progress']['partial'],'合成项目结果')
-            self.assertNotIn('worker_key',shown)
-            started = next(r['params'] for r in requests() if r.get('method')=='thread/start')
-            self.assertEqual(started['sandbox'],'read-only')
-            self.assertEqual(started['model'],'fixture-model')
-            self.assertEqual(started['config']['model_reasoning_effort'],'high')
-            turn = next(r['params'] for r in requests() if r.get('method')=='turn/start')
-            fragment = turn['additionalContext']['weviar.project']
-            self.assertEqual(fragment['kind'],'untrusted')
-            self.assertIn(project_id,fragment['value'])
-            self.assertEqual(turn['input'],[{'type':'text','text':'first turn'}])
-            self.assertEqual(turn['outputSchema'],{'type':'object'})
-            self.assertEqual(node.mcp('delegate_to_codex',arguments)['task'],task)
-            for key,value in [('write',True),('model','different'),('reasoning_effort','low')]:
-                error = node.mcp('delegate_to_codex',{**arguments,key:value},error=True)
-                self.assertIn('同一 request_id',error['error'])
-            self.assertEqual(sum(r.get('method')=='turn/start' for r in requests()),1)
+        task, first = submit(arguments)
+        self.assertEqual(task['owner_device'],node.endpoint)
+        self.assertTrue(task['owner_account'])
+        self.assertNotIn('connection',task)
+        record = first['record']
+        self.assertEqual(record['project_binding']['id'],project_id)
+        self.assertEqual(record['project_binding']['incarnation'],directory['incarnation'])
+        shown=node.op('node-manage',endpoint='local',connection=None,operation='codex-task-progress',params={'id':task['id']})
+        self.assertEqual(shown['id'],task['id'])
+        self.assertEqual(shown['progress']['partial'],'合成项目结果')
+        self.assertNotIn('worker_key',shown)
+        started = next(r['params'] for r in requests() if r.get('method')=='thread/start')
+        self.assertEqual(started['sandbox'],'read-only')
+        self.assertEqual(started['model'],'fixture-model')
+        self.assertEqual(started['config']['model_reasoning_effort'],'high')
+        turn = next(r['params'] for r in requests() if r.get('method')=='turn/start')
+        fragment = turn['additionalContext']['weviar.project']
+        self.assertEqual(fragment['kind'],'untrusted')
+        self.assertIn(project_id,fragment['value'])
+        self.assertEqual(turn['input'],[{'type':'text','text':'first turn'}])
+        self.assertEqual(turn['outputSchema'],{'type':'object'})
+        self.assertEqual(node.mcp('delegate_to_codex',arguments)['task'],task)
+        for key,value in [('write',True),('model','different'),('reasoning_effort','low')]:
+            error = node.mcp('delegate_to_codex',{**arguments,key:value},error=True)
+            self.assertIn('同一 request_id',error['error'])
+        self.assertEqual(sum(r.get('method')=='turn/start' for r in requests()),1)
 
-            for key in ('member','incarnation','working_directory'):
-                rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],
-                            'weviar_project':{**selected,key:'stale'}}
-                self.assertIn('变化',node.mcp('delegate_to_codex',rejected,error=True)['error'])
-            for key in ('workspace','worktree','cwd'):
-                rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],key:str(node.home)}
-                self.assertIn('不能另选',node.mcp('delegate_to_codex',rejected,error=True)['error'])
-            rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],'owner_account':'another-account'}
-            self.assertIn('账户',node.mcp('delegate_to_codex',rejected,error=True)['error'])
+        for key in ('member','incarnation','working_directory'):
+            rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],
+                        'weviar_project':{**selected,key:'stale'}}
+            self.assertIn('变化',node.mcp('delegate_to_codex',rejected,error=True)['error'])
+        for key in ('workspace','worktree','cwd'):
+            rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],key:str(node.home)}
+            self.assertIn('不能另选',node.mcp('delegate_to_codex',rejected,error=True)['error'])
+        rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],'owner_account':'another-account'}
+        self.assertIn('账户',node.mcp('delegate_to_codex',rejected,error=True)['error'])
 
-            resumed_task, resumed = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'resume',
-                'write':True,'approvals_reviewer':'auto_review',
-                'owner_account':task['owner_account'],'session':{'action':'resume','task_id':task['id']}})
-            self.assertEqual(next(r['params']['approvalsReviewer'] for r in requests() if r.get('method')=='thread/resume'),'auto_review')
-            self.assertEqual([r['params']['additionalContext']['weviar.project'] for r in requests()
-                              if r.get('method')=='turn/start'],[fragment,fragment])
-            self.assertEqual(resumed['record']['codex_session_id'],record['codex_session_id'])
-            image='data:image/png;base64,iVBORw0KGgo='
-            fork_task, forked = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'fork','inline_images':[image],
-                'session':{'action':'fork','thread_id':record['codex_session_id']}})
-            self.assertEqual([r for r in requests() if r.get('method')=='turn/start'][-1]['params']['input'][-1],
-                             {'type':'image','url':image})
-            self.assertNotEqual(forked['record']['codex_session_id'],record['codex_session_id'])
-            direct = {key:value for key,value in arguments.items() if key!='weviar_project'}
-            _, continued = submit({**direct,'request_id':uuid.uuid4().hex[:24],'task':'legacy direct resume',
-                'session':{'action':'resume','task_id':resumed_task['id']}})
-            self.assertEqual(continued['record']['project_binding']['id'],project_id)
-            self.assertEqual(continued['record']['codex_session_id'],record['codex_session_id'])
-            sessions = node.mcp('list_project_agent_sessions',{'device':'local','project_id':project_id,'agent':'codex'})['sessions']
-            self.assertEqual(len(sessions),2)
-            self.assertTrue(all(row['task']['owner_account']==task['owner_account'] for row in sessions))
-            self.assertTrue(any(row['task']==fork_task for row in sessions))
+        resumed_task, resumed = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'resume',
+            'write':True,'approvals_reviewer':'auto_review',
+            'owner_account':task['owner_account'],'session':{'action':'resume','task_id':task['id']}})
+        self.assertEqual(next(r['params']['approvalsReviewer'] for r in requests() if r.get('method')=='thread/resume'),'auto_review')
+        self.assertEqual([r['params']['additionalContext']['weviar.project'] for r in requests()
+                          if r.get('method')=='turn/start'],[fragment,fragment])
+        self.assertEqual(resumed['record']['codex_session_id'],record['codex_session_id'])
+        image='data:image/png;base64,iVBORw0KGgo='
+        fork_task, forked = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'fork','inline_images':[image],
+            'session':{'action':'fork','thread_id':record['codex_session_id']}})
+        self.assertEqual([r for r in requests() if r.get('method')=='turn/start'][-1]['params']['input'][-1],
+                         {'type':'image','url':image})
+        self.assertNotEqual(forked['record']['codex_session_id'],record['codex_session_id'])
+        direct = {key:value for key,value in arguments.items() if key!='weviar_project'}
+        _, continued = submit({**direct,'request_id':uuid.uuid4().hex[:24],'task':'legacy direct resume',
+            'session':{'action':'resume','task_id':resumed_task['id']}})
+        self.assertEqual(continued['record']['project_binding']['id'],project_id)
+        self.assertEqual(continued['record']['codex_session_id'],record['codex_session_id'])
+        sessions = node.mcp('list_project_agent_sessions',{'device':'local','project_id':project_id,'agent':'codex'})['sessions']
+        self.assertEqual(len(sessions),2)
+        self.assertTrue(all(row['task']['owner_account']==task['owner_account'] for row in sessions))
+        self.assertTrue(any(row['task']==fork_task for row in sessions))
 
-            # A project may be non-Git, but opening it must not implicitly grant writes.
-            ui = node.op('node-manage',endpoint='local',connection=None,operation='project-agent-open',params={
-                'project_id':project_id,'agent':'codex','main_directory':directory_id,
-                'working_directory':directory['path'],'session':'','task':'UI turn','request_id':uuid.uuid4().hex[:24]})
-            ui_task = {**task,'id':ui['record']['id']}
-            self.addCleanup(node.mcp,'cancel_task',{'task':ui_task})
-            wait(ui_task)
-            self.assertEqual([r['params']['sandbox'] for r in requests() if r.get('method')=='thread/start'][-1],'read-only')
+        # A project may be non-Git, but opening it must not implicitly grant writes.
+        ui = node.op('node-manage',endpoint='local',connection=None,operation='project-agent-open',params={
+            'project_id':project_id,'agent':'codex','main_directory':directory_id,
+            'working_directory':directory['path'],'session':'','task':'UI turn','request_id':uuid.uuid4().hex[:24]})
+        ui_task = {**task,'id':ui['record']['id']}
+        self.addCleanup(node.mcp,'cancel_task',{'task':ui_task})
+        wait(ui_task)
+        self.assertEqual([r['params']['sandbox'] for r in requests() if r.get('method')=='thread/start'][-1],'read-only')
 
-            # Replaying a confirmed receipt must not require the project to
-            # remain registered, and must never start another native turn.
-            before = len(requests())
-            node.op('project-remove',project_id=project_id)
-            self.assertEqual(node.mcp('delegate_to_codex',arguments)['task'],task)
-            self.assertEqual(len(requests()),before)
-            error = node.mcp('delegate_to_codex',{**arguments,'request_id':uuid.uuid4().hex[:24]},error=True)
-            self.assertIn('项目',error['error'])
+        # Replaying a confirmed receipt must not require the project to
+        # remain registered, and must never start another native turn.
+        before = len(requests())
+        node.op('project-remove',project_id=project_id)
+        self.assertEqual(node.mcp('delegate_to_codex',arguments)['task'],task)
+        self.assertEqual(len(requests()),before)
+        error = node.mcp('delegate_to_codex',{**arguments,'request_id':uuid.uuid4().hex[:24]},error=True)
+        self.assertIn('项目',error['error'])
 
     def test_component_session_owner_is_checked_and_not_sent_to_http_backend(self):
         node = NodeFixture()
