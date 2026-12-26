@@ -378,3 +378,29 @@ async function check() {
 }
 
 check().catch(error => { console.error(error); process.exitCode = 1; });
+
+// Exercise the production draft store with two independent tab snapshots.
+{
+    const source=fs.readFileSync('agents.js','utf8');
+    const body=source.slice(source.indexOf("const DRAFTS="),source.indexOf('const recoveries='));
+    const store=new Map(), warnings=[];
+    const storage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)};
+    const tab=Function("localStorage","WeviarUI","page","ui",body+"\nreturn {readDraft,draftKey,remember,files}");
+    const a={target:{device:'A'},provider:'codex',dir:'project',files:['a.txt']};
+    const b={...a,provider:'claude',files:[]};
+    const text={value:'x'.repeat(32000)+'🧶请勿提交'}, other={value:'另一个草稿'};
+    const open=(p,input)=>tab(storage,{toast:s=>warnings.push(s)},p,()=>input);
+    const x=open(a,text), y=open(b,other), key=x.draftKey(a);
+    assert.notEqual(key,x.draftKey({...a,dir:'other'}));
+    assert.notEqual(key,x.draftKey({...a,target:{device:'B'}}));
+    x.readDraft(key);y.readDraft(y.draftKey(b));
+    x.remember();y.remember();
+    assert.equal(x.files.get(x.draftKey(b)),undefined);
+    assert.equal(y.readDraft(key),text.value);
+    assert.equal(x.readDraft(x.draftKey(b)),other.value);
+    const z=open(a,other);
+    z.readDraft(key);text.value+='。';x.remember();z.remember();
+    assert.equal(warnings.length,1);
+    assert.equal(y.readDraft(key),text.value);
+    assert.equal(z.readDraft(key),other.value);
+}

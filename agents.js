@@ -468,21 +468,64 @@ function createAgentPage(request){
 
     /* 草稿按会话保存在本机，关掉页面再打开还在。附件只在这次打开期间保留。 */
     const DRAFTS='weviar.sessions.drafts', files=new Map();
-    const drafts=(()=>{try{return new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]);}catch{return new Map();}})();
+    const prefix=DRAFTS+'/', drafts=new Map(), saved=new Map(), unsaved=new Set();
     const draftKey=p=>p.thread?[p.target.device,p.provider,p.thread.thread_id].join('/'):
-        p.task?[p.target.device,'codex','task',p.task].join('/'):'new';
+        p.task?[p.target.device,'codex','task',p.task].join('/'):
+        JSON.stringify(['new',p.owner||[p.target.device,p.target.account],p.provider,p.dir,p.binding?.project.project_id||p.projectId,p.binding?.project.directory_id||p.directoryId]);
     const draftOwners=new Map();
-    function clearDraft(key){drafts.delete(key);files.delete(key);draftOwners.delete(key);}
+    function readDraft(key){
+        if(unsaved.has(key))return drafts.get(key)||'';
+        try{
+            const raw=localStorage.getItem(prefix+key);
+            // Old unscoped "new" drafts cannot be assigned to a device.
+            const text=raw==null?new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]).get(key):JSON.parse(raw).text;
+            saved.set(key,raw);
+            if(typeof text==='string' && text)drafts.set(key,text);else drafts.delete(key);
+        }catch{ /* 隐私模式下保留当前窗口的内容。 */ }
+        return drafts.get(key)||'';
+    }
+    function storeDraft(key,text){
+        const id=prefix+key;
+        try{
+            const previous=localStorage.getItem(id);
+            if(saved.has(key) && saved.get(key)!==previous){
+                if(!unsaved.has(key))WeviarUI.toast('其他窗口已修改这份草稿，本次修改仅保留在当前窗口。','warn');
+                unsaved.add(key);
+                return;
+            }
+            const legacy=!text && !key.startsWith('[') && new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]).has(key);
+            const raw=text||legacy?JSON.stringify({text,at:Date.now()}):null;
+            if(raw===null)localStorage.removeItem(id);else localStorage.setItem(id,raw);
+            saved.set(key,raw);
+            unsaved.delete(key);
+            if(previous==null && text){
+                const keys=Object.keys(localStorage).filter(k=>k.startsWith(prefix));
+                if(keys.length>40){
+                    const old=keys.filter(k=>k!==id).map(k=>[k,JSON.parse(localStorage.getItem(k))])
+                        .filter(([,d])=>d?.text).sort((a,b)=>a[1].at-b[1].at);
+                    for(const [k] of old.slice(0,Math.max(0,old.length-39)))localStorage.removeItem(k);
+                }
+            }
+        }catch{
+            if(!unsaved.has(key))WeviarUI.toast('草稿无法保存到浏览器，完整内容仅保留在当前窗口。','warn');
+            unsaved.add(key);
+        }
+    }
+    function clearDraft(key){
+        if(drafts.has(key))storeDraft(key,'');
+        drafts.delete(key);files.delete(key);draftOwners.delete(key);unsaved.delete(key);
+    }
     function remember(){
         if(!page)return;
         const key=page.sending?.key||draftKey(page), text=ui('prompt').value||page.sending?.draft||'';
         if(page.sending && !ui('prompt').value)draftOwners.set(key,page.sending);
         else if(!draftOwners.has(key) || drafts.get(key)!==text)draftOwners.delete(key);
-        drafts.delete(key);
-        if(text.trim())drafts.set(key,text.slice(0,32000));
-        while(drafts.size>40)drafts.delete(drafts.keys().next().value);
+        const value=text.trim()?text:'';
+        if((drafts.get(key)||'')!==value){
+            if(value)drafts.set(key,value);else drafts.delete(key);
+            storeDraft(key,value);
+        }
         if(page.files.length && !(page.sending && ui('prompt').value))files.set(key,page.files);else files.delete(key);
-        try{localStorage.setItem(DRAFTS,JSON.stringify([...drafts]));}catch{ /* 存不下时仍保留在当前页面里。 */ }
     }
     // 切走时保留另一份草稿和待核对标记。附件和备用草稿只在当前页面内存里。
     const recoveries=new Map();
@@ -559,7 +602,7 @@ function createAgentPage(request){
         p.title=row.title||'';
         p.ready=false;
         p.files=files.get(draftKey(p))||[];
-        ui('prompt').value=drafts.get(draftKey(p))||'';
+        ui('prompt').value=readDraft(draftKey(p));
         restoreRecovery(p);
         ui('items').replaceChildren();
         if(!keepAddress)trail(AGENTS,address(p));
@@ -628,8 +671,9 @@ function createAgentPage(request){
         let place=path?{device:device||LOCAL,path,binding,project_id,directory_id}:null;
         if(!place)place=agentRecents.all().find(row=>(!device||row.device===device) && usable(row)) || places().find(row=>(!device||row.device===device) && row.usable) || {device:device||LOCAL,path:''};
         choosePlace(place,null,{provider,model,modelName,effort,perm});
-        ui('prompt').value=text??drafts.get('new')??'';
-        page.files=files.get('new')||[];
+        const key=draftKey(page), savedText=readDraft(key);
+        ui('prompt').value=text??savedText;
+        page.files=text==null?files.get(key)||[]:[];
         if(text==null)restoreRecovery(page);
         ui('items').replaceChildren();
         tools.reset(page);
@@ -660,11 +704,19 @@ function createAgentPage(request){
         const provider=[want.provider,place.provider,from?.provider,last?.provider,available[0]?.[0]].find(id=>available.some(([name])=>name===id))||'';
         const sameAgent=last?.provider===provider?last:from?.provider===provider?from:null;
         const p=conversation(target,provider);
-        Object.assign(p,{dir:place.path||'',binding,files:from?.files||[],model:want.model??sameAgent?.model??'',modelName:want.modelName??sameAgent?.modelName??'',effort:want.effort??sameAgent?.effort??'',
+        Object.assign(p,{dir:place.path||'',binding,projectId:place.project_id,directoryId:place.directory_id,files:from?.files||[],model:want.model??sameAgent?.model??'',modelName:want.modelName??sameAgent?.modelName??'',effort:want.effort??sameAgent?.effort??'',
             perm:want.perm??sameAgent?.perm??(provider==='codex'?'auto':'')});
         if(p.cc)p.project=feed.source(place.device,'claude')?.projects?.find(row=>row.workspace===p.dir)||null;
+        const swapping=from && draftKey(from)!==draftKey(p);
+        if(swapping){stashRecovery(from);remember();}
         if(from){stopFollowing();clearTimeout(from.modelTimer);}
         page=p;
+        if(swapping){
+            p.files=files.get(draftKey(p))||[];
+            ui('prompt').value=readDraft(draftKey(p));
+            restoreRecovery(p);
+            tools.files(p);
+        }
         controls();
         scheduleModels(p);
         inspectGit(p);
@@ -1030,12 +1082,7 @@ function createAgentPage(request){
             if(saved?.otherDraft?.original && saved.otherDraft.files===p.files)delete saved.otherDraft;
             if(draftOwners.get(key)!==pending)return;
             const reopen=page && !page.sending && draftKey(page)===key && input.value===(drafts.get(key)||'') && (!page.files.length || page.files===p.files);
-            const sent=drafts.get(key);
             clearDraft(key);
-            try {
-                const stored=new Map(JSON.parse(localStorage.getItem(DRAFTS))||[]);
-                if(stored.get(key)===sent && stored.delete(key))localStorage.setItem(DRAFTS,JSON.stringify([...stored]));
-            }catch{ /* 本页仍按已确认的消息处理。 */ }
             if(reopen){
                 input.value='';
                 page.files=[];
