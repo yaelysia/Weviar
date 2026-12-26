@@ -1,7 +1,5 @@
 """Web views/actions for native sessions; browsing never starts an agent."""
-import json
 import time
-from pathlib import Path
 
 import activity
 import sessions
@@ -64,11 +62,12 @@ def view(project, identifier=None):
     if route:
         value = w.overview(route)
         current_id = value['state'].get('session_id')
-        value.update(id=project,route_id=route,historical=False,session_title=sessions.title(route),
-                     draft=not sessions.has_conversation(route),codex_questions=__import__('codex_tasks').questions_for(route))
+        value.update(id=project, route_id=route, historical=False,
+                     codex_questions=__import__('codex_tasks').questions_for(route),
+                     **sessions.label(route, value['state'], messages=value['messages']))
         if current_id:
-            value['messages'] = [r for r in value['messages'] if (r.get('session_id') or original) == current_id]
-            value['jobs'] = [r for r in value['jobs'] if (r.get('session_id') or original) == current_id]
+            for key in ('messages', 'jobs'):
+                value[key] = session_rows(value[key], current_id, original)
             if value['state'].get('inherited_history') == current_id:
                 history = initial_history(project, current_id)
                 value['messages'] = history['messages'] + value['messages']
@@ -76,34 +75,65 @@ def view(project, identifier=None):
         return value
     identifier = sessions.validate_id(identifier)
     history = initial_history(project, identifier)
-    jobs = []
-    for route in ([] if w.NODE_STATE else sessions.runtimes(project)):
-        jobs.extend({k:v for k,v in row.items() if k!='result'} for row in w.jobs(route)
-                    if (row.get('session_id') or original) == identifier)
+    jobs = [] if w.NODE_STATE else [row for route in sessions.runtimes(project)
+                                   for row in job_summaries(route, identifier, original)]
     return {'id': project, 'route_id': None, 'historical': True, 'config': w.config(project),
             'state': {'phase': 'history', 'session_id': identifier, 'cli_alive': False, 'connected': True},
             'messages': history['messages'], 'jobs': jobs, 'activity': {'tools': [], 'tasks': [], 'context': None},
             'context': None, 'history_page': {k:v for k,v in history.items() if k!='messages'},
             'pending_message_ids': [], **({} if w.NODE_STATE else {'changes': w.read(w.folder(project)/'changes.json', []),
-            'local_changes': w.local_changes.for_view(project),
             'project_sync':__import__('project_sync').status(project),
-            'sync': w.sync_merge.current(project)}), 'updates': __import__('updater').status(project),
-            'model_catalog':__import__('model_catalog').status(project), 'now': w.now()}
+            'sync': w.sync_merge.current(project)}), **metadata(project), 'now': w.now()}
 
 
-def live_messages(route):
+def view_files(route):
+    """A snapshot loads every field. The event stream watches the same files."""
+    import subscription
+    import usage_ledger
     w = wb()
-    original = legacy_id(sessions.project_id(route))
-    current_id = w.state(route).get('session_id')
-    return activity.with_input_receipts(route,[row for row in w.messages(route) if not current_id or (row.get('session_id') or original)==current_id])
+    project = sessions.project_id(route)
+    root, base = w.folder(project), w.folder(route)
+    outbox = base / 'outbox'
+    yield 'state', base / 'state.json', lambda: w.state(route)
+    yield 'config', root / 'config.json', lambda: w.config(route)
+    yield 'awaiting_cli_ids', base / 'awaiting-cli', lambda: [p.name for p in (base / 'awaiting-cli').glob('*')]
+    yield 'pending_message_ids', outbox, lambda: [p.stem for p in outbox.glob('*.json')]
+    yield 'usage_ledger', subscription.cache_path(w.STATE, 'usage-ledger.json'), usage_ledger.cached
+    yield 'activity', base / 'activity-stamp.json', lambda: session_activity(route)
+    yield 'context', base / 'context.json', lambda: w.read(base / 'context.json')
+    yield 'runtime', base / 'runtime.json', lambda: w.read(base / 'runtime.json')
+    if not w.NODE_STATE:
+        import cache_manager
+        import project_sync
+        yield 'changes', root / 'changes.json', lambda: w.read(root / 'changes.json', [])
+        yield 'sync', root / 'sync.json', lambda: w.sync_merge.current(project)
+        yield 'sync_task', root / 'sync-task.json', lambda: w.read(root / 'sync-task.json')
+        yield 'cloud_diff', root / 'cloud-diff.json', lambda: w.read(root / 'cloud-diff.json', {})
+        yield 'project_sync', root / 'project-sync.json', lambda: project_sync.status(route)
+        yield 'cache_management', root / 'cache-management.json', lambda: cache_manager.status(route)
+        yield 'sync_waiting_message_ids', outbox, lambda: [
+            p.stem for p in outbox.glob('*.json') if w.read(p, {}).get('sync_before')]
 
 
-def live_jobs(route):
+def metadata(route):
+    import updater
+    import model_catalog
+    value = {'updates': updater.status(route), 'model_catalog': model_catalog.status(route)}
+    if not wb().NODE_STATE:
+        value['local_changes'] = wb().local_changes.for_view(route)
+    return value
+
+
+def session_rows(rows, current_id, original):
+    return [row for row in rows if (row.get('session_id') or original) == current_id]
+
+
+def job_summaries(route, session=None, original=None):
     w = wb()
-    original = legacy_id(sessions.project_id(route))
-    current_id = w.state(route).get('session_id')
-    return [{k:v for k,v in row.items() if k!='result'} for row in w.jobs(route)
-            if not current_id or (row.get('session_id') or original)==current_id]
+    if w.NODE_STATE:
+        return []
+    return [{k:v for k,v in row.items() if k != 'result'} for row in w.jobs(route)
+            if not session or (row.get('session_id') or original) == session]
 
 
 def job_route(project, identifier, job_id):

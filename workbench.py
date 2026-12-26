@@ -1862,35 +1862,14 @@ def apply_changes(project_id):
     return [row['path'] for row in plan['files']]
 
 
-def standalone_overview(project_id):
-    import project_sync
-    import sync_tasks
-    import cloud_changes
-    import cache_manager
-    return {
-        'sync_waiting_message_ids':[p.stem for p in (folder(project_id)/'outbox').glob('*.json') if read(p, {}).get('sync_before')],
-        'changes':read(folder(sessions.project_id(project_id))/'changes.json', []),
-        'local_changes':local_changes.for_view(project_id), 'sync_task':sync_tasks.latest(project_id),
-        'cloud_diff':cloud_changes.status(project_id), 'project_sync':project_sync.status(project_id),
-        'cache_management':cache_manager.status(project_id), 'sync':sync_merge.current(sessions.project_id(project_id)),
-    }
-
-
 def overview(project_id):
-    import updater
     import session_service
-    import model_catalog
-    import usage_ledger
-    return {'id': project_id, 'config': config(project_id), 'state': state(project_id),
-            'messages': activity.with_input_receipts(project_id,messages(project_id)),
-            'jobs': [] if NODE_STATE else [{k:v for k,v in row.items() if k!='result'} for row in jobs(project_id)],
-            'pending_message_ids': [p.stem for p in (folder(project_id) / 'outbox').glob('*.json')],
-            'awaiting_cli_ids':[p.name for p in (folder(project_id)/'awaiting-cli').glob('*')],
-            **({} if NODE_STATE else standalone_overview(project_id)),
-            'usage_ledger':usage_ledger.cached(), 'activity':session_service.session_activity(project_id),
-            'context': read(folder(project_id)/'context.json'), 'runtime': read(folder(project_id)/'runtime.json'),
-            'github_watches': github_watches(project_id),
-            'updates': updater.status(project_id), 'model_catalog':model_catalog.status(project_id), 'now': now()}
+    with read_scope():
+        fields = {key: load() for key, _, load in session_service.view_files(project_id)}
+        return {'id': project_id, **fields, **session_service.metadata(project_id),
+                'messages': activity.with_input_receipts(project_id, messages(project_id)),
+                'jobs': session_service.job_summaries(project_id),
+                'github_watches': github_watches(project_id), 'now': now()}
 
 
 def restore_watchers():

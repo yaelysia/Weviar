@@ -53,7 +53,8 @@ SKIP = {".git", ".venv", ".codegraph", ".codex", ".agents", ".aws", ".ssh",
 def save(path, data):
     if path.name == "status.json":
         data["updated_at"] = datetime.now(timezone.utc).isoformat()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, data, pretty=True)
 
 

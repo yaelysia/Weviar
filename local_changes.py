@@ -98,7 +98,9 @@ def current(project, force=False):
             except BlockingIOError:return cache['value']
             base_paths, local_paths = inputs(project)
             base, cache['base'] = fingerprints(base_paths, cache['base'])
-            modes=None if bridge.filesystem_permissions(w.config(project)['workspace'])[1] else base
+            # Native Windows has neither POSIX mode bits nor WSL's /proc/mounts.
+            posix = os.name != 'nt' and bridge.filesystem_permissions(w.config(project)['workspace'])[1]
+            modes = None if posix else base
             local, cache['local'] = fingerprints(local_paths, cache['local'],modes=modes)
         rows = [{'path': name, 'status': 'added' if name not in base else 'deleted' if name not in local else 'modified'}
                 for name in sorted(base.keys() | local.keys()) if base.get(name) != local.get(name)]

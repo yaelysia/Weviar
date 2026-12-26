@@ -64,7 +64,13 @@ def resolve(project, identifier=None, require=False):
     return route
 
 
-def has_conversation(route, native=None, *, state=None):
+def _catalog_entry(route, identifier):
+    w = wb()
+    catalog = w.read_cached(w.folder(project_id(route)) / 'session-catalog.json', {})
+    return next((row for row in catalog.get('sessions', []) if row['session_id'] == identifier), {})
+
+
+def has_conversation(route, native=None, *, state=None, messages=None):
     """A process, chosen model or name alone does not constitute a conversation."""
     w = wb()
     if state is None:
@@ -72,13 +78,15 @@ def has_conversation(route, native=None, *, state=None):
     if state.get('conversation_started') or state.get('last_delivered_message_id'):
         return True
     identifier=state.get('session_id')
+    if messages is None:
+        messages = w.messages(route)
     if any(row.get('kind') in ('user','assistant') and (not row.get('session_id') or row['session_id']==identifier)
-           for row in w.messages(route)):
+           for row in messages):
         return True
     if native is None:
-        native=next((r for r in w.read_cached(w.folder(project_id(route))/'session-catalog.json',{}).get('sessions',[])
-                     if r['session_id']==identifier),None)
-    if native is not None and native.get('has_messages') is not None:return native['has_messages']
+        native = _catalog_entry(route, identifier)
+    if native.get('has_messages') is not None:
+        return native['has_messages']
     if state.get('inherited_history'):return True
     if state.get('draft') or state.get('fresh_session') or not identifier:return False
     # Unknown old/native records are retained until the official history has
@@ -86,13 +94,16 @@ def has_conversation(route, native=None, *, state=None):
     return True
 
 
-def title(route, native=None):
-    w=wb();state=w.state(route);info=route_info(route) or {}
+def label(route, state, native=None, *, messages=None):
     if native is None:
-        native=next((r for r in w.read_cached(w.folder(project_id(route))/'session-catalog.json',{}).get('sessions',[])
-                     if r['session_id']==state.get('session_id')), {})
-    if not has_conversation(route, native, state=state):return '新会话'
-    return _conversation_title(state, info, native)
+        native = _catalog_entry(route, state.get('session_id'))
+    active = has_conversation(route, native, state=state, messages=messages)
+    title = _conversation_title(state, route_info(route) or {}, native) if active else '新会话'
+    return {'session_title': title, 'draft': not active}
+
+
+def title(route, native=None):
+    return label(route, wb().state(route), native)['session_title']
 
 
 def _conversation_title(state, info, native):
@@ -201,7 +212,7 @@ def new_draft(project):
                 continue
             state=w.state(route)
             started=state.get('native',{}).get('generation') or state.get('stream_offset',0) or state.get('phase') in ('starting','stopping')
-            if not state.get('cli_alive') and not started and state.get('fresh_session') and not has_conversation(route):
+            if not state.get('cli_alive') and not started and state.get('fresh_session') and not has_conversation(route, state=state):
                 if any((w.folder(route)/'outbox').glob('*.json')):continue
                 w.update_state(route,draft=True)
                 return route

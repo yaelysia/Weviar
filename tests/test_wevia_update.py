@@ -225,6 +225,16 @@ class WeviaUpdateTest(unittest.TestCase):
             self.assertEqual(update.read_json(path), {'phase': 'ready'})
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_published_status_does_not_remove_a_new_file_at_the_old_temporary_name(self):
+        def publish(source, target):
+            os.replace(source, target)
+            Path(source).write_bytes(b'next writer')
+
+        with tempfile.TemporaryDirectory() as temp, patch('wevia_platform.replace_file', publish):
+            target = Path(temp) / 'status.json'
+            update.write_json(target, {'phase': 'ready'})
+            self.assertEqual([p.read_bytes() for p in target.parent.iterdir() if p != target], [b'next writer'])
+
     def test_denied_temporary_write_does_not_retry_or_remove_an_existing_file(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / 'SKILL.md'

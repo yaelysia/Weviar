@@ -112,6 +112,21 @@ class ViewPerformanceCheck(fixtures.ProjectCase):
         wb.update_state(self.project,partial_text='')
         self.assertEqual(one.refresh()[1]['state_update']['set']['partial_text'],'')
 
+    def test_failed_refresh_retries_state_and_messages_before_advancing_the_shared_view(self):
+        view = live.ProjectView(self.project)
+        view.refresh()
+        wb.update_state(self.project, partial_text='继续')
+        message = wb.append(self.project, 'assistant', '新消息')
+        bridge.save(wb.folder(self.project) / 'activity-stamp.json', {'revision': 2})
+        with patch('activity.snapshot', side_effect=OSError('read interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                view.refresh()
+        kind, update = view.refresh()
+        self.assertEqual(kind, 'update')
+        self.assertEqual(update['state_update']['set']['partial_text'], '继续')
+        self.assertEqual(update['messages'][-1], message)
+        self.assertEqual(view.refresh(), (None, None))
+
     def test_message_delta_handles_rolling_window_receipts_rewrites_and_old_clients(self):
         path = wb.folder(self.project) / 'messages.jsonl'
         initial = [{'id': str(i), 'kind': 'assistant', 'text': '回答🙂'} for i in range(200)]

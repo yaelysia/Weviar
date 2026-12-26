@@ -304,8 +304,8 @@ class ProjectSource:
     """One file reader per route, shared by all connected viewers."""
     def __init__(self, project_id):
         import workbench as wb
+        wb.folder(project_id)
         self.project_id = project_id
-        self.base = wb.folder(project_id)
         self.versions = {}
         self.value = {}
         self.next_jobs = 0
@@ -317,11 +317,12 @@ class ProjectSource:
 
     def read(self):
         import workbench as wb
-        with self.lock, wb.read_scope():
+        with self.lock:
             version = revision(self.project_id)
             if time.monotonic() < self.next_read and self.revision == version and self.metadata_revision == METADATA_REVISION:
                 return self.value
-            value = self._read()
+            with wb.read_scope():
+                value = self._read()
             self.revision = version
             self.next_read = time.monotonic() + .05
             return value
@@ -330,63 +331,54 @@ class ProjectSource:
         import workbench as wb
         import session_service
         import subscription
-        import updater
-        import model_catalog
-        previous = self.value
-        value = {**previous, 'id':self.project_id, 'now':wb.now()}
-        if time.monotonic() >= self.next_metadata or self.metadata_revision != METADATA_REVISION:
-            value.update(session_title=wb.sessions.title(self.project_id),draft=not wb.sessions.has_conversation(self.project_id),
-                         updates=updater.status(self.project_id),
-                         model_catalog=model_catalog.status(self.project_id))
-            if not wb.NODE_STATE:
-                value["local_changes"] = wb.local_changes.for_view(self.project_id)
-            self.next_metadata = time.monotonic() + 1
-            self.metadata_revision = METADATA_REVISION
-        sources = {
-            'state':('state.json', lambda:wb.state(self.project_id)),
-            'config':(wb.folder(wb.sessions.project_id(self.project_id))/'config.json', lambda:wb.config(self.project_id)),
-            'messages':('messages.jsonl', lambda:session_service.live_messages(self.project_id)),
-            'usage_ledger':(subscription.cache_path(wb.STATE,'usage-ledger.json'),lambda:__import__('usage_ledger').cached()),
-            'activity':('activity-stamp.json', lambda:session_service.session_activity(self.project_id)),
-            'context':('context.json', lambda:wb.read(self.base/'context.json')),
-            'runtime':('runtime.json', lambda:wb.read(self.base/'runtime.json')),
-            'awaiting_cli_ids':('awaiting-cli',lambda:[p.name for p in (self.base/'awaiting-cli').glob('*')]),
-            'pending_message_ids':('outbox', lambda:[p.stem for p in (self.base/'outbox').glob('*.json')]),
-        }
-        if not wb.NODE_STATE:
-            sources.update({
-                'changes':(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', [])),
-                'sync':(wb.folder(wb.sessions.project_id(self.project_id))/'sync.json', lambda:wb.sync_merge.current(wb.sessions.project_id(self.project_id))),
-                'sync_task':(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json')),
-                'cloud_diff':(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json',{})),
-                'project_sync':(wb.folder(wb.sessions.project_id(self.project_id))/'project-sync.json',lambda:__import__('project_sync').status(self.project_id)),
-                'cache_management':(wb.folder(wb.sessions.project_id(self.project_id))/'cache-management.json',lambda:__import__('cache_manager').status(self.project_id)),
-                'sync_waiting_message_ids':('outbox',lambda:[p.stem for p in (self.base/'outbox').glob('*.json') if wb.read(p, {}).get('sync_before')]),
-            })
-        for key,(name,load) in sources.items():
-            version = file_version(self.base/name)
-            if key not in value or self.versions.get(key) != version:
+        import activity
+        route = self.project_id
+        value = {**self.value, 'id': route, 'now': wb.now()}
+        versions = {}
+        metadata_revision = METADATA_REVISION
+        next_jobs, next_metadata = self.next_jobs, self.next_metadata
+
+        def update(key, path, load, *depends):
+            versions[key] = (file_version(path), *depends)
+            if versions[key] != self.versions.get(key):
                 value[key] = load()
-                self.versions[key] = version
-                if key=='state' and value[key].get('cli_confirmed_at')!=previous.get('state',{}).get('cli_confirmed_at'):
-                    self.versions.pop('messages',None)
-                if key=='awaiting_cli_ids':
-                    self.versions.pop('messages',None)
-                if key == 'config':self.next_metadata = 0
-                if key=='state' and value[key].get('session_id')!=previous.get('state',{}).get('session_id'):
-                    self.versions.pop('messages',None)
-                    self.versions.pop('activity',None)
-                    self.next_jobs=0
-        quota_version = file_version(subscription.cache_path(wb.STATE))
-        if 'quota' not in value or self.versions.get('quota') != quota_version:
-            value['quota'] = wb.read(subscription.cache_path(wb.STATE))
-            self.versions['quota'] = quota_version
-        if time.monotonic() >= self.next_jobs or 'jobs' not in value:
-            value['jobs'] = [] if wb.NODE_STATE else session_service.live_jobs(self.project_id)
-            value['codex_questions'] = __import__('codex_tasks').questions_for(self.project_id)
-            value['github_watches'] = wb.github_watches(self.project_id)
-            self.next_jobs = time.monotonic() + 1
-        self.value = value
+
+        for key, path, load in session_service.view_files(route):
+            if key == 'activity':
+                update(key, path, load, value['state'].get('session_id'))
+            else:
+                update(key, path, load)
+        state = value['state']
+        session = state.get('session_id')
+        changed_session = session != self.value.get('state', {}).get('session_id')
+
+        def messages():
+            original = session_service.legacy_id(wb.sessions.project_id(route))
+            rows = wb.messages(route)
+            if session:
+                rows = session_service.session_rows(rows, session, original)
+            return activity.with_input_receipts(route, rows)
+
+        update('messages', wb.folder(route) / 'messages.jsonl', messages,
+               session, state.get('cli_confirmed_at'), versions['awaiting_cli_ids'])
+        quota = subscription.cache_path(wb.STATE)
+        update('quota', quota, lambda: wb.read(quota))
+
+        if (changed_session or time.monotonic() >= next_metadata or metadata_revision != self.metadata_revision
+                or versions['config'] != self.versions.get('config')):
+            value.update(session_service.metadata(route), **wb.sessions.label(route, state))
+            next_metadata = time.monotonic() + 1
+        if changed_session or time.monotonic() >= next_jobs:
+            original = None if wb.NODE_STATE else session_service.legacy_id(wb.sessions.project_id(route))
+            value['jobs'] = session_service.job_summaries(route, session, original)
+            value['codex_questions'] = __import__('codex_tasks').questions_for(route)
+            value['github_watches'] = wb.github_watches(route)
+            next_jobs = time.monotonic() + 1
+
+        # Commit the observed versions only if the full snapshot was read.
+        self.versions, self.value = versions, value
+        self.metadata_revision = metadata_revision
+        self.next_metadata, self.next_jobs = next_metadata, next_jobs
         return value
 
 
@@ -427,10 +419,12 @@ class ProjectView:
         self.value = value
         if not previous:
             return 'snapshot', value
-        patch = {'now':value['now']}
-        for key in ('config','changes','local_changes','sync','sync_task','cloud_diff','project_sync','usage_ledger','cache_management','activity','context','runtime','updates','model_catalog','jobs','codex_questions','github_watches','pending_message_ids','awaiting_cli_ids','sync_waiting_message_ids','quota','session_title','draft'):
-            if key in value and value[key] != previous.get(key):
-                patch[key] = value[key]
+        if value is previous:
+            return None, None
+        patch = {'now': value['now']}
+        for key, field in value.items():
+            if key not in ('id', 'now', 'state', 'messages') and field != previous.get(key):
+                patch[key] = field
         old, new = previous.get('state',{}), value['state']
         same_session = old.get('session_id') == new.get('session_id')
         if not same_session or previous['messages'] != value['messages']:
@@ -445,7 +439,7 @@ class ProjectView:
         removed = [k for k in old if k not in new]
         text = changed.get('partial_text')
         before = old.get('partial_text', '')
-        if isinstance(text, str) and text.startswith(before) and text and before:
+        if isinstance(text, str) and isinstance(before, str) and before and text.startswith(before):
             changed.pop('partial_text')
             patch['partial_append'] = {'offset':len(before.encode('utf-16-le'))//2, 'text':text[len(before):]}
         if changed or removed:

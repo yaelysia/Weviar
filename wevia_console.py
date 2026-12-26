@@ -21,7 +21,7 @@ from urllib.error import HTTPError
 
 import wevia_loopback
 import wevia_native_system
-from wevia_platform import ARCH, WINDOWS, BACKGROUND
+from wevia_platform import ARCH, WINDOWS, BACKGROUND, write_json
 
 
 ROOT = Path(__file__).resolve().parent
@@ -215,14 +215,8 @@ class Identity:
             if result.get('published') is not True:
                 raise RuntimeError('原生控制台未确认私有定位记录发布。')
             return self.value
-        temporary = self.path.with_name(self.path.name+'.'+secrets.token_hex(8)+'.tmp')
-        try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                json.dump(self.value, output, ensure_ascii=False)
-            os.replace(temporary, self.path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        # NamedTemporaryFile creates the Unix descriptor with owner-only access.
+        write_json(self.path, self.value)
         return self.value
 
     def close(self):

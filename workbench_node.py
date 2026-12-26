@@ -118,8 +118,9 @@ def atomic(path, value, executable=False):
         if executable:
             temporary.chmod(0o700)
         replace_file(temporary, path)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
 
 
 def save(path, value):

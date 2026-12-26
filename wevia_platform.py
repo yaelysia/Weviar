@@ -34,20 +34,19 @@ def read_json(file, default=None):
 
 
 def write_json(file, value, *, pretty=False):
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=file.parent, delete=False,
+    stream = tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=file.parent, delete=False,
                                          prefix=file.name + '.' if pretty else None,
-                                         suffix='.tmp' if pretty else None) as stream:
-            temporary = Path(stream.name)
+                                         suffix='.tmp' if pretty else None)
+    try:
+        with stream:
             if pretty:
                 stream.write(json.dumps(value, ensure_ascii=False, indent=2) + '\n')
             else:
                 json.dump(value, stream, ensure_ascii=False)
-        replace_file(temporary, file)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        replace_file(stream.name, file)
+    except BaseException:
+        Path(stream.name).unlink(missing_ok=True)
+        raise
 
 
 def ssh_program(name):
