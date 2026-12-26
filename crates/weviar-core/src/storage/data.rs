@@ -519,6 +519,20 @@ mod lease_tests {
         assert_eq!(body.collect().await.unwrap().to_bytes(), "abc");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn active_attachment_exceeds_five_minutes_but_stall_expires() {
+        let bytes = AtomicU64::new(0);
+        let work = async {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                bytes.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let deadline = Duration::from_secs(300);
+        assert_eq!(transfer_timeout(deadline, true, &bytes, work).await, Ok(()));
+        assert!(transfer_timeout(deadline, true, &bytes, std::future::pending::<()>()).await.is_err());
+    }
+
     #[tokio::test]
     async fn payload_progress_extends_only_the_renewable_lease() {
         let bytes = AtomicU64::new(0);

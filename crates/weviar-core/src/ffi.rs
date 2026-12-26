@@ -89,8 +89,9 @@ impl NativeCore {
             };
             let request = DataRequest::new(request_id, DataOperation::Read {
                 object, offset: 0, length: output.length,
-            }, std::time::Duration::from_secs(300));
-            let receipt = self.node.data_get(target, request, output.into_writer()?.writer)?;
+            // Compatibility deadline for v1 peers without progress leases.
+            }, std::time::Duration::from_secs(24 * 60 * 60));
+            let receipt = self.node.receive_attachment(target, request, output.into_writer()?.writer)?;
             anyhow::ensure!(receipt.state == DataState::Completed, "附件未完整接收。");
             Ok(receipt.bytes_transferred)
         };
