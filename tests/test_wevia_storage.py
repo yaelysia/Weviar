@@ -432,6 +432,23 @@ class CloudManagementTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restarted.save('b', {**defaults, 'upload_rate': 0})
 
+    def test_native_cloud_retry_has_process_boundaries_not_progress_rollbacks(self):
+        import wevia_cloud as cloud
+        lines = [b'{"stats":{"bytes":60}}', b'{"weviaCloudAttempt":2}', b'{"stats":{"bytes":0}}',
+                 b'{"stats":{"bytes":100}}', b'{"stats":{"bytes":80}}', b'{"stats":{"bytes":100}}']
+        self.assertEqual(cloud.measure(lines), 160)
+        self.assertEqual(cloud.active_stats(lines)[0], 160)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'transfer.log'
+            scanner = cloud.TrafficScan()
+            with patch.object(cloud.wevia_native_storage, 'scan_traffic', return_value=None):
+                for line in lines:
+                    with path.open('ab') as f:
+                        f.write(line + b'\n')
+                    scanner.read(path, 10, 20)
+            self.assertEqual(scanner.count, 160)
+            self.assertEqual(sum(scanner.buckets.values()), 160)
+
     def test_server_side_and_partial_stats_and_unknown_capacity(self):
         import wevia_cloud as cloud
         data = [

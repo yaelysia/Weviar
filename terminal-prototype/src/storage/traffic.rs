@@ -20,6 +20,7 @@ fn network_bytes(stats: &Value) -> Option<u64> {
 #[derive(Debug, Default, Serialize)]
 pub struct TrafficDelta {
     pub offset: u64,
+    pub attempt_base: u64,
     /// None when the appended region contains no new valid measurement.
     pub count: Option<u64>,
     pub speed: Option<u64>,
@@ -30,17 +31,24 @@ pub struct TrafficDelta {
 /// Scan only appended complete records. A detached worker finishing its copy
 /// can also measure a final valid JSON record without a trailing newline.
 pub fn scan(
-    mut file: impl Read + Seek,
+    file: impl Read + Seek,
     offset: u64,
     previous: Option<u64>,
     created: f64,
     now: f64,
     finished: bool,
 ) -> io::Result<TrafficDelta> {
+    scan_attempt(file, offset, previous, created, now, finished, 0)
+}
+
+pub(super) fn scan_attempt(
+    mut file: impl Read + Seek, offset:u64, previous:Option<u64>,
+    created:f64, now:f64, finished:bool, attempt_base:u64,
+) -> io::Result<TrafficDelta> {
     file.seek(SeekFrom::Start(offset))?;
     let mut stream = BufReader::new(file);
     let mut result = TrafficDelta {
-        offset,
+        offset, attempt_base,
         ..Default::default()
     };
     let mut high_water = previous.unwrap_or(0);
@@ -55,10 +63,17 @@ pub fn scan(
         let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
+        // Rclone counters are process-local. A fall in a single process can
+        // be progress rollback; only the launch marker starts another bill.
+        if event["weviaCloudAttempt"].is_u64() {
+            result.attempt_base = high_water;
+            continue;
+        }
         let stats = &event["stats"];
         let Some(count) = network_bytes(stats) else {
             continue;
         };
+        let count = result.attempt_base.saturating_add(count);
         let delta = count.saturating_sub(high_water);
         high_water = high_water.max(count);
         result.count = Some(high_water);

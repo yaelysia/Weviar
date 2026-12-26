@@ -73,7 +73,8 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
     if !remote {ensure!(super::native::plain_local_path(Path::new(&regular_loc.path)),"此本机路径需要名称编码，请选择普通系统路径。");}
     let source_stat=if source_member.is_some(){stat.clone()}else if let Some(exe)=&exe {
         let v=rt.rclone_stat(exe,&env,&regular_loc)?;
-        json!({"name":regular_loc.name,"directory":v["IsDir"],"size":v["Size"],"modified":v["ModTime"]})
+        ensure!(regular["object_id"].is_null() || regular["object_id"]==v["ID"], "云盘对象已变化，请重新选择。");
+        json!({"name":regular_loc.name,"directory":v["IsDir"],"size":v["Size"],"modified":v["ModTime"],"object_id":v["ID"]})
     } else {
         let meta=fs::symlink_metadata(&regular_loc.path)?;
         ensure!(meta.is_file()||meta.is_dir(),"来源必须是普通文件或目录。");
@@ -83,6 +84,11 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
     let name=source_stat["name"].as_str().context("来源缺少显示名称。")?;
     child_name(name)?;
     if source_member.is_some(){ensure!(Path::new(&regular_loc.path).is_dir(),"接收桌面目标必须是已有目录。");}
+    let saved_stage = if remote && existing.is_some() && job.join("cloud-ready.json").try_exists()? {
+        let saved=crate::node::json_file(&job.join("cloud-ready.json"))?;
+        ensure!(saved["source"]==source_stat,"云盘来源已变化，请新建复制任务。");
+        Some(saved)
+    } else {None};
     let native_identity=native_identity(member,native_loc)?;
     let regular_path=if source_member.is_some(){Path::new(&regular_loc.path).join(name)}else{PathBuf::from(&regular_loc.path)};
     let regular_identity=if remote {
@@ -110,6 +116,14 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
                 return Ok(json!({"job":id,"task_scope":"local","phase":current["phase"],"replayed":true}));
             }
         }
+        if remote {
+            ensure!(latest.as_ref().map(|r|&r["attempt"])==existing.as_ref().map(|r|&r["attempt"]),
+                "另一恢复操作已启动，请重新核对任务。");
+            if let Some(old)=&latest {
+                ensure!(old["cloud_source"].is_null() || old["cloud_source"]==source_stat,
+                    "恢复时云盘对象已变化，请新建复制任务。");
+            }
+        }
         let mut jobs=records(&folder)?;
         jobs.retain(|row|row["id"]!=id);
         copy::check_running(&jobs,&cloud_scopes,&source_identity,&target_identity)?;
@@ -126,8 +140,13 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let old=copy::history_to_remove(&jobs,false);
         let mut ledger=rt.ledger.lock().unwrap();
         ledger.retain(&old,&folder,clock)?;
-        let flags=ledger.flags(&cloud_scopes,&jobs,&folder,clock,
-            if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?;
+        // Charge the last attempt before enforcing limits on a new one.
+        // Sending an already staged snapshot incurs no cloud download.
+        if let Some(old)=&latest {ledger.retain(std::slice::from_ref(old),&folder,clock)?;}
+        let flags=if saved_stage.is_some() {Vec::new()} else {
+            ledger.flags(&cloud_scopes,&jobs,&folder,clock,
+                if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?
+        };
         drop(ledger);
         stage.check()?;
         rt.remove_history(&old)?;
@@ -141,11 +160,12 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
             "lifecycle":"active","created":created,"attempt":attempt,"attempt_started":clock,"source":req["source"],"destination":req["destination"],
             "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
             "native_request":request,"owner_device":owner_device});
+        if remote {row["cloud_source"]=source_stat.clone();}
         if !cloud_scopes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(clock as i64,0).unwrap().format("%Y-%m").to_string());}
         let plan=json!({"state":rt.state,"member":member,"direction":if source_member.is_some(){"pull"}else{"push"},
             "object":native_loc["object"],"local":regular_loc.path,"argument":regular_loc.argument,
             "name":name,"directory":directory,"source_stat":source_stat,"rclone":exe,
-            "cloud_flags":flags,"request_id":id,"attempt":attempt});
+            "cloud_flags":flags,"request_id":id,"attempt":attempt,"saved_stage":saved_stage});
         super::lifetime::persist(&job.join("job.json"),&row)?;
         drop(resource_table);
         let launch=(||->Result<()> {
@@ -484,6 +504,59 @@ impl Worker<'_> {
         }Ok(())
     }
 }
+// A completed download is a private snapshot. Its identity survives a
+// phone disconnect; a missing or modified entry cannot be silently pushed.
+fn stage_stamp(root:&Path, cancel:&Path)->Result<String> {
+    let mut digest=Sha256::new();
+    let mut paths=vec![root.to_owned()];
+    while let Some(path)=paths.pop() {
+        ensure!(!cancel.exists(),"复制已取消。");
+        let meta=fs::symlink_metadata(&path)?;
+        ensure!(meta.is_dir() || meta.is_file(),"云盘暂存中存在链接或特殊文件。");
+        let relative=path.strip_prefix(root)?.to_str().context("云盘路径编码无效。")?;
+        digest.update(serde_json::to_vec(&json!([relative,meta.is_dir(),meta.len(),modified(&meta)]))?);
+        if meta.is_dir(){
+            let start=paths.len();
+            for entry in fs::read_dir(path)? {paths.push(entry?.path());}
+            paths[start..].sort_unstable();
+        }
+    }
+    Ok(format!("{:x}",digest.finalize()))
+}
+
+fn prepare_cloud(plan:&Value, folder:&Path, destination:&Path, log:&File)->Result<&'static str> {
+    let cancel=folder.join("cancel");
+    if !plan["saved_stage"].is_null() {
+        ensure!(plan["saved_stage"]["source"]==plan["source_stat"] &&
+            plan["saved_stage"]["stamp"]==stage_stamp(destination,&cancel)?,
+            "已下载的云盘暂存已变化，请新建复制任务。");
+        return Ok("complete");
+    }
+    let exe=PathBuf::from(plan["rclone"].as_str().context("缺少云盘程序。")?);
+    let flags=plan["cloud_flags"].as_array().context("云盘约束缺失。")?;
+    let directory=plan["directory"]==true;
+    let mut args=copy::flags(directory);
+    // Keep --immutable, but do not force a rewrite of files already
+    // materialized before a partial directory download failed.
+    for arg in &mut args { if *arg=="--ignore-times" {*arg="--ignore-times=false";} }
+    args.extend(flags.iter().filter_map(Value::as_str));
+    let command=rclone::cli(&exe,if directory{"copy"}else{"copyto"},
+        &[plan["argument"].as_str().context("缺少云盘来源。")?,destination.to_str().context("暂存路径无效。")?],&args);
+    let mut stream=log;
+    writeln!(stream,"\n{}",json!({"weviaCloudAttempt":plan["attempt"]}))?;
+    stream.sync_data()?;
+    let phase=super::transfer::run(&[command],folder,log,None)?;
+    if phase!="complete" {return Ok(phase);}
+    if directory {crate::node::private_directory(destination)?;}
+    else if let Some(expected)=plan["source_stat"]["size"].as_u64() {
+        ensure!(fs::symlink_metadata(destination)?.len()==expected,"云盘暂存长度与来源不符。");
+    }
+    let stamp=stage_stamp(destination,&cancel)?;
+    super::lifetime::persist(&folder.join("cloud-ready.json"),
+        &json!({"source":plan["source_stat"],"stamp":stamp}))?;
+    Ok("complete")
+}
+
 pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
     let state=PathBuf::from(plan["state"].as_str().context("缺少任务状态目录。")?);
     let target:MemberRef=serde_json::from_value(plan["member"].clone())?;
@@ -493,13 +566,7 @@ pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
     if plan["rclone"].is_string() {
         let stage=folder.join("cloud-source");crate::node::private_directory(&stage)?;
         let destination=stage.join(plan["name"].as_str().context("来源名称缺失。")?);
-        let exe=PathBuf::from(plan["rclone"].as_str().unwrap());
-        let flags=plan["cloud_flags"].as_array().context("云盘约束缺失。")?;
-        let mut args=copy::flags(plan["directory"]==true);
-        args.extend(flags.iter().filter_map(Value::as_str));
-        let command=rclone::cli(&exe,if plan["directory"]==true{"copy"}else{"copyto"},
-            &[plan["argument"].as_str().context("缺少云盘来源。")?,destination.to_str().context("暂存路径无效。")?],&args);
-        let phase=super::transfer::run(&[command],folder,log,None)?;
+        let phase=prepare_cloud(plan,folder,&destination,log)?;
         if phase!="complete"{return Ok(phase)}
         source=destination;
     }
@@ -519,6 +586,29 @@ pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staged_cloud_retry_reuses_snapshot_without_starting_rclone() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let folder=tmp.path();
+        let destination=folder.join("tree");
+        fs::create_dir(&destination)?;
+        let log=File::create(folder.join("transfer.log"))?;
+        for file in [None,Some("a")] {
+            if let Some(name)=file {fs::write(destination.join(name),b"data")?;}
+            let stamp=stage_stamp(&destination,&folder.join("cancel"))?;
+            let mut plan=json!({"saved_stage":{"source":{"name":"tree"},"stamp":stamp},
+                "source_stat":{"name":"tree"}});
+            assert_eq!(prepare_cloud(&plan,folder,&destination,&log)?,"complete");
+            plan["source_stat"]["name"]=json!("other");
+            assert!(prepare_cloud(&plan,folder,&destination,&log).is_err());
+            plan["source_stat"]["name"]=json!("tree");
+            fs::write(destination.join("b"),b"untracked")?;
+            assert!(prepare_cloud(&plan,folder,&destination,&log).is_err());
+            fs::remove_file(destination.join("b"))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn resumed_download_checks_every_block_and_discards_an_unconfirmed_tail() -> Result<()> {
         let tmp=tempfile::tempdir()?;
