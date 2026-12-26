@@ -1,9 +1,5 @@
 """Install a verified Wevia node release alongside the active installation."""
 import argparse
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import hashlib
 import json
 import os
@@ -20,7 +16,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 import zipfile
-from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS, replace_file, stop_marker
+from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS, fcntl, read_json, write_json, stop_marker
 
 
 ROOT = Path(__file__).resolve().parent
@@ -33,24 +29,6 @@ ORIGIN = f'http://127.0.0.1:{PORT}'
 SEMV = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-alpha\.([1-9][0-9]{0,5}))?')
 INSTALL = re.compile(r'v[0-9.]+-[0-9a-f]{32}')
 ACTIVE = {'checking', 'downloading', 'switching'}
-
-
-def read_json(file, default=None):
-    try:
-        value = json.loads(file.read_text(encoding='utf-8'))
-        return value if isinstance(value, dict) else default
-    except (OSError, ValueError):
-        return default
-
-
-def write_json(file, value):
-    with tempfile.NamedTemporaryFile(dir=file.parent, delete=False, mode='w', encoding='utf-8') as stream:
-        temp = Path(stream.name)
-        json.dump(value, stream, ensure_ascii=False)
-    try:
-        replace_file(temp, file)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def version_key(value):

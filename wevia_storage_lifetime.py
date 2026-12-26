@@ -11,8 +11,7 @@ import sys
 import time
 import uuid
 
-from wevia_platform import WINDOWS, BACKGROUND
-from wevia_update import fcntl, read_json, write_json as _write_json
+from wevia_platform import WINDOWS, BACKGROUND, fcntl, read_json, write_json as _write_json
 from wevia_process import wait_unreaped, close_process_group
 
 

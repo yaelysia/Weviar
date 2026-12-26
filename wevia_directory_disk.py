@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import threading
 import weakref
-from wevia_update import fcntl
+from wevia_platform import fcntl
 
 MEMORY = 8 * 1024 * 1024
 SNAPSHOT_BYTES = 128 * 1024 * 1024

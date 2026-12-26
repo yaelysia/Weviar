@@ -1,8 +1,4 @@
 """Coalesced, read-only cloud difference refreshes after native CLI turns."""
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import hashlib
 import json
 import threading
@@ -10,6 +6,7 @@ import time
 import uuid
 
 import bridge
+from wevia_platform import fcntl
 
 
 def wb():

@@ -26,9 +26,7 @@ import threading
 from typing import NamedTuple
 import uuid
 
-from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS, mount_points
-
-from wevia_update import fcntl, read_json, write_json
+from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS, fcntl, mount_points, read_json, write_json
 import wevia_cloud
 import wevia_browse_pool
 import wevia_native_storage

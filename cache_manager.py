@@ -1,9 +1,5 @@
 """Inspect local caches and explicitly remove only revalidated disposable data."""
 from contextlib import ExitStack, contextmanager
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +9,7 @@ import threading
 import uuid
 
 import bridge
+from wevia_platform import fcntl
 from cli_updates import process_stamp
 
 LOCK=threading.Lock()

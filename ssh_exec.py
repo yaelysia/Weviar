@@ -4,10 +4,6 @@ This only supplies transport. It does not run model prompts, synchronize source
 files, or replace the existing validation protocol.
 """
 import argparse
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +13,7 @@ import threading
 import time
 
 import bridge
+from wevia_platform import fcntl
 
 MONITOR = None
 PROCESS = None

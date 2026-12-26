@@ -194,6 +194,15 @@ class WeviaUpdateTest(unittest.TestCase):
             finally:
                 node.executor.shutdown()
 
+    def test_invalid_status_does_not_replace_the_last_receipt_or_leave_a_partial_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'status.json'
+            update.write_json(path, {'phase': 'ready'})
+            with self.assertRaises(TypeError):
+                update.write_json(path, {'phase': 'switching', 'error': object()})
+            self.assertEqual(update.read_json(path), {'phase': 'ready'})
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_denied_temporary_write_does_not_retry_or_remove_an_existing_file(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / 'SKILL.md'

@@ -1,10 +1,6 @@
 """Reviewed three-way synchronization; snapshots never change under the editor."""
 from contextlib import contextmanager, suppress
 import difflib
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +13,7 @@ import subprocess
 import uuid
 
 import bridge
+from wevia_platform import fcntl
 import git_history
 
 

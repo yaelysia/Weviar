@@ -1,14 +1,11 @@
 """Read-only local differences from the shared baseline, cached across UI clients."""
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import os
 from pathlib import Path
 import threading
 import time
 
 import bridge
+from wevia_platform import fcntl
 
 INTERVAL = 3
 CACHES = {}

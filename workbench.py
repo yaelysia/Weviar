@@ -9,10 +9,6 @@ from contextvars import ContextVar
 import json
 import hashlib
 import hmac
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import os
 from pathlib import Path
 import re
@@ -30,6 +26,7 @@ import uuid
 import zlib
 
 import bridge
+from wevia_platform import fcntl
 import subscription
 import project_context
 import live_updates as live

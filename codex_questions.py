@@ -1,14 +1,11 @@
 """Share outstanding native Codex questions between the worker and its callers."""
 from contextlib import contextmanager
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import hashlib
 import json
 import re
 
 import bridge
+from wevia_platform import fcntl
 import workbench as wb
 
 
