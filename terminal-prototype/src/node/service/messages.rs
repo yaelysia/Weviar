@@ -4,7 +4,7 @@ use super::Node;
 use crate::node::{self, mesh};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{collections::{BTreeMap, HashMap}, fs, path::{Path, PathBuf}, time::SystemTime};
 use weviar_core::{content::{ContentItem, ContentOperation}, identity::MemberRef};
 
 fn now() -> u64 {
@@ -32,33 +32,73 @@ fn apply_receipt(row: &mut Value, result: &Value) -> Result<()> {
     Ok(())
 }
 
-fn files_in(folder: &Path, skipped: &mut usize) -> Result<Vec<Value>> {
-    if !folder.exists() { return Ok(vec![]); }
-    let mut files = Vec::new();
-    for e in fs::read_dir(folder)? {
-        let e = e?;
-        if e.file_type()?.is_file() && e.path().extension().is_some_and(|s| s == "json") {
-            files.push((e.metadata()?.modified()?, e.path()));
-        }
-    }
-    files.sort_by_key(|v| std::cmp::Reverse(v.0));
-    let incoming = folder.ends_with("native-content");
+fn read_record(path:&Path, incoming:bool) -> Option<Value> {
     let (peer, id) = if incoming { ("sender", "item_id") } else { ("peer", "request_id") };
-    let mut rows = Vec::new();
-    for (_, path) in files.into_iter().take(200) {
-        // One unreadable journal must not hide every other conversation. Retain
-        // the original file for recovery, and never infer a successful receipt.
-        let record = node::json_file(&path).ok().filter(|row| {
+    node::json_file(path).ok().filter(|row| {
             row[id].as_str().is_some_and(|v| !v.is_empty() && path.file_stem() == Some(v.as_ref())) &&
                 serde_json::from_value::<MemberRef>(row[peer].clone()).is_ok() &&
                 serde_json::from_value::<ContentItem>(row["item"].clone()).is_ok() &&
                 (incoming || row["files"].as_array().is_some_and(|files| files.iter().all(|f| f["name"].is_string()))) &&
                 (row["attachment_tasks"].is_null() || row["attachment_tasks"].as_array()
                     .is_some_and(|tasks| tasks.iter().all(Value::is_string)))
-        });
-        if let Some(row) = record { rows.push(row); } else { *skipped += 1; }
+        })
+}
+
+// Keep only small immutable summaries between polls. Never cache bodies or
+// attachment status. The selected page is reread, including its owner check.
+#[derive(Clone)]
+struct Summary {
+    path:PathBuf, peer:MemberRef, owner:Option<MemberRef>, time:u64, id:String, unread:bool,
+}
+#[derive(Default)]
+pub(super) struct MessageIndex {
+    inbox:HashMap<PathBuf,(SystemTime,u64,Option<Summary>)>,
+    outbox:HashMap<PathBuf,(SystemTime,u64,Option<Summary>)>,
+}
+
+impl MessageIndex {
+    fn scan(&mut self, folder:&Path, owner:&MemberRef, skipped:&mut usize) -> Result<Vec<Summary>> {
+        let incoming=folder.ends_with("native-content");
+        let cache=if incoming {&mut self.inbox} else {&mut self.outbox};
+        if !folder.try_exists()? { cache.clear(); return Ok(vec![]); }
+        let mut rows=Vec::new();
+        let mut next=HashMap::with_capacity(cache.len());
+        for entry in fs::read_dir(folder)? {
+            let e=entry?;
+            let path=e.path();
+            if !e.file_type()?.is_file() || path.extension().is_none_or(|s|s!="json") {continue;}
+            let meta=e.metadata()?;
+            let modified=meta.modified()?;
+            let size=meta.len();
+            let summary=if let Some((_,_,row))=cache.remove(&path).filter(|(m,n,_)|*m==modified && *n==size) {
+                row
+            } else {
+                read_record(&path,incoming).and_then(|r|{
+                    let local=&r[if incoming {"recipient"} else {"owner"}];
+                    Some(Summary {
+                        path:path.clone(),
+                        peer:serde_json::from_value(r[if incoming {"sender"} else {"peer"}].clone()).ok()?,
+                        owner:if incoming && local.is_null() {None} else {Some(serde_json::from_value(local.clone()).ok()?)},
+                        time:r[if incoming {"received_at_ms"} else {"time"}].as_u64().unwrap_or(0),
+                        id:r[if incoming {"item_id"} else {"request_id"}].as_str()?.to_owned(),
+                        unread:incoming && r["read"]!=true,
+                    })
+                })
+            };
+            match &summary {
+                Some(row) if row.owner.as_ref().is_none_or(|id|id==owner) => rows.push(row.clone()),
+                None => *skipped+=1,
+                _ => {}
+            }
+            next.insert(path,(modified,size,summary));
+        }
+        *cache=next;
+        Ok(rows)
     }
-    Ok(rows)
+}
+
+fn newest(rows:&mut [Summary]) {
+    rows.sort_unstable_by(|a,b|(b.time,&b.id).cmp(&(a.time,&a.id)));
 }
 
 fn incoming_files(state:&Path, row:&Value, jobs:&[Option<Value>]) -> Vec<Value> {
@@ -68,6 +108,7 @@ fn incoming_files(state:&Path, row:&Value, jobs:&[Option<Value>]) -> Vec<Value> 
             return json!({"phase":row["attachment_state"]});
         };
         let mut file = json!({"name":job["name"], "phase":job["phase"]});
+        if job["phase"] == "error" { file["error"] = job["error"].clone(); }
         if job["phase"] == "complete" {
             let dir = folder.join(i.to_string());
             if dir.is_dir() { file["folder"] = json!(dir); }
@@ -77,6 +118,17 @@ fn incoming_files(state:&Path, row:&Value, jobs:&[Option<Value>]) -> Vec<Value> 
 }
 
 impl Node {
+    pub(super) fn latest_inbox(&self, limit:usize) -> Result<Vec<Value>> {
+        let local=mesh::current_profile(&self.state)?.context("本机成员身份不可用。")?;
+        let owner=MemberRef::from(&local);
+        let mut skipped=0;
+        let mut entries=self.message_index.lock().map_err(|_|anyhow::anyhow!("消息索引不可用。"))?
+            .scan(&self.state.join("native-content"),&owner,&mut skipped)?;
+        newest(&mut entries);
+        Ok(entries.into_iter().filter_map(|s|read_record(&s.path,true))
+            .filter(|r|r["recipient"].is_null() || r["recipient"]==json!(owner)).take(limit).collect())
+    }
+
     pub(super) fn messages(&self, action: &str, v: &Value) -> Result<Value> {
         let local = mesh::current_profile(&self.state)?.context("请先加入织域。")?;
         let owner = MemberRef::from(&local);
@@ -92,7 +144,33 @@ impl Node {
             }
             let mut rows = Vec::new();
             let mut skipped = 0;
-            for row in files_in(&self.state.join("native-content"), &mut skipped)? {
+            let mut index = self.message_index.lock().map_err(|_|anyhow::anyhow!("消息索引不可用。"))?;
+            let mut entries = index.scan(&self.state.join("native-content"),&owner,&mut skipped)?;
+            entries.extend(index.scan(&out,&owner,&mut skipped)?);
+            drop(index);
+            newest(&mut entries);
+            let before = v.get("before").map(|b| -> Result<_> {
+                ensure!(v["owner"]==json!(owner),"本机成员身份已变化。");
+                Ok((serde_json::from_value::<MemberRef>(v["peer"].clone())?,
+                    b["time"].as_u64().context("消息分页时间无效。")?,
+                    b["id"].as_str().context("消息分页编号无效。")?))
+            }).transpose()?;
+            let mut threads:BTreeMap<MemberRef,(usize,usize)>=BTreeMap::new();
+            let mut page=Vec::new();
+            for entry in entries {
+                let counts=threads.entry(entry.peer.clone()).or_default();
+                counts.0+=1;
+                counts.1+=usize::from(entry.unread);
+                let selected=match &before {
+                    Some((peer,time,id))=>entry.peer==*peer && (entry.time,entry.id.as_str())<(*time,*id) && page.len()<60,
+                    None=>counts.0==1 || page.len()<60,
+                };
+                if selected {page.push(entry);}
+            }
+            let threads=threads.into_iter().map(|(peer,(total,unread))|
+                json!({"peer":peer,"total":total,"unread":unread})).collect::<Vec<_>>();
+            for entry in page.iter().filter(|e|!e.path.starts_with(&out)) {
+                let Some(row)=read_record(&entry.path,true) else {skipped+=1;continue;};
                 // Earlier local inbox records predate the recipient field.
                 if !row["recipient"].is_null() && row["recipient"] != json!(owner) { continue; }
                 let Ok((row,jobs)) = self.content_with_tasks(row) else { skipped += 1; continue; };
@@ -101,14 +179,15 @@ impl Node {
                     "read":row["read"],"time":row["received_at_ms"],"item":row["item"],"files":files,
                     "attachment":row["attachment_state"],"delivery":"received"}));
             }
-            for row in files_in(&out, &mut skipped)? {
+            for entry in page.iter().filter(|e|e.path.starts_with(&out)) {
+                let Some(row)=read_record(&entry.path,false) else {skipped+=1;continue;};
                 if row["owner"] != json!(owner) { continue; }
                 rows.push(json!({"id":row["request_id"],"peer":row["peer"],"incoming":false,
                     "read":row["read"],"time":row["time"],"item":row["item"],"files":row["files"],
                     "attachment":row["attachment_state"],"delivery":row["delivery"]}));
             }
-            rows.sort_by_key(|r|r["time"].as_u64());
-            return Ok(json!({"owner":owner,"peers":peers,"messages":rows,"skipped":skipped,
+            rows.sort_by(|a,b|(a["time"].as_u64(),a["id"].as_str()).cmp(&(b["time"].as_u64(),b["id"].as_str())));
+            return Ok(json!({"owner":owner,"peers":peers,"messages":rows,"skipped":skipped,"threads":threads,
                 "enabled":local.native_access.is_some()}));
         }
         ensure!(v["owner"] == json!(owner), "本机成员身份已变化，请刷新消息后重试。");
@@ -211,14 +290,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("native-outbox");
         fs::create_dir(&folder).unwrap();
-        let record = json!({"request_id":"ok","files":[],"peer":{"endpoint":"phone","member":"m","incarnation":"v1"},
+        let owner=MemberRef{endpoint:"self".into(),member:"self".into(),incarnation:"local".into()};
+        let record = json!({"owner":owner,"request_id":"ok","files":[],"peer":{"endpoint":"phone","member":"m","incarnation":"v1"},
             "item":{"kind":"text","text":"hello"}});
         fs::write(folder.join("ok.json"), record.to_string()).unwrap();
         fs::write(folder.join("damaged.json"), "{").unwrap();
         fs::write(folder.join("wrong-id.json"), record.to_string()).unwrap();
         let mut skipped = 0;
-        let rows = files_in(&folder, &mut skipped).unwrap();
-        assert_eq!(rows, vec![record]);
+        let rows = MessageIndex::default().scan(&folder,&owner,&mut skipped).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(read_record(&rows[0].path,false),Some(record));
         assert_eq!(skipped, 2);
         assert_eq!(fs::read_to_string(folder.join("damaged.json")).unwrap(), "{");
     }

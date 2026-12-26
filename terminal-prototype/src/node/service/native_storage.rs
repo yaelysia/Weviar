@@ -408,12 +408,7 @@ impl Node {
                 durable(&path,&row)?;Ok(row)
             },
             ContentOperation::Inbox{limit}=>{
-                let mut rows=Vec::new();
-                for entry in fs::read_dir(&folder)? {
-                    let entry=entry?;if entry.path().extension().is_some_and(|v|v=="json"){rows.push(node::json_file(&entry.path())?);}
-                }
-                rows.sort_by_key(|v|std::cmp::Reverse(v["received_at_ms"].as_i64().unwrap_or(0)));
-                rows.truncate(limit.unwrap_or(50).min(200) as usize);
+                let rows=self.latest_inbox(limit.unwrap_or(50).min(200) as usize)?;
                 let items = rows.into_iter().map(|row| self.content_status(row)).collect::<Result<Vec<_>>>()?;
                 Ok(json!({"items":items}))
             },

@@ -80,6 +80,7 @@ pub struct Node {
     copies: copies::Copies,
     dispatch_checked: Mutex<Option<Instant>>,
     dispatch_index: Mutex<dispatch::DispatchIndex>,
+    message_index: Mutex<messages::MessageIndex>,
     cloud_catalogs: cloud_route::Catalogs,
     distribution_jobs: update_distribution::Jobs,
 }
@@ -231,6 +232,7 @@ impl Node {
             copies: copies::Copies::new(state.join("copy-starts")),
             dispatch_checked: Mutex::new(None),
             dispatch_index: Mutex::default(),
+            message_index: Mutex::default(),
             cloud_catalogs: Default::default(),
             distribution_jobs: Default::default(),
             #[cfg(windows)]
