@@ -1,14 +1,12 @@
 """Browse and copy files with rclone over the node's existing connections."""
 import csv
-from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
-from functools import cache
+from functools import cache, partial
 from io import StringIO
 import hashlib
-import heapq
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -23,7 +21,6 @@ import sys
 import tempfile
 import time
 import threading
-from typing import NamedTuple
 import uuid
 
 from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS, fcntl, mount_points, read_json, write_json
@@ -32,6 +29,7 @@ import wevia_browse_pool
 import wevia_native_storage
 import wevia_storage_lifetime
 import wevia_directory_disk
+from wevia_directory_disk import BrowseEntry, boundary_key, order_key, page_start, stream_page
 
 ROOT = Path(__file__).resolve().parent
 RC_NAME = 'rclone' + SUFFIX
@@ -46,18 +44,8 @@ BROWSE_CACHE_SECONDS = 10
 BROWSE_CACHE_FOLDERS = 48
 BROWSE_CACHE_BYTES = 64 * 1024 * 1024  # Shared retained directory/index budget.
 BROWSE_CACHE_VIEWS = 2
+INVALID_NAME = re.compile(r'[/\x00-\x1f]')
 AMBIGUOUS_PATH = '此位置有多个同名项目，请先在存储服务中重命名，再打开或复制。'
-
-
-class BrowseEntry(NamedTuple):
-    name: str
-    folded: str
-    directory: bool
-    extension: str
-    size: int
-    modified: str | None
-    object_id: str
-    ambiguous: bool
 
 
 def listing_entries(listing):
@@ -71,7 +59,7 @@ def listing_entries(listing):
             continue
         item = json.loads(line.rstrip(','))
         name = item['Name']
-        if not name or name in ('.', '..') or '/' in name or any(ord(ch) < 32 for ch in name):
+        if not name or name in ('.', '..') or INVALID_NAME.search(name):
             continue
         directory = item['IsDir']
         extension = '' if directory else posixpath.splitext(name)[1][1:].casefold()
@@ -104,14 +92,9 @@ class DirectorySnapshot:
             query, sort, order = view
             if isinstance(self.entries, (wevia_native_storage.DirectoryIndex, wevia_directory_disk.DiskIndex)):
                 ordered = self.entries.view(query, sort, order == 'desc')
-                self.indexes[view] = ordered
-                return ordered
-            # Descending pages traverse the ascending index backwards. Reverse
-            # the input too so duplicate names with equal keys stay stable.
-            rows = reversed(self.entries) if order == 'desc' else self.entries
-            if query:
-                rows = (entry for entry in rows if query in entry.folded)
-            ordered = sorted(rows, key=entry_key)
+            else:
+                rows = (entry for entry in self.entries if query in entry.folded) if query else self.entries
+                ordered = sorted(rows, key=entry_key, reverse=order == 'desc')
         self.indexes[view] = ordered
         return ordered
 
@@ -125,6 +108,13 @@ def streaming_listing(listing, view):
 def file_stamp(path):
     info = os.stat(path)
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size, info.st_mode
+
+
+def child_paths(source, folder):
+    if source != 'local':
+        return partial(posixpath.join, folder)
+    parent = Path(folder)
+    return lambda name: str(parent / name)
 
 
 def breadcrumbs(source, path, *, windows_peer=False):
@@ -584,9 +574,7 @@ class Storage:
         return argument, path, parent, '' if name == '.' or drive_root else name
 
     def child(self, location, name):
-        folder = location['path']
-        path = str(Path(folder) / name) if location['source'] == 'local' else posixpath.join(folder, name)
-        return {**location, 'path': path}
+        return {**location, 'path': child_paths(location['source'], location['path'])(name)}
 
     def invalidate_transfer(self, row):
         destination = row.get('destination') or {}
@@ -650,46 +638,42 @@ class Storage:
             return True
 
     def load_snapshot(self, key, snapshot, listing):
-        rows = []
         reserved = 0
-        # Count entries, fields and list references for both sorted views.
-        # Reserve in small batches so concurrent cold reads share the budget.
-        charge = 1024
+
+        def reserve(extra):
+            nonlocal reserved
+            if not self.reserve_browse_bytes(key, snapshot, extra):
+                return False
+            reserved += extra
+            return True
+
         try:
             lib = wevia_native_storage.native.library()
             if lib is not None:
-                def reserve(extra):
-                    nonlocal reserved
-                    if not self.reserve_browse_bytes(key, snapshot, extra):
-                        return False
-                    reserved += extra
-                    return True
                 index = wevia_native_storage.DirectoryIndex.read(lib, listing, BROWSE_CACHE_BYTES, reserve)
                 if index is None:
                     return False
-                snapshot.entries, charge = index, reserved
-                snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
-                return True
-            for row in listing_entries(listing):
-                charge += sys.getsizeof(row) + sum(map(sys.getsizeof, row)) + 16 * (1 + BROWSE_CACHE_VIEWS)
-                if charge > BROWSE_CACHE_BYTES:
-                    return False
-                if charge - reserved >= 256 * 1024:
-                    if not self.reserve_browse_bytes(key, snapshot, charge - reserved):
+            else:
+                # Reserve decoded rows and view references in small batches.
+                index = []
+                charge = 1024
+                for row in listing_entries(listing):
+                    charge += sys.getsizeof(row) + sum(map(sys.getsizeof, row)) + 16 * (1 + BROWSE_CACHE_VIEWS)
+                    if charge > BROWSE_CACHE_BYTES:
                         return False
-                    reserved = charge
-                rows.append(row)
-            if not self.reserve_browse_bytes(key, snapshot, charge - reserved):
-                return False
-            reserved = charge
-            snapshot.entries = rows
+                    if charge - reserved >= 256 * 1024 and not reserve(charge - reserved):
+                        return False
+                    index.append(row)
+                if not reserve(charge - reserved):
+                    return False
+            snapshot.entries = index
             snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
             return True
         finally:
             with self.browse_cache_lock:
                 self.browse_build_bytes -= reserved
                 if snapshot.entries is not None:
-                    snapshot.weight = charge
+                    snapshot.weight = reserved
 
     def reclaim_disk_snapshot(self, key, snapshot):
         with self.browse_cache_lock:
@@ -698,15 +682,13 @@ class Storage:
             for old, item in list(self.browse_cache.items()):
                 if item is snapshot or item.lock.locked():
                     continue
-                index=item.entries
-                if isinstance(index,wevia_directory_disk.DiskIndex) or getattr(index,'disk_backend',False):
+                if getattr(item.entries, 'disk_backend', False):
                     del self.browse_cache[old]
                     return True
             return False
 
     def load_disk_snapshot(self, key, snapshot, listing):
-        reserved = self.reserve_browse_bytes(key, snapshot, wevia_directory_disk.MEMORY)
-        if not reserved:
+        if not self.reserve_browse_bytes(key, snapshot, wevia_directory_disk.MEMORY):
             return False
         try:
             lib = wevia_native_storage.native.library()
@@ -856,65 +838,26 @@ class Storage:
         view = hashlib.blake2s(json.dumps([source, path, query, sort, order, location.get('connection')]).encode(),
                                digest_size=12).hexdigest()
 
-        def key(directory, name, folded, value):
-            # Directories come first in both directions. The full name breaks
-            # size/type/time and case-folding ties at page boundaries.
-            return (directory if descending else not directory, value, folded, name)
-
-        after_key = None
+        boundary = None
         consumed = 0
         if after is not None:
             if (legacy_order and isinstance(after, list) and len(after) == 2 and
                     type(after[0]) is bool and isinstance(after[1], str)):
-                after_key = key(after[0], after[1], after[1].casefold(), after[1].casefold())
+                directory, name = after
+                value, object_id = name.casefold(), None
             elif (isinstance(after, dict) and after.get('view') == view and
                   type(after.get('directory')) is bool and isinstance(after.get('name'), str) and
                   type(after.get('value')) is (int if sort == 'size' else str) and isinstance(after.get('id', ''), str) and
                   type(after.get('consumed', 0)) is int and after.get('consumed', 0) >= 0):
-                after_key = key(after['directory'], after['name'], after['name'].casefold(), after['value'])
-                if 'id' in after:
-                    after_key += (after['id'],)
+                directory, name = after['directory'], after['name']
+                value, object_id = after['value'], after.get('id')
                 consumed = after.get('consumed', 0)
             else:
                 raise ValueError('无效的分页位置。')
+            boundary = dict(directory=directory, value=value, folded=name.casefold(), name=name, id=object_id)
 
-        def entry_key(entry):
-            if sort == 'modified':
-                value = modification_key(entry.modified)
-            elif sort == 'size':
-                value = entry.size
-            elif sort == 'type':
-                value = entry.extension
-            else:
-                value = entry.folded
-            return (*key(entry.directory, entry.name, entry.folded, value), entry.object_id)
-
-        def cursor_key(entry):
-            # Existing cursors stop after the whole name. A cursor within a
-            # set of duplicates may also identify the provider's object.
-            return entry_key(entry)[:len(after_key)]
-
-        total = matched = 0
-
-        def streaming_rows(listing):
-            nonlocal total, matched
-            equal_seen = 0
-            for entry in listing:
-                total += 1
-                if query not in entry.folded:
-                    continue
-                matched += 1
-                sort_key = entry_key(entry)
-                if after_key is not None:
-                    position = sort_key[:len(after_key)]
-                    if position == after_key:
-                        equal_seen += 1
-                        if not consumed or equal_seen <= consumed:
-                            continue
-                    elif (position > after_key if descending else position < after_key):
-                        continue
-                yield sort_key, entry
-
+        entry_key = order_key(sort, descending, modification_key)
+        after_key = boundary_key(boundary, descending)
         cache_key = self.directory_cache_key(location, path, env, config_key)
         with self.directory_listing(cache_key, argument, env, refresh, (query, sort, order), entry_key, config_key) as (listing, count):
             if count is not None and self.directory_cache_key(location,path,env,self.browse_config_key(env) if config_key is not None else None) != cache_key:
@@ -923,11 +866,6 @@ class Storage:
                 raise ValueError('存储目录或连接已变化，请刷新后重试。')
             limit = BROWSE_PAGE + 1
             if isinstance(listing, (wevia_native_storage.DirectoryView, wevia_native_storage.DirectoryStream, wevia_directory_disk.DiskView)):
-                boundary = None
-                if after_key is not None:
-                    flag, value, folded, name, *object_id = after_key
-                    boundary = dict(directory=flag if descending else not flag, value=value, folded=folded,
-                                    name=name, id=object_id[0] if object_id else None)
                 native = listing.page(boundary, consumed, limit)
                 if count is None:
                     total, matched, rows = native['total'], native['matched'], native['entries']
@@ -935,25 +873,17 @@ class Storage:
                     total, matched, rows = count, len(listing), native
                 page = [BrowseEntry(**entry) for entry in rows]
             elif count is None:
-                select = heapq.nlargest if descending else heapq.nsmallest
-                page = [entry for _, entry in select(limit, streaming_rows(listing), key=lambda pair: pair[0])]
+                total, matched, page = stream_page(listing, query, entry_key, descending, after_key, consumed, limit)
             else:
                 total, matched = count, len(listing)
-                if descending:
-                    end = matched if after_key is None else bisect_left(listing, after_key, key=cursor_key)
-                    if consumed:
-                        end = max(end, bisect_right(listing, after_key, key=cursor_key) - consumed)
-                    page = listing[max(0, end - limit):end][::-1]
-                else:
-                    start = 0 if after_key is None else bisect_right(listing, after_key, key=cursor_key)
-                    if consumed:
-                        start = min(start, bisect_left(listing, after_key, key=cursor_key) + consumed)
-                    page = listing[start:start + limit]
+                start = page_start(listing, entry_key, descending, after_key, consumed)
+                page = listing[start:start + limit]
         entries = []
+        child_path = child_paths(source, path)
         for entry in page[:BROWSE_PAGE]:
             item = {'name': entry.name, 'directory': entry.directory, 'type': entry.extension,
                     'size': entry.size, 'modified': entry.modified,
-                    'path': self.child({'source': source, 'path': path}, entry.name)['path']}
+                    'path': child_path(entry.name)}
             if entry.ambiguous:
                 item['path_error'] = AMBIGUOUS_PATH
             elif entry.object_id and not entry.directory:
