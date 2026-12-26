@@ -67,7 +67,7 @@ const storageView = (() => {
         if (!old) return job;
         const delta = (job.attempt || 0) - (old.attempt || 0);
         if (delta) return delta > 0 ? job : old;
-        return job.phase === 'running' && old.phase !== 'running' ? old : job;
+        return job.phase === 'running' && ['complete', 'cancelled', 'error'].includes(old.phase) ? old : job;
     };
     const jobKey = job => {
         const owner=ownerOf(job);
@@ -1775,6 +1775,7 @@ const storageView = (() => {
         } finally {
             request.loading = false;
             if (detail === request) drawJobs();
+            if (job.phase === 'unknown') refreshStatus();
         }
     }
 
@@ -1871,6 +1872,7 @@ const storageView = (() => {
             if (mine) {
                 submittedJobs.delete(key);
                 if (job.phase === 'complete') settle(mine.batch, 'done', job.name + ' 已复制到 ' + mine.batch.place, 'good');
+                else if (job.phase === 'unknown') settle(mine.batch, 'other', job.lifecycle_error, 'warn');
                 else if (job.phase === 'cancelled') settle(mine.batch, 'other', '已停止复制 ' + job.name, 'warn');
                 else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
             }

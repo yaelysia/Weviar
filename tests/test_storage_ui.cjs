@@ -924,6 +924,7 @@ test('phone transfer controls follow the local attempt and Shift tracks refreshe
     assert.equal(view.latestAttempt(next, old), next);
     const completed = {...next, phase:'complete'};
     assert.equal(view.latestAttempt(completed, next), completed);
+    assert.equal(view.latestAttempt({...remote,phase:'unknown'}, remote),remote);
     const pane = {mark:199, anchor:199, selected:new Set([199])};
     const longer = {entries:Array.from({length:200}, (_,path)=>({path}))};
     const shorter = {entries:[{path:199}, {path:0}]};

@@ -1373,12 +1373,14 @@ function transferEnds(job) {
     return [device(job.source), device(job.destination)];
 }
 function transferState(job) {
+    if (job.phase === 'unknown') return ['待核实', 'warn'];
     if (job.phase !== 'running') return job.failure?.code === 'conflict' ? ['有同名文件', 'warn']
         : ({queued: ['排队中', 'none'], complete: ['已完成', 'none'], cancelled: ['已停止', 'none'], error: [job.lifecycle === 'not_started' ? '没有开始' : '失败', 'error']})[job.phase] || [job.phase || '未知', 'none'];
     return job.lifecycle === 'preparing' ? ['准备中', 'busy'] : job.lifecycle === 'unknown' ? ['待核对', 'warn'] : job.lifecycle === 'recovering' ? ['正在核对', 'busy'] : ['传输中', 'busy'];
 }
 const transferRatio = job => job.phase === 'complete' ? 1 : job.total > 0 ? Math.max(0, Math.min(1, (job.bytes || 0) / job.total)) : 0;
 function transferText(job) {
+    if (job.phase === 'unknown') return job.lifecycle_error || '打开文件明细可再次核对远端回执。';
     const helped = job.mode === 'segmented' && job.assisted_bytes > 0 ? '其他设备协助接收 ' + resourceBytes(job.assisted_bytes) : '';
     if (job.phase !== 'running') return job.failure?.message || job.error || (job.phase !== 'complete' ? '' : [job.total > 0 && '共 ' + resourceBytes(job.total), helped].filter(Boolean).join('，'));
     if (job.lifecycle === 'preparing') return (job.preparing ? '正在' + job.preparing + '，' : '') + '还没有开始传输';

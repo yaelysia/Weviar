@@ -55,7 +55,52 @@ fn dispatched(mut row:Value)->Result<(Submission,Value)>{
         record["lifecycle"]=json!("unknown");
         record["lifecycle_error"]=json!("远端回执尚未确认，保留任务编号以核实实际执行状态。");
     }
+    if !terminal_record(&record) && row["result"]["review_required"]==true {
+        record["phase"]=json!("unknown");
+        record["lifecycle"]=json!("unknown");
+        record["lifecycle_error"]=json!("派单已过期，执行端多次未返回任务记录。打开文件明细可再次核对。");
+    }
     Ok((s,record))
+}
+
+fn needs_poll(row:&Value,now:i64)->bool{
+    let result=&row["result"];
+    result["review_required"]!=true && result["retry_at"].as_i64().is_none_or(|t| t<=now)
+}
+
+// Only positive evidence of an absent receipt counts. An offline peer, or a
+// live worker running past the submission window, must continue to be tracked.
+fn refresh_result(current:&Value,reply:&Result<Value>,now:i64)->Result<(String,Value)>{
+    let issued=receipts::issued_at(&current["request"])?;
+    let mut phase=current["phase"].as_str().unwrap_or("unknown").to_owned();
+    let mut result=current["result"].clone();
+    if !result.is_object(){result=json!({});}
+    let absent=match reply {
+        Ok(response)=>{
+            let mut remote=response["result"].clone();
+            if !remote.is_object(){remote=json!({});}
+            if response["record"].is_object(){remote["record"]=response["record"].clone();}
+            phase=response["phase"].as_str().unwrap_or("unknown").to_owned();
+            if phase=="rejected" || remote["record"].is_object(){ return Ok((phase,remote)); }
+            if !remote["error"].is_null(){result["error"]=remote["error"].clone();}
+            true
+        }
+        // Older executors use this error instead of a structured receipt.
+        Err(e)=>e.chain().any(|cause|cause.to_string().contains("尚未收到此派单。")),
+    };
+    result["stale"]=json!(true);
+    if absent && issued<now && !receipts::fresh(issued,now) {
+        let misses=result["misses"].as_u64().unwrap_or(0).saturating_add(1).min(3);
+        result["misses"]=json!(misses);
+        if misses==3 {
+            phase="unknown".into();
+            result["review_required"]=json!(true);
+            result.as_object_mut().unwrap().remove("retry_at");
+        } else {
+            result["retry_at"]=json!(now.saturating_add(if misses==1 {15}else{60}));
+        }
+    }
+    Ok((phase,result))
 }
 
 pub(super) fn terminal_record(v:&Value)->bool{
@@ -137,7 +182,8 @@ impl DispatchIndex {
     }
 
     fn snapshot(&self,active_only:bool)->(Vec<Value>,usize) {
-        let mut rows:Vec<_>=self.active.values().cloned().collect();
+        let now=receipts::clock();
+        let mut rows:Vec<_>=self.active.values().filter(|row| !active_only || needs_poll(row,now)).cloned().collect();
         if !active_only {rows.extend(self.recent.iter().cloned());}
         rows.sort_by(|a,b|receipt_order(a).cmp(&receipt_order(b)));
         (rows,self.damaged.len())
@@ -447,7 +493,12 @@ impl Node {
     pub(super) fn dispatch_receive(&self,op:&str,p:&Value)->Result<Value>{
         if op=="storage-transfer-receipt"{
             let id=receipts::request_id(p)?;
-            let row=Journal::open(&self.state,false)?.get(id)?.context("尚未收到此派单。")?;
+            let Some(row)=Journal::open(&self.state,false)?.get(id)? else {
+                let origin:MemberRef=serde_json::from_value(p["origin"].clone())?;
+                origin.check(&self.state)?;
+                ensure!(serde_json::from_value::<MemberRef>(p["executor"].clone())?==MemberRef::local(&self.state)?, "派单回执身份不匹配。");
+                return Ok(json!({"phase":"unknown","missing":true}));
+            };
             let s:Submission=serde_json::from_value(row["request"].clone())?;
             ensure!(s.origin==serde_json::from_value::<MemberRef>(p["origin"].clone())?&&s.executor==serde_json::from_value::<MemberRef>(p["executor"].clone())?&&s.executor==MemberRef::local(&self.state)?,"派单回执身份不匹配。");
             s.origin.check(&self.state)?;
@@ -487,39 +538,17 @@ impl Node {
     fn refresh_dispatch_row(&self,row:&Value,reachable:bool)->Result<()>{
         let s:Submission=serde_json::from_value(row["request"].clone())?;
         let reply=if reachable{self.dispatch_rpc(&s.executor,"transfer-receipt",&json!({"request_id":s.request_id,"origin":s.origin,"executor":s.executor}))}else{Err(anyhow::anyhow!("执行节点暂不可达。"))};
-        if let Ok(reply)=reply{
-            let mut result=reply["result"].clone();
-            if !result.is_object(){result=json!({});}
-            if reply["record"].is_object(){result["record"]=reply["record"].clone();}
-            // Preserve the last known live record after executor history
-            // eviction; absence alone never proves successful completion.
-            if result["record"].is_null()&&row["result"]["record"].is_object(){
-                result["record"]=row["result"]["record"].clone();
-                result["stale"]=json!(true);
-            }
-            let phase=reply["phase"].as_str().unwrap_or("unknown");
-            let journal=Journal::open(&self.state,true)?;
-            if let Some(current)=journal.get(&s.request_id)?{
-                if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&(current["phase"]!=phase||current["result"]!=result){
-                    let terminal=terminal_record(&result["record"]);
-                    self.update_dispatch(&journal,&s.request_id,phase,result)?;
-                    drop(journal);
-                    if terminal{self.invalidate_dispatch(&s);}
-                }
-            }
-        }else{
-            let journal=Journal::open(&self.state,true)?;
-            if let Some(current)=journal.get(&s.request_id)?{
-                if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&current["result"]["stale"]!=true{
-                    let mut result=current["result"].clone();
-                    if !result.is_object(){result=json!({});}
-                    result["stale"]=json!(true);
-                    let phase=current["phase"].as_str().unwrap_or("unknown");
-                    self.update_dispatch(&journal,&s.request_id,phase,result)?;
-                }
+        let journal=Journal::open(&self.state,true)?;
+        if let Some(current)=journal.get(&s.request_id)? {
+            if terminal_record(&current["result"]["record"]) || current["phase"]=="rejected" {return Ok(())}
+            let (phase,result)=refresh_result(&current,&reply,receipts::clock())?;
+            if current["phase"]!=phase || current["result"]!=result {
+                let terminal=terminal_record(&result["record"]);
+                self.update_dispatch(&journal,&s.request_id,&phase,result)?;
+                drop(journal);
+                if terminal {self.invalidate_dispatch(&s);}
             }
         }
-
         Ok(())
     }
     pub(super) fn refresh_dispatches(&self)->Result<()>{
@@ -584,6 +613,9 @@ impl Node {
                 let s:Submission=serde_json::from_value(row["request"].clone())?;
                 ensure!(v["task_scope"]=="remote"||!v["owner"].is_null()||!self.state.join("storage-transfers").join(id).exists(), "同编号存在本机及远端任务，请提供任务所属节点。");
                 if !v["owner"].is_null(){ensure!(v["owner"]==serde_json::to_value(&s.executor)?,"复制任务所属节点已变化。");}
+                if op=="storage-results" && row["result"]["review_required"]==true {
+                    self.refresh_dispatch_row(&row,true)?;
+                }
                 let mut params=json!({"job":id});
                 if self.dispatch_cap(&s.executor.device,"storage.task-ref.v1"){params["owner"]=serde_json::to_value(&s.executor)?;}
                 return if op=="storage-cancel"{
@@ -602,6 +634,31 @@ impl Node {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn expired_missing_receipts_back_off_and_manual_progress_resumes_tracking() -> Result<()> {
+        let issued=1_000_000;
+        let now=issued+24*60*60+301;
+        let mut row=json!({"request":{"issued_at":issued},"phase":"pending"});
+        let missing=Ok(json!({"phase":"unknown","missing":true}));
+        assert!(refresh_result(&row,&missing,issued)?.1["misses"].is_null());
+        assert!(refresh_result(&row,&Err(anyhow::anyhow!("offline")),now)?.1["misses"].is_null());
+        for time in [now,now+15,now+75] {
+            assert!(needs_poll(&row,time));
+            let (phase,result)=refresh_result(&row,&missing,time)?;
+            row["phase"]=json!(phase);
+            row["result"]=result;
+            assert!(!needs_poll(&row,time+2));
+        }
+        assert_eq!(row["phase"],"unknown");
+        assert!(!needs_poll(&row,now+86400));
+        assert!(!terminal_record(&row["result"]["record"]));
+        let live=Ok(json!({"phase":"accepted","record":{"phase":"running","bytes":1234}}));
+        row["result"]=refresh_result(&row,&live,now+86400)?.1;
+        assert!(needs_poll(&row,now+86400));
+        assert_eq!(row["result"]["record"]["bytes"],1234);
+        Ok(())
+    }
+
     #[test]
     fn damaged_receipts_do_not_block_the_recent_or_active_index() -> Result<()> {
         let temp=tempfile::tempdir()?;
