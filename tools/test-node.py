@@ -111,12 +111,8 @@ def programs(arch):
             env['WEVIA_TEST_PAIRED_RCLONE'] = str(rclone)
     env['WEVIA_TEST_TERMINAL'] = str(required[2])
     missing = [str(path.relative_to(ROOT)) for path in required if not path.is_file()]
-    if not windows:
-        if not (shutil.which('sshd') or Path('/usr/sbin/sshd').is_file()):
-            missing.append('OpenSSH Server')
-        # The disposable sshd needs a privileged monitor.
-        if os.geteuid() and subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode:
-            missing.append('免密 sudo')
+    if not windows and not (shutil.which('sshd') or Path('/usr/sbin/sshd').is_file()):
+        missing.append('OpenSSH Server')
     return env, missing
 
 

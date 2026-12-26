@@ -16,7 +16,7 @@ import tempfile
 import time
 import unittest
 
-from tests.ports import free_port
+from tests.ssh_fixture import ssh_key, start_sshd
 from tests.test_native_http import NodeFixture
 
 
@@ -171,57 +171,15 @@ class MeshNode(NodeFixture):
                     'WEVIA_FIXTURE_ROUTES': str(routes), 'WEVIA_FIXTURE_ENDPOINT': self.endpoint}
         for name in ['ssh', 'ssh-keygen', 'ssh-keyscan', 'sftp']:
             (self.home / name).symlink_to(shutil.which(name))
-        key = self.home / 'sshd_ed25519'
-        subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(key)], check=True)
-        ssh_port = free_port()
         import pwd
         owner = pwd.getpwuid(os.getuid()).pw_name
-        # A rootless sshd accepts command/SFTP channels but cannot write login
-        # records for an interactive PTY. The CI runner starts this disposable
-        # loopback-only daemon with a privileged monitor; sessions run as owner.
-        monitor = [] if os.geteuid() == 0 else ['sudo','-n']
-        config = self.home / 'sshd.conf'
         # A sudo/PAM login and the runner's node process can inherit different
         # umasks. A fixture that expects native-path dispatch must explicitly
         # configure equivalent file creation policies on both paths.
         subsystem = 'internal-sftp' if storage_umask is None else f'internal-sftp -u {storage_umask:04o}'
-        config.write_text(f"""Port {ssh_port}
-ListenAddress 127.0.0.1
-HostKey {key}
-PidFile {self.home}/sshd.pid
-AuthorizedKeysFile {self.home}/.ssh/authorized_keys
-StrictModes no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-AuthenticationMethods publickey
-UsePAM yes
-AllowUsers {owner}
-PermitRootLogin prohibit-password
-Subsystem sftp {subsystem}
-SetEnv HOME={self.home}
-""")
+        ssh_port = start_sshd(test.addCleanup, self.home, owner, self.home / '.ssh/authorized_keys',
+                              subsystem=subsystem)
         self.ssh_log = self.home / 'sshd.log'
-        with self.ssh_log.open('wb') as log:
-            daemon = subprocess.Popen([*monitor,'/usr/sbin/sshd','-D','-e','-f',str(config)],
-                                      stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=log)
-        def stop_sshd():
-            pidfile = self.home / 'sshd.pid'
-            if daemon.poll() is None:
-                if monitor and pidfile.exists():
-                    subprocess.run([*monitor, 'kill','-TERM', pidfile.read_text().strip()],
-                                   check=False,capture_output=True)
-                else:
-                    daemon.terminate()
-                daemon.wait(timeout=8)
-        test.addCleanup(stop_sshd)
-        for _ in range(60):
-            if daemon.poll() is not None:
-                test.fail(self.ssh_log.read_text())
-            try:
-                with socket.create_connection(('127.0.0.1',ssh_port), timeout=.2):
-                    break
-            except OSError:
-                time.sleep(.05)
         self.activate()
         (self.state / 'receiver.json').write_text(json.dumps({'port':ssh_port,'enabled':False}))
         adapter = self.state / 'pigeons'
@@ -1605,7 +1563,7 @@ sys.exit(2)
             a.enable_legacy([b])
             b.enable_legacy([a])
             login=a.state/'ssh_ed25519'
-            subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(login)],check=True)
+            ssh_key(login)
             legacy=' '.join(Path(str(login)+'.pub').read_text().split()[:2])+f' wevia-{a.endpoint}'
             if already_joined:
                 legacy=' '.join(legacy.split()[:2])+' my original login'
@@ -1839,8 +1797,7 @@ class CatalogNode(MeshNode):
         self.env = {'HOME':str(self.home), 'PATH':str(self.home),
                     'WEVIA_FIXTURE_ROUTES':str(routes), 'WEVIA_FIXTURE_ENDPOINT':self.endpoint}
         (self.home/'ssh-keygen').symlink_to(shutil.which('ssh-keygen'))
-        key = self.home/'host_key'
-        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
+        ssh_key(self.home / 'host_key')
         scan = self.home/'ssh-keyscan'
         scan.write_text('#!' + sys.executable + '\nfrom pathlib import Path\n'
                         'print("localhost", *Path(__file__).with_name("host_key.pub").read_text().split()[:2])\n')

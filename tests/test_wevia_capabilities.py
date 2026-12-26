@@ -20,7 +20,8 @@ import wevia_claude
 import workbench_node
 import wevia_directory
 from wevia_loopback import account_name
-from tests.ports import console_home, free_port, serving
+from tests.ports import console_home, serving
+from tests.ssh_fixture import ssh_key, start_sshd
 
 
 CLAUDE_FIXTURE = r'''
@@ -70,34 +71,18 @@ def component_ssh(root, account):
         relay.write_text(SSH_FIXTURE, encoding='utf-8')
         yield [sys.executable, str(relay), '-tt', 'peer']
         return
-    for key in ('host', 'user'):
-        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(root / key)], check=True, timeout=10)
-    port = free_port()
-    known_hosts = root / 'known_hosts'
-    known_hosts.write_text(f'[127.0.0.1]:{port} ' + (root / 'host.pub').read_text())
+    ssh_key(root / 'user')
     import pwd
     home = pwd.getpwnam(account).pw_dir
     # StrictModes checks the parent directories up to the account's home.
     # A test-only key below /tmp fails that check on normal Linux systems.
-    with tempfile.NamedTemporaryFile(dir=home, prefix='.wevia-test-key-') as authorized, (root / 'sshd.log').open('w') as log:
+    with tempfile.NamedTemporaryFile(dir=home, prefix='.wevia-test-key-') as authorized, ExitStack() as stack:
         authorized.write((root / 'user.pub').read_bytes())
         authorized.flush()
-        config = root / 'sshd_config'
-        config.write_text(f'ListenAddress 127.0.0.1\nPort {port}\nHostKey "{root}/host"\n'
-                          f'AuthorizedKeysFile "{authorized.name}"\nPidFile "{root}/sshd.pid"\n'
-                          'PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n'
-                          f'SetEnv HOME={root}/home\n'
-                          'AllowTcpForwarding local\nPermitOpen 127.0.0.1:*\nMaxSessions 10\nLogLevel VERBOSE\n')
-        server = subprocess.Popen([sshd, '-De', '-f', str(config)], stdout=log, stderr=log)
         try:
-            for _ in range(100):
-                if server.poll() is not None:
-                    raise RuntimeError((root / 'sshd.log').read_text())
-                if (root / 'sshd.pid').exists():
-                    break
-                time.sleep(.03)
-            else:
-                raise RuntimeError('Loopback SSH server did not start.')
+            port = start_sshd(stack.callback, root, account, authorized.name, program=sshd)
+            known_hosts = root / 'known_hosts'
+            known_hosts.write_text(f'[127.0.0.1]:{port} ' + (root / 'sshd_ed25519.pub').read_text())
             yield ['ssh', '-v', '-F', '/dev/null', '-p', str(port), '-l', account, '-i', str(root / 'user'),
                    '-o', 'Hostname=127.0.0.1', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
                    '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile="{known_hosts}"', '-tt', 'peer']
@@ -106,9 +91,6 @@ def component_ssh(root, account):
                 if path.is_file():
                     print(f'{path.name}\n{path.read_text(errors="replace")[-12000:]}', file=sys.stderr)
             raise
-        finally:
-            server.terminate()
-            server.wait(timeout=5)
 
 
 BACKEND = r'''
