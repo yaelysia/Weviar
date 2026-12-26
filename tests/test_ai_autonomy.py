@@ -397,6 +397,21 @@ class AssistantTest(unittest.TestCase):
         self.wait(sid)
         self.assertEqual(json.loads(self.inputs[-1][1]["messages"][-1]["content"])["status"],"not_started")
 
+    def test_missing_worker_is_not_a_changed_account_or_an_uncertain_write(self):
+        self.local()  # The isolated node has no Workbench binary.
+        self.configure(grants={"terminal.background.start": "allow"})
+        self.outputs = [tool("call_capability", id="terminal.background.start",
+                             arguments=dict(device="local", command="echo fixture",
+                                            cwd=str(self.a.home), request_id="a" * 32))]
+        done = self.wait(self.ai("start", text="test missing worker")["id"])
+        result = json.loads(self.inputs[-1][1]["messages"][-1]["content"])
+        self.assertEqual((result["status"], result["error_code"]), ("not_started", "component_missing"))
+        self.assertIn("Workbench", result["error"])
+        self.assertFalse(done.get("uncertain"))
+        step = next(e for e in done["events"] if e["kind"] == "tool")
+        self.assertIn("未提交", step["note"])
+        self.assertNotIn("参数", step["text"])
+
     def test_persistent_grant_does_not_expose_another_operation(self):
         self.local()
         self.configure(grants={"device.lifecycle.rename":"allow"})

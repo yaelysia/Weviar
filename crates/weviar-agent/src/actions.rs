@@ -180,8 +180,8 @@ impl Runtime {
                         json!({"error":e.to_string(),"status":"not_started"}),
                     );
                     s["once"] = Value::Null;
-                    event(&mut s, "tool", &format!("{} · 参数未通过校验", label(call)));
-                    trace::mark(&mut s, start, 0, "参数未通过校验，操作未提交".into());
+                    event(&mut s, "tool", &format!("{} · 未提交", label(call)));
+                    trace::mark(&mut s, start, 0, "执行前检查未通过，操作未提交。".into());
                     g.save(&s)?;
                     return Ok(true);
                 }
