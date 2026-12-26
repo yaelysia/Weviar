@@ -419,43 +419,81 @@ pub fn worker(dir:&Path)->Result<()> {
     record["finished"]=now().into();
     node::write_json(&path,&record)
 }
+// SSH terminal-rpc uses a fresh process for every read. Share immutable
+// creation keys between readers. The filesystem alone supplies job IDs and
+// paths; neither live state nor command output is served from the index.
+#[derive(Default)]
+struct CommandIndex {
+    root:PathBuf,
+    stamp:Option<node::MetadataStamp>,
+    times:std::collections::HashMap<String,u64>,
+    ordered:Vec<PathBuf>,
+    pending:Vec<(PathBuf,Option<node::MetadataStamp>)>,
+}
+
+fn receipt_stamp(path:&Path)->Option<node::MetadataStamp> {
+    node::metadata_stamp(&fs::metadata(path).ok()?)
+}
+
+impl CommandIndex {
+    fn refresh(&mut self,root:&Path)->Result<()> {
+        let stamp=receipt_stamp(root);
+        if self.root==root && stamp.is_some() && self.stamp==stamp &&
+            self.pending.iter().all(|(p,old)|receipt_stamp(p)==*old) {
+            return Ok(());
+        }
+        let cache=root.with_file_name("command-created-v1.json");
+        if self.root!=root {
+            self.times=fs::read(&cache).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
+        }
+        let mut rows=Vec::with_capacity(self.times.len());
+        let mut current=std::collections::HashMap::with_capacity(self.times.len());
+        let mut pending=vec![];
+        for entry in fs::read_dir(root)? {
+            let entry=entry?;
+            let Some(id)=entry.file_name().to_str().filter(|id|hex(id,32)).map(str::to_owned) else {continue};
+            if !entry.file_type()?.is_dir() {continue;}
+            let dir=entry.path();
+            let created=match self.times.get(&id).copied().map(f64::from_bits).filter(|t|t.is_finite()) {
+                Some(time)=>time,
+                None=>{
+                    let path=dir.join("status.json");
+                    let before=receipt_stamp(&path);
+                    let time=record(&dir).ok().and_then(|r|r["created"].as_f64());
+                    let Some(time)=time else {
+                        // A refused start can leave an empty job directory.
+                        // Recheck just that receipt, not the entire history.
+                        pending.push((path,before));
+                        if before.is_none() {continue;}
+                        rows.push((dir,0.));
+                        continue;
+                    };
+                    time
+                }
+            };
+            current.insert(id,created.to_bits());
+            rows.push((dir,created));
+        }
+        rows.sort_unstable_by(|(a,ta),(b,tb)|tb.total_cmp(ta).then_with(||a.cmp(b)));
+        if self.times!=current {
+            let _=node::write_json(&cache,&json!(current));
+        }
+        self.ordered=rows.into_iter().map(|(dir,_)|dir).collect();
+        self.times=current;
+        self.root=root.to_owned();
+        self.stamp=stamp;
+        self.pending=pending;
+        Ok(())
+    }
+}
+
 fn list(v:&Value)->Result<Value> {
     let offset=number(v,"cursor",0,0,9_007_199_254_740_991)?;
     let limit=number(v,"limit",50,1,100)? as usize;
-    // Creation is immutable for a durable job ID. Cache only that sort
-    // key, never a phase, worker handle or output. A freshly created folder
-    // may not have a receipt yet and must be retried on the next listing.
-    use std::{collections::HashMap,sync::{LazyLock,Mutex}};
-    #[derive(Default)]
-    struct Index {
-        root:PathBuf, stamp:Option<SystemTime>, times:HashMap<PathBuf,f64>, ordered:Vec<PathBuf>,
-    }
-    static CREATED: LazyLock<Mutex<Index>> = LazyLock::new(Mutex::default);
-    let root=root()?;
-    let stamp=fs::metadata(&root)?.modified().ok();
+    use std::sync::{LazyLock,Mutex};
+    static CREATED: LazyLock<Mutex<CommandIndex>> = LazyLock::new(Mutex::default);
     let mut index=CREATED.lock().map_err(|_|anyhow::anyhow!("任务索引不可用"))?;
-    if index.root!=root || stamp.is_none() || index.stamp!=stamp {
-        let mut rows=Vec::with_capacity(index.times.len());
-        let mut current=HashMap::with_capacity(index.times.len());
-        let mut ready=true;
-        for entry in fs::read_dir(&root)? {
-            let entry=entry?;
-            let id=entry.file_name();
-            if !entry.file_type()?.is_dir() || !hex(&id.to_string_lossy(),32) {continue;}
-            let dir=entry.path();
-            let created=if let Some(time)=index.times.get(&dir) {Some(*time)} else {
-                if !dir.join("status.json").is_file(){ready=false;continue;}
-                record(&dir).ok().and_then(|r|r["created"].as_f64())
-            };
-            if let Some(time)=created {current.insert(dir.clone(),time);} else {ready=false;}
-            rows.push((dir,created.unwrap_or(0.)));
-        }
-        rows.sort_unstable_by(|(a,ta),(b,tb)|tb.total_cmp(ta).then_with(||a.cmp(b)));
-        index.ordered=rows.into_iter().map(|(dir,_)|dir).collect();
-        index.times=current;
-        index.root=root;
-        index.stamp=if ready { stamp } else { None };
-    }
+    index.refresh(&root()?)?;
     let total=index.ordered.len();
     let offset=offset.min(total as u64) as usize;
     let selected=index.ordered[offset..total.min(offset+limit)].to_vec();
@@ -608,6 +646,33 @@ mod tests {
         assert_eq!(page(&mut log,4,3,"text",false).unwrap()["data"],"文");
         assert!(page(&mut log,1,1,"text",false).is_err());
         assert_eq!(page(&mut log,1,1,"base64",false).unwrap()["next_offset"],2);
+    }
+
+    #[test]
+    fn fresh_readers_reuse_creation_times_and_late_receipts_join_in_order()->Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let root=tmp.path().join("command-jobs");
+        let old=root.join("a".repeat(32));
+        let late=root.join("b".repeat(32));
+        fs::create_dir_all(&old)?;
+        fs::create_dir(&late)?;
+        let save=|dir:&Path,t:u64|node::write_json(&dir.join("status.json"),
+            &json!({"id":dir.file_name().unwrap().to_str(),"phase":"complete","created":t}));
+        save(&old,1)?;
+        let mut first=CommandIndex::default();
+        first.refresh(&root)?;
+        assert_eq!(first.ordered,vec![old.clone()]);
+        // Simulate an unreadable old body, then a new process and a
+        // receipt published after the parent directory was already scanned.
+        fs::write(old.join("status.json"),"{")?;
+        let mut second=CommandIndex::default();
+        second.refresh(&root)?;
+        assert_eq!(second.times,first.times);
+        assert!(status_at(&old).is_err());
+        save(&late,2)?;
+        second.refresh(&root)?;
+        assert_eq!(second.ordered,vec![late,old]);
+        Ok(())
     }
 
     #[test]
