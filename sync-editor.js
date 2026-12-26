@@ -127,7 +127,7 @@ function renderSyncDiff(id,text){
  if(!text){box.textContent='内容与共同基线相同。';return}
  for(const line of text.split('\n'))box.append(node('span',line.startsWith('+')?'diff-add':line.startsWith('-')?'diff-remove':line.startsWith('@@')?'diff-hunk':'',line));
 }
-function syncFileText(version){return !version.exists?'（文件不存在）':version.binary?'（二进制内容，无法按文本编辑）':version.text}
+function syncFileText(version){return !version.exists?'（文件不存在）':version.limited?'（超过 512 KiB，省略预览，请选择保留的版本）':version.binary?'（二进制内容，无法按文本编辑）':version.text}
 function showSyncDraft(draft){
  $('sync-choice').value=draft.choice;if($('sync-result').value!==draft.text)$('sync-result').value=draft.text;$('sync-result').disabled=draft.binary||draft.choice==='delete'||syncReview.plan.status!=='review';
  $('sync-executable').checked=draft.executable;$('sync-executable').disabled=draft.binary||draft.choice==='delete'||syncReview.plan.status!=='review';
@@ -136,7 +136,7 @@ function showSyncDraft(draft){
 async function loadSyncFile(path){
  if(syncReview.busy)return;
  const version=++syncReview.version;syncReview.path=path;syncReview.detail=null;renderSyncPlan();$('sync-file-status').textContent='正在读取文件内容…';
- const value=await request('/api/sync-file?id='+encodeURIComponent(syncReview.project)+'&plan='+encodeURIComponent(syncReview.plan.id)+'&path='+encodeURIComponent(path));
+ const value=await request('/api/sync-file?diff=1&id='+encodeURIComponent(syncReview.project)+'&plan='+encodeURIComponent(syncReview.plan.id)+'&path='+encodeURIComponent(path));
  if(version!==syncReview.version)return;
  syncReview.plan=value.plan;syncReview.detail=value;$('sync-path').textContent=path;$('sync-file-status').textContent=syncLabel(value.file);
  for(const side of ['base','local','cloud']){
@@ -144,8 +144,10 @@ async function loadSyncFile(path){
   $('sync-'+side+'-meta').textContent=file.exists?file.size.toLocaleString()+' 字节'+(file.executable?' · 可执行':''):'文件不存在';
  }
  renderSyncDiff('sync-local-diff',value.diffs.local);renderSyncDiff('sync-cloud-diff',value.diffs.cloud);
- const result=value.versions.result,draft=syncReview.drafts.get(path)||{choice:result.exists?(result.binary?'cloud':'manual'):'delete',
-   text:result.text||'',binary:result.binary,executable:result.executable,revision:value.plan.revision};
+ const limited=Object.values(value.versions).some(file=>file.limited);
+ $('sync-choice').querySelector('option[value="manual"]').disabled=limited;
+ const result=value.versions.result,draft=syncReview.drafts.get(path)||{choice:limited?'local':result.exists?(result.binary?'cloud':'manual'):'delete',
+   text:result.text||'',binary:limited||result.binary,executable:result.executable,revision:value.plan.revision};
  showSyncDraft(draft);renderSyncPlan();
 }
 function editSyncDraft(choice){
@@ -153,7 +155,7 @@ function editSyncDraft(choice){
  const value=syncReview.detail,existing=syncReview.drafts.get(syncReview.path);
  const draft={choice,text:$('sync-result').value,binary:false,executable:$('sync-executable').checked,revision:existing?.revision||value.plan.revision};
  if(choice==='local'||choice==='cloud'){
-  const file=value.versions[choice];draft.text=file.text||'';draft.binary=file.binary;draft.executable=file.executable;
+  const file=value.versions[choice];draft.text=file.text||'';draft.binary=file.binary||Object.values(value.versions).some(item=>item.limited);draft.executable=file.executable;
  }else if(choice==='delete'){draft.text='';draft.executable=false}
  // Typing into a chosen text version makes it an explicit edited result.
  syncReview.drafts.set(syncReview.path,draft);showSyncDraft(draft);renderSyncPlan();

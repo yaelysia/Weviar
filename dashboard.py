@@ -773,7 +773,7 @@ class Handler(HTTPHandler):
             elif url.path == '/api/caches':
                 self.send_value(200,cache_manager.status(query.get('id',[''])[0]),conditional=True)
             elif url.path == '/api/sync-file':
-                self.send_value(200, wb.sync_merge.detail(query.get('id', [''])[0], query.get('plan', [''])[0], query.get('path', [''])[0]))
+                self.send_value(200, wb.sync_merge.detail(query.get('id', [''])[0], query.get('plan', [''])[0], query.get('path', [''])[0], include_diffs=query.get('diff') == ['1']))
             elif url.path == '/api/test-output':
                 route=session_service.job_route(query.get('id',[''])[0],query.get('session',[''])[0],query.get('job',[''])[0])
                 self.send_value(200,wb.test_output(route,query.get('job',[''])[0],

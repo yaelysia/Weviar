@@ -88,7 +88,7 @@ async function openProjectSyncFile(path){
  $('project-sync-explanation').textContent=value.file.conflicted?'两端都修改了这个文件，自动合并无法确定结果。选择要保留的版本，或直接编辑合并结果。其他文件会继续自动同步。':'查看已准备的同步内容；文件自动同步，不等待会话结束。';
  const box=$('project-sync-versions');box.replaceChildren();
  for(const [side,title] of [['base','共同版本'],['local','本地'],['cloud','云端']]){
-  const section=node('section'),heading=node('strong','',title),content=node('pre','',value.versions[side].exists?(value.versions[side].binary?'二进制文件 · '+value.versions[side].size+' 字节':value.versions[side].text||''):'文件不存在');
+  const section=node('section'),heading=node('strong','',title),content=node('pre','',value.versions[side].exists?(value.versions[side].limited?'超过 512 KiB，省略预览 · '+value.versions[side].size+' 字节':value.versions[side].binary?'二进制文件 · '+value.versions[side].size+' 字节':value.versions[side].text||''):'文件不存在');
   section.append(heading,content);box.append(section);
  }
  const previous=projectSyncDrafts.get(syncDetailKey());
@@ -97,7 +97,11 @@ async function openProjectSyncFile(path){
   const old=node('details'),summary=node('summary','','上次编辑的草稿（文件版本已更新）');
   old.append(summary,node('pre','',previous.text));box.append(old);
  }
- $('project-sync-choice').value=saved?.choice||(value.file.resolution==='unresolved'?'local':'manual');
+ const limited=Object.values(value.versions).some(file=>file.limited);
+ $('project-sync-choice').querySelector('option[value="manual"]').disabled=limited;
+ $('project-sync-result').disabled=limited;
+ $('project-sync-executable').disabled=limited;
+ $('project-sync-choice').value=saved?.choice||(limited||value.file.resolution==='unresolved'?'local':'manual');
  $('project-sync-result').value=saved?.text??value.versions.result.text??value.versions.local.text??'';
  $('project-sync-executable').checked=saved?.executable??value.versions.result.executable;
  if(!saved&&value.file.resolution==='unresolved')$('project-sync-result').value=value.versions.local.text||'';

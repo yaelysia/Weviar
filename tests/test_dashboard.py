@@ -1254,6 +1254,22 @@ os.execv(provider, [provider, *command[2:]])
                 with self.assertRaises(RuntimeError):sync.transfer_snapshot(wb.config(self.project_id),{'path':'snapshot'},self.base/'download')
             self.assertEqual(transfer.call_count,1)
 
+    def test_large_preview_skips_full_read_and_diff_is_requested_explicitly(self):
+        path = 'src/doc.md'
+        self.merge_inputs(path, 'base\n', 'local\n', 'cloud\n')
+        with patch.object(wb,'rpc',side_effect=self.capture), patch.object(bridge,'transfer',side_effect=self.transfer):
+            plan = sync.prepare(self.project_id)
+            root, _ = sync.load(self.project_id,plan['id'])
+            (root/'local'/path).write_bytes(b'a' * (sync.PREVIEW_BYTES + 1))
+            with patch.object(sync.difflib,'unified_diff',side_effect=AssertionError):
+                view = sync.detail(self.project_id,plan['id'],path)
+            self.assertTrue(view['versions']['local']['limited'])
+            self.assertIsNone(view['versions']['local']['text'])
+            self.assertNotIn('diffs',view)
+            diffs = sync.detail(self.project_id,plan['id'],path,include_diffs=True)['diffs']
+            self.assertIn('略过',diffs['local'])
+            self.assertIn('+cloud',diffs['cloud'])
+
     def test_sync_conflict_editor_preserves_saved_results_when_rescanned(self):
         path = 'src/doc.md'
         self.merge_inputs(path, 'base\n', '本机修改\n', '云端修改\n')
