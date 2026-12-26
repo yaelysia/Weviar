@@ -26,16 +26,23 @@ function createMessages(request, reveal) {
         return visible && !document.hidden && pickerTarget && pickerTarget.peer === active &&
             to && to.connection === pickerTarget.connection && !sending.has(active);
     }
+    function sendBody(to,message,request_id) {
+        return {action:'messages-send',...route(to),request_id,text:message.text,
+            files:message.files.map(f => ({source:'local',path:f.path}))};
+    }
     function syncSend() {
         const message = draft();
         const bytes = new TextEncoder().encode(message.text).length;
         const max = message.files.length || /^https?:\/\/\S+$/.test(message.text) ? 8192 : 49152;
         const busy = sending.has(active);
-        ui('send').disabled = !target() || busy || bytes > max || (!message.text.trim() && !message.files.length);
+        const to = target();
+        const oversized = to && new TextEncoder().encode(JSON.stringify(sendBody(to,message,'0'.repeat(32)))).length > 65536;
+        ui('send').disabled = !to || busy || bytes > max || oversized || (!message.text.trim() && !message.files.length);
         const how = busy ? '正在发送…' : '发送';
         ui('send').lastElementChild.textContent = ui('send').title = how;
-        ui('size').textContent = bytes > max ? '内容超过 ' + (max / 1024) + ' KiB，请缩短，或改成发文件' : '';
-        ui('size').hidden = bytes <= max;
+        ui('size').textContent = bytes > max ? '内容超过 ' + (max / 1024) + ' KiB，请缩短，或改成发文件' :
+            oversized ? '编码后整条消息超过 64 KiB，请缩短正文或减少附件。' : '';
+        ui('size').hidden = !ui('size').textContent;
     }
     const draft = () => {
         if (!drafts.has(active)) drafts.set(active, {text:'',files:[]});
@@ -44,7 +51,7 @@ function createMessages(request, reveal) {
     const failedReads = new Set(), fileInfo = new Map();
     const feed = ui('items');
     const scroller = ui('feed');
-    let shown = [], reading = false, wanted = [];
+    let shown = [], reading = false, wanted = [], history = null;
     const viewing = () => visible && !document.hidden && !ui('picker').open && !ui('view').hidden;
     function inView(element) {
         const box = element.getBoundingClientRect(), area = scroller.getBoundingClientRect();
@@ -66,6 +73,8 @@ function createMessages(request, reveal) {
                     const result = await request({action:'messages-read',owner,item_id:m.id,request_id:id()});
                     if (result.read !== true) throw Error('暂未确认已读');
                     if (key(data.owner) === key(owner)) {
+                        const stats = data.threads?.find(t => key(t.peer) === key(m.peer));
+                        if (stats && !m.read && stats.unread > 0) stats.unread--;
                         m.read = true;
                         const current = data.messages.find(x=>x.incoming && x.id === m.id && key(x.peer) === key(m.peer));
                         if (current) current.read = true;
@@ -119,7 +128,8 @@ function createMessages(request, reveal) {
             if (file.folder) row.append(btn('打开所在目录', () => reveal(file.folder)), btn('复制路径', () => copy(file.folder), 'plain'));
             else if (m.incoming) {
                 const peer = peerOf(m);
-                if (m.item.files.length > 1) row.append(create('span', ({running:'正在接收',pending:'等待接收',complete:'已保存',cancelled:'已停止'})[file.phase] || '没有收到', 'meta'));
+                if (file.error) row.append(create('span',file.error,'meta near'));
+                else if (m.item.files.length > 1) row.append(create('span', ({running:'正在接收',pending:'等待接收',complete:'已保存',cancelled:'已停止'})[file.phase] || '没有收到', 'meta'));
                 if (!file.name && !fileInfo.has(fileKey(m,i)) && peer?.phone && ref.owner && key(ref.owner) === key(peer.member) && ref.version) {
                     const info = btn('查询文件名', () => lookup(m,i,ref,peer,info));
                     row.append(info);
@@ -156,13 +166,25 @@ function createMessages(request, reveal) {
     const addressOf = (k, group) => { const ref = JSON.parse(k); return group?.peer ? [ref[0]] : [ref[0], ref[2]]; };
     function choose(k) {
         // 窄屏点开已经选中的设备时内容没有变，但这时才真正看到消息。
-        if (active === k) return void readVisible();
+        wanted = [];
+        if (active === k && !history) return void readVisible();
+        history = null;
         closePicker();
         requested = '';
         active = k;
         notice(draft().notice || '');
         ui('input').value = draft().text;
         paint(true);
+    }
+    async function earlier(first, remaining) {
+        const selected = active, owner = data.owner, previous = history;
+        try {
+            const result = await request({action:'messages-list',owner,peer:first.peer,before:{time:first.time,id:first.id}});
+            if (active!==selected || previous!==history || key(owner)!==key(data.owner) || key(owner)!==key(result.owner)) return;
+            if (!result.messages.length) return notice('没有更早的消息了。');
+            history = {selected,rows:result.messages,remaining:remaining-result.messages.length};
+            paint(true);
+        } catch (e) { notice(e.message,true); }
     }
     function paint(scroll = false) {
         const groups = new Map(data.peers.map(p => [key(p.member), {name:p.name, peer:p, rows:[]}]));
@@ -176,16 +198,19 @@ function createMessages(request, reveal) {
         // 从设备页打开时，如果原来的成员刚好退出，不能改选（并自动标为已读）别的会话。
         if (requested) active = requested;
         else if (!groups.has(active)) active = sorted[0]?.[0] || '';
-        if (pickerTarget && !validPicker()) closePicker();
+
         ui('warning').hidden = !data.skipped;
         ui('warning').textContent = data.skipped ? '有 ' + data.skipped + ' 条消息读不出来，原来的文件都还在。' : '';
         if (wanted.length) {
             // 地址里的设备可能还没读到，读到以前先不选。
-            const match = sorted.find(([k, group]) => addressOf(k, group).join('/') === wanted.join('/')) || sorted.find(([k]) => JSON.parse(k)[0] === wanted[0]);
-            if (match) { active = match[0]; wanted = []; }
+            const match = sorted.find(([k, group]) => addressOf(k, group).join('/') === wanted.join('/'));
+            active = match?.[0] || '';
+            if (match) wanted = [];
         }
+        if (pickerTarget && !validPicker()) closePicker();
+        const threads = new Map((data.threads||[]).map(t=>[key(t.peer),t]));
         ui('nav').replaceChildren(...(sorted.length ? sorted.map(([k, group]) => {
-            const last = group.rows.at(-1), unread = group.rows.filter(m => m.incoming && !m.read).length;
+            const last = group.rows.at(-1), unread = threads.get(k)?.unread ?? group.rows.filter(m => m.incoming && !m.read).length;
             const item = link('#/messages/' + addressOf(k, group).map(encodeURIComponent).join('/'), 'item', WeviarUI.thread(JSON.parse(k)[0]),
                 make('span', 'cut', create('b', group.name), create('br'), create('span', last ? summary(last) : '还没有消息', 'meta')), unread ? create('span', String(unread), 'count') : create('span', last ? WeviarUI.when(last.time) : '', 'meta'));
             setCurrent(item, k === active);
@@ -202,7 +227,7 @@ function createMessages(request, reveal) {
         const enabled = !!current?.peer && data.enabled;
         ui('title').replaceChildren(current ? WeviarUI.dev(JSON.parse(active)[0], current.name) : '消息');
         ui('subtitle').textContent = !data.enabled ? '本机没有启用手机接入，在「设置」的「织域成员」里启用后才能收发消息。' :
-            !current ? (requested ? '这台手机的消息现在打不开' : '') : !enabled ? '这台设备已经不在织域里，只能查看以前的消息。' : '';
+            !current ? (requested || wanted.length ? '找不到指定身份的会话，请重新选择设备。' : '') : !enabled ? '这台设备已经不在织域里，只能查看以前的消息。' : '';
         ui('subtitle').hidden = !ui('subtitle').textContent;
         if (visible && current && !requested) trail(MESSAGES, addressOf(active, current), true);
         ui('input').placeholder = current ? '发给 ' + current.name : '';
@@ -217,9 +242,14 @@ function createMessages(request, reveal) {
         const bottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
         const top = scroller.scrollTop;
         feed.replaceChildren();
-        if (!current?.rows.length && !requested) feed.append(make('div', 'empty', create('b', current ? '还没有消息' : '还没有可以互传消息的设备'),
+        const past = history?.selected === active ? history : null;
+        const rows = past?.rows || current?.rows || [];
+        const remaining = past?.remaining ?? ((threads.get(active)?.total||0)-rows.length);
+        if (past) feed.append(button('返回最新消息',()=>{history=null;paint(true);},'link'));
+        if (rows.length && remaining>0) feed.append(button('查看更早的消息',()=>earlier(rows[0],remaining),'link'));
+        if (!rows.length && !requested && !wanted.length) feed.append(make('div', 'empty', create('b', current ? '还没有消息' : '还没有可以互传消息的设备'),
             create('p', current ? '可以发文字、链接和本机的文件。对方收到后会显示在这里。' : '手机安装织域并加入后，就能在这里互传文字和文件。')));
-        for (const m of current?.rows || []) {
+        for (const m of rows) {
             const bubble = make('div', 'said', m.incoming ? create('p', current.name, 'who') : null), texts = [m.item.text && create('p', m.item.text, 'said-text')];
             if (!m.incoming) bubble.dataset.me = '';
             if (m.item.url) {
@@ -310,6 +340,7 @@ function createMessages(request, reveal) {
                     fileInfo.clear();
                     sending.clear();
                     active = '';
+                    history = null;
                     ui('input').value = '';
                 }
                 for (const row of next.messages) {
@@ -361,8 +392,7 @@ function createMessages(request, reveal) {
         paint();
         update('');
         try {
-            await request({action:'messages-send',...route(to),request_id:message.attempt.id,text:message.text,
-                files:message.files.map(f => ({source:'local',path:f.path}))});
+            await request(sendBody(to,message,message.attempt.id));
             if (drafts.get(selected) !== message) return;
             update('');
             drafts.delete(selected);
@@ -444,6 +474,8 @@ function createMessages(request, reveal) {
     document.addEventListener('wevia-connections-invalidated',()=>{refreshedAt=0;});
     document.addEventListener('visibilitychange', () => { if (visible && !document.hidden) resume(); else clearTimeout(timer); });
     return {select(member) {
+        history = null;
+        wanted = [];
         requested = key(member);
         revision = '';
         shown = [];
@@ -456,6 +488,7 @@ function createMessages(request, reveal) {
         ui('view').setAttribute('data-detail', '');
         notice('');
     }, visit(parts) {
+        history = null;
         wanted = parts;
         requested = '';
         ui('view').setAttribute('data-detail', '');

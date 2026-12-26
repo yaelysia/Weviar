@@ -404,3 +404,41 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
     assert.equal(y.readDraft(key),text.value);
     assert.equal(z.readDraft(key),other.value);
 }
+
+// An obsolete deep link must not read or redirect to another conversation.
+async function checkMessages(){
+    function el(){return {hidden:false,open:false,isConnected:true,scrollTop:0,scrollHeight:100,clientHeight:100,
+    classList:{toggle(){}},addEventListener(){},removeAttribute(){},getBoundingClientRect(){return {width:300,top:5,bottom:30}},
+    dataset:{},lastElementChild:{},querySelector:el,focus(){},setAttribute(){},toggleAttribute(){},append(){},replaceChildren(){}}}
+    const nodes=new Map(), routes=[], requests=[];
+    const ctx={
+    document:{getElementById(k){if(!nodes.has(k))nodes.set(k,el());return nodes.get(k)},hidden:false,addEventListener(){}},
+    WeviarUI:{make:el,icon:el,dev:el,when:()=>'',stamp:()=>'',thread:el},link:el,btn:el,create:el,button:el,setCurrent(){},innerHeight:800,ResizeObserver:class{observe(){}},MESSAGES:'messages',trail(page,path){routes.push(path)},setTimeout(){},clearTimeout(){}};
+    const createMessages=Function(...Object.keys(ctx),fs.readFileSync('messages.js','utf8')+';return createMessages;')(...Object.values(ctx));
+    const member={endpoint:'A',member:'current',incarnation:'new'};
+    const page=createMessages(async body=>{
+        if (body.action==='messages-list') return {owner:{endpoint:'self'},enabled:true,
+            peers:[{id:'A',connection:'fixture',name:'target',member}],
+            messages:[{peer:member,id:'unread-A',time:10,item:{kind:'text',text:'hello'},incoming:true,read:false}]};
+        requests.push(body);
+        return {read:true};
+    });
+    page.visible(true);
+    page.visit(['removed']);
+    await new Promise(r=>setImmediate(r));
+    page.visit(['A','previous']);
+    await new Promise(r=>setImmediate(r));
+    assert.deepEqual(routes,[]);
+    assert.deepEqual(requests,[]);
+    assert.equal(nodes.get('messages-compose').hidden,true);
+    page.visit(['A']);
+    await new Promise(r=>setImmediate(r));
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].action,'messages-read');
+    const input=nodes.get('messages-input'),send=nodes.get('messages-send');
+    input.value='" '.repeat(23000);input.oninput();
+    assert.equal(send.disabled,true);
+    input.value='a'.repeat(40000);input.oninput();
+    assert.equal(send.disabled,false);
+}
+checkMessages().catch(e=>{console.error(e);process.exitCode=1;});

@@ -581,6 +581,45 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
     def setUp(self):
         self.prepare(self.addCleanup)
 
+    def test_inbox_keeps_old_unread_and_pages_by_message_time(self):
+        import base64
+        self.activate()
+        self.start()
+        csrf = json.loads(self.await_get('/api/nodes', 200))['csrf']
+        profile = dict(endpoint='1' * 64, member='2' * 64, incarnation='3' * 32)
+        key = 'ssh-ed25519 ' + base64.b64encode(b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + b'b' * 32).decode()
+        (self.state / 'mesh').mkdir(exist_ok=True)
+        (self.state / 'mesh/profile.json').write_text(json.dumps(
+            dict(**profile, name='fixture', ssh_user='user', public_key=key, host_keys=[key])))
+        folder = self.state / 'native-content'
+        folder.mkdir(exist_ok=True)
+        for i in range(201):
+            item = f'{i:064x}'
+            path = folder / (item + '.json')
+            row = dict(item_id=item, request_id=f'{i:032x}', read=i != 0,
+                       sender=dict(profile, endpoint=('4' if i else '5') * 64),
+                       recipient=profile, received_at_ms=(i + 1) * 1000, item=dict(kind='text', text='t' * 500))
+            path.write_text(json.dumps(row))
+            os.utime(path, (1700000000 + i,) * 2)
+            if i in (11, 200):
+                status, res = self.action(dict(action='messages-list'), csrf)
+                self.assertEqual(status, 200)
+                page = res['messages']
+                self.assertEqual(sum(not m['read'] for m in page), 1)
+                self.assertEqual(sum(t['unread'] for t in res['threads']), 1)
+        # Rewriting an old receipt must not move its message to the front.
+        os.utime(folder / (f'{1:064x}.json'), None)
+        peer = page[-1]['peer']
+        ids = []
+        while page:
+            ids.extend(m['id'] for m in reversed(page) if m['peer'] == peer)
+            first = next(m for m in page if m['peer'] == peer)
+            code, data = self.action(dict(action='messages-list', peer=peer, owner=res['owner'],
+                                          before=dict(time=first['time'], id=first['id'])), csrf)
+            self.assertEqual(code, 200)
+            page = data['messages']
+        self.assertEqual(ids, [f'{n:064x}' for n in range(200, 0, -1)])
+
     def test_m0_catalog_and_local_device_without_optional_adapters(self):
         self.activate()
         self.start()
@@ -854,16 +893,23 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             return data['result']
 
         self.assertIn('node.management.windows-probe.v1', info['capabilities'])
-        for _ in range(2):
+        third = dict(id='c'*64, name='third member', platform='windows', capabilities=[], revision=1)
+        digests = []
+        for devices in ([third], []):
             conn.request('GET', '/api/node-info', headers=headers)
             reply = conn.getresponse()
-            self.assertEqual(json.loads(reply.read())['endpoint'], info['endpoint'])
+            current = json.loads(reply.read())
+            self.assertEqual(current['endpoint'], info['endpoint'])
+            digests.append(current['directory_digest'])
             self.assertIs(conn.sock, original)
             conn.request('POST', '/api/directory', json.dumps({
-                'recipient': info['endpoint'], 'devices': []}), headers)
+                'recipient': info['endpoint'], 'devices': devices}), headers)
             reply = conn.getresponse()
-            self.assertEqual(json.loads(reply.read())['endpoint'], info['endpoint'])
+            directory = json.loads(reply.read())
+            self.assertEqual(directory['endpoint'], info['endpoint'])
+            self.assertIn(third, directory['devices'])
             self.assertIs(conn.sock, original)
+        self.assertNotEqual(*digests)
         manage('status')
         manage('rename', {'name': 'resident fixture'})
         self.assertEqual(manage('status')['name'], 'resident fixture')
