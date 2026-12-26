@@ -70,6 +70,16 @@ pub(super) fn discard(rt:&Runtime,request:&Value)->Result<Value> {
 }
 
 pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
+    let mut publishing = false;
+    admit(rt,host,req,source_member,dest_member,&mut publishing).map_err(|error| {
+        // Keep the queue's typed capacity signal. After publication a worker
+        // may already own the copy, so never infer a rejection from an I/O error.
+        if publishing || error.is::<copy::SlotsFull>() { error }
+        else { native_client::before_submit(weviar_core::rpc::ErrorCode::Internal,error) }
+    })
+}
+
+fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>,publishing_job:&mut bool)->Result<Value> {
     ensure!(source_member.is_some()!=dest_member.is_some(),"请选择手机与实际执行桌面之间的复制。");
     let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
     let id=match req["request_id"].as_str() {Some(id)=>{ensure!(token(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},
@@ -88,12 +98,12 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
     let native_loc=if source_member.is_some(){&req["source"]}else{&req["destination"]};
     let member=source_member.as_ref().or(dest_member.as_ref()).unwrap();
     // This read-only preflight precedes creating or launching any copy job.
-    let stat=native_peer::control(host,native_loc,&rclone::token()?,json!({"method":"storage.stat","reference":native_loc["object"]}))
-        .map_err(|error| {
-            let code=error.downcast_ref::<weviar_core::rpc::RpcError>().map(|e|e.code)
-                .unwrap_or(weviar_core::rpc::ErrorCode::Internal);
-            weviar_core::rpc::RpcError::before(code,format!("复制尚未受理：{error}"))
-        })?;
+    let stat=native_peer::control(host,native_loc,&rclone::token()?,json!({"method":"storage.stat","reference":native_loc["object"]}))?;
+    let capability=if source_member.is_some() {"copy_source"} else {"copy_destination"};
+    if stat["capabilities"][capability]==false {
+        let message=if source_member.is_some() {"手机来源不允许复制。"} else {"手机目标目录没有写入权限。"};
+        return Err(weviar_core::rpc::RpcError::before(weviar_core::rpc::ErrorCode::PermissionDenied,message).into());
+    }
     if source_member.is_some() {
         ensure!(stat["directory"].as_bool()==Some(directory),"来源类型已变化，请重新选择。");
     } else { ensure!(stat["directory"]==true,"目标必须是已授权的目录。"); }
@@ -152,9 +162,9 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
                 return Ok(json!({"job":id,"task_scope":"local","phase":current["phase"],"replayed":true}));
             }
         }
+        ensure!(latest.as_ref().map(|r|&r["attempt"])==existing.as_ref().map(|r|&r["attempt"]),
+            "另一恢复操作已启动，请重新核对任务。");
         if remote {
-            ensure!(latest.as_ref().map(|r|&r["attempt"])==existing.as_ref().map(|r|&r["attempt"]),
-                "另一恢复操作已启动，请重新核对任务。");
             if let Some(old)=&latest {
                 ensure!(old["cloud_source"].is_null() || old["cloud_source"]==source_stat,
                     "恢复时云盘对象已变化，请新建复制任务。");
@@ -202,6 +212,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
             "object":native_loc["object"],"local":regular_loc.path,"argument":regular_loc.argument,
             "name":name,"directory":directory,"source_stat":source_stat,"rclone":exe,
             "cloud_flags":flags,"request_id":id,"attempt":attempt,"saved_stage":saved_stage});
+        *publishing_job=true;
         super::lifetime::persist(&job.join("job.json"),&row)?;
         drop(resource_table);
         let launch=(||->Result<()> {
@@ -811,7 +822,14 @@ mod tests {
             "source":{"source":"local","path":source},
             "destination":{"source":format!("peer/{}",target.endpoint),"connection":"fixture",
                 "object":{"owner":target,"root":"inbox","grant_version":1,"object_id":"root"}}});
-        assert!(start(&rt,&host,&request,None,Some(target)).is_err());
+        let denied=ReservationHost {stat:json!({"directory":true,"capabilities":{"copy_destination":false}})};
+        let err=start(&rt,&denied,&request,None,Some(target.clone())).unwrap_err();
+        let cause=err.downcast_ref::<weviar_core::rpc::RpcError>().unwrap();
+        assert_eq!(cause.code,weviar_core::rpc::ErrorCode::PermissionDenied);
+        assert_eq!(cause.execution,weviar_core::rpc::ExecutionState::NotStarted);
+        assert!(!rt.folder().join(id).join("job.json").exists());
+        let launch=start(&rt,&host,&request,None,Some(target)).unwrap_err();
+        assert!(!launch.is::<weviar_core::rpc::RpcError>());
         let row:Value=serde_json::from_slice(&fs::read(rt.folder().join(id).join("job.json"))?)?;
         assert_eq!(row["owner_device"],host.endpoint);
         assert_eq!(row["phase"],"error");
@@ -871,7 +889,10 @@ mod tests {
         let id="1234567890abcdef1234567890abcdef";
         let request=json!({"request_id":id,"directory":false,
             "source":reserved_native_location(&member),"destination":{"source":"local","path":destination}});
-        let error=start(&rt,&host,&request,Some(member),None).unwrap_err().to_string();
+        let refusal=start(&rt,&host,&request,Some(member),None).unwrap_err();
+        assert_eq!(refusal.downcast_ref::<weviar_core::rpc::RpcError>().unwrap().execution,
+            weviar_core::rpc::ExecutionState::NotStarted);
+        let error=refusal.to_string();
         assert!(error.contains("路径与其他织域传输占用重叠"),"{error}");
         assert!(!rt.folder().join(id).join("job.json").exists());
         assert!(reserved.is_file());

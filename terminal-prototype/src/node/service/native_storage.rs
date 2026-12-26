@@ -14,6 +14,9 @@ use weviar_core::{identity::MemberRef,content::ContentOperation,
 pub(super) struct Provider {node:Weak<Node>}
 fn failure(e:impl std::fmt::Display)->RpcError {RpcError::unknown(ErrorCode::Internal,e.to_string())}
 fn control_failure(error: anyhow::Error) -> RpcError {
+    if error.is::<crate::storage::SlotsFull>() {
+        return RpcError::before(ErrorCode::CapabilityUnavailable, error.to_string());
+    }
     for cause in error.chain() {
         if let Some(typed) = cause.downcast_ref::<RpcError>() {
             return typed.clone();
@@ -262,8 +265,12 @@ impl Node {
                 ensure!(fields.keys().all(|k|matches!(k.as_str(),"source"|"destination"|"directory"|"request_id"|"resume")),"复制请求包含未登记字段。");
                 ensure!(context.request_id.len()==32&&context.request_id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"复制request_id需为32位小写十六进制。");
                 ensure!(request["request_id"].is_null()||request["request_id"]==context.request_id,"复制提交ID与外层请求不一致。");
-                let source=self.normalize_native_location(&request["source"])?;
-                let destination=self.normalize_native_location(&request["destination"])?;
+                // A failed stat during normalization is a read error. The copy
+                // has not reached the storage runtime at this point.
+                let resolve = |location: &Value| self.normalize_native_location(location)
+                    .map_err(|error|crate::storage::native_client::before_submit(ErrorCode::InvalidRequest,error));
+                let source=resolve(&request["source"])?;
+                let destination=resolve(&request["destination"])?;
                 let mut result=self.storage.operate(self,&json!({"action":"storage-copy","source":source,
                     "destination":destination,"directory":request["directory"],"request_id":context.request_id,"resume":request["resume"]}))?;
                 result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":local.endpoint,"owner_account":self.owner});
@@ -506,6 +513,9 @@ mod tests {
 
     #[test]
     fn control_error_preserves_typed_before_and_unknown_boundary() {
+        let full=control_failure(crate::storage::SlotsFull.into());
+        assert_eq!(full.execution, ExecutionState::NotStarted);
+        assert_eq!(full.code, ErrorCode::CapabilityUnavailable);
         let expected = RpcError::before(ErrorCode::DeadlineExceeded, "target stat timed out");
         let wrapped = anyhow::Error::new(expected.clone()).context("copy preflight");
         let actual = control_failure(wrapped);
