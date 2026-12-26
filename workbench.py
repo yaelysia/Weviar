@@ -841,12 +841,14 @@ def record_queued_input(project_id, message):
         sessions.note_input(project_id, message)
 
 
-def await_input(project_id, message, receipt):
+def await_input(project_id, message, receipt, *, notice_seq=None):
     """Keep the original message until the native CLI confirms its identity."""
     bound = (receipt.get('session_id') or message.get('expected_session_id')
              or message.get('history_session') or state(project_id).get('session_id'))
     record = {'version': 2, 'message': message, 'session_id': bound,
               'delivery_state': receipt.get('delivery_state', 'legacy_unverified')}
+    if notice_seq is not None:
+        record.update(notice_seq=notice_seq, notice_started=time.time())
     if receipt.get('reason'):
         record['reason'] = receipt['reason']
     bridge.save(folder(project_id) / 'awaiting-cli' / message['id'], record)
@@ -865,6 +867,8 @@ def confirm_awaiting_input(project_id, identifier, session_id):
         if bound != session_id:
             return False
         activity.confirm_input(project_id, identifier)
+        if receipt.get('notice_seq'):
+            github_events.Store(STATE).sent(receipt['notice_seq'], identifier)
         for item in receipt.get('message', {}).get('attachments', ()):
             (attachments.path(project_id, item['id']) / 'draft').unlink(missing_ok=True)
         confirmed = now()
@@ -874,11 +878,16 @@ def confirm_awaiting_input(project_id, identifier, session_id):
         return confirmed
 
 
+def awaiting_inputs(project_id):
+    for path in (folder(project_id) / 'awaiting-cli').glob('*'):
+        if path.is_file() and re.fullmatch(r'[a-f0-9-]{36}', path.name):
+            yield path
+
+
 def refresh_input_receipts(project_id, after=''):
     """One bounded batch per watcher tick, including after a lost RPC reply."""
     base = folder(project_id) / 'awaiting-cli'
-    keys = sorted(path.name for path in base.glob('*')
-                  if path.is_file() and re.fullmatch(r'[a-f0-9-]{36}', path.name) and path.name > after)
+    keys = sorted(path.name for path in awaiting_inputs(project_id) if path.name > after)
     if not keys:
         return ''
     batch = keys[:200]
@@ -960,6 +969,13 @@ def offer_github_event(route):
         return
     seq = event['seq']
     identifier = github_events.message_id(event)
+    # One durable CLI receipt owns delivery until acknowledged, including
+    # after a restart. A lost RPC reply may only retry the same UUID.
+    with LOCK:
+        pending = read(folder(route) / 'awaiting-cli' / identifier, {})
+        if pending.get('notice_seq') == seq:
+            store.check_managed(seq, pending['notice_started'])
+            return
     text = github_events.notification(store.members(seq))
     message = {'id': identifier, 'text': text, 'at': now(), 'origin': 'github_event', 'message_mode': 'queue',
                'expected_session_id': state_now['session_id']}
@@ -968,14 +984,12 @@ def offer_github_event(route):
         store.release(seq)
         return
     with LOCK:
-        base = folder(route)
-        await_input(route, message, receipt)
+        await_input(route, message, receipt, notice_seq=seq)
         if not any(row['id'] == identifier for row in messages(route)):
             append(route, 'user', text, id=identifier, delivery='queued', origin='github_event',
                    message_mode='queue', session_id=state_now['session_id'])
         if receipt.get('delivery_state') == 'confirmed':
             confirm_awaiting_input(route, identifier, receipt.get('session_id'))
-    store.sent(seq)
 
 
 def github_watches(route):
@@ -1450,7 +1464,7 @@ def watch(project_id):
                     next_github = time.monotonic() + 1
                     try:
                         offer_github_event(project_id)
-                    except sqlite3.Error as error:
+                    except (sqlite3.Error, ValueError, KeyError, OSError) as error:
                         # A webhook database failure must not stop the Claude output feed.
                         print(f'GitHub 通知暂未投递：{error}', flush=True)
                         next_github = time.monotonic() + 5

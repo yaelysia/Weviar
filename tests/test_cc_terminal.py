@@ -227,6 +227,18 @@ class TerminalReattachment(unittest.TestCase):
                 self.command('write',data='x')
             rpc.assert_not_called()
 
+    def test_managed_input_without_extension_prevents_takeover(self):
+        (self.markers/f'{self.pid}.json').unlink()
+        identifier = str(uuid.uuid4())
+        with patch.dict(cc.os.environ,{'WEVIA_CLAUDE_STATE':str(wb.STATE)}), patch.object(cc.sessions,'catalog',return_value={'sessions':[{'session_id':self.foreground}]}), \
+                patch.object(cc,'rpc',return_value={'ended':True}):
+            for phase in ('submitted','uncertain'):
+                wb.await_input(self.route,{'id':identifier},{'delivery_state':phase,'session_id':self.foreground})
+                with self.assertRaisesRegex(ValueError, '交付状态'):
+                    cc.open_session(self.project,self.foreground,False,30,100)
+        self.assertTrue(wb.confirm_awaiting_input(self.route,identifier,self.foreground))
+        self.assertFalse(list(wb.awaiting_inputs(self.route)))
+
     def test_worktree_file_suggestions_share_the_verified_launch_directory(self):
         import native_runtime
         tree=self.workspace.parent/'other'

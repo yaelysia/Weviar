@@ -995,7 +995,7 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
             if ((control/'session.json').exists() and remote_session.alive(control)
                     or remote_session.legacy_session_running(cwd, identifier)):
                 raise ValueError('该会话仍在原进程中运行，退出后可从这里接续')
-            if any(any((wb.folder(route)/d).glob('*.json')) for d in ('outbox','awaiting-cli')):
+            if any((wb.folder(route)/'outbox').glob('*.json')) or any(wb.awaiting_inputs(route)):
                 raise ValueError('原会话仍有待交付的消息，请先核对交付状态')
             fresh = bool(state.get('fresh_session') and not sessions.has_conversation(route) and not row)
         cli, prefix = cli_command()

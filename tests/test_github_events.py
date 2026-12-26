@@ -242,6 +242,7 @@ class GithubEventCheck(unittest.TestCase):
         for _ in range(2):
             self.store.notify('route', 'session', 'c'*32, '修好后重跑', event)
         claim = self.store.claim('route', 'session')
+        self.assertEqual(github.message_id(claim), github.message_id(self.store.claim('route','session')))
         head, value = self.notice(claim['seq'])
         self.assertTrue(head.startswith('织域通知。') and github.is_notification(github.notification(self.store.members(claim['seq']))))
         self.assertEqual({key: value[key] for key in ('note', 'exit_code', 'stderr_tail')},
@@ -466,6 +467,16 @@ class GithubEventCheck(unittest.TestCase):
                 self.assertEqual(wire['priority'], 'later')
                 self.assertNotIn('origin', wire)
                 self.assertEqual(wb.messages('route')[0]['origin'], 'github_event')
+                status, = self.store.list('route','session')
+                self.assertEqual((status['pending'],status['delivered']), (1,0))
+                self.assertFalse(wb.confirm_awaiting_input('route',message['id'],'other'))
+                with patch.object(github.time, 'time', return_value=github.time.time()+70):
+                    wb.offer_github_event('route')
+                self.assertEqual(self.store.list('route','session')[0]['needs_review'],1)
+                self.assertTrue(wb.confirm_awaiting_input('route',message['id'],'session'))
+                status, = self.store.list('route','session')
+                self.assertEqual((status['pending'],status['delivered']), (0,1))
+                send.assert_called_once()
             self.post('issues', issue_event)
             self.assertEqual(rpc('tasks/cancel', taskId=task['taskId']), {'resultType': 'complete'})
             self.assertEqual(rpc('tasks/get', taskId=task['taskId'])['status'], 'cancelled')
