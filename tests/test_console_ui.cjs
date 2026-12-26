@@ -1390,7 +1390,9 @@ async function exerciseCodex() {
     picker.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
     check(picker.isConnected && !get('chooser').hidden,'选词时回车误选文件');
     picker.dispatchEvent(new CompositionEvent('compositionend'));
-    check(get('chooser').textContent.includes('没有匹配'),'选词完成后没有更新结果');
+    await until(()=>get('chooser').textContent.includes('没有匹配'),'选词完成后没有更新结果');
+    check(calls.some(p=>p.operation==='agent-workspace' && p.params.view==='files' &&
+        p.params.query==='中文' && p.params.offset===0),'选词完成后没有从第一页查询工作区文件');
     get('chooser').querySelector('input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     get('prompt').value='请看 ';
     get('prompt').dispatchEvent(new KeyboardEvent('keydown',{key:'@',cancelable:true}));
