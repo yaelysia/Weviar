@@ -177,7 +177,7 @@ class ComputerUseService : AccessibilityService() {
                 checkRequest(request, valid)
                 eventDemand.begin(token)
                 when (request.getJSONObject("operation").getString("method")) {
-                    "inspect" -> inspect(request, request.getJSONObject("operation"), once)
+                    "inspect" -> inspect(request, request.getJSONObject("operation"), valid, once)
                     "execute" -> execute(request, valid, once)
                     else -> once(ComputerUse.failure("invalid_operation", "未知平台控制操作。"))
                 }
@@ -230,7 +230,17 @@ class ComputerUseService : AccessibilityService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun capture(id: String, maxNodes: Int, maxDepth: Int): Frame {
+    private fun capture(id: String, maxNodes: Int, maxDepth: Int, request: JSONObject, valid: () -> Boolean): Frame {
+        // The main handler cannot deliver a queued deadline while traversing.
+        // Check between binder calls, including sparse trees with null children.
+        val deadline = request.getLong("deadline_unix_ms")
+        val started = SystemClock.elapsedRealtime()
+        fun checkpoint() {
+            if (!valid()) throw Failure("session_ended", "控制会话已结束。")
+            if (System.currentTimeMillis() >= deadline || SystemClock.elapsedRealtime() - started >= 1500L)
+                throw Failure("deadline_exceeded", "读取界面超时，请减少节点数并重新观察。")
+        }
+        checkpoint()
         checkAvailable()
         val sampledAt = System.currentTimeMillis()
         val sampledEvents = events
@@ -250,6 +260,7 @@ class ComputerUseService : AccessibilityService() {
         val inPath = HashSet<String>()
         fun visit(node: AccessibilityNodeInfo, window: Int, path: List<Int>, parent: String?, depth: Int) {
             try {
+                checkpoint()
                 if (nodes.length() >= maxNodes || depth > maxDepth) { truncated = true; return }
                 val cycle = window.toString() + ":" + node.hashCode()
                 if (!inPath.add(cycle)) { truncated = true; return }
@@ -267,6 +278,7 @@ class ComputerUseService : AccessibilityService() {
                     if (depth >= maxDepth && children > 0) { truncated = true; return }
                     for (index in 0 until children.coerceAtMost(maxNodes)) {
                         if (nodes.length() >= maxNodes) { truncated = true; break }
+                        checkpoint()
                         val child = node.getChild(index) ?: continue
                         visit(child, window, path + index, ref, depth + 1)
                     }
@@ -277,6 +289,7 @@ class ComputerUseService : AccessibilityService() {
         val available = windows
         try {
             for (window in available.take(16)) {
+                checkpoint()
                 val bounds = Rect().also(window::getBoundsInScreen)
                 val value = JSONObject().put("id", window.id).put("bounds", rect(bounds))
                     .put("type", window.type).put("active", window.isActive).put("focused", window.isFocused)
@@ -299,18 +312,20 @@ class ComputerUseService : AccessibilityService() {
                 partial = true
             }
         } finally { available.forEach { it.recycle() } }
+        checkpoint()
         if (nodes.length() == 0) partial = true
         val digest = MessageDigest.getInstance("SHA-256").digest(fingerprint.toString().toByteArray())
             .joinToString("") { "%02x".format(it) }
+        checkpoint()
         return Frame(geometry, windowJson, activeWindow, content, windowBounds, nodes, background, targets,
             digest, truncated, partial, sampledAt, sampledEvents)
     }
 
-    private fun observe(request: JSONObject, options: JSONObject): Observation {
+    private fun observe(request: JSONObject, options: JSONObject, valid: () -> Boolean): Observation {
         val maxNodes = options.optInt("max_nodes", 300).coerceIn(1, 500)
         val maxDepth = options.optInt("max_depth", 16).coerceIn(1, 24)
         val id = UUID.randomUUID().toString()
-        val observation = Observation(id, caller(request), capture(id, maxNodes, maxDepth), maxNodes, maxDepth)
+        val observation = Observation(id, caller(request), capture(id, maxNodes, maxDepth, request, valid), maxNodes, maxDepth)
         observations.entries.removeAll { SystemClock.elapsedRealtime() - it.value.created > OBSERVATION_AGE_MS }
         while (observations.size >= 4) observations.remove(observations.keys.first())
         observations[id] = observation
@@ -325,13 +340,25 @@ class ComputerUseService : AccessibilityService() {
             .put("node_limit", observation.maxNodes).put("depth_limit", observation.maxDepth).put("image", JSONObject.NULL)
     }
 
-    private fun inspect(request: JSONObject, options: JSONObject, done: (JSONObject) -> Unit) {
-        val observation = observe(request, options)
+    private fun inspect(request: JSONObject, options: JSONObject, valid: () -> Boolean, done: (JSONObject) -> Unit) {
+        val observation = observe(request, options, valid)
         val value = observationJson(observation)
         if (!options.optBoolean("screenshot", false)) {
             done(JSONObject().put("ok", true).put("result", value)); return
         }
         screenshot(request, observation, value) { result -> done(JSONObject().put("ok", true).put("result", result)) }
+    }
+
+    private fun isGesture(kind: String) = kind == "tap" || kind == "long_press" || kind == "swipe"
+
+    private fun checkTargets(saved: Observation, current: Frame, actions: JSONArray) {
+        if (current.signature != saved.frame.signature) throw Failure("stale_observation", "界面或方向已变化，请重新观察。")
+        for (index in 0 until actions.length()) {
+            val ref = actions.getJSONObject(index).optString("node_ref")
+            val window = saved.frame.targets[ref]?.window ?: continue
+            if (window in saved.frame.background && !saved.frame.sameWindow(current, window))
+                throw Failure("stale_observation", "目标窗口内容已变化。")
+        }
     }
 
     private fun execute(request: JSONObject, valid: () -> Boolean, done: (JSONObject) -> Unit) {
@@ -343,14 +370,13 @@ class ComputerUseService : AccessibilityService() {
             val saved = observations[id] ?: throw Failure("stale_observation", "请重新观察当前界面。")
             if (saved.caller != caller(request) || SystemClock.elapsedRealtime() - saved.created > OBSERVATION_AGE_MS)
                 throw Failure("stale_observation", "观察已过期或属于其他调用成员。")
-            val current = capture("check", saved.maxNodes, saved.maxDepth)
-            if (current.signature != saved.frame.signature) throw Failure("stale_observation", "界面或方向已变化，请重新观察。")
             val actions = op.getJSONArray("actions")
-            for (index in 0 until actions.length()) {
-                val ref = actions.getJSONObject(index).optString("node_ref")
-                val window = saved.frame.targets[ref]?.window ?: continue
-                if (window in saved.frame.background && !saved.frame.sameWindow(current, window))
-                    throw Failure("stale_observation", "目标窗口内容已变化。")
+            // The first gesture performs this same validation immediately
+            // before dispatch. Its capture is authoritative and cannot be
+            // reused after the asynchronous callback for another gesture.
+            if (!isGesture(actions.getJSONObject(0).getString("kind"))) {
+                val current = capture("check", saved.maxNodes, saved.maxDepth, request, valid)
+                checkTargets(saved, current, actions)
             }
             saved
         } else null
@@ -425,7 +451,7 @@ class ComputerUseService : AccessibilityService() {
             preconditions(work)
             val action = work.actions.getJSONObject(work.index)
             val kind = action.getString("kind")
-            if (kind in setOf("tap", "long_press", "swipe")) { gesture(work, action); return }
+            if (isGesture(kind)) { gesture(work, action); return }
             val accepted: Boolean
             if (kind == "navigate") {
                 val navigation = when (action.getString("action")) {
@@ -434,6 +460,7 @@ class ComputerUseService : AccessibilityService() {
                     "recents" -> GLOBAL_ACTION_RECENTS
                     else -> throw Failure("invalid_action", "不支持的系统导航。")
                 }
+                checkRequest(work.request, work.valid)
                 work.submitted = true
                 accepted = performGlobalAction(navigation)
             } else {
@@ -483,9 +510,12 @@ class ComputerUseService : AccessibilityService() {
             a < geometry.getInt("width") && b < geometry.getInt("height")
         if (!inScreen(x, y) || !inScreen(endX, endY)) throw Failure("invalid_coordinate", "坐标超出当前显示器。")
         work.observed?.let { observed ->
-            val current = capture("check", observed.maxNodes, observed.maxDepth)
+            val current = capture("check", observed.maxNodes, observed.maxDepth, work.request) {
+                !work.cancelled.get() && work.valid()
+            }
             val previous = observed.frame
-            if (current.signature != previous.signature) throw Failure("stale_observation", "坐标输入前界面已经变化。")
+            if (work.index == 0) checkTargets(observed, current, work.actions)
+            else if (current.signature != previous.signature) throw Failure("stale_observation", "坐标输入前界面已经变化。")
             // A straight gesture inside the active window cannot reach an app behind it.
             val inside = previous.windowBounds?.let {
                 it.contains(x.toInt(), y.toInt()) && it.contains(endX.toInt(), endY.toInt())
@@ -584,7 +614,7 @@ class ComputerUseService : AccessibilityService() {
             return
         }
         try {
-            inspect(work.request, options) { observed ->
+            inspect(work.request, options, { !work.cancelled.get() && work.valid() }) { observed ->
                 if (active !== work) return@inspect
                 release(work)
                 if (observed.optBoolean("ok")) value.put("observation", observed.getJSONObject("result"))
