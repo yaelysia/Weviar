@@ -23,7 +23,7 @@ from tests import test_dashboard as fixtures
 class NativeProjectDiscoveryTest(unittest.TestCase):
     def test_existing_native_projects_and_history_use_the_original_working_directory(self):
         with tempfile.TemporaryDirectory() as folder:
-            base = Path(folder)
+            base = Path(folder).resolve()
             state = base / 'console'
             state.mkdir()
             manual = base / 'manual'

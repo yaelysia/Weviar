@@ -7,7 +7,6 @@ import os
 import queue
 import shlex
 import subprocess
-import sys
 import threading
 import time
 import weakref
@@ -112,6 +111,30 @@ def worker_sources(root, op=None, values=None):
     return {'_bundle': _bundle(files, 6 if op is None else 1)}
 
 
+def subscribe(project_id, state, wake):
+    import workbench as wb
+    offset = state.get('stream_offset', 0)
+    if wb.NODE_STATE:
+        import remote_session
+        request = {'root': state['remote_root'], 'control_id': state.get('control_id'), 'offset': offset}
+        try:
+            _, _, control = remote_session.session_paths(request)
+            for frame in remote_session.output_frames(request, control, wake.wait):
+                yield {**frame[0], **frame[2]} if frame else None
+        except (RuntimeError, ValueError) as error:
+            raise subprocess.SubprocessError(str(error)) from error
+        return
+    channel = RemoteFollow(project_id, offset, wake)
+    try:
+        while True:
+            value = channel.next(timeout=.25)
+            if value:
+                value = {**value, 'chunk': zlib.decompress(base64.b64decode(value['chunk']))}
+            yield value
+    finally:
+        channel.close()
+
+
 class RemoteFollow:
     """Read durable remote log offsets over one SSH process, independently of CLI stdin."""
     def __init__(self, project_id, offset, wake, control_only=False):
@@ -134,12 +157,11 @@ class RemoteFollow:
         host = wb.config(project_id)['host']
         command = [*control_ssh(), host]
         recovery = state.get('connection_recovery') or {}
-        if (not wb.NODE_STATE and not control_only and bridge.SSH[0] == str(bridge.WINDOWS_SSH)
+        if (not control_only and bridge.SSH[0] == str(bridge.WINDOWS_SSH)
                 and host == wb.legacy_ssh_host(wb.STATE) and recovery.get('status') in ('connecting','retrying')
                 and recovery.get('attempt',0) % 2 == 1):
             command, self.identity_fd = direct_ssh.recovery_command(control_ssh(), host)
-        launch = ([sys.executable, '-u', '-c', FOLLOW] if wb.NODE_STATE else
-                  [*command, 'python3 -u -c '+shlex.quote(FOLLOW)])
+        launch = [*command, 'python3 -u -c ' + shlex.quote(FOLLOW)]
         try:
             self.process = subprocess.Popen(launch,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)

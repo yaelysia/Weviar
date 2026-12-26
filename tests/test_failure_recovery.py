@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -28,7 +27,7 @@ class FailureRecoveryCheck(fixtures.ProjectCase):
         project.mkdir();control.mkdir();(control/'inbox').mkdir();(control/'native-inbox').mkdir()
         sid='11111111-1111-4111-8111-111111111111'
         remote.save(control/'session.json',{'generation':'old','initialized':True,'api_version':2,'session_id':sid})
-        launch=self.fixture.base/'worker.json'
+        launch=control/'launch.json'
         bridge.save(launch,{'root':'fixture','session_id':sid,'model':'haiku','effort':'low','system_prompt':'',
             'mcp_url':'http://127.0.0.1:1/mcp/fixture','mcp_token':'fixture','tmux_session':'fixture'})
         normal='22222222-2222-4222-8222-222222222222';legacy='33333333-3333-4333-8333-333333333333'
@@ -38,20 +37,14 @@ for line in sys.stdin:
  if e['type']=='control_request':print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':e['request_id'],'response':{'commands':[]}}}),flush=True)
  else:print(json.dumps({'received_user':e}),flush=True)
 """
-        popen=subprocess.Popen;errors=[]
-        def fake_cli(args,**kwargs):return popen([sys.executable,'-u','-c',program],**kwargs)
-        def run():
-            try:remote.worker(launch)
-            except BaseException as error:errors.append(error)
-        with patch.object(remote,'root_paths',return_value=(self.fixture.base,project,control)),patch.object(remote.subprocess,'Popen',side_effect=fake_cli):
+        with patch.object(remote, 'root_paths', return_value=(self.fixture.base, project, control)):
             remote.dispatch({'root':'fixture','op':'message','message':{'id':normal,'text':'durable user','message_mode':'queue'}})
             old_wire=remote.user_input({'id':legacy,'text':'legacy user','message_mode':'steer'},{'session_id':sid})
             bridge.save(control/'native-inbox'/(legacy+'.json'),{'generation':'old','wire':old_wire})
             os.utime(control/'inbox'/(normal+'.json'),ns=(100,100))
             os.utime(control/'native-inbox'/(legacy+'.json'),ns=(200,200))
             bridge.save(control/'native-inbox/stale-control.json',{'generation':'old','wire':{'type':'control_request','request_id':'stale','request':{'subtype':'interrupt'}}})
-            thread=threading.Thread(target=run);thread.start()
-            try:
+            with fixtures.running_worker(control, program):
                 deadline=time.monotonic()+4
                 while time.monotonic()<deadline:
                     rows=[json.loads(line) for line in (control/'stream.jsonl').read_text().splitlines() if line] if (control/'stream.jsonl').exists() else []
@@ -64,8 +57,6 @@ for line in sys.stdin:
                 self.assertEqual({row['uuid']:row['priority'] for row in users},{normal:'later',legacy:'next'})
                 self.assertFalse(any(row.get('response',{}).get('request_id')=='stale' for row in rows))
                 self.assertTrue((control/'native-sent/stale-control.json').exists())
-            finally:(control/'stop').touch();thread.join(5)
-        self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
 
     def test_timeout_and_cancel_kill_sigterm_ignoring_test_after_wrapper_exits(self):
         stop_group=bridge.stop_process_group

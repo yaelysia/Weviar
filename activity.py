@@ -220,23 +220,11 @@ def observe(db, event, fallback=None, log_offset=None):
 
 
 def source_events(stream, offset, end):
-    stream.seek(offset)
+    import remote_session
     session = None
-    while stream.tell() < end:
-        at = stream.tell()
-        line = stream.readline()
-        if not line.endswith(b'\n'):
-            break
-        try:
-            event = json.loads(line)
-        except ValueError:
-            yield (), stream.tell()
-            continue
-        if not isinstance(event, dict):
-            yield (), stream.tell()
-            continue
+    for at, offset, event in remote_session.records(stream, offset, end):
         session = event.get('session_id') or session
-        yield ((at, session, event),), stream.tell()
+        yield ((at, session, event),), offset
 
 
 def scan(route):

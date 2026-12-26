@@ -293,6 +293,22 @@ def submit_input(control, path, state, write):
     return True
 
 
+def records(stream, offset=0, end=None):
+    """All delivery and display cursors advance only at a committed newline."""
+    stream.seek(offset)
+    while end is None or offset < end:
+        line = stream.readline()
+        if not line.endswith(b'\n'):
+            return
+        start = offset
+        offset += len(line)
+        try:
+            value = json.loads(line)
+        except (ValueError, RecursionError):
+            value = None
+        yield start, offset, value if isinstance(value, dict) else {}
+
+
 def recover_inputs(control, state, reason=None, identifiers=None):
     """Search only for positive echoes, once at a lifecycle boundary."""
     pending = {}
@@ -323,19 +339,11 @@ def recover_inputs(control, state, reason=None, identifiers=None):
                         if value.get('stream_identity') == [meta.st_dev, meta.st_ino]
                         and isinstance(value.get('stream_offset'), int) and 0 <= value['stream_offset'] <= meta.st_size}
             if eligible:
-                stream.seek(min(value['stream_offset'] for value in eligible.values()))
-                while line := stream.readline():
-                    if not line.endswith(b'\n'):
-                        break
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    delivery = eligible.get(event.get('uuid'))
-                    if delivery and stream.tell() - len(line) >= delivery['stream_offset']:
-                        confirm_input(control, event, stream.tell())
+                first = min(value['stream_offset'] for value in eligible.values())
+                for at, end, event in records(stream, first):
+                    identifier = event.get('uuid')
+                    if isinstance(identifier, str) and identifier in eligible and at >= eligible[identifier]['stream_offset']:
+                        confirm_input(control, event, end)
     except OSError:
         pass  # Missing history is not evidence that the CLI never received it.
     for identifier, delivery in pending.items():
@@ -347,15 +355,7 @@ def read_native_output(control, state, lifecycle=None):
     log = control / 'stream.jsonl'
     offset = state['control_offset']
     with log.open('rb') as stream:
-        stream.seek(offset)
-        for line in stream:
-            if not line.endswith(b'\n'):
-                break
-            offset += len(line)
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
+        for _, offset, event in records(stream, offset):
             kind = event.get('type')
             if kind == 'user':
                 confirm_input(control, event, offset)
@@ -475,16 +475,31 @@ def log_tail(path, characters=5000):
 
 def log_chunk(control, offset, max_bytes=1024*1024):
     log = control/'stream.jsonl'
-    total = log.stat().st_size if log.exists() else 0
-    if offset < 0 or offset > total:
+    try:
+        total = log.stat().st_size
+    except FileNotFoundError:
+        total = 0
+    if not 0 <= offset <= total:
         raise ValueError('Invalid log offset')
     data = b''
     if total > offset:
         with log.open('rb') as source:
             source.seek(offset)
             data = source.read(max_bytes)
-    return {'offset':offset+len(data),'eof':offset+len(data)>=total,
-            'chunk':base64.b64encode(zlib.compress(data)).decode()}
+    return {'offset': offset + len(data), 'eof': offset + len(data) >= total, 'chunk': data}
+
+
+def session_status(control):
+    try:
+        state = json.loads((control/'session.json').read_bytes())
+    except FileNotFoundError:
+        state = {'phase': 'not_started'}
+    return {'state': state, 'alive': alive(control), 'native': native_status(control, state),
+            'stderr': log_tail(control/'cli.stderr')}
+
+
+def wire_page(page):
+    return {**page, 'chunk': base64.b64encode(zlib.compress(page['chunk'])).decode()}
 
 
 # 本地代理允许转发的操作和常驻 SSH 通道所需的最低协议版本。
@@ -501,17 +516,45 @@ def broker_version(op, values):
     return 4 if op.startswith('project_sync_') else 0
 
 
-def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
-    _root,_project,control = session_paths(x)
-    offset = int(x.get('offset',0))
-    version = None
-    previous = None
+def output_frames(x, control, wait):
+    """One cursor on the execution account for node readers and SSH subscriptions."""
+    offset = int(x.get('offset', 0))
+    status = version = None
     heartbeat = 0
-    output_lock=threading.Lock()
-    disconnected=threading.Event()
-    # A complete JSON frame must fit through a slow SSH/Windows stdio path
-    # promptly. Large image tool results still resume at exact byte offsets.
-    block_size=64*1024
+    pause = .1
+    while True:
+        try:
+            stamp = (control/'session.json').stat().st_mtime_ns
+        except FileNotFoundError:
+            stamp = None
+        due = time.monotonic() >= heartbeat
+        changed = False
+        if status is None or version != stamp or due:
+            # Revalidate the workspace before publishing a fresh status.
+            _, _, control = session_paths(x)
+            current = session_status(control)
+            comparable = {**current, 'state': {k: v for k, v in current['state'].items() if k != 'control_offset'}}
+            changed = comparable != status
+            status, version, heartbeat = comparable, stamp, time.monotonic() + 5
+        # Large records must also fit through a slow SSH/Windows stdio path.
+        page = (dict(offset=offset, eof=True, chunk=b'') if x.get('control_only')
+                else log_chunk(control, offset, 64*1024))
+        if due or changed or page['offset'] != offset:
+            offset = page['offset']
+            yield current, changed, page
+        else:
+            yield None
+        if page['eof']:
+            # A local command wakes the subscription. Check promptly for its reply,
+            # then resume the normal cadence even when the worker is silent.
+            pause = .02 if wait(pause) else min(.1, pause * 2)
+
+
+def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
+    root, _, control = session_paths(x)
+    frames = output_frames(x, control, time.sleep)
+    output_lock = threading.Lock()
+    disconnected = threading.Event()
     def emit(kind,value):
         with output_lock:
             if on_frame is not None:
@@ -545,32 +588,24 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
         disconnected.set()
     if request_stream is not None:
         threading.Thread(target=requests,daemon=True).start()
-    while not stopping() and not disconnected.is_set():
-        try:
-            stamp = (control/'session.json').stat().st_mtime_ns
-        except FileNotFoundError:
-            stamp = None
-        if previous is None or stamp != version or time.monotonic() >= heartbeat:
-            value = dispatch({'root':x['root'],'control_id':x.get('control_id'),'op':'poll','offset':offset,'max_bytes':block_size,'control_only':x.get('control_only',False)})
-            status = {k:v for k,v in value.items() if k not in ('chunk','offset','eof')}
-            status['state'] = {k:v for k,v in status['state'].items() if k != 'control_offset'}
-            if status != previous:
-                emit('status',{**value,'rpc_api_version':7} if request_stream is not None else value)
-                previous = status
-            elif value['offset'] != offset or time.monotonic() >= heartbeat:
-                emit('data',{k:value[k] for k in ('offset','chunk','eof')})
-            heartbeat = time.monotonic()+5
-            offset = value['offset']
-            version = stamp
-        else:
-            value = {'offset':offset,'eof':True} if x.get('control_only') else log_chunk(control,offset,block_size)
-            if value['offset'] != offset:
-                emit('data',value)
-                offset = value['offset']
-        time.sleep(.1 if value['eof'] else 0)
-    import sync_runtime
-    for token,(owner,handle) in list(sync_runtime.LEASES.items()):
-        if owner==str(_root):handle.close();sync_runtime.LEASES.pop(token,None)
+    try:
+        while not stopping() and not disconnected.is_set():
+            frame = next(frames)
+            if frame is None:
+                continue
+            status, changed, page = frame
+            data = wire_page(page)
+            if changed:
+                if request_stream is not None:
+                    data['rpc_api_version'] = 7
+                data.update(status)
+            emit('status' if changed else 'data', data)
+    finally:
+        import sync_runtime
+        for token, (owner, handle) in list(sync_runtime.LEASES.items()):
+            if owner == str(root):
+                handle.close()
+                sync_runtime.LEASES.pop(token, None)
 
 
 def worker(config_path):
@@ -664,9 +699,16 @@ def _worker(config):
                                      stdout=output, stderr=error, start_new_session=os.name != 'nt')
             state.update(phase='starting', cli_pid=child.pid)
             save(control / 'session.json', state)
+            # A write usually brings an immediate echo, approval or first chunk. Back off to
+            # the existing idle interval without redirecting CLI output through another reader.
+            pause = .3
+
             def write(message):
-                child.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode())
+                nonlocal pause
+                child.stdin.write((json.dumps(message, ensure_ascii=False) + '\n').encode())
                 child.stdin.flush()
+                pause = .035
+
             hooks={};active_tasks=set();task_tools={};turn_active=False
             delivered_project = None
             def lifecycle(event):
@@ -693,7 +735,7 @@ def _worker(config):
             native_sent = control/'native-sent';native_sent.mkdir(exist_ok=True)
             deadline = time.monotonic() + 45
             while child.poll() is None:
-                read_native_output(control,state,lifecycle)
+                read_native_output(control, state, lifecycle)
                 if not state['initialized']:
                     if state.get('initialize_error'):
                         raise RuntimeError(str(state['initialize_error']))
@@ -719,15 +761,18 @@ def _worker(config):
                 if (control / 'stop').exists():
                     finish_child(child, gentle=True)
                     break
-                pending=list(native_inbox.glob('*.json'))
+                waiting = native_inbox.stat().st_mtime_ns if state['pending_requests'] else None
+                pending = list(native_inbox.glob('*.json'))
                 if state['initialized']:pending.extend((control/'inbox').glob('*.json'))
                 for message in sorted(pending,key=queued_order):
                     try:data=json.loads(message.read_text(encoding='utf-8'))
                     except FileNotFoundError:continue
-                    native_user = message.parent == native_inbox and data['wire'].get('type') == 'user'
-                    if native_user and not state['initialized']:
+                    # Older workers also queued user messages in native-inbox. Both use
+                    # the same session receipt. Only control messages bind to a generation.
+                    user = message.parent != native_inbox or data['wire'].get('type') == 'user'
+                    if user and not state['initialized']:
                         continue
-                    if binding and (message.parent != native_inbox or native_user):
+                    if binding and user:
                         busy = turn_active or bool(active_tasks) or bool(hooks)
                         if waiting_for_roots and busy:
                             continue
@@ -745,24 +790,14 @@ def _worker(config):
                                 renewed.update(session_id=state['session_id'], new_session_id=None,
                                                model=None, effort=None, permission_mode=state.get('permission_mode'))
                             return renewed
-                    if message.parent != native_inbox:
-                        if not lease.acquire():continue
-                        if submit_input(control,message,state,write):
-                            has_history = True
-                            turn_active=True;state['phase']='working';save(control/'session.json',state)
+                    if user:
+                        if lease.acquire() and submit_input(control, message, state, write):
+                            has_history = turn_active = True
+                            state['phase'] = 'working'
+                            save(control/'session.json', state)
                         continue
-                    wire=data['wire']
-                    if wire.get('type')=='user':
-                        # Recover user inputs queued by older workers before a
-                        # restart. Controls are generation-scoped; user inputs
-                        # belong to the resumed session, not the old process.
-                        if not state['initialized']:continue
-                        if not lease.acquire():continue
-                        if submit_input(control,message,state,write):
-                            has_history = True
-                            turn_active=True;state['phase']='working';save(control/'session.json',state)
-                        continue
-                    elif data['generation']==state['generation']:
+                    wire = data['wire']
+                    if data['generation'] == state['generation']:
                         if wire.get('type')=='control_response':
                             path=native_request_path(control,wire['response']['request_id'])
                             if path.exists() and json.loads(path.read_text()).get('status')=='cancelled':
@@ -775,7 +810,16 @@ def _worker(config):
                             state.setdefault('pending_modes',{})[data['wire']['request_id']]=data['permission_mode']
                         save(control/'session.json',state)
                     replace_file(message, native_sent/message.name)
-                time.sleep(.3)
+                # While waiting for an answer inspect only the directory stamp between
+                # regular polls. Coarse timestamps can delay a wake, never lose a reply.
+                if waiting is not None and state['pending_requests']:
+                    for _ in range(10):
+                        time.sleep(.03)
+                        if native_inbox.stat().st_mtime_ns != waiting:
+                            break
+                else:
+                    time.sleep(pause)
+                pause = min(.3, pause * 2)
     except Exception as failure:
         state['error'] = str(failure)
         raise
@@ -1378,12 +1422,10 @@ def dispatch(x):
         (control / 'stop').touch()
         return {'stopping': True}
     if op == 'poll':
-        state = json.loads((control / 'session.json').read_text()) if (control / 'session.json').exists() else {'phase': 'not_started'}
         offset = int(x.get('offset', 0))
-        data = {'offset':offset,'eof':True,'chunk':base64.b64encode(zlib.compress(b'')).decode()} if x.get('control_only') else log_chunk(control,offset,x.get('max_bytes',1024*1024))
-        return {'state': state, 'alive': alive(control), **data,
-                'native':native_status(control,state),
-                'stderr': log_tail(control / 'cli.stderr')}
+        page = (dict(offset=offset, eof=True, chunk=b'') if x.get('control_only')
+                else log_chunk(control, offset, x.get('max_bytes', 1024*1024)))
+        return {**session_status(control), **wire_page(page)}
     if op == 'capture':
         if not re.fullmatch(r'[a-z]_[a-f0-9]{24}', x['snapshot']):
             raise ValueError('Invalid snapshot id')

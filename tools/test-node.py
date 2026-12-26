@@ -45,6 +45,11 @@ WINDOWS = (
     'agent_console.AgentConsoleTest.test_history_and_each_sdk_mutation_are_independent',
     'agent_platform.AgentPlatformTest.test_windows_cache_leaves_nested_junction_target_intact',
     'agent_recovery.RecoveryTest.test_native_rejected_handshake_ends_worker_and_keeps_input',
+    'dashboard.WorkbenchCheck.test_native_worker_keeps_input_open_between_messages',
+    'dashboard.WorkbenchCheck.test_native_questions_plan_permissions_and_interrupt_use_control_protocol',
+    'dashboard.WorkbenchCheck.test_large_output_is_bounded_and_reconnects_at_exact_partial_record_offset',
+    'failure_recovery.FailureRecoveryCheck.test_messages_survive_restart_and_stale_controls_do_not_replay',
+    'runtime_switch.RuntimeSwitchCheck.test_worker_does_not_inject_pins_and_preserves_native_environment',
     'native_mesh.ProjectStoragePathsTest',
     'node_routing.NodeRoutingTest.test_panel_exit_stops_node_and_receiver_preserves_receiver_settings',
 )

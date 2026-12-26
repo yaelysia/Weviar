@@ -48,6 +48,49 @@ def write_headers(base):
     return {**CONSOLE_AUTH, 'X-Workspace-Token': ui.CSRF, 'Origin': base.replace('http:', 'https:')}
 
 
+@contextmanager
+def cli_process(program, *args):
+    """Keep the platform's actual process owner, but never launch an installed CLI."""
+    target = 'wevia_windows_job.JobProcess' if os.name == 'nt' else 'subprocess.Popen'
+    if os.name == 'nt':
+        from wevia_windows_job import JobProcess as launch
+    else:
+        launch = subprocess.Popen
+
+    def start(argv, **options):
+        if program is None:
+            return SimpleNamespace(pid=999999, stdin=io.BytesIO(), poll=lambda:0, returncode=0, close_job=lambda:None)
+        return launch([sys.executable, '-u', '-c', program, *args], **options)
+
+    with patch.dict(os.environ, WEVIA_CLAUDE_CLI='fixture-only-no-fallback'), patch(target, side_effect=start) as calls:
+        yield calls
+
+
+@contextmanager
+def running_worker(control, program):
+    """The caller sets up the workspace and the launch record before any input can be read."""
+    errors = []
+
+    def run():
+        try:
+            rs.worker(control/'launch.json')
+        except BaseException as error:
+            errors.append(error)
+
+    with cli_process(program) as calls:
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            yield thread, calls
+        finally:
+            (control/'stop').touch()
+            thread.join(12)
+            if thread.is_alive():
+                raise AssertionError('worker did not stop')
+            if errors:
+                raise errors[0]
+
+
 class Workbench:
     """一个测试独享的协作台，所有临时目录和替换按获取顺序的逆序释放。"""
     def open(self, stack):
@@ -327,6 +370,17 @@ class WorkbenchCheck(Workbench, unittest.TestCase):
         self.assertTrue(all(len(zlib.decompress(base64.b64decode(frame['chunk'])))<=64*1024 for frame in frames))
         self.assertEqual(first+rest,raw);self.assertEqual(frames[-1]['offset'],len(raw))
         self.assertEqual((control/'session.json').read_bytes(),original)
+
+        # The same cursor can resume on the node, without packaging SSH sources or starting a reader.
+        wb.update_state(self.project_id, stream_offset=len(first))
+        with patch.object(wb, 'NODE_STATE', str(wb.STATE)), patch.object(rs, 'root_paths', return_value=(self.base,self.cloud,control)), \
+                patch.object(live, 'worker_sources', side_effect=AssertionError), patch.object(rs, 'alive', return_value=True):
+            reader = live.subscribe(self.project_id, wb.state(self.project_id), threading.Event())
+            pages = [next(reader) for _ in frames]
+            reader.close()
+        self.assertEqual(b''.join(page['chunk'] for page in pages), rest)
+        self.assertEqual(pages[-1]['offset'], len(raw))
+        self.assertEqual(pages[-1]['state']['session_id'], 'same')
 
     def test_follow_reconnect_uses_persisted_offset_without_duplicate_messages(self):
         import base64,zlib
@@ -1543,46 +1597,33 @@ os.execv(provider, [provider, *command[2:]])
         cfg={'root':'fixture','model':'claude-opus-5-5','effort':'medium','session_id':None,
              'system_prompt':'use native terminal',
              'mcp_url':'http://127.0.0.1:1/mcp/fixture','mcp_token':'fixture-token','tmux_session':'fixture'}
-        launch=self.base/'launch.json';bridge.save(launch,cfg)
+        bridge.save(control/'launch.json', cfg)
         program=("import json,sys\nfor line in sys.stdin:\n e=json.loads(line)\n"
                  " if e['type']=='control_request':print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':e['request_id'],'response':{'commands':[]}}}),flush=True)\n"
                  " else:print(json.dumps({'type':'result','result':e['message']['content'],'test_priority':e.get('priority'),'test_origin':e.get('origin')}),flush=True)\n")
-        original=subprocess.Popen;captured=[]
-        def fake_claude(args,**kwargs):
-            captured.append(args)
-            return original([sys.executable,'-u','-c',program],**kwargs)
-        errors=[]
-        def run():
-            try:rs.worker(launch)
-            except BaseException as error:errors.append(error)
-        with patch.object(rs,'root_paths',return_value=(self.base,project,control)),patch.object(rs.subprocess,'Popen',side_effect=fake_claude):
-            thread=threading.Thread(target=run)
-            thread.start()
-            try:
-                for index in range(2):
-                    identifier=('00000000-0000-4000-8000-%012d'%index)
-                    bridge.save(control/'inbox'/(identifier+'.json'),{'id':identifier,'text':'message '+str(index)})
-                    stream = control/'stream.jsonl'
-                    poll(lambda: stream.exists() and f'message {index}' in stream.read_text(),
-                         seconds=6, what=f'persistent worker input {index}')
-                    self.assertTrue(thread.is_alive())
-                self.assertEqual(len(captured),1)
-                results=[json.loads(line) for line in (control/'stream.jsonl').read_text().splitlines() if json.loads(line).get('type')=='result']
-                self.assertEqual([row['test_priority'] for row in results],['next','next'])
-                self.assertTrue(all(row['test_origin']=={'kind':'human'} for row in results))
-                self.assertIn('stream-json',captured[0])
-                self.assertNotIn('--json-schema',captured[0])
-                self.assertNotIn('mcp__*',captured[0])
-                self.assertEqual(captured[0][captured[0].index('--permission-prompt-tool')+1],'stdio')
-                self.assertEqual((control/'system.md').read_text(),'use native terminal')
-                self.assertNotIn('--settings',captured[0])
-                self.assertNotIn('--permission-mode',captured[0])
-                for option in ('--restricted','--tools','--allowedTools','--disallowedTools','--strict-mcp-config'):
-                    self.assertNotIn(option,captured[0])
-            finally:
-                (control/'stop').touch();thread.join(timeout=12)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(errors,[])
+        with patch.object(rs, 'root_paths', return_value=(self.base, project, control)), \
+                running_worker(control, program) as (thread, calls):
+            for index in range(2):
+                identifier=('00000000-0000-4000-8000-%012d'%index)
+                bridge.save(control/'inbox'/(identifier+'.json'),{'id':identifier,'text':'message '+str(index)})
+                stream = control/'stream.jsonl'
+                poll(lambda: stream.exists() and f'message {index}' in stream.read_text(),
+                     seconds=6, what=f'persistent worker input {index}')
+                self.assertTrue(thread.is_alive())
+            calls.assert_called_once()
+            args = calls.call_args.args[0]
+            results=[json.loads(line) for line in (control/'stream.jsonl').read_text().splitlines() if json.loads(line).get('type')=='result']
+            self.assertEqual([row['test_priority'] for row in results],['next','next'])
+            self.assertTrue(all(row['test_origin']=={'kind':'human'} for row in results))
+            self.assertIn('stream-json',args)
+            self.assertNotIn('--json-schema',args)
+            self.assertNotIn('mcp__*',args)
+            self.assertEqual(args[args.index('--permission-prompt-tool')+1],'stdio')
+            self.assertEqual((control/'system.md').read_text(),'use native terminal')
+            self.assertNotIn('--settings',args)
+            self.assertNotIn('--permission-mode',args)
+            for option in ('--restricted','--tools','--allowedTools','--disallowedTools','--strict-mcp-config'):
+                self.assertNotIn(option,args)
 
     def test_native_questions_plan_permissions_and_interrupt_use_control_protocol(self):
         project=self.base/'native-project';control=self.base/'native-control'
@@ -1590,7 +1631,7 @@ os.execv(provider, [provider, *command[2:]])
         (project/'CLAUDE.md').write_text('Rules loaded by Claude, not copied into the system prompt.')
         cfg={'root':'fixture','model':'','effort':'','session_id':None,'system_prompt':'',
              'mcp_url':'http://127.0.0.1:1/mcp/fixture','mcp_token':'fixture','tmux_session':'fixture'}
-        launch=self.base/'native-launch.json';bridge.save(launch,cfg)
+        bridge.save(control/'launch.json', cfg)
         program="""import json,sys
 for line in sys.stdin:
  e=json.loads(line)
@@ -1601,42 +1642,34 @@ for line in sys.stdin:
   print(json.dumps({'type':'control_request','request_id':tool,'request':{'subtype':'can_use_tool','tool_name':tool,'input':{'questions':[{'question':'Choose?','options':[{'label':'A'},{'label':'B'}]}]} if tool=='AskUserQuestion' else {'plan':'Plan text'} if tool=='ExitPlanMode' else {'command':'echo 42'}}}),flush=True)
  else:print(json.dumps({'type':'result','result':e['response']['response']}),flush=True)
 """
-        original=subprocess.Popen;captured=[];errors=[]
-        def fake(args,**kwargs):captured.append(args);return original([sys.executable,'-u','-c',program],**kwargs)
         def wait_for(predicate):
             poll(predicate, seconds=6, interval=.03, what='native protocol event')
-        def run():
-            try:rs.worker(launch)
-            except BaseException as error:errors.append(error)
-        with patch.object(rs,'root_paths',return_value=(self.base,project,control)),patch.object(rs,'alive',return_value=True),patch.object(rs.subprocess,'Popen',side_effect=fake):
-            thread=threading.Thread(target=run);thread.start()
-            try:
-                wait_for(lambda:wb.read(control/'session.json',{}).get('initialized'))
-                initial=wb.read(control/'session.json');pid=initial['cli_pid']
-                self.assertNotIn('--append-system-prompt-file',captured[0])
-                self.assertEqual((control/'system.md').read_text(),'')
-                self.assertEqual(initial['commands'][0]['name'],'compact')
-                for tool in ('AskUserQuestion','ExitPlanMode','Bash'):
-                    identifier=str(__import__('uuid').uuid4())
-                    rs.dispatch({'root':'fixture','op':'message','message':{'id':identifier,'text':tool}})
-                    wait_for(lambda:rs.native_request_path(control,tool).exists())
-                    response={'behavior':'allow','updatedInput':{'answers':{'Choose?':'B'}}} if tool=='AskUserQuestion' else {'behavior':'allow','updatedInput':{'plan':'Plan text'}} if tool=='ExitPlanMode' else {'behavior':'deny','message':'User declined'}
-                    rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':tool,'response':response})
-                    wait_for(lambda:wb.read(control/'session.json').get('phase')=='idle')
-                    self.assertEqual(rs.native_status(control,wb.read(control/'session.json'))['requests'],[])
-                for request in ({'subtype':'set_permission_mode','mode':'plan'},{'subtype':'interrupt'}):
-                    identifier=str(__import__('uuid').uuid4())
-                    rs.dispatch({'root':'fixture','op':'native_control','id':identifier,'request':request})
-                    wait_for(lambda:wb.read(control/'session.json').get('last_control_result',{}).get('id')==identifier)
-                state=wb.read(control/'session.json')
-                self.assertEqual(state['cli_pid'],pid);self.assertEqual(state['permission_mode'],'plan')
-                log=(control/'stream.jsonl').read_text()
-                self.assertIn('"Choose?": "B"',log);self.assertIn('User declined',log)
-                with self.assertRaisesRegex(ValueError,'已结束'):
-                    rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':'Bash','response':{}})
-            finally:
-                (control/'stop').touch();thread.join(timeout=12)
-        self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
+
+        with patch.object(rs, 'root_paths', return_value=(self.base, project, control)), \
+                patch.object(rs, 'alive', return_value=True), running_worker(control, program) as (_, calls):
+            wait_for(lambda:wb.read(control/'session.json',{}).get('initialized'))
+            initial=wb.read(control/'session.json');pid=initial['cli_pid']
+            self.assertNotIn('--append-system-prompt-file',calls.call_args.args[0])
+            self.assertEqual((control/'system.md').read_text(),'')
+            self.assertEqual(initial['commands'][0]['name'],'compact')
+            for tool in ('AskUserQuestion','ExitPlanMode','Bash'):
+                identifier=str(__import__('uuid').uuid4())
+                rs.dispatch({'root':'fixture','op':'message','message':{'id':identifier,'text':tool}})
+                wait_for(lambda:rs.native_request_path(control,tool).exists())
+                response={'behavior':'allow','updatedInput':{'answers':{'Choose?':'B'}}} if tool=='AskUserQuestion' else {'behavior':'allow','updatedInput':{'plan':'Plan text'}} if tool=='ExitPlanMode' else {'behavior':'deny','message':'User declined'}
+                rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':tool,'response':response})
+                wait_for(lambda:wb.read(control/'session.json').get('phase')=='idle')
+                self.assertEqual(rs.native_status(control,wb.read(control/'session.json'))['requests'],[])
+            for request in ({'subtype':'set_permission_mode','mode':'plan'},{'subtype':'interrupt'}):
+                identifier=str(__import__('uuid').uuid4())
+                rs.dispatch({'root':'fixture','op':'native_control','id':identifier,'request':request})
+                wait_for(lambda:wb.read(control/'session.json').get('last_control_result',{}).get('id')==identifier)
+            state=wb.read(control/'session.json')
+            self.assertEqual(state['cli_pid'],pid);self.assertEqual(state['permission_mode'],'plan')
+            log=(control/'stream.jsonl').read_text()
+            self.assertIn('"Choose?": "B"',log);self.assertIn('User declined',log)
+            with self.assertRaisesRegex(ValueError,'已结束'):
+                rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':'Bash','response':{}})
 
 
 class QuotaCheck(unittest.TestCase):

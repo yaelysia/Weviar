@@ -1,10 +1,7 @@
 """Input acknowledgement failures use files and synthetic stdio, never a model."""
 import base64
 import json
-import os
 from pathlib import Path
-import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -188,28 +185,26 @@ class InputDeliveryTest(unittest.TestCase):
         wire=remote.claim_input(self.control,self.control/'inbox'/(MID+'.json'),self.state)
         self.assertEqual(wire['priority'],'later'); self.assertNotIn('origin',wire)
 
-    @unittest.skipIf(os.name == 'nt', 'synthetic stdio fixture uses alarm and Unix subprocess groups')
     def test_real_cli_without_echo_retains_body_and_restart_does_not_resend(self):
         self.queued()
         received = self.control/'received.jsonl'
-        script = """import json, signal, sys
-signal.alarm(2)
+        script = """import json, os, sys, threading
+timer = threading.Timer(2, os._exit, (0,))
+timer.daemon = True
+timer.start()
 request=json.loads(sys.stdin.readline())
 print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':request['request_id'],'response':{}}}),flush=True)
 message=json.loads(sys.stdin.readline())
 with open(sys.argv[1],'a') as out: out.write(json.dumps(message)+'\\n')
 """
-        original = subprocess.Popen
-        def launch(args, **kwargs): return original([sys.executable, '-u', '-c', script, str(received)], **kwargs)
         config = {'root':'fixture', 'session_id':SID, 'mcp_url':'http://127.0.0.1:1', 'system_prompt':''}
-        with patch.object(remote.subprocess, 'Popen', side_effect=launch):
+        with fixtures.cli_process(script, str(received)):
             remote._worker(config)
             self.assertEqual(self.record()['delivery']['state'], 'uncertain')
             self.assertEqual(self.record()['text'], self.message['text'])
             remote._worker(config)
         self.assertEqual(len(received.read_text(encoding='utf-8').splitlines()), 1)
 
-    @unittest.skipIf(os.name == 'nt', 'synthetic subprocess launcher uses Unix groups')
     def test_cli_that_only_initializes_cannot_discard_unread_input(self):
         self.queued()
         script = """import json, sys, time
@@ -217,8 +212,7 @@ request=json.loads(sys.stdin.readline())
 print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':request['request_id'],'response':{}}}),flush=True)
 time.sleep(.8)
 """
-        original = subprocess.Popen
-        with patch.object(remote.subprocess, 'Popen', side_effect=lambda args, **kw: original([sys.executable,'-u','-c',script],**kw)):
+        with fixtures.cli_process(script):
             remote._worker({'root':'fixture','session_id':SID,'mcp_url':'http://127.0.0.1:1','system_prompt':''})
         self.assertEqual(self.record()['text'], self.message['text'])
         self.assertEqual(self.record()['delivery']['state'], 'uncertain')
@@ -299,7 +293,7 @@ class ControllerReceiptTest(fixtures.ProjectCase):
             sent=json.loads(command.call_args.kwargs['data'])
             files = zlib.decompress(base64.b64decode(sent['_bundle'])).decode()
             self.assertEqual(files, 'remote_session\n' + (wb.ROOT / 'remote_session.py').read_text(encoding='utf-8'))
-            self.assertIn("rpc_api_version':7", files)
+            # The heartbeat test verifies the version actually emitted on this channel.
             channel.status['rpc_api_version']=7;channel.roundtrip.return_value=response
             self.assertEqual(wb.rpc(self.route,'message_status',ids=[]),response)
             channel.roundtrip.assert_called_once(); self.assertEqual(command.call_count,1)
