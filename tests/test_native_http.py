@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 
-from tests.ports import free_port, serve_http, serving
+from tests.ports import console_home, free_port, serve_http, serving
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -260,8 +260,7 @@ class NodeFixture:
         (console_state / 'github-owner.json').write_text(json.dumps('synthetic-owner'),encoding='utf-8')
 
         import wevia_console
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'HOME':str(self.home), 'USERPROFILE':str(self.home)}):
+        with console_home(self.home):
             identity=wevia_console.Identity(console_state)
         self.cleanup(identity.close)
 

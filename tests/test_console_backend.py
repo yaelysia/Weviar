@@ -18,7 +18,7 @@ import dashboard
 import local_rpc
 import wevia_console as console
 import wevia_loopback
-from tests.ports import free_port
+from tests.ports import console_identity, free_port
 
 
 CREDENTIAL = 'a' * 64
@@ -392,19 +392,13 @@ class NativeCertificateTest(unittest.TestCase):
         function = self.lib.wevia_console_publish_descriptor
         function.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
         function.restype = ctypes.c_void_p
-        with tempfile.TemporaryDirectory() as temporary, \
-                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
-            state = Path(temporary).resolve()/'state';state.mkdir()
-            identity = console.Identity(state)
-            try:
-                identity.value['port'] = PORT
-                self.assertEqual(console._native_json(self.lib, 'wevia_console_publish_descriptor',
-                    str(identity.path).encode(), json.dumps(identity.value).encode()), {'published': True})
-                found = console._native_json(self.lib, 'wevia_console_read_descriptor', str(state).encode())
-                self.assertEqual(found['instance'], identity.value['instance'])
-                self.assertNotIn('private_key_pem', found)
-            finally:
-                identity.close()
+        with console_identity() as (state, identity):
+            identity.value['port'] = PORT
+            self.assertEqual(console._native_json(self.lib, 'wevia_console_publish_descriptor',
+                str(identity.path).encode(), json.dumps(identity.value).encode()), {'published': True})
+            found = console._native_json(self.lib, 'wevia_console_read_descriptor', str(state).encode())
+            self.assertEqual(found['instance'], identity.value['instance'])
+            self.assertNotIn('private_key_pem', found)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows private file DACL')
     def test_windows_reader_rejects_public_acl_until_republished(self):
@@ -415,10 +409,7 @@ class NativeCertificateTest(unittest.TestCase):
         security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.POINTER(ct.c_void_p), ct.c_void_p)
         security.SetFileSecurityW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.c_void_p)
         kernel.LocalFree.argtypes = (ct.c_void_p,)
-        with tempfile.TemporaryDirectory() as temporary, \
-                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
-            state = Path(temporary).resolve()/'state';state.mkdir()
-            identity = console.Identity(state)
+        with console_identity() as (state, identity):
             descriptor = ct.c_void_p()
             try:
                 identity.publish(PORT)
@@ -431,7 +422,6 @@ class NativeCertificateTest(unittest.TestCase):
                 identity.publish(PORT)
                 self.assertEqual(console.read_descriptor(state)['instance'], identity.value['instance'])
             finally:
-                identity.close()
                 if descriptor:kernel.LocalFree(descriptor)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows private file owner and DACL')
@@ -454,10 +444,7 @@ class NativeCertificateTest(unittest.TestCase):
         security.GetNamedSecurityInfoW.restype = wt.DWORD
         security.ConvertSidToStringSidW.argtypes = (ct.c_void_p, ct.POINTER(wt.LPWSTR))
         security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.POINTER(ct.c_void_p), ct.c_void_p)
-        with tempfile.TemporaryDirectory() as temporary, \
-                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
-            state = Path(temporary).resolve()/'state';state.mkdir()
-            identity = console.Identity(state)
+        with console_identity() as (state, identity):
             owner, original, text, descriptor = ct.c_void_p(), ct.c_void_p(), wt.LPWSTR(), ct.c_void_p()
             try:
                 result = security.GetNamedSecurityInfoW(str(identity.path.parent), 1, 1, ct.byref(owner),
@@ -490,7 +477,6 @@ class NativeCertificateTest(unittest.TestCase):
                 self.assertEqual(console.read_descriptor(state)['instance'], identity.value['instance'])
                 self.assertFalse(list(identity.path.parent.glob('*.tmp')))
             finally:
-                identity.close()
                 for value in (descriptor, text, original):
                     if value:kernel.LocalFree(value)
 

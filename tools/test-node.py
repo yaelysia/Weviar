@@ -109,8 +109,7 @@ def programs(arch):
         env['WEVIA_TEST_LIFETIME_RCLONE'] = str(rclone)
         if not windows:
             env['WEVIA_TEST_PAIRED_RCLONE'] = str(rclone)
-    if not windows:
-        env['WEVIA_TEST_TERMINAL'] = str(required[2])
+    env['WEVIA_TEST_TERMINAL'] = str(required[2])
     missing = [str(path.relative_to(ROOT)) for path in required if not path.is_file()]
     if not windows:
         if not (shutil.which('sshd') or Path('/usr/sbin/sshd').is_file()):

@@ -1,11 +1,29 @@
 """Disposable loopback HTTP servers and reserved ports for external programs."""
 import atexit
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from http.server import ThreadingHTTPServer
 from itertools import cycle, islice
 import os
+from pathlib import Path
 import socket
+import tempfile
 import threading
+from unittest.mock import patch
+
+
+def console_home(root):
+    """Keep console descriptors and native helpers in the same temporary profile."""
+    return patch.dict(os.environ, {key: str(root) for key in ('HOME', 'USERPROFILE', 'LOCALAPPDATA')})
+
+
+@contextmanager
+def console_identity():
+    import wevia_console
+    with tempfile.TemporaryDirectory() as home, console_home(home):
+        state = Path(home).resolve()/'state'
+        state.mkdir()
+        with closing(wevia_console.Identity(state)) as identity:
+            yield state, identity
 
 
 @contextmanager

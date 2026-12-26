@@ -5,10 +5,8 @@ from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler
 import json
 import os
-from pathlib import Path
 import socket
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -16,7 +14,7 @@ from unittest.mock import patch
 
 import dashboard
 import wevia_console
-from tests.ports import serving
+from tests.ports import console_identity, serving
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -60,12 +58,9 @@ class Server(dashboard.TLSConsoleServer):
 class ConsoleProxyTest(unittest.TestCase):
     def setUp(self):
         self.stack=ExitStack();self.addCleanup(self.stack.close)
-        self.root=Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        self.stack.enter_context(patch.dict(os.environ,{'HOME':str(self.root),'USERPROFILE':str(self.root),'LOCALAPPDATA':str(self.root)}))
         if wevia_console.library() is None:self.fail('the native build is required for console proxy acceptance')
-        self.state=self.root/'state';self.state.mkdir()
-        self.identity=wevia_console.Identity(self.state)
-        self.stack.callback(self.identity.close)
+        self.state, self.identity = self.stack.enter_context(console_identity())
+        self.root = self.state.parent
         self.server = self.stack.enter_context(Server(('127.0.0.1', 0), self.identity))
         self.server.RequestHandlerClass=Handler
         self.server.requests=[];self.server.writes=[];self.server.handshakes=0;self.server.release=threading.Event()
