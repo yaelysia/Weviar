@@ -30,6 +30,21 @@ async function test(){
     feed.search('');feed.setArchived(true);await flush();await feed.more();
     assert.ok(feed.rows().some(row=>row.id==='list/archive/second'));
 
+    let deliver,complete=false;
+    const delayed=context.createSessionFeed({invoke:async(source,op,{cursor})=>{
+        if(cursor)return new Promise(done=>{deliver=done});
+        return {sessions:[{thread_id:'first'}],next_cursor:complete?null:'next'};
+    }},()=>{});
+    delayed.refresh();await flush();
+    const more=delayed.more();
+    delayed.refresh(true);await flush();
+    deliver({sessions:[{thread_id:'tail'}],next_cursor:null});
+    await more;
+    assert.ok(delayed.rows().some(row=>row.id==='tail'));
+    complete=true;delayed.refresh(true);await flush();
+    assert.deepEqual(Array.from(delayed.rows(),row=>row.id),['first']);
+    assert.equal(delayed.status().more,false);
+
     const project={project_id:'project',directory_id:'dir',working_directory:'/same'};
     let resolve;
     context.projectView={agentDirectories:()=>new Promise(done=>{resolve=done})};

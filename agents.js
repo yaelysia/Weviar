@@ -297,24 +297,28 @@ function createSessionFeed(client,changed){
             page={query:text,rows:[],cursor:null,version:0};
             source.pages.set(key,page);
         }
-        if(append && (!page.cursor || page.loading))return;
+        // A timer refresh must not supersede a user-requested next page.
+        if(page.appending || (append && (!page.cursor || page.loading)))return;
         const version=++page.version;
         const valid=()=>current() && source.pages.get(key)===page && version===page.version &&
             sources.get(source.identity)===source && !source.offline && (!text || text===query) && (!archive || archived);
         page.loading=true;
+        page.appending=append;
         try{
             const result=await client.invoke(source,'sessions',{query:text,archived:archive,cursor:append?page.cursor:undefined},force);
             if(!valid())return;
             source.account=result.owner_account||source.account;
             const rows=result.sessions.map(row=>({...codexRow(row),archived:archive}));
-            const all=append?[...page.rows,...rows]:page.expanded?[...rows,...page.rows]:rows;
+            // Once the refreshed page covers the entire scope, old rows are stale.
+            const keepTail=page.expanded && !!result.next_cursor;
+            const all=append?[...page.rows,...rows]:keepTail?[...rows,...page.rows]:rows;
             const seen=new Set();
             page.rows=all.filter(row=>!seen.has(row.id) && seen.add(row.id));
-            if(append || !page.expanded)page.cursor=result.next_cursor;
-            if(append)page.expanded=true;
+            if(append || !keepTail)page.cursor=result.next_cursor;
+            page.expanded=append || keepTail;
             if(!text)source.parts.set(key,page.rows);
         }finally{
-            if(page.version===version)page.loading=false;
+            if(page.version===version)page.loading=page.appending=false;
             notify();
         }
     }
@@ -464,9 +468,11 @@ function createSessionFeed(client,changed){
             archived=value;
             clearTimeout(searchTimer);
             for(const source of sources.values()){
+                if(source.cc)continue;
+                // A previously expanded active page may now include archived rows.
+                source.parts.delete('threads');
                 source.parts.delete('archived');
-                source.pages.delete('archived');
-                source.pages.delete('search:archived');
+                source.pages.clear();
             }
             refresh(true);
         },
