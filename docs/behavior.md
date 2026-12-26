@@ -22,7 +22,7 @@
 | 入口 | 需保留的行为，包括失败时 | 观察入口 |
 | --- | --- | --- |
 | 文件浏览与资料 | 单双栏、选择、拖放、目录创建、分页、搜索与预读、磁盘与云盘、路径歧义、本机/SSH/WSL/手机来源、失效与刷新；正文有界快照、续页重验、完整图与字节分片 | `storage_ui`、`storage_browse`、`storage_metadata`、`storage_disk`、`storage::file_read` |
-| 复制与后台活动 | 保护同名内容、排队、预检、选执行端、旧节点、资源路径证明、并发租约、SFTP/归档、分段恢复与摘要、进度、结果、日志、取消和重启；未知结果只查原收据 | `dispatch_d0`、`wevia_storage`、`native_copy_concurrency`、`storage_lifetime`、`native_mesh` |
+| 复制与后台活动 | 保护同名内容、预检、资源冲突排队、乱序回执、选执行端、旧节点、资源路径证明、并发租约、SFTP/归档、分段恢复与摘要、进度、结果、日志、取消和重启；未知结果只查原收据 | `storage_ui`、`dispatch_d0`、`wevia_storage`、`native_copy_concurrency`、`storage_lifetime`、`native_mesh` |
 | 复制启动与交接 | 慢准备可先取得任务，准备与执行共享原任务归属。进程启动失败、取消和重试不能覆盖原收据或提前放开租约。只有确认未受理的自动派单可以换执行端 | `node::service::copies`、`storage::starts`、`dispatch_d0`、`native_mesh` |
 | 手机复制恢复与放弃 | 本机任务的每次启动单独计入进度，迟到的工作进程不能覆盖新进度。复用暂存前核对来源和暂存版本，放弃恢复后不复活旧任务。部分写入核对文件意图、请求、偏移和原收据 | `storage::native_transfer`、`storage::receipt`、`native_copy_concurrency`、`storage_ui` |
 | 云盘 | 所属端 Rclone 连接池、路由、容量、上传下载额度和限速、分进程累计、跨日账本与异常结算，不转移凭据 | `cloud_details`、`cloud_ledger_queries`、`native_system`、`node_performance` |

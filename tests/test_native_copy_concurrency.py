@@ -52,10 +52,11 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         self.assertEqual(status, 200, result)
         return result
 
-    def rejected(self, request, message):
+    def rejected(self, request, message, *, conflict=False):
         status, result = self.call(request)
         self.assertEqual(status, 400, result)
         self.assertIn(message, result['error'])
+        self.assertIs(result.get('copy_conflict', False), conflict)
 
     def jobs(self):
         return {row['id']: row['phase'] for row in self.accepted({'action': 'storage-status'})['jobs']}
@@ -71,6 +72,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
             replies = sorted(pool.map(submit, (first, second)), key=lambda item: item[0])
         self.assertEqual([status for status, _ in replies], [200, 400], replies)
         self.assertIn(message, replies[1][1]['error'])
+        self.assertIs(replies[1][1].get('copy_conflict'), True)
         return replies[0][1]['job']
 
     def test_concurrent_requests_reserve_distinct_slots_and_keep_live_history(self):
@@ -102,6 +104,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         child = self.root / 'left' / source.name / 'child' / 'item'
         child.touch()
         self.accepted(copy_request(source, self.root / 'left', directory=True))
+        self.rejected(copy_request(source, source, directory=True), '源和目标重叠')
         # The running target is left/source. Overlap is component-aware in
         # both directions, including a new write into the running source.
         parent_name = self.root / 'third' / 'left'
@@ -112,14 +115,14 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
                          (child, self.root / 'third'),
                          (child, source)]:
             with self.subTest(source=src.name, target=dst.name):
-                self.rejected(copy_request(src, dst, directory=src.is_dir()), '正在进行的复制任务重叠')
+                self.rejected(copy_request(src, dst, directory=src.is_dir()), '正在进行的复制任务重叠', conflict=True)
         unrelated = self.root / 'right' / 'item'
         unrelated.touch()
-        self.rejected(copy_request(unrelated, source), '重叠')
+        self.rejected(copy_request(unrelated, source), '重叠', conflict=True)
         if os.name == 'nt':
             case_variant = self.root / 'third' / source.name.upper()
             case_variant.mkdir()
-            self.rejected(copy_request(case_variant, self.root / 'LEFT', directory=True), '重叠')
+            self.rejected(copy_request(case_variant, self.root / 'LEFT', directory=True), '重叠', conflict=True)
 
     @unittest.skipUnless(os.name == 'posix', 'uses a POSIX control character and directory symlinks')
     def test_encoded_reservations_use_rclone_physical_names_and_follow_alias_parents(self):
@@ -155,7 +158,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         (self.root / 'cloud' / 'other').touch()
         self.accepted(copy_request(self.large, '', target_device='remote/fixture'))
         self.rejected(copy_request('other', self.root / 'right', source_device='remote/fixture'),
-                      '云盘 fixture')
+                      '云盘 fixture', conflict=True)
         # Rewrite only the receipt format of this running worker. It still owns
         # its lock, exactly as an existing worker would after a node upgrade.
         job, = self.jobs()
@@ -165,7 +168,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         temp = path.with_suffix('.tmp')
         temp.write_text(json.dumps(row), encoding='utf-8')
         temp.replace(path)
-        self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径')
+        self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径', conflict=True)
         self.assertEqual(self.jobs(), {job: 'running'})
 
     def test_live_worker_keeps_reservation_and_can_cancel_without_a_readable_receipt(self):
@@ -179,7 +182,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
                 else:
                     path.write_bytes(broken)
                 self.assertEqual(self.jobs(), {job: 'running'})
-                self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径')
+                self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径', conflict=True)
                 self.rejected({'action': 'update-install'}, '复制操作结束')
         self.accepted({'action': 'storage-cancel', 'job': job})
         wait_for(self.jobs, lambda rows: rows.get(job) != 'running', seconds=10, what='worker cancellation')

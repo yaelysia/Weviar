@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const {pageTest} = require('./browser.cjs');
 
-async function exerciseNode({id: $id, shown, find, press: clickText, check, tick, wait}) {
+async function exerciseNode({id: $id, shown, find, press: clickText, check, tick, wait, ready, panelEvents, panelApi, httpError}) {
     const until = wait(150);
     const peerId = 'a'.repeat(64), sharedId = 'b'.repeat(64);
     const sessionId = '1234567890abcdef', secondId = 'abcdef1234567890';
@@ -20,14 +20,9 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
     const calls = [];
     let sessions = [{id: sessionId, pid: 24831, attached: false}];
     let listMode = 'deferred', finishFirstList, copied, opened, launchCommand = '', launched = false;
-    let failReads = false, holdRead = false, rejectRead, eventStream;
+    let failReads = false, holdRead = false, rejectRead;
     let rejectLoginChange = false, localRouteRead;
-    window.EventSource = class {
-        constructor() { this.handlers = {}; eventStream = this; }
-        addEventListener(name, handler) { this.handlers[name] = handler; }
-        send(name, value) { this.handlers[name]({data: JSON.stringify(value)}); }
-        close() {}
-    };
+    const sendEvent = panelEvents();
     const confirmAction = async label => {
         await until(() => $id('confirm-dialog').open, 'missing confirmation: ' + label);
         check($id('confirm-accept').textContent === label, '确认按钮没有写明动作：' + $id('confirm-accept').textContent);
@@ -45,22 +40,19 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
             check(rect.width > 0 && rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1, control.textContent + ' clipped at ' + innerWidth);
         }
     }
-    window.fetch = async (url, options = {}) => {
-        check(url === '/api/nodes', 'unexpected endpoint ' + url);
-        if (!options.body && holdRead) await new Promise((resolve, reject) => { rejectRead = reject; });
-        if (!options.body && failReads) throw new TypeError('synthetic connection loss');
+    panelApi(async p => {
+        if (!p && holdRead) await new Promise((resolve, reject) => { rejectRead = reject; });
+        if (!p && failReads) throw new TypeError('synthetic connection loss');
         let value = panel;
-        if (options.body) {
-            const p = JSON.parse(options.body);
-            check(options.headers['X-Workbench-Node'] === 'fixture', 'lost node CSRF');
+        if (p) {
             calls.push(p);
             value = {accepted: true};
             if (p.action === 'terminal-list') {
                 if (listMode === 'deferred') {
                     await new Promise(resolve => { finishFirstList = resolve; });
-                    return new Response(JSON.stringify({error: '读取超时'}), {status: 503});
+                    return httpError(503, '读取超时');
                 }
-                if (listMode === 'error') return new Response(JSON.stringify({error: '读取超时'}), {status: 503});
+                if (listMode === 'error') return httpError(503, '读取超时');
                 value = {sessions: listMode === 'empty' ? [] : sessions};
             }
             else if (p.action === 'terminal') value = {launched, ssh_command: launchCommand};
@@ -81,12 +73,12 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
             }
             else if (p.action === 'set-autostart') {
                 check(Object.keys(p).length === 2 && typeof p.enabled === 'boolean', 'unexpected startup parameters');
-                if (rejectLoginChange) return new Response(JSON.stringify({error:'启动项未保存'}), {status:400});
+                if (rejectLoginChange) return httpError(400, '启动项未保存');
                 panel.autostart = {enabled:p.enabled};
             }
             else if (p.action === 'disable') { local.ssh_enabled = false; }
             else if (p.action === 'enable') { local.ssh_enabled = true; local.ssh_port = p.ssh_port; }
-            else if (p.action === 'exit-node') return new Response(JSON.stringify({error: '正在安装更新'}), {status: 400});
+            else if (p.action === 'exit-node') return httpError(400, '正在安装更新');
             else if (p.action === 'terminal-new') {
                 const session = {id: secondId, pid: 25001, attached: false, wsl_distribution:p.wsl_distribution};
                 sessions = [session, ...sessions]; value = {session};
@@ -94,9 +86,9 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
             else if (p.action === 'terminal-close') sessions = sessions.filter(s => s.id !== p.session_id);
             else if (p.action !== 'refresh' && p.action !== 'recheck' && p.action !== 'storage-cloud-summary') throw Error('unexpected action ' + p.action);
         }
-        return new Response(JSON.stringify(value));
-    };
-    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
+        return value;
+    });
+    await ready();
     await until(() => shown($id('home-view')), 'node snapshot not rendered');
     const nav = $id('workspace-tabs');
     check([...nav.children].map(row=>row.dataset.key).join(',')==='devices,agents,storage,projects,messages' && $id('main-nav').querySelector('.nav-ai').getAttribute('aria-current') === 'page',
@@ -107,7 +99,7 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
         last_checked:new Date().toISOString(), result:null, error:'tls handshake eof'};
     const mobile = {...panel, directory:panel.directory.slice(0,1),peers:[peer,phone],
         mesh:{...panel.mesh,members:[...panel.mesh.members,{endpoint:sharedId,incarnation:'p1',name:'手机'}]}};
-    eventStream.send('snapshot',mobile);
+    sendEvent('snapshot',mobile);
     clickText(nav, '设备');
     const table = $id('overview-devices'), tableRow = name => [...table.querySelectorAll('tr')].find(row => row.textContent.includes(name));
     check(location.hash === '#/devices' && shown($id('devices-all')) && !shown($id('device-one')), '「设备」没有先打开对比表');
@@ -121,32 +113,32 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
         screen:{display_state:3,interactive:false,locked:true,physical_width_px:1080,physical_height_px:2400},
         capabilities:['android.screen.inspect','content.receive']};
     const capacity = {sampled_at:1,disks:[{scope:'internal_data',path:'/data',total:2147483648,available:1073741824,used:1073741824}]};
-    eventStream.send('snapshot',{...mobile,peers:[peer,{...phone,connection:'p',error:null,result:{node:reported,resources:capacity,route:'native'}}],
+    sendEvent('snapshot',{...mobile,peers:[peer,{...phone,connection:'p',error:null,result:{node:reported,resources:capacity,route:'native'}}],
         storage_devices:[{id:'peer/'+sharedId,object_storage:true,connection:'p'}]});
     check(['Model A','Android 14','0%','未在充电','Wi-Fi 和 VPN','息屏显示','已锁定','1 GiB'].every(v=>phonePage.innerText.includes(v)),
         '手机状态、锁屏或容量缺失：' + phonePage.innerText);
     check(!$id('phone-storage').disabled && shown($id('phone-control')) && $id('phone-resource-time').textContent.includes('更新于') &&
         !/SSH|显存|CPU|\/data/.test(phonePage.innerText), '手机页面残留桌面操作或资源时间错误');
     check(phonePage.scrollWidth <= phonePage.clientWidth+1, '手机详情横向溢出');
-    eventStream.send('patch', {storage_devices:[{id:'peer/'+sharedId,connection:'p'}]});
+    sendEvent('patch', {storage_devices:[{id:'peer/'+sharedId,connection:'p'}]});
     check($id('phone-storage').disabled, '缺少对象存储授权时仍可进入手机文件');
-    eventStream.send('snapshot',{...mobile,peers:[peer,{...phone,last_node:reported,last_resources:capacity}]});
+    sendEvent('snapshot',{...mobile,peers:[peer,{...phone,last_node:reported,last_resources:capacity}]});
     check(shown($id('device-away')) && !shown($id('phone-main')) && !shown($id('device-terminal')), '离线手机仍显示旧状态');
 
     // 设备状态：只有近期结果才算在线，过期的资源和连接方式不能当成现在的。
     clickText(nav, '设备');
     const server = () => tableRow('Server');
-    eventStream.send('snapshot',{...mobile,peers:[{...peer,result:null,error:'desktop failure'},{...phone,last_node:{platform:'android'},native_access:null}]});
+    sendEvent('snapshot',{...mobile,peers:[{...peer,result:null,error:'desktop failure'},{...phone,last_node:{platform:'android'},native_access:null}]});
     check(server().textContent.includes('离线') && !shown($id('overview-warning')), '电脑离线没有写在表里');
-    eventStream.send('snapshot',{...mobile,mesh:{...mobile.mesh,migration_errors:{[sharedId]:'迁移异常'}}});
+    sendEvent('snapshot',{...mobile,mesh:{...mobile.mesh,migration_errors:{[sharedId]:'迁移异常'}}});
     check(shown($id('overview-warning')) && $id('overview-issues').textContent.includes('迁移异常'), '不应隐藏手机授权异常');
     const proof = {...peer, last_checked:'2000-01-01T00:00:00Z', result:{...peer.result},
         confirmed_at:new Date().toISOString(), confirmed_via:'messages', last_resources:{sampled_at:1}};
-    eventStream.send('snapshot', {...panel, peers:[proof]});
+    sendEvent('snapshot', {...panel, peers:[proof]});
     check(server().textContent.includes('在线') && server().classList.contains('stale-row'), '近期认证成功被旧检查覆盖，或者过期资源被当成现在的');
-    eventStream.send('snapshot', {...panel, peers:[{...proof,confirmed_at:'2000-01-01T00:00:00Z'}]});
+    sendEvent('snapshot', {...panel, peers:[{...proof,confirmed_at:'2000-01-01T00:00:00Z'}]});
     check(server().textContent.includes('未确认'), '过期业务响应仍被当成在线');
-    eventStream.send('snapshot', panel);
+    sendEvent('snapshot', panel);
 
     // 连接中断和恢复。
     failReads = true;
@@ -156,13 +148,13 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
     clickText(nav, '设备');
     check(disconnected(), 'navigation presented stale data as a live connection');
     failReads = false;
-    eventStream.send('patch', {local_resources: {sampled_at: Date.now() / 1000}});
+    sendEvent('patch', {local_resources: {sampled_at: Date.now() / 1000}});
     check($id('current-device').dataset.tone === 'good' && $id('summary').textContent.includes('2 台设备在线') && $id('api-error').hidden,
         'resource-only push did not restore the connection indicator');
     holdRead = true;
     const delayedRead = load();
     await until(() => rejectRead, 'delayed read was not started');
-    eventStream.send('patch', {local_resources: {sampled_at: Date.now() / 1000}});
+    sendEvent('patch', {local_resources: {sampled_at: Date.now() / 1000}});
     holdRead = false;
     rejectRead(new TypeError('superseded read failed'));
     await delayedRead;
@@ -272,7 +264,7 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
     selectDevice(LOCAL, 'settings', 'node');
     check(!shown($id('autostart-row')), 'older node presented an unsupported startup toggle');
     panel.autostart = {enabled:false};
-    eventStream.send('patch', {autostart:panel.autostart});
+    sendEvent('patch', {autostart:panel.autostart});
     const toggle = $id('autostart-toggle');
     check(shown(toggle) && !toggle.disabled && toggle.getAttribute('aria-checked') === 'false', 'missing login switch');
     check(toggle.getBoundingClientRect().right <= innerWidth, 'startup switch clipped');
@@ -287,12 +279,12 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
     check(toggle.getAttribute('aria-checked')==='true','failed write showed false success');
     rejectLoginChange=false;
     panel.autostart = {enabled:true,message:'请登记原启动器'};
-    eventStream.send('patch',{autostart:panel.autostart});
+    sendEvent('patch',{autostart:panel.autostart});
     check(!toggle.disabled && !$id('autostart-message').hidden,'stale entry cannot be disabled');
     toggle.click();
     await until(()=>!operation && toggle.getAttribute('aria-checked')==='false','login switch did not turn off');
     check(!calls.some(p=>p.action==='exit-node'),'disabling startup stopped current node');
-    eventStream.send('patch',{autostart:{enabled:false,message:'请登记原启动器'}});
+    sendEvent('patch',{autostart:{enabled:false,message:'请登记原启动器'}});
     check(toggle.disabled,'unregistered launcher enabled');
     $id('exit-node').click();
     await confirmAction('停止服务');
@@ -379,13 +371,12 @@ async function exerciseNode({id: $id, shown, find, press: clickText, check, tick
     check(new Set([...document.querySelectorAll('[id]')].map(el=>el.id)).size === document.querySelectorAll('[id]').length, 'duplicate control IDs');
 }
 
-async function exerciseClaudeOwnership({check, wait}) {
+async function exerciseClaudeOwnership({check, wait, loaded, consoleApi}) {
     const type=text=>{editor.value=text;editor.dispatchEvent(new Event('input'))};
     const until = wait(160, 10, condition => '等待超时 ' + condition);
     let releaseOpen,releaseSend,releaseSettings,history=[],partial=false;
     const writes=[],requests=[];
-    window.fetch=async (url,options={})=>{
-        const path=new URL(url,'https://fixture.invalid').pathname,body=JSON.parse(options.body||'{}');
+    consoleApi(async ({pathname: path}, body = {}, url) => {
         requests.push([String(url),body]);
         let data={};
         if(path==='/api/projects')data={projects:['A','B'].map(id=>({id,name:id,workspace:'/'+id})),selected:'A'};
@@ -407,9 +398,9 @@ async function exerciseClaudeOwnership({check, wait}) {
             if(!partial)await new Promise(r=>releaseSend=r);
             data=partial?{accepted:false,partial:true}:{accepted:true,cursor:{source:'log',after:2}};
         }
-        return {ok:true,json:async()=>data};
-    };
-    await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
+        return data;
+    });
+    await loaded();
     await until(()=>project==='A');
     await upload([new File(['test'],'selected.txt')]);
     check($('error').textContent.includes('先打开会话'),'无会话上传未提示');
@@ -467,18 +458,15 @@ async function exerciseClaudeOwnership({check, wait}) {
     check(requests.filter(([u])=>u==='/api/cc-open').every(([,b])=>!b.new),'出现隐式新建');
 }
 
-async function exerciseClaudeReload({wait}) {
+async function exerciseClaudeReload({wait, loaded, consoleApi}) {
     const restored=sessionStorage.getItem('reload-check');
     let sends=0;
-    window.fetch=async (url,options={})=>{
-        const body=options.body?JSON.parse(options.body):{};
-        const path=new URL(url,'https://fixture.invalid').pathname;
+    consoleApi(async ({pathname: path, searchParams: params}, body = {}) => {
         let data={};
         if(path==='/api/projects')data={projects:[{id:'active',name:'检查',workspace:'/fixture'}],selected:'active'};
         if(path==='/api/sessions'||path==='/api/cc-running')data={sessions:[]};
         if(path==='/api/cc-open')data={session:body.session,terminal:'pinned'};
         if(path==='/api/cc-messages'){
-            const params=new URL(url,'https://fixture.invalid').searchParams;
             const earlier=params.get('source')==='parent@50/child'&&params.get('after')==='0';
             data=restored?{messages:earlier?[{id:'first',kind:'user',position:0,text:'首次发送'},
                 {id:'receipt',kind:'user',position:100,text:'续接后已送达'}]:
@@ -490,9 +478,9 @@ async function exerciseClaudeReload({wait}) {
             sends++;
             data={accepted:true,cursor:{source:null,after:0}};
         }
-        return {ok:true,json:async()=>data};
-    };
-    await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
+        return data;
+    });
+    await loaded();
     const until = wait(500, 10, () => '刷新会话等待超时 '+JSON.stringify({restored:Boolean(restored),ready:chat?.ready,
             pending:chat?.pending.length,busy:chat?.busy,visibility:document.visibilityState,
             status:$('terminal-status').textContent,error:$('error').textContent}));
@@ -520,7 +508,7 @@ async function exerciseClaudeReload({wait}) {
         !$('pending').textContent.includes('被 Hook 拦住的消息'))throw Error('刷新丢失待确认消息、覆盖新草稿或自动重发');
 }
 
-async function exerciseClaude({id: byId, wait}) {
+async function exerciseClaude({id: byId, wait, loaded, consoleApi}) {
     let registered = false, opened, holdWrite, failWrite=false, failOpen=true, reads=0;
     const writes=[], submissions=[];
     let menu=false, screenRevision=1, confirmed=false, moved=false;
@@ -528,9 +516,7 @@ async function exerciseClaude({id: byId, wait}) {
     const missed={event:'issues',repo:'test/repo',issue:{number:8},action:'opened',sequence:7,
         attempt:'try-one',delivery_id:'test-delivery',purpose:'测试通知'};
     let reviews=[missed],reviewCalls=[];
-    window.fetch = async (url, options={}) => {
-        const u = new URL(url, 'https://fixture.invalid');
-        const body = options.body ? JSON.parse(options.body) : null;
+    consoleApi(async (u, body = null) => {
         let data = {};
         if (u.pathname === '/api/project-folders') {
             const inside = u.searchParams.has('path');
@@ -586,9 +572,9 @@ async function exerciseClaude({id: byId, wait}) {
             if(failWrite)throw Error('fixture connection lost');
         }
         else if (u.pathname === '/api/cc-files') data=[];
-        return {ok:true,json:async()=>data};
-    };
-    await new Promise(r=>addEventListener('load',r,{once:true}));
+        return data;
+    });
+    await loaded();
     const until = wait();
     byId('add-project').click();
     await until(()=>byId('children').children.length,'执行端目录没有列出');
@@ -761,7 +747,7 @@ async function exerciseClaude({id: byId, wait}) {
     if(ids.length!==new Set(ids).size)throw Error('重复控件');
 }
 
-async function exerciseManagement({id: $id, check, wait, click}) {
+async function exerciseManagement({id: $id, check, wait, click, tick, ready, panelApi, httpError}) {
     let releaseSlowConfig,holdStatus=false,releaseStatus,holdRoute=false,releaseRoute;
     const until = wait(400);
     const endpoint='a'.repeat(64), shared='b'.repeat(64);
@@ -783,11 +769,9 @@ async function exerciseManagement({id: $id, check, wait, click}) {
         confirm.querySelector(accept ? '#confirm-accept' : '[value="cancel"]').click();
         await until(() => !confirm.open, '确认框未关闭');
     }
-    window.fetch=async(url,options={})=>{
+    panelApi(async p => {
         let value=panel;
-        if(options.body){
-            const p=JSON.parse(options.body);
-            check(options.headers['X-Workbench-Node']==='fixture','Lost CSRF');
+        if (p) {
             if(p.action==='storage-cloud-summary')value={remotes:[]};
             else if(p.action==='update-catalog'){
                 releaseLookups++;
@@ -803,7 +787,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
                 calls.push(p);
                 if(p.action==='route-settings'&&!p.save&&holdRoute)await new Promise(resolve=>{releaseRoute=resolve;});
                 if(p.action==='route-probe'&&p.path==='member')
-                    return new Response(JSON.stringify({error:'没有可用中转'}),{status:503});
+                    return httpError(503, '没有可用中转');
                 value=p.action==='route-probe'?{path:p.path,ms:42,reused:false,at:1700000000}:
                     {mode:p.mode||'auto',last:{path:'direct',ms:5019,handshake_ms:19,reason:'首选代理超时',reused:true,at:1700000000}};
             }
@@ -811,7 +795,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
                 calls.push(p);
                 check([endpoint,'local'].includes(p.endpoint),'Unpaired target used');
                 if(p.endpoint!== 'local' && p.connection!==serverConnection)
-                    return new Response(JSON.stringify({error:'设备配对已变化'}),{status:409});
+                    return httpError(409, '设备配对已变化');
                 const target=p.endpoint===endpoint?remote:local;
                 value={accepted:true};
                 if(p.operation==='config' && !releaseSlowConfig)
@@ -839,7 +823,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
                 if(p.operation==='agent-info'){
                     const installed=calls.some(x=>x.operation==='agent-cli'&&x.params.mode==='install-sdk');
                     const updates=calls.filter(x=>x.operation==='agent-cli'&&x.params.mode==='update').length;
-                    if(updates===1 && ++cliReads===2)return new Response(JSON.stringify({error:'短暂断联'}),{status:503});
+                    if(updates===1 && ++cliReads===2)return httpError(503, '短暂断联');
                     const job=updates===2?{id:'fixture-cli',action:'update',phase:'error',message:'下载失败'}:
                         updates?{id:'fixture-cli',action:'update',phase:cliReads===1?'running':'complete',created:Date.now()/1000-9}:undefined;
                     value={agents:[{id:'claude-code',installed:true,ready:installed,job,version:cliReads>=3?'2.0.2':'2.0.1',sdk:{ready:installed,installable:!installed},
@@ -854,7 +838,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
                 }
                 if(p.operation==='power-info')value={supported:['reboot'],job:{phase:'idle'}};
                 if(p.operation==='network'){
-                    if(failNetwork)return new Response(JSON.stringify({error:'无法读取网络'}),{status:503});
+                    if(failNetwork)return httpError(503, '无法读取网络');
                     value={hostname:'server',interfaces:'eth0',peers:[],transfers:[]};
                 }
                 if(p.operation==='config')value={peers:[{endpoint:shared,name:'Inner',ssh_user:'bob',
@@ -864,9 +848,9 @@ async function exerciseManagement({id: $id, check, wait, click}) {
                 if(p.operation==='transfer-list')value={jobs:[]};
             }else throw Error('Unexpected '+p.action);
         }
-        return new Response(JSON.stringify(value));
-    };
-    await new Promise(resolve=>document.addEventListener('DOMContentLoaded',resolve,{once:true}));
+        return value;
+    });
+    await ready();
     await until(()=>!$id('home-view').hidden,'No node panel');
     click($id('workspace-tabs'),'设备');
     const choose=name=>[...$id('devices').querySelectorAll('.device-button')].find(b=>b.querySelector('.device-label').textContent===name).click();
@@ -940,7 +924,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
     await until(()=>!body.inert && nameField(),'慢请求阻塞了切换');
     check(statusReads()===beforeReturn && nameField().value==='未提交名称','返回节点页重复读取或丢失草稿');
     releaseSlowConfig();
-    await new Promise(resolve=>setTimeout(resolve,20));
+    await tick(20);
     check(nameField(),'迟到的配置覆盖了当前页');
     await tab('设置','连接','更改端口');
     const realNow=Date.now;
@@ -952,7 +936,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
     click(tabs,'连接');
     await until(()=>!body.inert,'慢请求无法切走');
     click(tabs,'基本');
-    await new Promise(resolve=>setTimeout(resolve,20));
+    await tick(20);
     check(statusReads()===beforeReturn+1,'返回时重复发起未完成的状态请求');
     holdStatus=false;
     releaseStatus();
@@ -999,7 +983,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
     click(body,'结束');
     await until(()=>$id('confirm-dialog').open,'缺少进程确认');
     holdProcess=false;releaseProcess();releaseProcess=null;
-    await new Promise(resolve=>setTimeout(resolve,20));
+    await tick(20);
     check(stopBeforeConfirmation.isConnected,'自动采样替换了正在确认的进程操作');
     check($id('confirm-description').textContent.includes('worker（42）'),'确认框没有写明进程');
     await decide(false,'结束进程');
@@ -1025,7 +1009,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
     holdProcess=false;releaseProcess();releaseProcess=null;
     await until(()=>!body.inert&&body.textContent.includes('9.0%'),'Manual process refresh did not settle');
     releaseOld();
-    await new Promise(resolve=>setTimeout(resolve,20));
+    await tick(20);
     check(body.textContent.includes('9.0%'),'较旧的自动采样覆盖了手动刷新结果');
     click(body,'结束');await decide(true);
     await until(()=>!body.inert&&calls.some(p=>p.operation==='process-terminate'),'Process operation missing');
@@ -1065,7 +1049,7 @@ async function exerciseManagement({id: $id, check, wait, click}) {
 
 pageTest('unified node workspace keeps existing operations and selected terminal identity', exerciseNode);
 
-async function exerciseCodex({section, shown, check, wait, press}) {
+async function exerciseCodex({section, nav, agentItem: item, shown, check, wait, press, tick, panelEvents, panelApi, httpError}) {
     const get = section('agents');
     const until = wait(150, 20, why =>
         '等待 Codex 界面超时 ' + why + ' ' + get('status')?.textContent + ' ' + get('notice')?.textContent);
@@ -1086,9 +1070,8 @@ async function exerciseCodex({section, shown, check, wait, press}) {
     const calls=[], jobs=[];
     let connected=false, record, releaseModels, releaseHistory, holdHistory=false, lag=false, holdList=false, releaseList, git=true, lost=true;
     let interrupted=false;
-    window.EventSource=class {addEventListener(){} close(){}};
-    window.fetch=async(_,options={})=>{
-        const p=options.body && JSON.parse(options.body);
+    panelEvents();
+    panelApi(async p => {
         let data=panel;
         if(p?.action==='agent-codex') {
             const a=p.arguments;
@@ -1112,7 +1095,7 @@ async function exerciseCodex({section, shown, check, wait, press}) {
             }
             if(p.id==='agent.codex.submit') {
                 if(!connected) throw Error('模拟断线');
-                if(!git && !a.skip_git_repo_check)return new Response(JSON.stringify({error:'当前目录不在 Git 工作树中'}),{status:400});
+                if(!git && !a.skip_git_repo_check)return httpError(400, '当前目录不在 Git 工作树中');
                 record={id:'codex_'+a.request_id,phase:'complete',codex_session_id:thread.thread_id,cwd:'/fixture',
                     result:{content:[{type:'text',text:'metadata'},{type:'text',text:'回执正文'}]}};
                 data={task:{id:record.id,owner_account:'test'},record};
@@ -1131,13 +1114,11 @@ async function exerciseCodex({section, shown, check, wait, press}) {
                 if(p.params.id==='codex_wait' && !interrupted){interrupted=true;throw Error('进度读取断线');}
                 data=lost?null:record&&p.params.id===record.id?record:jobs.find(job=>job.id===p.params.id)||null;
             }
-            if(!data)return new Response(JSON.stringify({error:'没有找到这个任务'}),{status:404});
+            if(!data)return httpError(404, '没有找到这个任务');
         }
-        return new Response(JSON.stringify(data),{status:200});
-    };
+        return data;
+    });
     await until(()=>shown(document.getElementById('home-view')));
-    const nav=key=>document.querySelector('#main-nav [data-key='+key+']').click();
-    const item=title=>[...get('list').querySelectorAll('.item')].find(node=>node.querySelector('b').textContent===title);
     const submits=()=>calls.filter(c=>c.id==='agent.codex.submit');
     const reads=()=>calls.filter(c=>c.id==='agent.codex.history'||c.id==='agent.codex.sessions').length;
     nav('agents');
@@ -1168,7 +1149,7 @@ async function exerciseCodex({section, shown, check, wait, press}) {
     get('prompt').value='切页草稿';get('prompt').dispatchEvent(new Event('input'));
     nav('devices');nav('agents');
     check(get('items').firstChild===firstMessage && item(thread.title)===firstEntry && get('prompt').value==='切页草稿','切回会话页时丢失已翻页正文、列表或草稿');
-    await new Promise(resolve=>setTimeout(resolve,20));
+    await tick(20);
     check(readingAt>0 && log.scrollTop===readingAt,'切回长对话时阅读位置发生跳动');
     check(reads()===priorReads,'马上切回又重新读取会话和历史');
     nav('devices');
@@ -1295,7 +1276,7 @@ async function exerciseCodex({section, shown, check, wait, press}) {
     check(sent.model==='fixture-model' && sent.reasoning_effort==='low','没有带上选择的模型和强度');
     nav('devices');
     lag=true;holdHistory=false;releaseHistory();
-    await new Promise(resolve=>setTimeout(resolve,30));
+    await tick(30);
     nav('agents');
     await until(()=>get('status').textContent.includes('正在等待原生会话记录'),'空历史覆盖了原任务的回执');
     check(get('items').textContent.includes('回执正文') && get('send').disabled,'历史未落盘时提前清空回执或允许续接');
@@ -1385,7 +1366,7 @@ async function exerciseCodex({section, shown, check, wait, press}) {
     await until(()=>get('prompt').value==='线程草稿','切换设备丢失了草稿');
 }
 
-async function exerciseAgents({section, shown, check, wait, click: press}) {
+async function exerciseAgents({section, nav, agentItem: item, shown, check, wait, click: press, tick, panelEvents, panelApi, httpError}) {
     const get = section('agents');
     const until = wait(150, 15, why =>
         '等待会话界面超时 ' + why + ' ' + get('status').textContent + ' ' + get('notice').textContent);
@@ -1398,12 +1379,11 @@ async function exerciseAgents({section, shown, check, wait, click: press}) {
     panel.mesh={domain:'test',members:[{endpoint:self,local:true,member:'self',incarnation:'local'},remoteDevice]};
     panel.storage_devices=[{id:'peer/'+id,kind:'peer',platform:'linux',connection:'v1',path:'/'},{id:'local',kind:'local',platform:'linux',path:'/'}];
     const desk={...panel.mesh.members[0],device_id:self,device_name:'Desk',available:true};
-    let release,releaseSlow,holdLocal=true,failRemote=false,idle=false,question=false,pinned=false,eventStream;
+    let release,releaseSlow,holdLocal=true,failRemote=false,idle=false,question=false,pinned=false;
     let releaseSend, toolDone=false, rejectSend=false, duplicate=0, echoed=0;
-    window.EventSource=class {constructor(){this.handlers={};eventStream=this;} addEventListener(name,run){this.handlers[name]=run;} close(){}};
-    const push=value=>eventStream.handlers.snapshot({data:JSON.stringify(value)});
-    window.fetch=async(_,options={})=>{
-        const p=options.body && JSON.parse(options.body);
+    const sendEvent = panelEvents();
+    const push = value => sendEvent('snapshot', value);
+    panelApi(async p => {
         if(!p)return Response.json(panel);
         const a=p.arguments;
         calls.push(p);
@@ -1421,7 +1401,7 @@ async function exerciseAgents({section, shown, check, wait, click: press}) {
         if(p.action!=='agent-claude')throw Error('意外请求 '+p.action+' '+p.operation);
         const remote=a.device===id;
         const reply=data=>Response.json({owner_account:remote?'user':'me',device:a.device,...data});
-        if(remote&&failRemote)return new Response(JSON.stringify({error:'连接超时'}),{status:504});
+        if(remote&&failRemote)return httpError(504, '连接超时');
         switch(p.id){
             case 'agent.claude.projects':return reply({selected:'p',projects:[{id:'p',workspace:remote?'/demo':'/desk',name:'Demo'}]});
             // s 的 CLI 没有在运行。重新启动只带回模型。
@@ -1462,10 +1442,8 @@ async function exerciseAgents({section, shown, check, wait, click: press}) {
                 return reply({id:'queued',session_id:a.session});
             default:throw Error('意外能力 '+p.id);
         }
-    };
+    });
     await until(()=>shown(document.getElementById('home-view')));
-    const nav=key=>document.querySelector('#main-nav [data-key='+key+']').click();
-    const item=title=>[...get('list').querySelectorAll('.item')].find(row=>row.querySelector('b').textContent===title);
     const made=op=>calls.filter(c=>c.id==='agent.claude.'+op);
 
     // 一台设备读得慢，不拖住其他设备的会话。
@@ -1530,7 +1508,7 @@ async function exerciseAgents({section, shown, check, wait, click: press}) {
     await until(()=>get('partial').textContent.includes('先查'),'流式文字');
     const beforePause=made('live').length;
     nav('devices');
-    await new Promise(resolve=>setTimeout(resolve,300));
+    await tick(300);
     check(made('live').length===beforePause,'离开会话页后仍在轮询');
     nav('agents');
     await until(()=>get('items').textContent.includes('先查真机状态')&&!get('partial').textContent,'接着读');
@@ -1642,7 +1620,7 @@ async function exerciseAgents({section, shown, check, wait, click: press}) {
     idle=true;
     await until(()=>!get('phase').textContent,'回到空闲');
     const quiet=made('live').length;
-    await new Promise(resolve=>setTimeout(resolve,200));
+    await tick(200);
     check(made('live').length===quiet&&!shown(get('stop')),'空闲后仍在高频轮询');
 
     // 一台设备读不到时保留它上次的会话，并写明是哪一台。
@@ -1674,12 +1652,10 @@ async function exerciseAgents({section, shown, check, wait, click: press}) {
 }
 // A native log may advance without a state notification, even after the worker
 // reported idle. Only the selected, visible conversation should follow it.
-async function exerciseSessionRefresh({section, check, wait}) {
+async function exerciseSessionRefresh({section, nav, agentItem: item, check, wait, tick, panelEvents, panelApi}) {
     const get = section('agents');
     const until = wait(220, 20, why =>
         why + ' ' + get('status').textContent + ' ' + get('items').textContent.slice(-120));
-    const nav=key=>document.querySelector('#main-nav [data-key='+key+']').click();
-    const item=title=>[...get('list').querySelectorAll('.item')].find(row=>row.querySelector('b').textContent===title);
     const panel={local:{name:'Desk',platform:'linux',version:'1',running:true,ssh_account:'me',
         capabilities:['agent.claude-code.console','agent.claude.panel.v1','agent.codex.history.v1','agent.codex.delegate','terminal.background.v1']},
         csrf:'fixture',peers:[],directory:[],storage_devices:[]};
@@ -1688,10 +1664,10 @@ async function exerciseSessionRefresh({section, check, wait}) {
     const prefix='# 固定开头\n\n[安全链接](https://example.com) ![图](https://example.com/image)\n\n```js\nconsole.log(1)\n```\n\n'+
         '用于翻看的文字。\n\n'.repeat(60);
     const writes=[], cursors=[];
-    window.EventSource=class {addEventListener(){} close(){}};
-    window.fetch=async(_,options={})=>{
-        if(!options.body)return Response.json(panel);
-        const p=JSON.parse(options.body), a=p.arguments;
+    panelEvents();
+    panelApi(async p => {
+        if (!p) return Response.json(panel);
+        const a = p.arguments;
         const reply=data=>Response.json({owner_account:'me',...data});
         if(p.action==='project-list')return reply({devices:[],projects:[]});
         if(p.action==='storage-status'||p.action==='weviar-ai'||p.operation==='codex-task-list')return reply({jobs:[]});
@@ -1726,13 +1702,13 @@ async function exerciseSessionRefresh({section, check, wait}) {
             }
             default:writes.push(p.id||p.action);throw Error('意外调用 '+p.id);
         }
-    };
+    });
     await until(()=>document.getElementById('home-view')?.offsetParent,'首页');
     nav('agents');
     await until(()=>item('协作台会话')&&item('外部 Codex'),'会话列表');
     item('协作台会话').click();
     await until(()=>reads===1 && get('items').textContent.includes('等检查结束'),'最新一页只有工具时漏掉正文');
-    await new Promise(resolve=>setTimeout(resolve,120));
+    await tick(120);
     get('older').click();
     await until(()=>get('items').textContent.includes('较早记录'),'翻页');
     const older=get('items').firstChild;
@@ -1748,7 +1724,7 @@ async function exerciseSessionRefresh({section, check, wait}) {
     check(get('latest').hidden,'跳转到底部没有清除提醒');
     nav('devices');
     const paused=reads;
-    await new Promise(resolve=>setTimeout(resolve,900));
+    await tick(900);
     check(reads===paused,'离开后继续请求');
     pending=true;
     nav('agents');
@@ -1784,7 +1760,7 @@ async function exerciseSessionRefresh({section, check, wait}) {
     const inFlight=cursors.length;
     document.dispatchEvent(new Event('visibilitychange'));
     window.dispatchEvent(new Event('online'));
-    await new Promise(resolve=>setTimeout(resolve,60));
+    await tick(60);
     check(cursors.length===inFlight,'同时恢复可见和联网产生了并发读取');
     item('外部 Codex').click();
     late();
@@ -1808,7 +1784,7 @@ pageTest('unified node tables and operations fit a 360px viewport with the rail 
 
 pageTest('remote management keeps the selected device and routes batch updates independently', exerciseManagement);
 
-async function exerciseProjects({id, click, check, wait}) {
+async function exerciseProjects({id, click, check, wait, tick, ready, panelApi}) {
     const until = wait();
     const a = 'a'.repeat(64), b = 'b'.repeat(64);
     const agents=['terminal.sessions','agent.claude-code.console','project.agent.mcp.v1'];
@@ -1825,8 +1801,7 @@ async function exerciseProjects({id, click, check, wait}) {
     let holdCatalog=false, releaseCatalog, staleCatalog=null, releaseStale;
     const heldReads = new Map();
     let holdSessions, releaseSessions;
-    window.fetch = async (_,options={})=>{
-        const p=options.body && JSON.parse(options.body);
+    panelApi(async p => {
         let value=panel;
         if (p) {
             calls.push(p);
@@ -1872,9 +1847,9 @@ async function exerciseProjects({id, click, check, wait}) {
             else if (p.action==='terminal-attach') value={launched:false,ssh_command:'fixture'};
             else value={};
         }
-        return new Response(JSON.stringify(value));
-    };
-    await new Promise(r=>document.addEventListener('DOMContentLoaded',r,{once:true}));
+        return value;
+    });
+    await ready();
     await until(()=>!id('home-view').hidden,'未初始化节点');
     const tabs=id('workspace-tabs');
     click(tabs,'项目');
@@ -1883,7 +1858,7 @@ async function exerciseProjects({id, click, check, wait}) {
     panel.mesh={...panel.mesh,projects_revision:1};
     applySnapshot(panel,{mesh:panel.mesh});
     await until(()=>calls.filter(p=>p.action==='project-list').length>beforeRevision,'SSE 项目版本变化未触发读取');
-    await new Promise(r=>setTimeout(r,0));
+    await tick(0);
     check(!id('project-empty').hidden,'空项目列表缺少首次创建引导');
     const beforeRefresh=calls.filter(p=>p.action==='project-list').length;
     holdCatalog=true;
@@ -1924,7 +1899,7 @@ async function exerciseProjects({id, click, check, wait}) {
     check(id('picker-confirm').disabled,'目录变更后仍可登记旧路径');
     await until(()=>delayedPath,'目录变更后未重新核验');
     const replacement=delayedPath;
-    outdated();await new Promise(r=>setTimeout(r,0));
+    outdated();await tick(0);
     check(id('picker-confirm').disabled && id('picker-mkdir').disabled,'失效响应恢复了写操作');
     deferPath=null;replacement();
     await until(()=>!id('picker-confirm').disabled,'最新核验未恢复登记');
@@ -1934,7 +1909,7 @@ async function exerciseProjects({id, click, check, wait}) {
     const unrelated=delayedPath;
     storageView.folderCreated({source:'peer/'+b,connection:'connection-b',path:'/'});
     id('picker-jump').requestSubmit();
-    await new Promise(r=>setTimeout(r,0));
+    await tick(0);
     check(calls.filter(p=>p.action==='storage-browse' && p.location.path==='/unchanged').length===1,
         '无关设备的目录失效破坏请求复用');
     deferPath=null;unrelated();
@@ -1950,7 +1925,7 @@ async function exerciseProjects({id, click, check, wait}) {
     id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
     await until(()=>delayedPath,'没有发出目录定位');
     id('picker-path').value='/new-draft';id('picker-path').dispatchEvent(new Event('input'));
-    delayedPath();await new Promise(r=>setTimeout(r,0));
+    delayedPath();await tick(0);
     check(id('picker-path').value==='/new-draft' && id('picker-confirm').disabled,'慢响应覆盖了正在输入的路径');
     id('picker-path').value='/work';id('picker-jump').requestSubmit();
     await until(()=>!id('picker-mkdir').disabled,'返回目录失败');
@@ -1987,7 +1962,7 @@ async function exerciseProjects({id, click, check, wait}) {
     check(id('picker-confirm').disabled && id('picker-mkdir').disabled,'将缓存预览当成了当前的路径核验结果');
     await until(()=>delayedPath,'缓存预览后未向设备核验当前目录');
     deferPath=null; delayedPath();
-    await new Promise(r=>setTimeout(r,0));
+    await tick(0);
     const drive=[...id('picker-folders').querySelectorAll('button')].find(b=>b.textContent.trim()==='W:');
     deferPath='/W:/'; delayedPath=null;
     drive.dispatchEvent(new Event('pointerenter'));
@@ -1996,7 +1971,7 @@ async function exerciseProjects({id, click, check, wait}) {
     drive.dispatchEvent(new Event('pointerleave'));
     const warmingReads=calls.filter(p=>p.action==='storage-browse' && p.location.path==='/W:/').length;
     click(id('picker-folders'),'W:');
-    await new Promise(r=>setTimeout(r,0));
+    await tick(0);
     check(calls.filter(p=>p.action==='storage-browse' && p.location.path==='/W:/').length===warmingReads,
         '点击正在预读的项目目录重复发起请求');
     check(id('picker-confirm').disabled,'预读尚未返回时允许登记目录');
@@ -2028,7 +2003,7 @@ async function exerciseProjects({id, click, check, wait}) {
     click(rows()[1],'移除目录');
     check(id('confirm-dialog').open && id('confirm-description').textContent.includes('W:\\'),'目录移除没有确认目标路径');
     id('confirm-dialog').close('cancel');
-    await new Promise(r=>setTimeout(r,0));
+    await tick(0);
     check(!calls.some(p=>p.action==='project-directory-remove'),'取消后仍移除了目录');
     deferPath='W:\\'; delayedPath=null;
     click(rows()[1],'浏览文件');
@@ -2075,7 +2050,7 @@ async function exerciseProjects({id, click, check, wait}) {
     id('project-refresh').click();
     await until(()=>rows()[1].textContent.includes('W:\\moved')&&!sessions.querySelector('a'),'目录换了路径后仍列出旧路径里的会话');
     releaseStale();
-    await new Promise(resolve=>setTimeout(resolve,20));
+    await tick(20);
     check(rows()[1].textContent.includes('W:\\moved'),'迟到的自动读取盖掉了手动读取的结果');
     devices[1]={...devices[1],incarnation:'replacement'};
     panel.mesh.members[1]={...members[1],incarnation:'replacement'};
@@ -2095,7 +2070,7 @@ async function exerciseProjects({id, click, check, wait}) {
     await until(()=>releaseSessions,'没有发起原项目的会话请求');
     projectLink('另一个项目').click();
     await until(()=>id('project-title').textContent==='另一个项目'&&!id('project-sessions-note').textContent.includes('正在读取'),'没有切换项目');
-    holdSessions=null;releaseSessions();await new Promise(r=>setTimeout(r,0));
+    holdSessions=null;releaseSessions();await tick(0);
     check(id('project-title').textContent==='另一个项目'&&!sessions.textContent.includes('原生会话')&&rows()[0].textContent.includes('/another'),'旧项目请求覆盖了新项目的内容');
     history.back();
     await until(()=>id('project-title').textContent==='测试项目','后退没有回到上一个项目');
@@ -2107,19 +2082,15 @@ async function exerciseProjects({id, click, check, wait}) {
 }
 pageTest('项目页登记真实目录，会话按登记的设备和目录打开', exerciseProjects);
 
-async function exerciseConsoleFeedback({id, check, tick}) {
+async function exerciseConsoleFeedback({id, check, tick, ready, panelEvents, panelApi}) {
     const panel = {local:{name:'反馈测试节点',platform:'linux',version:'fixture',capabilities:[]},
         peers:[],directory:[],storage_devices:[],csrf:'fixture'};
-    window.fetch = async (_, options = {}) => {
-        const action = options.body && JSON.parse(options.body).action;
-        const value = !action ? panel : action === 'storage-cloud-summary' ? {remotes:[]}
-            : action === 'storage-status' ? {jobs:[]} : {sources:[],available:true};
-        return new Response(JSON.stringify(value));
-    };
-    window.EventSource = class { addEventListener() {} close() {} };
+    panelApi(({action} = {}) => !action ? panel : action === 'storage-cloud-summary' ? {remotes:[]}
+        : action === 'storage-status' ? {jobs:[]} : {sources:[],available:true});
+    panelEvents();
     let hidden = false;
     Object.defineProperty(document, 'hidden', {configurable:true,get:()=>hidden});
-    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
+    await ready();
     await tick(0);
 
     const first = WeviarUI.confirm({title:'第一项操作'});
@@ -2214,7 +2185,7 @@ async function exerciseConsoleFeedback({id, check, tick}) {
 }
 pageTest('公共确认、命令面板及通知在窄屏、叠层和后台恢复时保持可用', exerciseConsoleFeedback, {narrow: true});
 
-async function exerciseMessages({section, tick, check, shown}) {
+async function exerciseMessages({section, nav: open, tick, check, shown, panelEvents, panelApi}) {
     let lists=0;
     const ui = section('messages');
     const peer = {endpoint:'a'.repeat(64),member:'fixture',incarnation:'v1'};
@@ -2229,9 +2200,8 @@ async function exerciseMessages({section, tick, check, shown}) {
         attachment:'interrupted',item:{kind:'files',files:[ref,ref]},files:[{name:'报告.pdf',phase:'error'},{phase:'interrupted'}]},
         {id:'other',peer:other,incoming:true,read:false,time:1,delivery:'received',item:{kind:'text',text:'其他会话'}});
     let sends=0, queries=0, sent, delayPicker = false, releasePicker;
-    window.EventSource = class {addEventListener(){} close(){}};
-    window.fetch = async (_,options={}) => {
-        const p = JSON.parse(options.body || '{}');
+    panelEvents();
+    panelApi(async (p = {}) => {
         let result = {};
         if (!p.action) result = {local:{name:'Desk',platform:'linux',capabilities:[]},csrf:'fixture',peers:[],directory:[]};
         if (p.action === 'messages-list') {lists++;result=fixture;}
@@ -2264,10 +2234,9 @@ async function exerciseMessages({section, tick, check, shown}) {
             row.attachment='complete';
             row.read=true;
         }
-        return new Response(JSON.stringify(result),{status:200});
-    };
+        return result;
+    });
     for(let i=0;i<80 && document.getElementById('home-view')?.hidden!==false;i++)await tick(20);
-    const open = key => document.querySelector('#main-nav [data-key='+key+']').click();
     open('messages');
     await tick(100);
     check(ui('warning').textContent.includes('1 条') && ui('send').disabled,'Missing skipped record or empty-send guard');
@@ -2353,13 +2322,8 @@ async function exerciseMessages({section, tick, check, shown}) {
 pageTest('消息页绑定设备并自动查询原文件回执，不重发', exerciseMessages);
 pageTest('消息页在窄屏保留可用的会话与发送操作', exerciseMessages, {narrow: true});
 
-async function exerciseAiRuntime({id: $id, shown, check, tick, wait}) {
+async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, loaded, panelEvents, panelApi}) {
     const until = wait(200, 80);
-    const press = (root, label) => {
-        const control = [...root.querySelectorAll('button,a')].find(item => item.textContent.trim() === label && shown(item));
-        check(control && !control.disabled, '找不到可用的按钮：' + label);
-        control.click();
-    };
     const calls=[], member='a'.repeat(64);
     const catalog=[{id:'device.directory.list',direct_tool:'list_devices',description:'列出设备',annotations:{readOnlyHint:true}},
         {id:'terminal.command.run',direct_tool:'run_command',description:'执行终端命令',annotations:{readOnlyHint:false}},
@@ -2370,9 +2334,8 @@ async function exerciseAiRuntime({id: $id, shown, check, tick, wait}) {
     let mode='running', deviceTasks=[], eventRearmed=false;
     const members=[{device:member,name:'Server',account:'demo',key:'a'.repeat(96),sharing:true}];
     let settings={active:'',profiles:[],revision:'',catalog,members};
-    window.EventSource=class {addEventListener(){} close(){}};
-    window.fetch=async (_,options={})=>{
-        const p=JSON.parse(options.body||'{}');
+    panelEvents();
+    panelApi((p = {}, options) => {
         let result={};
         if (!p.action) result={local:{name:'Desk',platform:'linux',version:'1',capabilities:['agent.codex.delegate','agent.codex.owned.v1'],running:true},csrf:'fixture',directory:[],ai_runtime:true,
             peers:[{endpoint:member,ssh_user:'demo',last_checked:new Date().toISOString(),result:{node:{name:'Server',platform:'linux',capabilities:[]}}}],
@@ -2430,9 +2393,9 @@ async function exerciseAiRuntime({id: $id, shown, check, tick, wait}) {
                 settings=result={active:'local',revision:'one',profiles:[{...p.profile,id:'local',key:undefined,has_key:true,share}],catalog,members};
             }
         }
-        return new Response(JSON.stringify(result));
-    };
-    await new Promise(resolve=>addEventListener('load',resolve));
+        return result;
+    });
+    await loaded();
 
     // 没有模型时首页说明怎么开始，其他入口只做搜索。
     await until(()=>shown($id('home-setup')),'首次使用没有说明要设置模型');

@@ -18,6 +18,7 @@ const storageView = (() => {
     let primary, secondary, active, paneCount = 0;
     let sources = [], jobs = new Map(), clipboard = null;
     let runningCount = 0, localRunningCount = 0;
+    const occupiedClouds = new Set();
     const submittedJobs = new Map(); // 本页提交的任务 → 目标文件夹和所属的这批复制
     const queue = []; // 还没提交的复制，只在这个页面里有效
     const seenDirectoryChanges = new Set();
@@ -80,16 +81,15 @@ const storageView = (() => {
         ...(ownerOf(job)?{owner:ownerOf(job)}:{}),
         ...(job.mode === 'native' && !isDispatch(job) ? {attempt: job.attempt ?? 0} : {})});
     const awaitingStatus = () => [...submittedJobs.keys()].some(key => !jobs.has(key));
-    const busy = (source,destination,executor) => {
-        const ids=[source?.source||'',destination?.source||''];
-        const remoteCloud=ids.some(id=>id.startsWith('cloud/'));
-        const localOnly=ids.some(id=>id.startsWith('remote/'))||(!remoteCloud&&ids[1]==='local')||ids.some(id=>!id);
-        // 同一个云盘同时只能进行一项复制。别的设备执行的任务里，remote/ 指的是那台设备自己的云盘。
-        const clouds=ids.filter(id=>/^(remote|cloud)\//.test(id));
-        if (clouds.length && [...jobs.values()].some(job=>job.phase==='running' && [job.source?.source,job.destination?.source]
-            .some(id=>clouds.includes(id) && (!isDispatch(job) || id.startsWith('cloud/'))))) return true;
-        return (executor ? executor==='local' : localOnly) && localRunningCount >= 2;
-    };
+    function canSubmit({held, error, item, destination, execution}) {
+        if (held || error) return false;
+        const from = item.source?.source || '', to = destination?.source || '';
+        if (occupiedClouds.has(from) || occupiedClouds.has(to)) return false;
+        if (localRunningCount < 2) return true;
+        if (execution.executor_device) return execution.executor_device !== 'local';
+        return from && to && !from.startsWith('remote/') && !to.startsWith('remote/') &&
+            (to !== 'local' || from.startsWith('cloud/'));
+    }
     const entryLocation = (pane, entry) => entry.object
         ? {source:pane.location.source, connection:pane.location.connection, object:entry.object}
         : {...pane.location, path:entry.path, ...(entry.object_id ? {object_id:entry.object_id} : {})};
@@ -1497,33 +1497,37 @@ const storageView = (() => {
     async function pumpCopies() {
         for (const row of [...queue]) if (!row.submitting && !row.error && !(validLocation(row.item.source) && validLocation(row.destination))) refuse(row, '连接已经变化，这一项没有复制');
         if (copying || awaitingStatus()) return;
-        const row = queue.find(row => !row.error && !row.held && !busy(row.item.source, row.destination, row.execution.executor_device));
+        const row = queue.find(canSubmit);
         if (!row) return;
         const {item, destination, execution, batch} = row;
         copying = row.submitting = true;
         drawJobs();
         ++statusRequest;
+        let observed;
         try {
             const result = await api({action: 'storage-copy', source: item.source, destination, directory: item.directory, ...execution});
             unqueue(row);
-            invalidateDestination(destination, {});
             const key = jobKey(result), phase = result.dispatch_phase;
-            submittedJobs.set(key, {destination, batch, name: item.name});
+            const mine = {destination, batch, name: item.name};
+            submittedJobs.set(key, mine);
             if (phase === 'unknown' || phase === 'pending') notify('还不确定执行设备有没有收到「' + item.name + '」，会自动再查', 'warn');
             else if (phase === 'rejected') notify(result.dispatch_error || '执行设备没有接收这次复制', 'danger');
             // 宽屏上把进度摆出来。窄屏的侧栏会盖住文件，只给提示。
             if (!batch.told && !WeviarUI.side.key && window.matchMedia('(min-width: 1201px)').matches) openActivity();
             if (!batch.told && !phase && !activity) notify('已开始复制 ' + (batch.total > 1 ? batch.total + ' 项' : item.name) + '，进度在「后台活动」里');
             batch.told = true;
-            if (jobs.has(key) && jobs.get(key).phase !== 'running') receiveStatus({jobs: [...jobs.values()]});
+            // 进度可能先于提交回执到达。只结算这一项，不能把旧快照重新当成推送。
+            observed = jobs.get(key);
+            if (observed && observed.phase !== 'running') finishCopy(key, observed, mine);
+            else invalidateDestination(destination, {});
         } catch (error) {
-            // 有别的复制在进行时被拒绝，多半是占用同一个云盘或文件夹，等它结束再交一次。
-            if (error.status && runningCount) {
+            // 只有节点确认在受理前因占用被拒绝，才能等任务结束后再交一次。
+            if (error.copyConflict && runningCount) {
                 row.held = true;
                 row.note = error.message;
                 if (!batch.told) notify(error.message + '已经排队，轮到时自动开始。', 'warn');
                 batch.told = true;
-            } else if (error.status) refuse(row, error.message);
+            } else if (error.status < 500 && error.status !== 408) refuse(row, error.message);
             else {
                 unqueue(row);
                 settle(batch, 'other', '不确定「' + item.name + '」有没有开始复制，先看「后台活动」里有没有它', 'warn');
@@ -1532,6 +1536,7 @@ const storageView = (() => {
             copying = row.submitting = false;
             toolbar();
             drawJobs();
+            if (observed && queue.length) pumpCopies();
             refreshStatus();
         }
     }
@@ -1875,27 +1880,26 @@ const storageView = (() => {
         receivedStatus = true;
         const previous = jobs;
         jobs = next;
-        const changed = activity && (statusError !== warning || JSON.stringify([...previous.values()]) !== JSON.stringify([...jobs.values()]));
+        const stamp = activity && JSON.stringify([...jobs.values()]);
+        const changed = activity && (statusError !== warning || activity.stamp !== stamp);
         needsStatusRead = false;
         statusError = warning;
         runningCount = localRunningCount = 0;
+        occupiedClouds.clear();
         for (const [key, job] of jobs) {
             if (job.phase === 'running') {
                 runningCount++;
-                if (!isDispatch(job)) localRunningCount++;
+                const remote = isDispatch(job);
+                if (!remote) localRunningCount++;
+                // 远端执行时 remote/ 指的是另一台设备的云盘。
+                for (const id of [job.source?.source, job.destination?.source]) {
+                    if (typeof id === 'string' && (id.startsWith('cloud/') || !remote && id.startsWith('remote/'))) occupiedClouds.add(id);
+                }
                 continue;
             }
             const old = previous.get(key), mine = submittedJobs.get(key);
             if (!mine && old?.phase !== 'running' && !(isDispatch(job) && !old)) continue;
-            invalidateDestination(job.destination || mine?.destination, job);
-            if (detail?.key === key) loadDetails(job, detail.offset);
-            if (mine) {
-                submittedJobs.delete(key);
-                if (job.phase === 'complete') settle(mine.batch, 'done', job.name + ' 已复制到 ' + mine.batch.place, 'good');
-                else if (job.phase === 'unknown') settle(mine.batch, 'other', job.lifecycle_error, 'warn');
-                else if (job.phase === 'cancelled') settle(mine.batch, 'other', '已停止复制 ' + job.name, 'warn');
-                else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
-            }
+            finishCopy(key, job, mine);
         }
         if (readback) {
             // A fresh read after submission can also find that history was pruned
@@ -1915,10 +1919,26 @@ const storageView = (() => {
         }
         if (detail && !jobs.has(detail.key)) detail = null;
         // 有任务结束，之前被它挡住的可以再交一次。
-        if ([...previous].some(([key, job]) => job.phase === 'running' && jobs.get(key)?.phase !== 'running')) for (const row of queue) row.held = false;
-        if (changed) drawJobs();
+        if (queue.some(row => row.held) && [...previous].some(([key, job]) => job.phase === 'running' && jobs.get(key)?.phase !== 'running')) {
+            for (const row of queue) row.held = false;
+        }
+        if (changed) {
+            activity.stamp = stamp;
+            drawJobs();
+        }
         toolbar();
         if (queue.length) pumpCopies();
+    }
+    function finishCopy(key, job, mine) {
+        invalidateDestination(job.destination || mine?.destination, job);
+        if (detail?.key === key) loadDetails(job, detail.offset);
+        if (mine) {
+            submittedJobs.delete(key);
+            if (job.phase === 'complete') settle(mine.batch, 'done', job.name + ' 已复制到 ' + mine.batch.place, 'good');
+            else if (job.phase === 'unknown') settle(mine.batch, 'other', job.lifecycle_error, 'warn');
+            else if (job.phase === 'cancelled') settle(mine.batch, 'other', '已停止复制 ' + job.name, 'warn');
+            else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
+        }
     }
     function forget(key) {
         const mine = submittedJobs.get(key);

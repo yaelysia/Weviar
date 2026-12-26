@@ -395,6 +395,10 @@ class StorageTest(unittest.TestCase):
                 while time.monotonic() < deadline and not restarted.results(identifier)['entries']:
                     time.sleep(.05)
                 self.assertTrue(restarted.copying())
+                with self.assertRaises(storage.CopyConflict):
+                    restarted.start_copy([], {}, 'second', '/out/second', None)
+                with patch.object(storage, 'log_tail', side_effect=AssertionError('回收不需要进度日志')):
+                    restarted.reap()
                 self.assertEqual(restarted.results(identifier)['entries'][0]['name'], 'done.txt')
                 restarted.cancel(identifier)
                 worker.wait(timeout=5)

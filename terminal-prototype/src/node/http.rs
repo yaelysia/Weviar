@@ -92,6 +92,8 @@ fn reject(status: u16, text: impl ToString) -> Reply {
 async fn blocking(f: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
     match tokio::task::spawn_blocking(f).await {
         Ok(Ok(v)) => reply(200, v),
+        Ok(Err(e)) if e.is::<crate::storage::CopyConflict>() =>
+            reply(400, json!({"error":e.to_string(),"copy_conflict":true})),
         Ok(Err(e)) => reject(400, e),
         Err(_) => reject(500, "节点请求处理失败。"),
     }

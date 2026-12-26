@@ -298,6 +298,10 @@ def copy_flags(directory):
     return flags
 
 
+class CopyConflict(ValueError):
+    """The source node's single worker slot was occupied before admission."""
+
+
 class Storage:
     def __init__(self, node):
         self.node = node
@@ -946,11 +950,16 @@ class Storage:
             path = path.casefold()
         return backend, path
 
+    def _idle_records(self):
+        # Call under self.lock. A detached writer can outlive the launching process.
+        if any(job.get('pending') or job['process'].poll() is None for job in self.jobs.values()):
+            return None
+        rows = self.records()
+        return None if any(row['phase'] == 'running' for row in rows) else rows
+
     def copying(self):
         with self.lock:
-            if any(job.get('pending') or job['process'].poll() is None for job in self.jobs.values()):
-                return True
-            return any(row['phase'] == 'running' for row in self.records())
+            return self._idle_records() is None
 
     def may_overlap(self, source, destination):
         # Configured remotes can alias local paths, other accounts or devices.
@@ -1039,8 +1048,6 @@ class Storage:
                     self.checked_peer(location)
             if cloud_config is not None and self.browse_config_key(env) != cloud_config:
                 raise ValueError('云盘配置已变化，请重新浏览并选择文件。')
-            if self.copying():
-                raise ValueError('已有文件复制正在进行。')
             source_location = {'source': source['source'], 'path': src_path, 'name': self.source_name(source['source'])}
             destination_folder = {'source': destination['source'], 'path': folder,
                                   'name': self.source_name(destination['source'])}
@@ -1054,7 +1061,6 @@ class Storage:
         for job_folder in folder.glob('*/'):
             if not re.fullmatch('[0-9a-f]{32}', job_folder.name):
                 continue
-            journal = job_folder / 'job.json'
             row = wevia_storage_lifetime.receipt(job_folder)
             if row:
                 if row.get('phase') == 'error' and 'failure' not in row:
@@ -1062,7 +1068,7 @@ class Storage:
                     codes = {CONFLICT: 'conflict', HOST_KEY: 'host_key', UNSUPPORTED: 'unsupported_version',
                              INTERRUPTED: 'interrupted'}
                     row['failure'] = {'code': codes.get(message, 'transfer_failed'), 'message': message}
-                row['id'] = journal.parent.name
+                row['id'] = job_folder.name
                 jobs.append(row)
         return sorted(jobs, key=lambda row: row.get('created', 0), reverse=True)
 
@@ -1073,17 +1079,17 @@ class Storage:
                 raise ValueError('节点正在退出。')
             folder = self.node.state / 'storage-transfers'
             folder.mkdir(mode=0o700, exist_ok=True)
-            records = self.records()
+            records = self._idle_records()
+            if records is None:
+                raise CopyConflict('已有文件复制正在进行。')
             # Match the native history policy. Rust owns dispatch receipts, read
             # leases and restartable private staging, even in a shared state dir.
-            running = sum(row['phase'] == 'running' and row.get('purpose') != 'read'
-                          for row in records)
-            terminal = [row for row in records if row['phase'] != 'running'
-                        and row.get('purpose') != 'read' and not row.get('dispatch_request_id')
+            terminal = [row for row in records
+                        if row.get('purpose') != 'read' and not row.get('dispatch_request_id')
                         and (row.get('mode') in (None, 'segmented')
                              or row.get('mode') == 'native' and
                              (row['phase'] == 'complete' or row.get('checkpoint_discarded') is True))]
-            expired = terminal[max(0, 11 - running):]
+            expired = terminal[11:]
             self.cloud.retain(expired, folder)
             now = time.time()
             remotes = wevia_cloud.scope(source, destination)
@@ -1097,7 +1103,7 @@ class Storage:
                                                       dict(old, history_pruned=True))
                 shutil.rmtree(folder / old['id'])
                 self.finished_transfers.discard(old['id'])
-            self.jobs = {key: job for key, job in self.jobs.items() if job['process'].poll() is None}
+            self.jobs.clear()
             identifier = uuid.uuid4().hex
             job = folder / identifier
             job.mkdir(mode=0o700)
@@ -1119,7 +1125,7 @@ class Storage:
                                           stderr=subprocess.DEVNULL, **DETACHED)
                 self.jobs[identifier] = {'process': worker}
                 self.invalidate_transfer(row)
-                threading.Thread(target=self.wait_for_copy, args=(identifier, worker, row), daemon=True).start()
+                threading.Thread(target=self.wait_for_copy, args=(worker, row), daemon=True).start()
                 with worker.stdin:
                     request = {'commands': [cmd for cmd in (command, mkdir) if cmd]}
                     worker.stdin.write(json.dumps(request).encode())
@@ -1129,7 +1135,7 @@ class Storage:
                 raise
         return {'job': identifier}
 
-    def wait_for_copy(self, identifier, worker, row):
+    def wait_for_copy(self, worker, row):
         worker.wait()
         with self.lock:
             self.invalidate_transfer(row)
@@ -1172,17 +1178,21 @@ class Storage:
             pass
         return {'entries': rows, 'next': None}
 
+    def _refresh_transfers(self):
+        # The worker can publish before wait() returns or finish after a restart.
+        rows = self.records()
+        finished = set()
+        for row in rows:
+            if row['phase'] != 'running':
+                finished.add(row['id'])
+                if row['id'] not in self.finished_transfers:
+                    self.invalidate_transfer(row)
+        self.finished_transfers = finished
+        return rows
+
     def status(self):
         with self.lock:
-            rows = self.records()
-            # A detached worker can publish its receipt before wait() returns,
-            # or finish after the panel that launched it has restarted.
-            finished = {row['id'] for row in rows if row['phase'] != 'running'}
-            newly_finished = finished - self.finished_transfers
-            for row in rows:
-                if row['id'] in newly_finished:
-                    self.invalidate_transfer(row)
-            self.finished_transfers = finished
+            rows = self._refresh_transfers()
             for row in rows:
                 if row['phase'] == 'running':
                     folder = self.node.state / 'storage-transfers' / row['id']
@@ -1214,7 +1224,8 @@ class Storage:
 
     def reap(self):
         self.browse_pool.reap()
-        self.status()
+        with self.lock:
+            self._refresh_transfers()
 
     def close(self):
         with self.lock:

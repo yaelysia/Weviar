@@ -875,6 +875,8 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["bytes"], 27);
         assert!(jobs[0].get("source_identity").is_none());
+        // A concurrent fork can retain the descriptor until exec.
+        worker.unlock()?;
         drop(worker);
         rt.reap();
         assert_eq!(crate::node::json_file(&copy.join("job.json"))?["failure"]["code"], "interrupted");

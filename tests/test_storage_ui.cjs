@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {pageTest} = require('./browser.cjs');
 
-async function exerciseExplorer({section, check, tick, wait}) {
+async function exerciseExplorer({section, nav: visit, check, tick, wait, ready, panelApi, httpError}) {
     const byId = section('storage');
     const textButton = (root, text) => [...root.querySelectorAll('button')].find(b => b.textContent.trim() === text);
     const waitFor = wait();
@@ -15,8 +15,8 @@ async function exerciseExplorer({section, check, tick, wait}) {
     const calls = [], polls = [];
     const cursor = {view: 'token', directory: false, name: 'needle1.txt', value: 1};
     let releaseOldBrowse, releaseSlowSearch, releaseCapacity, releaseReturn, holdReturn = false, available = true, peer = null, copyNumber = 0;
-    let rejectCopy = '', rejectCapacity = '', holdPolicy = false, releasePolicy;
-    let publishBeforeCopyReply, resumeBrowse;
+    let refuseCopy, rejectCapacity = '', holdPolicy = false, releasePolicy;
+    let publishBeforeCopyReply, releaseCopy, resumeBrowse;
     const detailReplies = [];
     let cloudQuota = {used: 1024, free: 0};
     const capacitySnapshots = {
@@ -36,17 +36,14 @@ async function exerciseExplorer({section, check, tick, wait}) {
         return {path, connection: location.connection, parent: '/', breadcrumbs: [{name: path || '云盘', path}], total: 250, matched: 2,
             entries: [{name, path: (path || '') + '/' + name, directory: false, size: 1, type: 'txt'}], next};
     }
-    window.fetch = async (url, options) => {
-        check(url === '/api/nodes', 'Unexpected API URL: ' + url);
+    panelApi(async payload => {
         let data;
-        if (!options.body) {
+        if (!payload) {
             data = {local: {name: '本机', platform: 'linux', capabilities:localCapabilities}, local_resources: {sampled_at: Date.now()/1000,
                 cpu: {logical: 8, percent: 25}, memory: {total: 2048, used: 1024, available: 1024}, gpus: [],
                 disks: [{path: '/', total: 4096, used: 1024, available: 3072}]},
                 csrf: 'fixture', peers: managementPeers, directory: [], storage_devices: panelDevices};
         } else {
-            check(options.method === 'POST' && options.headers['X-Workbench-Node'] === 'fixture', 'Missing node API headers');
-            const payload = JSON.parse(options.body);
             const {action, location} = payload;
             calls.push(payload);
             if (action === 'refresh') data = {};
@@ -99,7 +96,7 @@ async function exerciseExplorer({section, check, tick, wait}) {
             }
             else if (action === 'storage-cloud-capacity') {
                 const name = payload.remote;
-                if (rejectCapacity && name === 'drive') return new Response(JSON.stringify({error: rejectCapacity}), {status: 500});
+                if (rejectCapacity && name === 'drive') return httpError(500, rejectCapacity);
                 if (name === 'drive' && !releaseCapacity) await new Promise(resolve => { releaseCapacity = resolve; });
                 data = {quota: name === 'drive' ? cloudQuota : {free: 8192}, sampled_at: Date.now()/1000};
                 capacitySnapshots[name] = {value: data, ttl_ms: 120000};
@@ -110,8 +107,8 @@ async function exerciseExplorer({section, check, tick, wait}) {
             }
             else if (action === 'storage-status') data = await new Promise(resolve => polls.push(resolve));
             else if (action === 'storage-copy') {
-                if (rejectCopy) return new Response(JSON.stringify({error: rejectCopy}), {status: 400});
-                publishBeforeCopyReply?.();
+                if (refuseCopy) return refuseCopy();
+                if (publishBeforeCopyReply) await publishBeforeCopyReply();
                 data = {job: ++copyNumber === 1 ? 'new' : 'new' + copyNumber};
             }
             else if (action === 'storage-cancel') data = {accepted: true};
@@ -133,10 +130,9 @@ async function exerciseExplorer({section, check, tick, wait}) {
                 } else if (searching) data.entries[0].object_id = 'object-2';
             } else throw new Error('Unexpected operation: ' + action);
         }
-        return new Response(JSON.stringify(data));
-    };
-    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once: true}));
-    const visit = key => document.querySelector('#main-nav [data-key=' + key + ']').click();
+        return data;
+    });
+    await ready();
     const toasts = () => document.getElementById('toast-stack').textContent;
     await waitFor(() => !document.getElementById('home-view').hidden, 'No node snapshot');
     visit('storage');
@@ -337,15 +333,17 @@ async function exerciseExplorer({section, check, tick, wait}) {
     const docsJob = {id: 'new2', phase: 'running', name: 'docs', target: '/work/docs', directory: true,
         stage: 'materialize', bytes: 3, total: 8};
     storageView.setStatusStream(true);
-    publishBeforeCopyReply = () => storageView.receiveStatus({jobs: [docsJob]});
+    // 状态先到，提交回执仍在路上。这时排入第二项，不能依赖下一帧状态才能启动。
+    publishBeforeCopyReply = () => new Promise(resolve => {
+        storageView.receiveStatus({jobs: [docsJob]});
+        releaseCopy = resolve;
+    });
     byId('pasteBtn').click();
     await waitFor(() => calls.filter(c => c.action === 'storage-copy').length === 2, 'Paste did not submit a bound copy');
     const boundCopy = calls.filter(c => c.action === 'storage-copy').at(-1);
     check(boundCopy.source.connection === 'bob' && boundCopy.source.source === peer.id
         && boundCopy.destination.source === 'local', 'Paste lost the pairing binding');
-    await tick();
     publishBeforeCopyReply = null;
-    storageView.setStatusStream(false);
     await waitFor(() => jobRow('docs', '传输中')?.textContent.includes('正在写入目标设备，3 B，共 8 B'),
         'Materializing an archive lost its stage when file byte counts arrived');
     await waitFor(() => row(panes()[0], 'sample.txt') && !byId('pasteBtn').disabled,
@@ -354,15 +352,27 @@ async function exerciseExplorer({section, check, tick, wait}) {
     check(!byId('pasteBtn').disabled && !byId('crossCopy').disabled,
         'One running transfer blocked a second submission from the same panel');
     // 有别的复制在进行时被拒绝，原因要说清楚，并留在队列里等它结束，不反复提交。
-    rejectCopy = '云盘 drive 已有复制任务正在进行，请等待其完成。';
+    const rejectCopy = '云盘 drive 已有复制任务正在进行，请等待其完成。';
+    refuseCopy = () => httpError(400, rejectCopy, {copy_conflict: true});
     const beforeReject = calls.filter(c => c.action === 'storage-copy').length;
     byId('crossCopy').click();
+    check(calls.filter(c => c.action === 'storage-copy').length === beforeReject, '提交回执返回前抢跑了第二项');
+    releaseCopy();
     await waitFor(() => toasts().includes(rejectCopy) && jobRow('sample.txt', '排队中')?.textContent.includes(rejectCopy), 'The backend conflict message was lost');
     storageView.receiveStatus({jobs: [{...docsJob, bytes: 4}]});
     await tick(20);
     check(calls.filter(c => c.action === 'storage-copy').length === beforeReject + 1, 'A refused copy was submitted again while the blocker was still running');
     textButton(jobRow('sample.txt', '排队中'), '取消排队').click();
-    rejectCopy = '';
+    refuseCopy = () => httpError(400, '禁止读取源文件');
+    byId('crossCopy').click();
+    await waitFor(() => toasts().includes('禁止读取源文件'), '拒绝原因没有显示');
+    check(!jobRow('sample.txt', '排队中'), '有另一项在运行就把权限拒绝误当成占用');
+    refuseCopy = () => httpError(500, '提交后中断', {copy_conflict: true});
+    byId('crossCopy').click();
+    await waitFor(() => toasts().includes('不确定「sample.txt」'), '执行结果不明却准备重发');
+    check(!jobRow('sample.txt', '排队中'), '请求处理失败后仍有自动重发项');
+    refuseCopy = null;
+    storageView.setStatusStream(false);
     const beforeSecond = polls.length;
     byId('crossCopy').click();
     await waitFor(() => polls.length > beforeSecond, 'The second concurrent copy was not accepted');
@@ -647,7 +657,7 @@ async function exerciseExplorer({section, check, tick, wait}) {
 }
 
 
-async function exerciseNativeExplorer({section, check, tick, wait}) {
+async function exerciseNativeExplorer({section, nav: visit, check, tick, wait, ready, panelApi}) {
     const byId = section('storage');
     const waitFor = wait(150);
     const local = {id:'local',kind:'local',name:'本机',path:'/work',status:'online'};
@@ -660,12 +670,11 @@ async function exerciseNativeExplorer({section, check, tick, wait}) {
     function objectEntry(name, reference, directory) {
         return {name,object:reference,location:{source:phone.id,connection:phone.connection,object:reference},directory,size:directory?null:5};
     }
-    window.fetch = async (url, options) => {
-        check(url === '/api/nodes', 'Unexpected API URL');
+    panelApi(async p => {
         let data;
-        if (!options.body) data = {local:{name:'本机',platform:'linux',capabilities:['storage.explicit-dispatch.v1']},csrf:'fixture',peers:[{endpoint:'phone',last_resources:{disks:[{path:'/data',name:'内部数据分区',total:100,available:80}]}}],directory:[],storage_devices:[local,phone]};
+        if (!p) data = {local:{name:'本机',platform:'linux',capabilities:['storage.explicit-dispatch.v1']},csrf:'fixture',peers:[{endpoint:'phone',last_resources:{disks:[{path:'/data',name:'内部数据分区',total:100,available:80}]}}],directory:[],storage_devices:[local,phone]};
         else {
-            const p = JSON.parse(options.body); calls.push(p);
+            calls.push(p);
             if (p.action === 'storage-sources') {
                 check(p.include_member_clouds===false,'First browse waited for member clouds');
                 await new Promise(resolve=>{finishSources=resolve;});
@@ -686,11 +695,11 @@ async function exerciseNativeExplorer({section, check, tick, wait}) {
                 } else data={path:location.path,parent:'/',breadcrumbs:[],entries:[],total:0,matched:0,next:null};
             } else throw new Error('Unexpected operation: '+p.action);
         }
-        return new Response(JSON.stringify(data));
-    };
-    await new Promise(resolve => document.addEventListener('DOMContentLoaded',resolve,{once:true}));
+        return data;
+    });
+    await ready();
     await waitFor(() => !document.getElementById('home-view').hidden,'No node snapshot');
-    document.querySelector('#main-nav [data-key=storage]').click();
+    visit('storage');
     const pane=()=>byId('panes').querySelector('.fx-pane');
     const row=name=>[...pane().querySelectorAll('[role="option"]')].find(e=>e.querySelector('.fx-name').textContent===name);
     const nav=name=>[...byId('rail').querySelectorAll('.fx-loc')].find(b=>b.querySelector('.grow').textContent===name);
@@ -749,22 +758,21 @@ async function exerciseNativeExplorer({section, check, tick, wait}) {
 }
 
 // 多选以后逐项提交：同一个云盘一次只交一项，被拒绝的留下原因，结果不明的不重发。
-async function exerciseSelection({section, check, tick, wait}) {
+async function exerciseSelection({section, nav: visit, check, tick, wait, ready, panelApi, httpError}) {
     const byId = section('storage');
     const waitFor = wait(150);
     const local = {id: 'local', kind: 'local', name: '本机', path: '/work', status: 'online', roots: ['/'], shortcuts: []};
     const drive = {id: 'remote/drive', kind: 'remote', name: '云盘', path: '', status: 'configured'};
     let names = ['a.txt', 'b.txt', 'c.txt', 'd.txt'], refuse = '', offline = false;
     const copies = [], jobs = [];
-    let releaseSubmit;
+    let releaseSubmit, finishBeforeReply = false;
     // The file list shows browser-local time, even when the API sends a UTC timestamp.
     const modified = new Date(2026, 11, 22, 23, 48, 1, 500).toISOString();
     const file = (folder, name, i) => ({name, path: folder + '/' + name, directory: false, size: (i + 1) * 1024, type: 'txt', modified});
-    window.fetch = async (url, options) => {
+    panelApi(async p => {
         let data;
-        if (!options.body) data = {local: {name: '本机', platform: 'linux', capabilities: []}, csrf: 'fixture', peers: [], directory: [], storage_devices: [local]};
+        if (!p) data = {local: {name: '本机', platform: 'linux', capabilities: []}, csrf: 'fixture', peers: [], directory: [], storage_devices: [local]};
         else {
-            const p = JSON.parse(options.body);
             if (p.action === 'storage-sources') data = {sources: [local, drive], available: true};
             else if (p.action === 'storage-cloud-summary') data = {remotes: [], capacities: {}};
             else if (p.action === 'storage-status') data = {jobs: jobs.map(job => ({...job}))};
@@ -777,17 +785,21 @@ async function exerciseSelection({section, check, tick, wait}) {
                 if (copies.length === 4) await new Promise(resolve => { releaseSubmit = resolve; });
                 if (offline) throw new TypeError('Failed to fetch');
                 check(!jobs.some(job => job.phase === 'running' && job.destination.source === p.destination.source), 'Two copies were sent to one cloud at the same time');
-                if (refuse && p.source.path.endsWith(refuse)) return new Response(JSON.stringify({error: '没有权限读取 ' + refuse}), {status: 400});
+                if (refuse && p.source.path.endsWith(refuse)) return httpError(400, '没有权限读取 ' + refuse);
                 const name = p.source.path.split('/').at(-1);
                 jobs.unshift({id: 'job' + copies.length, name, phase: 'running', directory: p.directory, source: p.source, destination: p.destination, bytes: 0, total: 10});
+                if (finishBeforeReply) {
+                    jobs[0].phase = 'complete';
+                    storageView.receiveStatus({jobs, dispatch_warning: '另一台设备的回执损坏'});
+                }
                 data = {job: jobs[0].id};
             } else throw new Error('Unexpected operation: ' + p.action);
         }
-        return new Response(JSON.stringify(data));
-    };
-    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once: true}));
+        return data;
+    });
+    await ready();
     await waitFor(() => !document.getElementById('home-view').hidden, 'No node snapshot');
-    document.querySelector('#main-nav [data-key=storage]').click();
+    visit('storage');
     const panes = () => [...byId('panes').querySelectorAll('.fx-pane')], list = () => panes()[0].querySelector('.fx-list');
     const rows = (pane = panes()[0]) => [...pane.querySelectorAll('[role="option"]')], nameOf = row => row.querySelector('.fx-name').textContent;
     const row = name => rows().find(item => nameOf(item) === name), chosen = () => rows().filter(item => item.getAttribute('aria-selected') === 'true').map(nameOf).join();
@@ -872,6 +884,15 @@ async function exerciseSelection({section, check, tick, wait}) {
     await waitFor(() => copies.length === 8 && job('d.txt', '传输中'), 'A remote receipt warning blocked local submissions');
     check(copies[7].source.path.endsWith('d.txt'), 'A missing job was submitted twice');
     await settle();
+
+    storageView.setStatusStream(true);
+    finishBeforeReply = true;
+    click('a.txt');
+    click('b.txt', {shiftKey: true});
+    byId('crossCopy').click();
+    await waitFor(() => document.querySelector('.toast-item:last-child')?.textContent === '2 项已复制到 云盘', '先到的完成推送未结算整组');
+    check(copies.length === 10 && side.textContent.includes('另一台设备的回执损坏'),
+        '先于回执到达的终态导致重复提交或清除了其他任务的警告');
 }
 
 const timing = {budget: 8000, timeout: 30000};

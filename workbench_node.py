@@ -1428,6 +1428,8 @@ class Handler(BaseHTTPRequestHandler):
             if data.get('action') not in ('storage-browse', 'storage-status', 'storage-results', 'storage-sources',
                                           'storage-cloud-summary', 'storage-cloud-capacity'):
                 self.node.panel_events.wake()
+        except wevia_storage.CopyConflict as error:
+            self.reply({'error': str(error), 'copy_conflict': True}, 400)
         except (OSError, ValueError, RuntimeError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
             self.reply({'error': str(error)}, 400)
 

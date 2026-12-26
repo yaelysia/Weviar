@@ -1,6 +1,7 @@
 //! Fixed-account native storage adapter. Only registered storage/content methods
 //! reach the existing storage runtime; remote callers cannot select an account.
 use super::Node;
+use crate::storage::CopyConflict;
 use crate::node::{self,mesh};
 use anyhow::{anyhow,bail,ensure,Context,Result};
 use serde_json::{json,Value};
@@ -13,7 +14,7 @@ use weviar_core::{identity::{MemberRef, json_hash},content::ContentOperation,
 pub(super) struct Provider {node:Weak<Node>}
 fn failure(e:impl std::fmt::Display)->RpcError {RpcError::unknown(ErrorCode::Internal,e.to_string())}
 fn control_failure(error: anyhow::Error) -> RpcError {
-    if error.is::<crate::storage::SlotsFull>() {
+    if matches!(error.downcast_ref(), Some(CopyConflict::SlotsFull)) {
         return RpcError::before(ErrorCode::CapabilityUnavailable, error.to_string());
     }
     for cause in error.chain() {
@@ -55,7 +56,7 @@ fn advance_attachments(
             Err(anyhow!("上次接收尚未取得回执，请核对原任务。"))
         } else { submit(i, id) };
         match result {
-            Err(e) if e.is::<crate::storage::SlotsFull>() => {
+            Err(e) if matches!(e.downcast_ref(), Some(CopyConflict::SlotsFull)) => {
                 durable(cursor,&json!({"next":i}))?;
                 return Ok(false);
             }
@@ -490,7 +491,7 @@ mod tests {
         durable(&cursor,&json!({"next":0}))?;
         assert!(!advance_attachments(&cursor,&ids,temp.path(),||Ok(true),|_,_|panic!())?);
         assert!(!advance_attachments(&cursor,&ids,temp.path(),||Ok(false),|i,id|{
-            if i==2 {return Err(crate::storage::SlotsFull.into());}
+            if i==2 {return Err(CopyConflict::SlotsFull.into());}
             launched.push(id.to_owned());Ok(())
         })?);
         assert_eq!(node::json_file(&cursor)?["next"],2);
@@ -510,7 +511,7 @@ mod tests {
 
     #[test]
     fn control_error_preserves_typed_before_and_unknown_boundary() {
-        let full=control_failure(crate::storage::SlotsFull.into());
+        let full=control_failure(CopyConflict::SlotsFull.into());
         assert_eq!(full.execution, ExecutionState::NotStarted);
         assert_eq!(full.code, ErrorCode::CapabilityUnavailable);
         let expected = RpcError::before(ErrorCode::DeadlineExceeded, "target stat timed out");

@@ -88,6 +88,26 @@ class NodePerformanceTest(unittest.TestCase):
             channel.request(native, self.port, '/api/node-info', timeout=1)
         child.wait(timeout=5)
 
+    def test_panel_only_queues_a_copy_refused_by_the_worker_slot(self):
+        source, target = self.root / 'file', self.root / 'out'
+        source.touch()
+        target.mkdir()
+        request = dict(action='storage-copy', source=dict(source='local', path=str(source)),
+                       destination=dict(source='local', path=str(target)))
+        headers = {'Origin': wb.ORIGIN, 'Content-Type': 'application/json', 'X-Workbench-Node': self.node.csrf}
+        connection = HTTPConnection('127.0.0.1', self.port, timeout=5)
+        self.addCleanup(connection.close)
+        self.node.storage.jobs['pending'] = {'pending': True}
+        with patch.object(wevia_storage, 'program', return_value='rclone'), \
+                patch.object(self.node.storage, 'query', return_value='{"IsDir":false}'):
+            for directory in (False, True):
+                connection.request('POST', '/api/nodes', json.dumps(dict(request, directory=directory)), headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 400)
+                error = json.load(response)
+                self.assertIn('来源类型已变化' if directory else '已有文件复制', error['error'])
+                self.assertIs(error.get('copy_conflict', False), not directory)
+
     def test_events_send_a_snapshot_then_just_the_changed_fields(self):
         connection = HTTPConnection('127.0.0.1', self.port, timeout=5)
         self.addCleanup(connection.close)

@@ -1458,6 +1458,7 @@ async function api(payload, {signal} = {}) {
     if (!response.ok) {
         const error = new Error(value?.error || '本机的织域没有完成这次请求。');
         error.status = response.status;
+        error.copyConflict = response.status === 400 && value?.copy_conflict === true;
         throw error;
     }
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('本机的织域返回了无效的响应。');

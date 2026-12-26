@@ -14,7 +14,13 @@ async function runScenario(exercise) {
     const id = name => document.getElementById(name);
     const section = prefix => name => id(prefix + '-' + name);
     const shown = node => Boolean(node && node.offsetParent !== null);
-    const check = (ok, message) => { if (!ok) throw Error(message); };
+    // 生产代码会捕获 fetch 失败，夹具里的断言仍须让用例失败。
+    function check(ok, message) {
+        if (ok) return;
+        const error = Error(message);
+        errors.push(error.stack);
+        throw error;
+    }
     const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
     const wait = (attempts = 100, delay = 10, describe = why => why) => async (condition, why) => {
         for (let i = 0; i < attempts; i++) {
@@ -23,19 +29,49 @@ async function runScenario(exercise) {
         }
         throw Error(describe(why || String(condition)));
     };
-    const find = (root, label) => [...root.querySelectorAll('button,a')].find(item => item.textContent.trim() === label);
+    const nav = key => document.querySelector('#main-nav [data-key=' + key + ']').click();
+    const agentItem = title => [...id('agents-list').querySelectorAll('.item')].find(row => row.querySelector('b').textContent === title);
+    const find = (root, label, visible = false) => [...root.querySelectorAll('button,a')]
+        .find(item => item.textContent.trim() === label && (!visible || shown(item)));
     const click = (root, label, visible = false) => {
-        const button = find(root, label);
-        check(button && !button.disabled && (!visible || shown(button)), '找不到可用的按钮：' + label);
+        const button = find(root, label, visible);
+        check(button && !button.disabled, '找不到可用的按钮：' + label);
         button.click();
     };
     const press = (root, label) => click(root, label, true);
-    try {
-        await exercise({id, section, shown, check, tick, wait, find, click, press});
-    } catch (error) {
-        errors.push(error.stack || String(error));
+    const ready = () => new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once: true}));
+    const loaded = () => new Promise(resolve => addEventListener('load', resolve, {once: true}));
+    const httpError = (status, error, fields) => new Response(JSON.stringify({error, ...fields}), {status});
+    function panelApi(handle) {
+        window.fetch = async (url, options = {}) => {
+            check(url === '/api/nodes', 'Unexpected node endpoint ' + url);
+            if (options.body) check(options.method === 'POST' && options.headers['X-Workbench-Node'] === 'fixture', 'Missing node API headers');
+            const data = await handle(options.body ? JSON.parse(options.body) : undefined, options);
+            return data instanceof Response ? data : new Response(JSON.stringify(data));
+        };
     }
-    if (!document.body) await new Promise(resolve => addEventListener('DOMContentLoaded', resolve, {once: true}));
+    function consoleApi(handle) {
+        window.fetch = async (url, options = {}) => {
+            const data = await handle(new URL(url, 'https://fixture.invalid'), options.body ? JSON.parse(options.body) : undefined, url);
+            return {ok: true, json: async () => data};
+        };
+    }
+    function panelEvents() {
+        let current;
+        window.EventSource = class {
+            constructor() { current = this.handlers = {}; }
+            addEventListener(name, handler) { this.handlers[name] = handler; }
+            close() {}
+        };
+        return (name, value) => current[name]({data: JSON.stringify(value)});
+    }
+    try {
+        await exercise({id, section, shown, check, tick, wait, find, click, press, ready, loaded,
+            nav, agentItem, httpError, panelApi, consoleApi, panelEvents});
+    } catch (error) {
+        if (errors.at(-1) !== error.stack) errors.push(error.stack || String(error));
+    }
+    if (!document.body) await ready();
     const result = errors.length ? 'UI_FAIL ' + errors.join('\n') : 'UI_PASS';
     if (window.reportReload) return window.reportReload(errors.length ? result : 'CONSOLE_PASS');
     document.body.textContent = result;

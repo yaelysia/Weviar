@@ -69,10 +69,15 @@ pub(super) fn discard(rt:&Runtime,request:&Value)->Result<Value> {
 pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
     let mut publishing = false;
     admit(rt,host,req,source_member,dest_member,&mut publishing).map_err(|error| {
-        // Keep the queue's typed capacity signal. After publication a worker
+        // Keep typed pre-admission conflicts. After publication a worker
         // may already own the copy, so never infer a rejection from an I/O error.
-        if publishing || error.is::<copy::SlotsFull>() { error }
-        else { native_client::before_submit(weviar_core::rpc::ErrorCode::Internal,error) }
+        if publishing || matches!(error.downcast_ref(), Some(copy::CopyConflict::SlotsFull)) { return error; }
+        let conflict = error.downcast_ref::<copy::CopyConflict>().cloned();
+        let refusal = native_client::before_submit(weviar_core::rpc::ErrorCode::Internal, error);
+        match conflict {
+            Some(reason) => refusal.context(reason),
+            None => refusal,
+        }
     })
 }
 
@@ -742,6 +747,8 @@ mod tests {
         let worker=File::create(folder.join("worker.lock"))?;
         worker.lock()?;
         assert!(discard(&rt,&req).is_err());
+        // A concurrent fork can retain the descriptor until exec.
+        worker.unlock()?;
         drop(worker);
         assert!(resumable(&rt.task_record(&id)?.unwrap()));
         assert!(folder.join("files/chunk").exists());
@@ -914,6 +921,7 @@ mod tests {
         let refusal=start(&rt,&host,&request,Some(member),None).unwrap_err();
         assert_eq!(refusal.downcast_ref::<weviar_core::rpc::RpcError>().unwrap().execution,
             weviar_core::rpc::ExecutionState::NotStarted);
+        assert!(matches!(refusal.downcast_ref(), Some(copy::CopyConflict::Occupied(_))));
         let error=refusal.to_string();
         assert!(error.contains("路径与其他织域传输占用重叠"),"{error}");
         assert!(!rt.folder().join(id).join("job.json").exists());

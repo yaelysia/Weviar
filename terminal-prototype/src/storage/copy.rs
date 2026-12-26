@@ -297,14 +297,21 @@ fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
     Ok(contains_path(a, b, true)? || contains_path(b, a, true)?)
 }
 
-#[derive(Debug)]
-pub(crate) struct SlotsFull;
-impl std::fmt::Display for SlotsFull {
-    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-        f.write_str("最多同时进行 2 个复制任务，请等待当前任务完成。")
+/// Only contention detected before publishing a job permits the panel to queue it again.
+#[derive(Clone, Debug)]
+pub(crate) enum CopyConflict {
+    SlotsFull,
+    Occupied(String),
+}
+impl std::fmt::Display for CopyConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SlotsFull => "最多同时进行 2 个复制任务，请等待当前任务完成。",
+            Self::Occupied(message) => message,
+        })
     }
 }
-impl std::error::Error for SlotsFull {}
+impl std::error::Error for CopyConflict {}
 
 pub(super) fn check_running(
     jobs: &[Value],
@@ -316,8 +323,16 @@ pub(super) fn check_running(
     let Some(job) = running.next() else {
         return Ok(());
     };
-    if running.next().is_some() { return Err(SlotsFull.into()); }
+    if running.next().is_some() { return Err(CopyConflict::SlotsFull.into()); }
+    check_occupied(job, remotes, source, target).map_err(|e| CopyConflict::Occupied(e.to_string()).into())
+}
 
+fn check_occupied(
+    job: &Value,
+    remotes: &[(&str, &str)],
+    source: &PathIdentity,
+    target: &PathIdentity,
+) -> Result<()> {
     for (remote, _) in cloud::scope(&job["source"], &job["destination"]) {
         ensure!(
             !remotes.iter().any(|(name, _)| *name == remote),
@@ -397,7 +412,7 @@ fn admit_source_proof(
                     || proofs_released(
                         &folder.join(job["id"].as_str().context("复制任务编号无效。")?)
                     ),
-                "对端正在此目录中验证复制路径，请稍后重试。"
+                CopyConflict::Occupied("对端正在此目录中验证复制路径，请稍后重试。".into())
             );
         }
     }
@@ -868,7 +883,7 @@ impl Runtime {
             let resource_table = self.reservations()?;
             if let Some(table) = &resource_table {
                 if [&source_identity, &target_identity].iter().any(|i| i.0 == "unverified:local") {
-                    ensure!(!table.busy()?, "无法验证本机资源占用路径。");
+                    ensure!(!table.busy()?, CopyConflict::Occupied("无法验证本机资源占用路径。".into()));
                 }
                 table.check(&local_claims, None)?;
             }

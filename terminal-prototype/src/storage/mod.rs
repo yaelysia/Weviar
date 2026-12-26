@@ -4,7 +4,7 @@ mod browse;
 pub mod cloud;
 mod controller;
 mod copy;
-pub(crate) use copy::SlotsFull;
+pub(crate) use copy::CopyConflict;
 pub(crate) mod dispatch_receipt;
 pub(crate) mod dispatch;
 pub(crate) mod remote_cloud;

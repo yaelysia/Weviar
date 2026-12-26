@@ -37,7 +37,7 @@ python -B tools/prepare-node-release.py status --revision <提交或标签>
 | 节点能力、管理、性能 | 按问题选 `tests.test_wevia_capabilities`、`tests.test_wevia_manage` 或 `tests.test_node_performance` 中的用例 |
 | 存储浏览、元数据、读写 | 按问题选 `tests.test_storage_browse`、`tests.test_storage_metadata`、`tests.test_wevia_storage` 或 `tests.test_native_http` 中的用例 |
 | 名册、项目同步、项目 Agent | `node::mesh::tests`、`tests.test_native_mesh`、`tests.test_project_agents_mcp`，项目 Agent 使用合成 App Server |
-| 界面 | 先按[前端界面规范](ui-guide.md)自查。从仓库根运行对应的 `tests/test_*.cjs`。需要完整界面回归时使用 `python -B tools/test-ui.py`。浏览器用例复用 `tests/browser.cjs` 的 `pageTest`，在真实页面上替换网络边界。用 `CHROME_BIN` 指定 Chrome/Chromium，`--group browser` 单跑浏览器组 |
+| 界面 | 先按[前端界面规范](ui-guide.md)自查。从仓库根运行对应的 `tests/test_*.cjs`。需要完整界面回归时使用 `python -B tools/test-ui.py`。浏览器用例复用 `tests/browser.cjs` 的 `pageTest`，在真实页面上替换网络边界。用 `panelApi` 验证节点路由、POST 与当前令牌，用 `consoleApi` 模拟协作台，用 `panelEvents` 交付状态帧。场景里的 `check` 失败即使被页面捕获也会报错。用 `CHROME_BIN` 指定 Chrome/Chromium，`--group browser` 单跑浏览器组 |
 | 手头已有的发行 ZIP | `python -B tools/test-node-package.py <ZIP> --smoke --require-rclone`。修改冒烟脚本的判断时，可用这个入口直接复现 |
 | 实际发行包的完整验收 | 用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建。`tools/test-node-package.py` 验证启动、页面资源、资源采样、存储、终端和更新，Linux CI 用 `--browser` 验证实际 HTTP 页面 |
 

@@ -350,7 +350,7 @@ impl Table {
             }
             for a in &occupied {
                 for b in claims {
-                    ensure!(!a.conflict(b)?, "路径与其他织域传输占用重叠，请稍后重试。");
+                    ensure!(!a.conflict(b)?, copy::CopyConflict::Occupied("路径与其他织域传输占用重叠，请稍后重试。".into()));
                 }
             }
         }
