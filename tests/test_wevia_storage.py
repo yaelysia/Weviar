@@ -129,7 +129,7 @@ class StorageTest(unittest.TestCase):
     def test_peer_browse_reuses_real_sftp_subsystem_across_uncached_directories(self):
         """The fixture is a real Rclone SFTP subsystem over the SSH pipe contract."""
         import wevia_browse_pool as pool
-        from http.client import HTTPConnection
+        from tests.ports import loopback_request
 
         executable = shutil.which('rclone')
         with tempfile.TemporaryDirectory() as folder:
@@ -172,13 +172,9 @@ class StorageTest(unittest.TestCase):
                         self.assertEqual(result['entries'][0]['path'], '/' + name + '/' + name + '.txt')
                     self.assertEqual(calls.read_text().splitlines(), ['sftp'])
                     reader = api.browse_pool.workers[source][1]
-                    connection = HTTPConnection('127.0.0.1', reader.port, timeout=5)
-                    try:
-                        connection.request('POST', '/operations/list', b'{}',
-                                           {'Content-Type': 'application/json'})
-                        self.assertEqual(connection.getresponse().status, 401)
-                    finally:
-                        connection.close()
+                    status, _, _ = loopback_request(reader.port, 'POST', '/operations/list', b'{}',
+                                                    {'Content-Type': 'application/json'}, timeout=5)
+                    self.assertEqual(status, 401)
 
                     # Oversized replies must still use the existing CLI listing
                     # and preserve its metadata rather than dropping entries.

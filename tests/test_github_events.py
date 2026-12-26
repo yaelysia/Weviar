@@ -8,13 +8,12 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 import github_events as github
-from tests.ports import start_server
+from tests.ports import loopback_request, start_server
 
 
 def schema_before(version):
@@ -429,15 +428,10 @@ class GithubEventCheck(unittest.TestCase):
             body = json.dumps({'repository': {'full_name': 'Owner/Project', 'id': repo_id},
                                **(fields or {'action': 'synchronize', 'pull_request': {'number': 42}})}).encode()
             digest = hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
-            client = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
-            try:
-                client.request('POST', '/github/webhooks/owner/project', body, {'Content-Type': 'application/json',
-                    'X-GitHub-Event': event, 'X-GitHub-Delivery': str(uuid4()), 'X-Hub-Signature-256': 'sha256=' + digest})
-                response = client.getresponse()
-                response.read()
-                return response.status
-            finally:
-                client.close()
+            status, _, _ = loopback_request(server.server_port, 'POST', '/github/webhooks/owner/project', body, {
+                'Content-Type': 'application/json', 'X-GitHub-Event': event, 'X-GitHub-Delivery': str(uuid4()),
+                'X-Hub-Signature-256': 'sha256=' + digest})
+            return status
 
         self.assertEqual(deliver('pull_request', key='wrong-key'), 401)
         self.assertEqual(deliver('pull_request', repo_id=444), 403)

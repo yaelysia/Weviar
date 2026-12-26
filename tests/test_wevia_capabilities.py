@@ -1,7 +1,6 @@
 """Exercise the real node and dashboard RPCs with isolated local SSH and Claude fixtures."""
 import base64
 from contextlib import contextmanager, ExitStack
-from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -20,7 +19,7 @@ import wevia_claude
 import workbench_node
 import wevia_directory
 from wevia_loopback import account_name
-from tests.ports import console_home, serving
+from tests.ports import console_home, loopback_request, source_node_port
 from tests.ssh_fixture import ssh_key, start_sshd
 
 
@@ -166,27 +165,18 @@ class WeviaDirectoryTest(unittest.TestCase):
                 node.local = lambda node=node, ep=ep: {
                     'endpoint': ep, 'name': node.device.get('name') or ep[0],
                     'platform': 'linux', 'capabilities': [], 'version': '1', 'protocol': 1, 'mode': 'node'}
-            server = stack.enter_context(workbench_node.NodeServer(('127.0.0.1', 0), workbench_node.Handler))
-            server.node = right
-            server.service_actions = lambda: None
-            port = server.server_port
-            stack.enter_context(patch.object(workbench_node, 'PORT', port))
-            stack.enter_context(serving(server))
+            port = stack.enter_context(source_node_port(right))
             calls = []
             legacy = False
 
             def exchange(path, data=None):
                 directory = path == '/api/directory'
                 calls.append(path)
-                conn = HTTPConnection('127.0.0.1', port, timeout=2)
-                try:
-                    conn.request('POST' if directory else 'GET', path, json.dumps(data).encode() if data else None,
-                                 {'Content-Type': 'application/json'} if directory else {})
-                    response = conn.getresponse()
-                    self.assertEqual(response.status, 200)
-                    data = json.load(response)
-                finally:
-                    conn.close()
+                status, response, _ = loopback_request(
+                    port, 'POST' if directory else 'GET', path, json.dumps(data).encode() if data else None,
+                    {'Content-Type': 'application/json'} if directory else {}, timeout=2)
+                self.assertEqual(status, 200)
+                data = json.loads(response)
                 if legacy and not directory:
                     del data['directory_digest']
                 return data

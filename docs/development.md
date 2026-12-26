@@ -65,7 +65,7 @@ CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Nod
 - Windows 旧安装迁移用 `tests/test_wevia_update.py` 的临时安装槽、合成发行源和 `check_powershell`。原生命令保留退出码及两路 UTF-8 输出，GitHub CLI 在禁用提示的子进程中只取成功输出。两者共用超时回收，升级失败时通过真实启动器核对运行版本与原状态目录。
 - 前端快速回归每次并行运行两个独立的 Node 进程，浏览器脚本逐个执行。由 `tests/frontend.cjs` 的 `controls()` 隔离元素和事件，`loadScripts` 加载页面脚本，异步用例交给 `checkAsync` 验证是否真正结束。模拟请求在 10 秒内没有完成会报错。实际布局、滚动和浏览器焦点另用 Chrome 验证。
 - 协作台的工具详情与任务输出共用 `session-ui.js` 的 `openExecution`。继续读取时只追加新文本，切换详情后原请求不能再改写内容和按钮。工具读完隐藏按钮，任务读完仍可刷新。回归见 `tests/test_session_async.cjs`。
-- 本地 HTTP 夹具由 `tests/ports.py` 管理回环端口、线程和关闭顺序。协作台测试复用 `tests/test_dashboard.py` 的 `console_server`、`CONSOLE_AUTH` 和 `write_headers`，实际校验控制台实例凭据、HTTPS 来源和 CSRF。
+- 本地 HTTP 夹具由 `tests/ports.py` 管理回环端口、线程和关闭顺序。源码节点用 `source_node_port` 在临时端口响应，普通单次请求用 `loopback_request` 读完正文并归还连接。验证推送、连接复用和中途关闭时，测试自行控制套接字。协作台测试复用 `tests/test_dashboard.py` 的 `console_server`、`CONSOLE_AUTH` 和 `write_headers`，实际校验控制台实例凭据、HTTPS 来源和 CSRF。
 - 控制台 TLS 与定位测试使用 `tests/ports.py` 的 `console_identity()` 或 `console_home()` 隔离用户目录。`tools/test-node.py` 会给两个桌面平台传入本次构建的会话服务路径，验证浏览器和 Agent 能续接同一会话。
 - 协作台项目测试复用 `tests/test_dashboard.py` 的 `ProjectCase`，只在个别用例中需要项目时调用 `workbench(self)`。同步测试可用 `SyncCase` 或在指定步骤进入 `fixture.local_transfers()`。这些夹具在登记项目之前就注册清理，初始化失败也会还原状态和传输函数。
 - `tests/test_native_mesh.py` 的 `MeshNode.group` 与 `CatalogNode.group` 为每组进程分配一个临时路由目录，所有节点结束后再清理。传输用例用 `MeshNode.storage_group` 取得本次构建的 Rclone，先设置夹具再启动。只需成员通道时使用 `CatalogNode`，它不启动 SSH 服务。

@@ -1,6 +1,5 @@
 """Use local release fixtures and temporary listeners to exercise node upgrades."""
 import hashlib
-from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -21,7 +20,7 @@ import zipfile
 import wevia_update as update
 from wevia_platform import ARCH
 import workbench_node
-from tests.ports import free_port, http_server, serving
+from tests.ports import free_port, http_server, loopback_request, serving
 
 
 # The Python and PowerShell compatibility updaters belong to stable-only
@@ -400,16 +399,11 @@ class WeviaUpdateTest(unittest.TestCase):
                     for method, path, status in [('GET', '/api/node-info', 200), ('GET', '/api/node-health', 200),
                                                  ('GET', '/api/nodes', 503), ('POST', '/api/nodes', 503)]:
                         with self.subTest(method=method, path=path):
-                            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=2)
-                            try:
-                                connection.request(method, path)
-                                response = connection.getresponse()
-                                self.assertEqual(response.status, status)
-                                if status == 200:
-                                    health = json.load(response)
-                                    self.assertEqual((health['version'], health['endpoint']), (update.VERSION, ENDPOINT))
-                            finally:
-                                connection.close()
+                            code, body, _ = loopback_request(server.server_port, method, path, timeout=2)
+                            self.assertEqual(code, status)
+                            if status == 200:
+                                health = json.loads(body)
+                                self.assertEqual((health['version'], health['endpoint']), (update.VERSION, ENDPOINT))
                     server.node.local.assert_not_called()
                     server.node.directory_tick.assert_not_called()
 

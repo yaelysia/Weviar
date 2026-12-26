@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import dashboard
 import wevia_console
-from tests.ports import console_identity, serving
+from tests.ports import console_identity, loopback_request, serving
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -73,13 +73,9 @@ class ConsoleProxyTest(unittest.TestCase):
         self.stack.callback(value.close)
         return value
 
-    def request(self,proxy,path='/',method='GET',body=None,headers=None):
-        connection=HTTPConnection('127.0.0.1',int(proxy.url.rsplit(':',1)[1]),timeout=6)
-        try:
-            connection.request(method,path,body,headers or {})
-            response=connection.getresponse()
-            return response.status,response.read(),response.headers
-        finally:connection.close()
+    def request(self, proxy, path='/', method='GET', body=None, headers=None):
+        return loopback_request(int(proxy.url.rsplit(':', 1)[1]), method, path, body, headers, timeout=6)
+
     def test_pin_and_ca_fail_before_any_http_credential_or_body(self):
         other=wevia_console.Identity(self.state)
         for change in ({'leaf_der':other.value['leaf_der']},{'ca_der':other.value['ca_der']}):

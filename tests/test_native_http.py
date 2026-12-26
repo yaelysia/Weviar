@@ -13,7 +13,7 @@ import time
 import unittest
 
 from tests import wait_for
-from tests.ports import console_home, free_port, serve_http, serving
+from tests.ports import console_home, free_port, loopback_request, serve_http, serving
 
 
 def completed_copy(read, job, *, seconds, interval=.05):
@@ -177,17 +177,13 @@ class NodeFixture:
         return '\n'.join(output) or '(no node or transfer output)'
 
     def request(self, method, path, body=None, headers=None, timeout=3):
-        conn = HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
-            conn.request(method, path, body, headers or {})
-            res = conn.getresponse()
-            return res.status, res.read()
+            status, data, _ = loopback_request(self.port, method, path, body, headers, timeout=timeout)
+            return status, data
         except (OSError, HTTPException) as error:
             if hasattr(error, 'add_note'):
                 error.add_note(f'{method} {path}, node exit={self.child.poll()}\n{self.diagnostics()}')
             raise
-        finally:
-            conn.close()
 
     def await_get(self, path, status, matches=lambda data: True):
         deadline = time.monotonic() + 12

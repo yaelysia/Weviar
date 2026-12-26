@@ -1,5 +1,5 @@
 """Authenticated node MCP discovery, task dispatch and detached worker ownership."""
-from tests.ports import serve_http, start_server
+from tests.ports import loopback_request, serve_http, start_server
 import json
 import os
 import subprocess
@@ -77,7 +77,6 @@ class NodeDispatchTest(fixtures.ProjectCase):
         import github_events as github
         import hashlib
         import hmac
-        from http.client import HTTPConnection
         config={'repository_id':321,'secret':'fixture-signing-key','events':['issues']}
         (wb.STATE/github.CONFIG).write_text(json.dumps({'owner/project':config}),encoding='utf-8')
         session=wb.state(self.route)['session_id']
@@ -111,16 +110,10 @@ class NodeDispatchTest(fixtures.ProjectCase):
             payload=json.dumps({'repository':{'id':321,'full_name':'owner/project'},'action':'closed','issue':{'number':7}}).encode()
             delivery=str(uuid.uuid4())
             def deliver(secret):
-                client=HTTPConnection('127.0.0.1',receiver.server_port,timeout=3)
-                try:
-                    client.request('POST','/github/webhooks/owner/project',payload,{
-                        'Content-Type':'application/json','X-GitHub-Event':'issues','X-GitHub-Delivery':delivery,
-                        'X-Hub-Signature-256':'sha256='+hmac.new(secret.encode(),payload,hashlib.sha256).hexdigest()})
-                    result=client.getresponse()
-                    result.read()
-                    return result.status
-                finally:
-                    client.close()
+                status, _, _ = loopback_request(receiver.server_port, 'POST', '/github/webhooks/owner/project', payload, {
+                    'Content-Type': 'application/json', 'X-GitHub-Event': 'issues', 'X-GitHub-Delivery': delivery,
+                    'X-Hub-Signature-256': 'sha256=' + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()})
+                return status
             self.assertEqual(deliver('bad-key'),401)
             self.assertEqual(deliver(config['secret']),204)
             self.assertEqual(deliver(config['secret']),204)

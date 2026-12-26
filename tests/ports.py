@@ -1,6 +1,7 @@
 """Disposable loopback HTTP servers and reserved ports for external programs."""
 import atexit
 from contextlib import closing, contextmanager, ExitStack
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from itertools import cycle, islice
 import os
@@ -44,6 +45,29 @@ def start_server(cleanup, server):
     cleanup(stack.close)
     stack.enter_context(server)
     return stack.enter_context(serving(server))
+
+
+def loopback_request(port, method, path, body=None, headers=None, *, timeout=3):
+    """One complete response. Stream and connection-reuse tests own their sockets."""
+    with closing(HTTPConnection('127.0.0.1', port, timeout=timeout)) as connection:
+        connection.request(method, path, body, headers or {})
+        result = connection.getresponse()
+        return result.status, result.read(), result.headers
+
+
+@contextmanager
+def source_node_port(node):
+    """Serve the Python node API without the background discovery loop."""
+    import workbench_node as wb
+    with wb.NodeServer(('127.0.0.1', 0), wb.Handler) as server, ExitStack() as state:
+        server.node = node
+        server.trial_slot = None
+        server.service_actions = lambda: None
+        port = server.server_port
+        state.enter_context(patch.object(wb, 'PORT', port))
+        state.enter_context(patch.object(wb, 'ORIGIN', f'http://127.0.0.1:{port}'))
+        with serving(server):
+            yield port
 
 
 @contextmanager
