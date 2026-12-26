@@ -278,6 +278,7 @@ impl Runtime {
         self.pool.reap();
         self.sftp_paths.reap();
         self.read_cache.reap();
+        self.browse_cache.reap();
         let _ = self.reservations();
     }
     pub fn recover_helpers(&self, host: &impl Host) {

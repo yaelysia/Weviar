@@ -182,7 +182,7 @@ pub unsafe extern "C" fn wevia_storage_view_page(
         let index = index.as_ref()?;
         let view = view.as_ref()?;
         let boundary: Option<listing::Boundary> = ffi::decode(after)?;
-        view.rows(index, boundary.as_ref(), consumed, limit).ok()
+        view.page(index, boundary.as_ref(), consumed, limit).ok()
     })
 }
 

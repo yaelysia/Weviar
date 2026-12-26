@@ -2,7 +2,6 @@
 //! ordered views are constructed in a B-tree, never an unbounded external sort.
 use super::listing::{self, Boundary, Column, Entry};
 use rusqlite::{params, Connection, Row};
-use std::cmp::Ordering as Cmp;
 use std::io::{self, BufRead};
 use std::sync::{atomic::{AtomicUsize,Ordering}, Arc, Mutex, Once};
 
@@ -155,9 +154,9 @@ impl Index {
             let mut insert=db.prepare("INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?)").map_err(error)?;
             for entry in listing::read_entries(reader) {
                 let entry=entry?;
-                let key=entry.modification_key();
+                let key=entry.modification_key("");
                 insert.execute(params![count as i64,entry.name,entry.folded,entry.directory,entry.extension,entry.size,
-                    entry.modified,entry.object_id,entry.ambiguous,key.unwrap_or(""),key.is_some()]).map_err(error)?;
+                    entry.modified,entry.object_id,entry.ambiguous,key.as_deref().unwrap_or(""),key.is_some()]).map_err(error)?;
                 count+=1;
             }
         }
@@ -247,30 +246,11 @@ impl View {
             "SELECT {FIELDS} FROM positions LEFT JOIN snapshot.entries USING(seq)
              WHERE pos BETWEEN ? AND ? ORDER BY pos"
         )).map_err(error)?;
-        let mut start = 0;
-        if let Some(key) = after {
-            let mut bound = |mut low: usize, mut high: usize, upper: bool| -> io::Result<usize> {
-                while low < high {
-                    let mid = low + (high - low) / 2;
-                    let row = entries.query_row([mid + 1; 2], row_entry).map_err(error)?;
-                    let order = self.column.compare_boundary(&row, key, self.descending);
-                    if order == Cmp::Less || (upper && order == Cmp::Equal) {
-                        low = mid + 1;
-                    } else {
-                        high = mid;
-                    }
-                }
-                Ok(low)
-            };
-            let mut end = self.count;
-            if consumed != 0 {
-                start = bound(0, end, false)?;
-                end = end.min(start.saturating_add(consumed));
-            }
-            start = bound(start, end, true)?;
-        }
-        let end = self.count.min(start.saturating_add(limit));
-        let rows = entries.query_map([start + 1, end], row_entry).map_err(error)?;
+        let range = listing::window(self.count, after, consumed, limit, |pos, key| {
+            let row = entries.query_row([pos + 1; 2], row_entry).map_err(error)?;
+            Ok::<_, io::Error>(self.column.compare_boundary(&row, key, self.descending, ""))
+        })?;
+        let rows = entries.query_map([range.start + 1, range.end], row_entry).map_err(error)?;
         rows.map(|r| r.map_err(error)).collect()
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    listing::{self, Boundary, Column, Entry, Index, PageRows, View},
+    listing::{self, Boundary, Column, Entry, Index, View},
     locations::{self, Location},
     native,
     path_names::casefold,
@@ -12,7 +12,6 @@ use blake2::{
     Blake2sVar,
 };
 use serde_json::{json, Value};
-use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::io::BufReader;
 use std::path::Path;
@@ -30,10 +29,34 @@ type Key = (String, String, String);
 #[derive(Default)]
 struct Snapshot {
     loaded: Option<(Index, Charge)>,
-    views: VecDeque<((String, String, bool), View)>,
+    views: VecDeque<((String, Column, bool), View)>,
     time: Option<Instant>,
     stream_bytes: Option<u64>,
 }
+impl Snapshot {
+    fn fresh(&self) -> bool {
+        self.time.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+    }
+
+    fn page(&mut self, key: (String, Column, bool), after: Option<&Boundary>, consumed: usize, limit: usize)
+        -> Result<listing::Page>
+    {
+        let index = &self.loaded.as_ref().context("目录索引尚未就绪。")?.0;
+        let cached = self.views.iter().position(|(k, _)| *k == key).and_then(|i| self.views.remove(i));
+        let view = match cached {
+            Some((_, view)) => view,
+            None => {
+                if self.views.len() == 2 { self.views.pop_front(); }
+                index.view(&key.0, key.1, key.2)?
+            }
+        };
+        let entries = view.page(index, after, consumed, limit)?;
+        let page = listing::Page { total: index.len(), matched: view.len(), entries };
+        self.views.push_back((key, view));
+        Ok(page)
+    }
+}
+
 struct Charge(Arc<AtomicUsize>, usize);
 impl Drop for Charge {
     fn drop(&mut self) {
@@ -79,12 +102,41 @@ impl Cache {
         charge.1 += bytes;
         true
     }
+    fn index(&self, owner: &Cached, file: &mut std::fs::File, try_memory: bool) -> Result<Option<(Index, Charge)>> {
+        use std::io::Seek;
+        if try_memory {
+            let mut charge = Charge(Arc::clone(&self.used), 0);
+            if let Some(index) = Index::load(BufReader::new(&*file), BUDGET, |n| self.reserve(owner, &mut charge, n))? {
+                return Ok(Some((index, charge)));
+            }
+        }
+        let mut charge = Charge(Arc::clone(&self.used), 0);
+        if !self.reserve(owner, &mut charge, super::disk_listing::MEMORY) {
+            return Ok(None);
+        }
+        loop {
+            file.rewind()?;
+            match Index::disk(BufReader::new(&*file)) {
+                Ok(Some(index)) => return Ok(Some((index, charge))),
+                Ok(None) if self.reclaim_disk(owner) => continue,
+                _ => return Ok(None),
+            }
+        }
+    }
+
     fn reclaim_disk(&self, owner:&Cached)->bool {
         let mut keys=self.keys.lock().unwrap();
         let Some(index)=keys.iter().position(|(_,entry)| !Arc::ptr_eq(entry,owner)
             && Arc::strong_count(entry)==1 && entry.try_lock().is_ok_and(|s|s.loaded.as_ref().is_some_and(|(i,_)|i.is_disk()))) else {return false};
         keys.remove(index);
         true
+    }
+    // A stale listing is never served. Release it on the node tick even if
+    // nobody opens this folder again. Never wait for a scan with keys locked.
+    pub(super) fn reap(&self) {
+        self.keys.lock().unwrap().retain(|(_, entry)| {
+            Arc::strong_count(entry) > 1 || entry.try_lock().map_or(true, |snap| snap.fresh())
+        });
     }
     pub fn clear(&self) { self.keys.lock().unwrap().clear(); }
     pub fn forget(&self, source: &str) { self.keys.lock().unwrap().retain(|((s,_,_),_)| s != source); }
@@ -253,126 +305,64 @@ impl Runtime {
             .map(|k| self.browse_cache.folder(k, refresh))
             .unwrap_or_default();
         let mut snap = owner.lock().unwrap();
-        let view_key = (query.clone(), sort.to_owned(), desc);
-        let stream_result = if snap.loaded.is_none()
-            || snap
-                .time
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
-        {
+        let stream_result = if snap.loaded.is_none() || !snap.fresh() {
             snap.loaded = None;
             snap.views.clear();
-            let listing = if let Some(pool_id) = pool_id.as_deref() {
-                self.pool.listing(
-                    &loc.source,
-                    pool_id,
-                    &exe,
-                    &env,
-                    &loc.argument,
-                    loc.windows_peer(),
-                )?
+            let mut charge = Charge(Arc::clone(&self.browse_cache.used), 0);
+            let source = if let Some(pool_id) = pool_id.as_deref() {
+                self.pool.listing(&loc.source, pool_id, &exe, &env, &loc.argument, loc.windows_peer())?
+                    .map(native::Source::rclone)
             } else {
-                native::local_listing(&loc, &env, &exe, BUDGET, standard_local)?
+                native::local_listing(&loc, &env, &exe, standard_local, BUDGET,
+                    |n| self.browse_cache.reserve(&owner, &mut charge, n))?
             };
-            let mut file = match listing {
-                Some(f) => f,
-                None => rclone::query(
-                    &exe,
-                    &env,
-                    "lsjson",
-                    &[&loc.argument],
-                    &["--no-mimetype", "--max-depth=1"],
-                )?,
+            let source = match source {
+                Some(source) => source,
+                None => native::Source::rclone(rclone::query(&exe, &env, "lsjson", &[&loc.argument],
+                                                            &["--no-mimetype", "--max-depth=1"])?),
             };
-            let size = file.metadata()?.len();
-            let retry = snap.stream_bytes == Some(size)
-                && snap
-                    .time
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-            if key.is_some()
-                && (!configured || rclone::config_key(&exe, &Env::new()) == config)
-                && !retry
-            {
-                use std::io::Seek;
-                // Release the failed in-memory charge before reserving the
-                // disk backend's fixed page-cache envelope.
-                if size <= BUDGET as u64 {
-                    let mut charge = Charge(Arc::clone(&self.browse_cache.used), 0);
-                    if let Some(index) = Index::load(BufReader::new(&file), BUDGET, |n| {
-                        self.browse_cache.reserve(&owner, &mut charge, n)
-                    })? {
-                        snap.loaded = Some((index, charge));
+            let mut fallback = None;
+            let mut retry = false;
+            let index = match source {
+                native::Source::Memory(index) => Some((Index::Memory(index), charge)),
+                native::Source::File { mut file, try_memory } => {
+                    drop(charge);
+                    let size = file.metadata()?.len();
+                    retry = snap.stream_bytes == Some(size) && snap.fresh();
+                    let index = if !retry && key.is_some() && (!configured || rclone::config_key(&exe, &Env::new()) == config) {
+                        self.browse_cache.index(&owner, &mut file, try_memory && size <= BUDGET as u64)?
+                    } else {
+                        None
+                    };
+                    if index.is_none() {
+                        fallback = Some((file, size));
                     }
+                    index
                 }
-                if snap.loaded.is_none() {
-                    let mut charge = Charge(Arc::clone(&self.browse_cache.used), 0);
-                    if self.browse_cache.reserve(&owner, &mut charge, super::disk_listing::MEMORY) {
-                        loop {
-                            file.rewind()?;
-                            match Index::disk(BufReader::new(&file)) {
-                                Ok(Some(index))=>{snap.loaded=Some((index,charge));break;}
-                                Ok(None) if self.browse_cache.reclaim_disk(&owner)=>continue,
-                                _=>break,
-                            }
-                        }
-                    }
-                }
-                let current = if loc.source=="local" {rclone::stamp(Path::new(&loc.path)).ok()}
-                    else if let Some(peer)=&loc.peer {rclone::config_key(&exe,&env).and_then(|c|self.peer_cache_key(peer,&c))}
-                    else {rclone::config_key(&exe,&Env::new())};
-                if key.as_ref().map(|k|&k.2) != current.as_ref() {
-                    snap.views.clear();snap.loaded=None;
-                    anyhow::bail!("存储目录或连接已变化，请刷新后重试。");
-                }
-                snap.time = Some(Instant::now());
-                snap.stream_bytes = snap.loaded.is_none().then_some(size);
+            };
+            // Revalidate before publishing a cached view or answering from a streamed file.
+            if let Some((_, _, expected)) = &key {
+                let current = if loc.source == "local" { rclone::stamp(Path::new(&loc.path)).ok() }
+                    else if let Some(peer) = &loc.peer { rclone::config_key(&exe, &env).and_then(|c| self.peer_cache_key(peer, &c)) }
+                    else { rclone::config_key(&exe, &Env::new()) };
+                ensure!(Some(expected) == current.as_ref(), "存储目录或连接已变化，请刷新后重试。");
             }
-            if snap.loaded.is_none() {
-                use std::io::Seek;
-                file.rewind()?;
-                Some(listing::stream_page(
-                    BufReader::new(file),
-                    &query,
-                    col,
-                    desc,
-                    after.as_ref(),
-                    consumed,
-                    page_size + 1,
-                )?)
-            } else {
-                None
-            }
+            snap.loaded = index;
+            snap.stream_bytes = fallback.as_ref().map(|(_, size)| *size);
+            if !retry { snap.time = Some(Instant::now()); }
+            fallback
         } else {
             None
         };
-        let (total, matched, rows) = if let Some(result) = stream_result {
-            (result.total, result.matched, PageRows::Owned(result.entries))
+        let listing::Page { total, matched, entries } = if let Some((mut file, _)) = stream_result {
+            use std::io::Seek;
+            file.rewind()?;
+            listing::stream_page(BufReader::new(file), &query, col, desc, after.as_ref(), consumed, page_size + 1)?
         } else {
-            let snapshot = &mut *snap;
-            let index = &snapshot.loaded.as_ref().unwrap().0;
-            let previous = snapshot
-                .views
-                .iter()
-                .position(|(k, _)| k == &view_key)
-                .and_then(|i| snapshot.views.remove(i));
-            let view = match previous {
-                Some((_, v)) => v,
-                None => {
-                    if snapshot.views.len() == 2 {
-                        snapshot.views.pop_front();
-                    }
-                    index.view(&query, col, desc)?
-                }
-            };
-            let n = view.len();
-            let rows = view.rows(index, after.as_ref(), consumed, page_size + 1)?;
-            snapshot.views.push_back((view_key, view));
-            (index.len(), n, rows)
-        };
-        let mut page = match rows {
-            PageRows::Borrowed(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed, page_size),
-            PageRows::Owned(v) => render(&v, col, &loc, &id, legacy, after.as_ref(), consumed, page_size),
+            snap.page((query, col, desc), after.as_ref(), consumed, page_size + 1)?
         };
         drop(snap);
+        let mut page = render(&entries, col, &loc, &id, legacy, after.as_ref(), consumed, page_size);
         native::mark_unaddressable(&loc, &env, &exe, &mut page.0, standard_local)?;
         let project_path = (req["project_directory"] == true)
             .then(|| super::project_path::selected_directory(self, &exe, &env, &loc).ok());
@@ -436,7 +426,7 @@ fn cursor(a: &Value, view: &str, col: Column, legacy: bool) -> Option<(Option<Bo
 }
 
 fn render(
-    rows: &[impl Borrow<Entry>],
+    rows: &[Entry],
     col: Column,
     loc: &Location,
     view: &str,
@@ -455,7 +445,7 @@ fn render(
             }
     };
     let mut entries = Vec::with_capacity(rows.len().min(page_size));
-    for e in rows.iter().take(page_size).map(Borrow::borrow) {
+    for e in rows.iter().take(page_size) {
         let mut item = json!({"name":e.name,"type":e.extension,"size":e.size,"directory":e.directory,
         "modified":e.modified,"path":locations::join(&loc.path,&e.name,loc.source=="local")});
         if e.ambiguous {
@@ -467,7 +457,7 @@ fn render(
     }
     let mut cursor = Value::Null;
     if rows.len() > page_size {
-        let (last, following) = (rows[page_size - 1].borrow(), rows[page_size].borrow());
+        let (last, following) = (&rows[page_size - 1], &rows[page_size]);
         let dup = same(last, following);
         if legacy && !dup {
             cursor = json!([last.directory, last.name]);
@@ -487,7 +477,6 @@ fn render(
                 let count = rows[..page_size]
                     .iter()
                     .rev()
-                    .map(Borrow::borrow)
                     .take_while(|e| same(last, e) && last.object_id == e.object_id)
                     .count();
                 cursor["consumed"] = json!(if earlier {
@@ -508,6 +497,20 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn expired_snapshot_releases_its_charge_after_the_last_reader() {
+        let cache = Cache::default();
+        let entry = cache.folder(&("local".into(), "/synthetic".into(), "stamp".into()), false);
+        let mut charge = Charge(Arc::clone(&cache.used), 0);
+        let index = Index::load(&b"[]"[..], BUDGET, |n| cache.reserve(&entry, &mut charge, n)).unwrap().unwrap();
+        entry.lock().unwrap().loaded = Some((index, charge));
+        cache.reap();
+        assert!(cache.used.load(Ordering::Acquire) > 0);
+        drop(entry);
+        cache.reap();
+        assert_eq!(cache.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn phone_download_invalidates_only_its_desktop_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let folder = root.path().to_string_lossy().into_owned();
@@ -526,11 +529,10 @@ mod tests {
     fn native_limit_keeps_the_first_unreturned_entry_for_the_next_page() {
         let loc = Location { source:"local".into(),path:"/".into(),argument:String::new(),
             name:String::new(),parent:String::new(),peer:None };
-        let entries: Vec<Entry> = (0..201).map(|n| Entry {
+        let rows: Vec<Entry> = (0..201).map(|n| Entry {
             name:format!("{n:03}"), folded:format!("{n:03}"),directory:false,extension:String::new(),
             size:0,modified:None,object_id:String::new(),ambiguous:false,modified_key:Default::default()
         }).collect();
-        let rows:Vec<_> = entries.iter().collect();
         for limit in [1,100,200] {
             for legacy in [true,false] {
                 let mut offset=0;
