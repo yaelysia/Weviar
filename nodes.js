@@ -407,8 +407,8 @@ function resourceRows() {
 const systemMount = /^\/(boot|snap|run|dev|proc|sys|var\/(snap|lib\/(docker|containers?|lxd|lxc|kubelet|snapd)))(\/|$)/;
 const systemFiles = new Set(['squashfs', 'tmpfs', 'devtmpfs', 'overlay', 'iso9660', 'erofs']);
 function mainDisks(sample) {
-    const all = sample?.disks || [], main = all.filter(disk => !systemMount.test(disk.path) && !systemFiles.has(disk.filesystem));
-    return main.length ? main : all;
+    return (sample?.disks || []).filter(disk => disk.path === '/' ||
+        (!systemMount.test(disk.path) && !systemFiles.has(disk.filesystem)));
 }
 const fullestDisk = sample => mainDisks(sample).filter(disk => disk.total > 0 && Number.isFinite(disk.available))
     .sort((a, b) => a.available / a.total - b.available / b.total)[0];

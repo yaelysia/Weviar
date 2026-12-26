@@ -55,6 +55,12 @@ async function check() {
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
+    const disks = `[{path:'/',filesystem:'overlay',total:100,available:40},
+        {path:'/snap/pkg',filesystem:'squashfs',total:100,available:0},
+        {path:'/srv/data',filesystem:'xfs',total:100,available:5}]`;
+    assert.equal(run(`mainDisks({disks:${disks}}).map(d => d.path).join(',')`), '/,/srv/data');
+    assert.equal(run(`fullestDisk({disks:${disks}}).path`), '/srv/data');
+    assert.equal(run(`fullestDisk({disks:${disks}.slice(0,2)}).path`), '/');
     const code = 'wevia-join-v1.' + Buffer.from(JSON.stringify({profile: {name:'新设备',endpoint}})).toString('base64url');
     get('mesh-application').value = code;
     assert.equal(run('previewApplication().endpoint'), endpoint);
