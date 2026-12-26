@@ -194,9 +194,8 @@ fn settle_receipt(s: &mut Value, req: &Value, active: bool) -> Result<()> {
     let note = text(&req["text"]).trim();
     ensure!(!note.is_empty() && note.len() <= 4000, "请填写实际核对结果");
     let result = json!({"user_verified":note});
-    let call = s["inflight"]["call"].clone();
-    actions::record(s, &call, result);
-    s["inflight"] = Value::Null;
+    let receipt = s["inflight"].take();
+    actions::record(s, &receipt["call"]["id"], result);
     Ok(())
 }
 
@@ -592,7 +591,7 @@ impl Runtime {
             } else {
                 actions::record(
                     &mut s,
-                    &approval["call"],
+                    &approval["call"]["id"],
                     json!({"error":"用户拒绝执行，不得重新申请同一操作"}),
                 )
             }

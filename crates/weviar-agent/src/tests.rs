@@ -72,7 +72,7 @@ fn lost_receipt_never_replays_a_write_on_resume() {
                 &cfg,
                 host.as_ref(),
                 &host.tools(),
-                calls.clone(),
+                &calls,
                 10000
             )
             .is_err());
@@ -117,7 +117,7 @@ fn appended_input_supersedes_an_unapproved_write() {
     s["pending"] = json!(["先检查"]);
     rt.lock().unwrap().save(&s).unwrap();
     let flag = AtomicBool::new(false);
-    assert!(rt.tool_round("a", &flag, &json!({}), &Ask, &Ask.tools(), calls, 10000).unwrap());
+    assert!(rt.tool_round("a", &flag, &json!({}), &Ask, &Ask.tools(), &calls, 10000).unwrap());
     let s = rt.lock().unwrap().load("a").unwrap();
     assert!(s["approval"].is_null());
     assert!(text(&s["answers"][0]["content"]).contains("未提交"));
@@ -176,7 +176,7 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&s).unwrap();
     let flag = AtomicBool::new(false);
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls.clone(), 4000)
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 4000)
         .unwrap();
     assert_eq!(*host.calls.lock().unwrap(), 2);
     let mut s = rt.lock().unwrap().load("a").unwrap();
@@ -197,7 +197,7 @@ fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
         vec![json!({"id":"z","function":{"name":"read_result","arguments":first_args.to_string()}})];
     push(&mut s, json!({"role":"assistant","tool_calls":calls}));
     rt.lock().unwrap().save(&s).unwrap();
-    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2000)
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 2000)
         .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
     let more: Value = serde_json::from_str(text(&s["messages"][7]["content"])).unwrap();
@@ -422,7 +422,7 @@ fn direct_and_generic_calls_reuse_canonical_request_ids_and_receipts() {
             &json!({"revision":"r"}),
             &host,
             &host.tools(),
-            calls,
+            &calls,
             10000,
         )
         .unwrap();
@@ -472,7 +472,7 @@ fn reduced_permissions_exclude_old_tool_content_and_block_saved_pages() {
         &cfg,
         &Dummy,
         &[json!({"function":{"name":"read_result"}})],
-        calls,
+        &calls,
         20000,
     )
     .unwrap();
@@ -1158,7 +1158,7 @@ fn large_results_are_complete_or_keep_head_tail_query_and_error() {
         let mut current = rt.lock().unwrap().load("a").unwrap();
         push(&mut current, json!({"role":"assistant","tool_calls":calls}));
         rt.lock().unwrap().save(&current).unwrap();
-        rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 100_000)
+        rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), &calls, 100_000)
             .unwrap();
         let current = rt.lock().unwrap().load("a").unwrap();
         let last = current["messages"].as_array().unwrap().last().unwrap().clone();
@@ -1223,7 +1223,7 @@ fn query_matches_respect_result_cap_and_report_total() {
     g.db.execute("INSERT INTO results VALUES('a','r1',?)", params![body]).unwrap();
     drop(g);
     let calls = vec![json!({"id":"q","function":{"name":"read_result","arguments":json!({"ref":"r1","query":"needle"}).to_string()}})];
-    rt.tool_round("a", &AtomicBool::new(false), &json!({}), &QueryHost, &QueryHost.tools(), calls, 2000)
+    rt.tool_round("a", &AtomicBool::new(false), &json!({}), &QueryHost, &QueryHost.tools(), &calls, 2000)
         .unwrap();
     let s = rt.lock().unwrap().load("a").unwrap();
     let out: Value = serde_json::from_str(text(&s["messages"][1]["content"])).unwrap();
@@ -1497,7 +1497,7 @@ fn watch_session_registers_wait_without_pausing_or_tracking_field() {
         &wake_cfg("r"),
         &host,
         &[tool_def("watch_session")],
-        calls.clone(),
+        &calls,
         30000,
     )
     .unwrap();
@@ -1519,7 +1519,7 @@ fn watch_session_registers_wait_without_pausing_or_tracking_field() {
         &wake_cfg("r"),
         &host,
         &[tool_def("watch_session")],
-        calls,
+        &calls,
         30000,
     )
     .unwrap();
@@ -1919,7 +1919,7 @@ fn run_tool(
             config,
             host,
             &tools,
-            vec![call.clone()],
+            std::slice::from_ref(&call),
             budget,
         )
         .unwrap();
@@ -3755,7 +3755,7 @@ fn recall_runs_in_mixed_read_batches_without_host_call() {
             &cfg,
             &host,
             &host.tools(),
-            calls.clone(),
+            &calls,
             100000,
         )
         .unwrap();
@@ -3796,6 +3796,7 @@ fn wait_for_event_task_note_updates_existing_auto_wait_detail() {
         continuity::push_task_wait(&mut s, &host, &cfg, &json!({"ticket":"t1"}), &task, Some("echo hi"))
             .unwrap();
     assert_eq!(text(&auto["detail"]), "等 HY 上的后台命令结束：echo hi");
+    assert_eq!(auto["ticket"], "t1");
     let s = run_wait_tool(
         &rt,
         &host,
@@ -3809,14 +3810,14 @@ fn wait_for_event_task_note_updates_existing_auto_wait_detail() {
     );
     let waits = s["waits"].as_array().unwrap();
     assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0]["ticket"], auto["ticket"]);
+    assert_eq!(waits[0]["ticket"], "t1");
     assert_eq!(
         text(&waits[0]["detail"]),
         "等 HY 上的后台命令结束：echo hi；完成后检查日志"
     );
     let ack = tool_answer(&s, "w");
     assert_eq!(ack["registered"], true);
-    assert_eq!(ack["wait"], auto["ticket"]);
+    assert_eq!(ack["wait"], "t1");
     assert_eq!(ack["detail"], waits[0]["detail"]);
 }
 

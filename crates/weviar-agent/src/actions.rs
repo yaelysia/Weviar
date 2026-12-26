@@ -2,26 +2,27 @@
 //! Only contiguous reads can run concurrently. A write crosses a durable fence first.
 use super::*;
 
-pub(super) fn pending(s: &Value) -> Option<Vec<Value>> {
+pub(super) fn pending(s: &Value) -> Option<&[Value]> {
     let calls = s["messages"].as_array()?.last()?["tool_calls"].as_array()?;
-    (!calls.is_empty()).then(|| calls.clone())
+    (!calls.is_empty()).then_some(calls)
 }
 
-pub(super) fn record(s: &mut Value, call: &Value, result: Value) {
+pub(super) fn record(s: &mut Value, call_id: &Value, result: Value) {
     if !s["answers"].is_array() {
         s["answers"] = json!([])
     }
     s["answers"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"role":"tool","tool_call_id":call["id"],"content":progress::normalize(result).to_string()}));
+        .push(json!({"role":"tool","tool_call_id":call_id,"content":progress::normalize(result).to_string()}));
 }
 pub(super) fn abandon(s: &mut Value) {
     pictures::retire(s, true);
     if let Some(calls) = pending(s) {
         let start = s["answers"].as_array().map_or(0, Vec::len);
-        for call in &calls[start..] {
-            record(s, call, json!({"error":"已中断，未取得结果"}))
+        let missing: Vec<_> = calls.iter().skip(start).map(|call| call["id"].clone()).collect();
+        for id in missing {
+            record(s, &id, json!({"error":"已中断，未取得结果"}))
         }
         finish(s);
     }
@@ -208,7 +209,7 @@ impl Runtime {
         config: &Value,
         host: &dyn Host,
         tools: &[Value],
-        calls: Vec<Value>,
+        calls: &[Value],
         budget: usize,
     ) -> Result<bool> {
         ensure!(calls.len() <= 8, "单次工具数量过多");
@@ -262,7 +263,7 @@ impl Runtime {
                         "invalid_arguments" | "binding_changed" => "参数未通过校验",
                         _ => "未提交",
                     };
-                    record(&mut s, call, result);
+                    record(&mut s, &call["id"], result);
                     s["once"] = Value::Null;
                     event(&mut s, "tool", &format!("{} · {status}", label(host, call)));
                     trace::mark(&mut s, start, 0, "执行前检查未通过，操作未提交。".into());
@@ -271,7 +272,7 @@ impl Runtime {
                 }
             }
             if s["hide_pending"] == true && matches!(mode, Access::Write | Access::Ask) {
-                record(&mut s, call, json!({"error":"权限已变化，未执行旧请求"}));
+                record(&mut s, &call["id"], json!({"error":"权限已变化，未执行旧请求"}));
                 g.save(&s)?;
                 return Ok(true);
             }
@@ -279,7 +280,7 @@ impl Runtime {
                 s["once"] = Value::Null;
                 record(
                     &mut s,
-                    call,
+                    &call["id"],
                     json!({"error":"已收到新要求，本次操作未提交，请先处理新要求"}),
                 );
                 g.save(&s)?;
@@ -315,21 +316,13 @@ impl Runtime {
                         ensure!(config["events"] == true, "等待条件未开启");
                         if name(call) == "watch_session" {
                             let condition = continuity::watch_condition(&s, &args, host)?;
-                            let detail = continuity::detail(&condition, Some(host), None, None);
-                            let wait = continuity::wait_record(
-                                text(&token["ticket"]),
-                                config["revision"].clone(),
-                                token["authority"].clone(),
-                                condition,
-                                detail,
-                            );
-                            continuity::add_wait(&mut s, wait.clone())?;
+                            let ack = continuity::register(&mut s, host, &token, condition, None)?;
                             event(
                                 &mut s,
                                 "status",
                                 "已开始跟踪指定会话，结束、异常或需要输入时会通知你",
                             );
-                            return Ok(continuity::registration_ack(&wait));
+                            return Ok(ack);
                         }
                         let note = continuity::note(&args)?;
                         if args["kind"] == "task" {
@@ -338,20 +331,11 @@ impl Runtime {
                                 &args["task"],
                                 note.as_deref(),
                             ) {
-                                return Ok(continuity::registration_ack(&existing));
+                                return Ok(continuity::registration_ack(existing));
                             }
                         }
                         let condition = continuity::condition(&args, host)?;
-                        let detail = continuity::detail(&condition, Some(host), None, note.as_deref());
-                        let wait = continuity::wait_record(
-                            text(&token["ticket"]),
-                            config["revision"].clone(),
-                            token["authority"].clone(),
-                            condition,
-                            detail,
-                        );
-                        continuity::add_wait(&mut s, wait.clone())?;
-                        Ok(continuity::registration_ack(&wait))
+                        continuity::register(&mut s, host, &token, condition, note.as_deref())
                     });
                     let result = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
                     let op = label(host, call);
@@ -364,7 +348,7 @@ impl Runtime {
                         &format!("{op} · {}", if failed { "未执行或失败" } else { "已返回" }),
                     );
                     trace::mark(&mut s, slot, 0, trace::note(&op, &result));
-                    record(&mut s, call, result);
+                    record(&mut s, &call["id"], result);
                     g.save(&s)?;
                     return Ok(true);
                 }
@@ -375,7 +359,7 @@ impl Runtime {
                     if result["saved"] == true {
                         event(&mut s, "status", "已学习一条记忆，可在「记忆」中修改")
                     }
-                    record(&mut s, call, result);
+                    record(&mut s, &call["id"], result);
                     g.save(&s)?;
                     return Ok(true);
                 }
@@ -388,7 +372,7 @@ impl Runtime {
             {
                 record(
                     &mut s,
-                    call,
+                    &call["id"],
                     json!({"error":"收到新要求或同批还有其他操作，刷新未提交。请单独调用。"}),
                 );
                 g.save(&s)?;
@@ -574,20 +558,9 @@ impl Runtime {
                     if condition["until"].is_null() {
                         condition["until"] = json!(continuity::now() + 45);
                     }
-                    let detail = continuity::detail(&condition, Some(host), None, None);
-                    let wait = continuity::wait_record(
-                        text(&token["ticket"]),
-                        config["revision"].clone(),
-                        token["authority"].clone(),
-                        condition,
-                        detail,
-                    );
-                    match continuity::add_wait(&mut s, wait.clone()) {
-                        Ok(()) => {
-                            result["registered"] = json!(true);
-                            result["wait"] = wait["ticket"].clone();
-                            result["until"] = wait["condition"]["until"].clone();
-                            result["detail"] = wait["detail"].clone();
+                    match continuity::register(&mut s, host, &token, condition, None) {
+                        Ok(mut ack) => {
+                            result.as_object_mut().unwrap().append(ack.as_object_mut().unwrap());
                             event(&mut s, "status", "已请求刷新，等待服务就绪后验证会话读取");
                         }
                         Err(e) => result["wait_error"] = json!(e.to_string()),
@@ -663,7 +636,7 @@ impl Runtime {
                 latest["receipt"] =
                     json!({"ticket":token["ticket"],"task":task,"call_id":call["id"]});
             }
-            record(&mut s, call, result);
+            record(&mut s, &call["id"], result);
         }
         if end == calls.len() {
             finish(&mut s);

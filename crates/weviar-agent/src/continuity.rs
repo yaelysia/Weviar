@@ -521,23 +521,40 @@ pub(super) fn detail(
 pub(super) fn describe(condition: &Value) -> String {
     detail(condition, None, None, None)
 }
-pub(super) fn wait_record(
-    ticket: &str,
-    revision: Value,
-    authority: Value,
+// Only confirmed registrations enter the persisted queue. Keep the actual
+// record as the source of both the acknowledgement and the later wake.
+fn add_wait<'a>(
+    s: &'a mut Value,
+    ticket: &Value,
+    revision: &Value,
+    authority: &Value,
     condition: Value,
     detail: String,
-) -> Value {
-    json!({
-        "ticket": ticket,
-        "revision": revision,
-        "authority": authority,
-        "condition": condition,
-        "detail": detail,
-        "notice": null,
-        "problem": null
-    })
+) -> Result<&'a Value> {
+    if !s["waits"].is_array() {
+        s["waits"] = json!([]);
+    }
+    let waits = s["waits"].as_array_mut().unwrap();
+    ensure!(waits.len() < MAX_WAITS, "等待数量已达上限（16 条）");
+    waits.push(json!({
+        "ticket": text(ticket), "revision": revision, "authority": authority,
+        "condition": condition, "detail": detail, "notice": null, "problem": null
+    }));
+    Ok(waits.last().unwrap())
 }
+
+pub(super) fn register(
+    s: &mut Value,
+    host: &dyn Host,
+    token: &Value,
+    condition: Value,
+    note: Option<&str>,
+) -> Result<Value> {
+    let detail = detail(&condition, Some(host), None, note);
+    let wait = add_wait(s, &token["ticket"], &token["revision"], &token["authority"], condition, detail)?;
+    Ok(registration_ack(wait))
+}
+
 pub(super) fn registration_ack(wait: &Value) -> Value {
     json!({
         "registered": true,
@@ -546,35 +563,25 @@ pub(super) fn registration_ack(wait: &Value) -> Value {
         "detail": wait["detail"]
     })
 }
-pub(super) fn add_wait(s: &mut Value, wait: Value) -> Result<()> {
-    if !s["waits"].is_array() {
-        s["waits"] = json!([]);
-    }
-    let waits = s["waits"].as_array_mut().unwrap();
-    ensure!(waits.len() < MAX_WAITS, "等待数量已达上限（16 条）");
-    waits.push(wait);
-    Ok(())
+fn tracks_task(wait: &Value, task: &Value) -> bool {
+    let condition = &wait["condition"];
+    condition["kind"] == "task"
+        && ["kind", "id", "owner_device", "owner_account"]
+            .iter()
+            .all(|key| condition["task"].get(*key) == task.get(*key))
 }
-fn same_task(a: &Value, b: &Value) -> bool {
-    ["kind", "id", "owner_device", "owner_account"]
-        .iter()
-        .all(|key| a.get(*key) == b.get(*key))
+
+pub(super) fn find_task_wait<'a>(s: &'a Value, task: &Value) -> Option<&'a Value> {
+    s["waits"].as_array()?.iter().find(|wait| tracks_task(wait, task))
 }
-pub(super) fn find_task_wait(s: &Value, task: &Value) -> Option<Value> {
-    s["waits"].as_array()?.iter().find(|wait| {
-        wait["condition"]["kind"] == "task"
-            && same_task(&wait["condition"]["task"], task)
-    }).cloned()
-}
-pub(super) fn update_task_wait_note(
-    s: &mut Value,
+
+pub(super) fn update_task_wait_note<'a>(
+    s: &'a mut Value,
     task: &Value,
     note: Option<&str>,
-) -> Option<Value> {
+) -> Option<&'a Value> {
     let waits = s["waits"].as_array_mut()?;
-    let wait = waits.iter_mut().find(|wait| {
-        wait["condition"]["kind"] == "task" && same_task(&wait["condition"]["task"], task)
-    })?;
+    let wait = waits.iter_mut().find(|wait| tracks_task(wait, task))?;
     if let Some(note) = note.map(str::trim).filter(|value| !value.is_empty()) {
         let note = sanitize_text(note);
         if !note.is_empty() {
@@ -587,37 +594,27 @@ pub(super) fn update_task_wait_note(
             }
         }
     }
-    Some(wait.clone())
+    Some(wait)
 }
-pub(super) fn remove_task_wait(s: &mut Value, task: &Value) -> bool {
-    let Some(waits) = s["waits"].as_array_mut() else {
-        return false;
-    };
-    let before = waits.len();
-    waits.retain(|wait| {
-        !(wait["condition"]["kind"] == "task" && same_task(&wait["condition"]["task"], task))
-    });
-    before != waits.len()
+
+pub(super) fn remove_task_wait(s: &mut Value, task: &Value) {
+    if let Some(waits) = s["waits"].as_array_mut() {
+        waits.retain(|wait| !tracks_task(wait, task));
+    }
 }
-pub(super) fn push_task_wait(
-    s: &mut Value,
+
+pub(super) fn push_task_wait<'a>(
+    s: &'a mut Value,
     host: &dyn Host,
     cfg: &Value,
     token: &Value,
     task: &Value,
     object: Option<&str>,
-) -> Result<Value> {
+) -> Result<&'a Value> {
     let condition = condition(&json!({"kind":"task","task":task}), host)?;
     let detail = detail(&condition, Some(host), object, None);
-    let wait = wait_record(
-        text(&token["ticket"]),
-        cfg["revision"].clone(),
-        host.authority()?,
-        condition,
-        detail,
-    );
-    add_wait(s, wait.clone())?;
-    Ok(wait)
+    // Automatic follow starts after submission. Capture authority at that point.
+    add_wait(s, &token["ticket"], &cfg["revision"], &host.authority()?, condition, detail)
 }
 
 fn needs_migration(s: &Value) -> bool {
@@ -703,18 +700,12 @@ fn ensure_pending_results(
     let Some(calls) = actions::pending(s) else {
         return Ok(());
     };
-    let wait_call = old_wait.get("call").cloned().unwrap_or(Value::Null);
-    let wait_call_id = text(&wait_call["id"]).to_owned();
-    let existing: Vec<String> = s["answers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a["tool_call_id"].as_str().map(str::to_owned))
-        .collect();
+    let wait_call_id = text(&old_wait["call"]["id"]);
+    let existing = s["answers"].as_array().into_iter().flatten();
     let mut missing = Vec::new();
-    for call in &calls {
-        let id = text(&call["id"]).to_owned();
-        if existing.iter().any(|row| *row == id) {
+    for call in calls {
+        let id = text(&call["id"]);
+        if existing.clone().any(|row| row["tool_call_id"] == id) {
             continue;
         }
         let result = if !wait_call_id.is_empty() && id == wait_call_id && !follow {
@@ -727,10 +718,10 @@ fn ensure_pending_results(
         } else {
             json!({"error":"旧等待已迁移，本次调用没有已保存的结果"})
         };
-        missing.push((call.clone(), result));
+        missing.push((call["id"].clone(), result));
     }
-    for (call, result) in missing {
-        actions::record(s, &call, result);
+    for (id, result) in missing {
+        actions::record(s, &id, result);
     }
     if s["answers"].is_array() {
         actions::finish(s);
