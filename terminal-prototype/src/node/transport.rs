@@ -243,6 +243,16 @@ pub(crate) fn member_known_hosts(state: &Path, endpoint: &str, incarnation: &str
     state.join("mesh").join(format!("hosts-{endpoint}-{incarnation}"))
 }
 
+pub(super) fn pinned_host(state:&Path, target:&super::mesh::Profile)->Result<(String,PathBuf)> {
+    let alias=format!("weviar-{}-{}",target.endpoint,target.incarnation);
+    let known=member_known_hosts(state,&target.endpoint,&target.incarnation);
+    let mut hosts=String::new();
+    for key in &target.ssh()?.host_keys { hosts.push_str(&format!("{alias} {key}\n")); }
+    ensure!(!hosts.is_empty(),"目标成员没有已核验的 SSH 主机密钥。");
+    if fs::read(&known).ok().as_deref()!=Some(hosts.as_bytes()){atomic(&known,hosts.as_bytes(),false)?;}
+    Ok((alias,known))
+}
+
 // Keep the verified version across short-lived ProxyCommand processes, not
 // just across calls on one Transport. The marker is scoped to this installed
 // version and to the actual file identity/change stamp.
@@ -582,11 +592,7 @@ impl Transport {
             let command = format!("{} __mesh-proxy {} {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
                 endpoint,target.incarnation,binding);
             let config = self.state.join("mesh").join(format!("peer-{endpoint}-{}-{binding}.conf",target.incarnation));
-            let alias = format!("weviar-{endpoint}-{}",target.incarnation);
-            let known = member_known_hosts(&self.state, endpoint, &target.incarnation);
-            let mut hosts = String::new();
-            for key in &ssh.host_keys { hosts.push_str(&format!("{alias} {key}\n")); }
-            if fs::read(&known).ok().as_deref() != Some(hosts.as_bytes()) { atomic(&known,hosts.as_bytes(),false)?; }
+            let (alias,known) = pinned_host(&self.state,target)?;
             (config,command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
                 "StrictHostKeyChecking yes\n    GlobalKnownHostsFile none\n    UpdateHostKeys no")
         } else {

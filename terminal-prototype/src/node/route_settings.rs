@@ -5,7 +5,11 @@
 //! never inherits an older preference or observation. The default fast path
 //! (no settings file) does not touch the membership roster.
 use weviar_core::clock::seconds as now_unix;
-use super::{mesh, write_json};
+use super::{
+    mesh, mesh_gateway::public,
+    transport::{broker::Force, ssh_binding},
+    write_json,
+};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,7 +22,7 @@ const LOCK_FILE: &str = "route-settings.lock";
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 const MAX_PROXY_LEN: usize = 512;
 const MODES: [&str; 4] = ["auto", "direct", "proxy", "only"];
-const PATHS: [&str; 4] = ["direct", "relay", "member", "proxy"];
+const PATHS: [&str; 5] = ["direct", "relay", "member", "proxy", "public_proxy"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Settings {
@@ -33,6 +37,15 @@ struct Route {
     member: String,
     incarnation: String,
     mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public: Option<Public>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct Public {
+    address: String,
+    gateway: u16,
+    manual: bool,
 }
 
 impl Route {
@@ -155,15 +168,56 @@ fn view(state:&Path, settings:&Settings, peer:&mesh::Profile) -> Value {
     json!({"mode":mode,"last":last,"configured":!settings.proxy.is_empty()})
 }
 
-pub(super) fn policy(state:&Path, endpoint:&str) -> Result<(String,String)> {
-    let settings=load(state)?;
-    let Some(route)=settings.routes.get(endpoint) else{return Ok(("auto".into(),String::new()))};
-    if !mesh::active(state)?.iter().any(|p|p.endpoint==endpoint && route.matches(p)){
-        return Ok(("auto".into(),String::new()));
+fn carrier(state:&Path,peer:&mesh::Profile,settings:&Settings,public:&Public)->Result<Force>{
+    let local=mesh::current_profile(state)?.context("缺少本机成员身份。")?;
+    ensure!(public.gateway>=1024,"请重新获取目标网关端口。");
+    Ok(Force::Public(public::PublicRoute{
+        destination:public::destination(&public.address)?,
+        proxy:public::local_proxy(&settings.proxy)?,
+        gateway:public.gateway,
+        binding:ssh_binding(&local,peer),
+    }))
+}
+
+// Only an authenticated probe may update the loopback hint. Never take
+// the public destination or proxy from a peer or a shared directory.
+pub(super) fn refresh_gateway(state:&Path,id:&str,member:&str,incarnation:&str,port:u16)->Result<()> {
+    if port<1024 || !settings_path(state).is_file(){return Ok(())}
+    let _guard=super::exclusive_lock(state.join(LOCK_FILE))?;
+    let mut settings=load(state)?;
+    if let Some(public)=settings.routes.get_mut(id)
+        .filter(|r|r.member==member && r.incarnation==incarnation)
+        .and_then(|r|r.public.as_mut()) {
+        if public.gateway!=port || public.manual {
+            public.gateway=port;
+            public.manual=false;
+            save(state,&settings)?;
+        }
     }
+    Ok(())
+}
+
+pub(super) fn public_route(state:&Path,peer:&mesh::Profile)->Result<Force>{
+    let settings=load(state)?;
+    let public=settings.routes.get(&peer.endpoint).filter(|r|r.matches(peer))
+        .and_then(|r|r.public.as_ref()).context("请先保存目标设备的公网 SSH 地址。")?;
+    carrier(state,peer,&settings,public)
+}
+
+pub(super) fn policy(state:&Path, endpoint:&str) -> Result<(String,Option<Force>)> {
+    let settings=load(state)?;
+    let Some(route)=settings.routes.get(endpoint).filter(|r|r.mode!="auto") else{return Ok(("auto".into(),None))};
+    let Some(peer)=mesh::active(state)?.into_iter().find(|p|p.endpoint==endpoint && route.matches(p))
+        else{return Ok(("auto".into(),None))};
     let proxy=validate_proxy(&settings.proxy)?;
     ensure!(route.mode!="only" || !proxy.is_empty(),"仅代理模式需要有效的本机代理设置。");
-    Ok((route.mode.clone(),settings.proxy))
+    let force=if proxy.is_empty(){None}
+        else if let Some(address)=&route.public{
+            let choice=carrier(state,&peer,&settings,address);
+            if route.mode=="only"{Some(choice?)}else{choice.ok()}
+        }
+        else{Some(Force::Proxy(proxy.to_owned()))};
+    Ok((route.mode.clone(),force))
 }
 
 pub(super) fn operate(state:&Path, v:&Value,
@@ -192,34 +246,59 @@ pub(super) fn operate(state:&Path, v:&Value,
     }
     ensure!(v.get("proxy").is_none(),"代理地址只能在本机设置。");
     let token=v["connection"].as_str().filter(|s|!s.is_empty()).context("请重新选择设备。")?;
-    let check=||->Result<mesh::Profile>{
+    let check=||->Result<(mesh::Profile,Option<u16>)>{
         let (generation,entry)=selected(endpoint,Some(&v["connection"]))?;
         ensure!(generation==token,"设备连接已变化。");
-        mesh::active(state)?.into_iter().find(|p|p.endpoint==endpoint && p.ssh_access.is_some()
+        let advertised=entry["result"]["node"]["mesh_gateway_port"].as_u64()
+            .or_else(||entry["last_node"]["mesh_gateway_port"].as_u64())
+            .and_then(|n|u16::try_from(n).ok()).filter(|n|*n>=1024);
+        let peer=mesh::active(state)?.into_iter().find(|p|p.endpoint==endpoint && p.ssh_access.is_some()
             && entry["mesh_member"]==p.member && entry["mesh_incarnation"]==p.incarnation)
-            .context("请重新选择已授权的桌面设备。")
+            .context("请重新选择已授权的桌面设备。")?;
+        Ok((peer,advertised))
     };
-    let peer=check()?;
+    let (peer,advertised)=check()?;
     if probe {
         let path=v["path"].as_str().filter(|p|PATHS.contains(p)).context("线路类型无效。")?;
         if path=="proxy" {ensure!(!validate_proxy(&settings.proxy)?.is_empty(),"请先在本机设置代理。");}
         let result=super::mesh_gateway::probe(state,&peer,path,&settings.proxy)?;
-        ensure!(peer.same_enrollment(&check()?),"目标成员已变化。");
+        ensure!(peer.same_enrollment(&check()?.0),"目标成员已变化。");
         return Ok(result);
     }
     if writing {
-        let mode=v["mode"].as_str().filter(|m|MODES.contains(m)).context("线路模式无效。")?;
-        if matches!(mode,"proxy"|"only"){ensure!(!validate_proxy(&settings.proxy)?.is_empty(),"请先在本机设置代理。");}
-        if mode=="auto" {settings.routes.remove(endpoint);}
-        else {
-            settings.routes.insert(endpoint.into(),Route{mode:mode.into(),
-                member:peer.member.clone(),incarnation:peer.incarnation.clone()});
+        let mut route=settings.routes.remove(endpoint).filter(|r|r.matches(&peer)).unwrap_or_else(||Route{
+            mode:"auto".into(),member:peer.member.clone(),incarnation:peer.incarnation.clone(),public:None});
+        if let Some(addr)=v.get("public_ssh") {
+            ensure!(v.get("mode").is_none(),"请单独保存公网地址。");
+            let addr=addr.as_str().context("无效的公网地址。")?.trim();
+            route.public=if addr.is_empty(){None}else{
+                let address=public::destination(addr)?.to_string();
+                let manual=if v["gateway_port"].is_null(){None}else{
+                    Some(v["gateway_port"].as_u64().and_then(|n|u16::try_from(n).ok()).filter(|n|*n>=1024)
+                        .context("网关回环端口无效。")?)
+                };
+                ensure!(advertised.is_none() || manual.is_none() || manual==advertised,"请使用目标上报的网关端口。");
+                Some(Public{address,gateway:advertised.or(manual).context("请检查目标连接，或填写旧版设备的网关回环端口。")?,manual:advertised.is_none()})
+            };
+        }else{
+            let mode=v["mode"].as_str().filter(|m|MODES.contains(m)).context("线路模式无效。")?;
+            route.mode=mode.into();
         }
+        if matches!(route.mode.as_str(),"proxy"|"only") {
+            ensure!(!validate_proxy(&settings.proxy)?.is_empty(),"请先在本机设置代理。");
+            if route.public.is_some(){public::local_proxy(&settings.proxy)?;}
+        }
+        if route.mode!="auto" || route.public.is_some(){settings.routes.insert(endpoint.into(),route);}
         save(state,&settings)?;
         drop(guard);
         changed(endpoint);
     }
-    Ok(view(state,&settings,&peer))
+    let mut data=view(state,&settings,&peer);
+    let public=settings.routes.get(endpoint).filter(|r|r.matches(&peer)).and_then(|r|r.public.as_ref());
+    data["public_ssh"]=json!(public.map_or("",|p|p.address.as_str()));
+    data["gateway_port"]=json!(advertised.or_else(||public.map(|p|p.gateway)));
+    data["gateway_manual"]=json!(advertised.is_none() && public.is_some_and(|p|p.manual));
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -288,6 +367,31 @@ mod tests {
         assert_eq!(policy(state,&local.endpoint)?.0,"auto");
         assert!(super::super::mesh_gateway::probe(state,&peer,"bogus","").is_err());
         assert_eq!(changed.borrow().as_slice(),[peer.endpoint.clone()]);
+        let public=json!({"endpoint":peer.endpoint,"connection":"gen","save":true,"public_ssh":"1.2.3.4:443"});
+        assert!(action(public.clone()).is_err());
+        let mut public=public;
+        public["gateway_port"]=38000.into();
+        assert_eq!(action(public.clone())?["mode"],"only");
+        refresh_gateway(state,&peer.endpoint,&peer.member,"old",38001)?;
+        let Some(Force::Public(before))=policy(state,&peer.endpoint)?.1 else{panic!("lost public route")};
+        assert_eq!(before.gateway,38000);
+        refresh_gateway(state,&peer.endpoint,&peer.member,&peer.incarnation,38002)?;
+        let Some(Force::Public(after))=policy(state,&peer.endpoint)?.1 else{panic!("lost new route")};
+        assert_eq!(after.gateway,38002);
+        assert!(after.command(state,&local.endpoint, std::time::Duration::from_secs(5)).is_err());
+        let cmd=after.command(state,&peer.endpoint,std::time::Duration::from_secs(5))?;
+        let argv:Vec<_>=cmd.get_args().map(|a|a.to_string_lossy()).collect();
+        for option in ["StrictHostKeyChecking=yes","127.0.0.1:38002","BatchMode=yes","-W","1.2.3.4"] {
+            assert!(argv.iter().any(|a|a==option));
+        }
+        assert!(argv.iter().any(|a|a.starts_with("HostKeyAlias=weviar-")));
+        assert!(argv.iter().any(|a|a.ends_with(" __route-connect 127.0.0.1:7890 1.2.3.4:443")));
+        action(json!({"endpoint":"local","save":true,"proxy":"https://localhost:7890"}))?;
+        assert!(policy(state,&peer.endpoint).is_err(),"严格模式不允许代理类型变化后静默绕行");
+        action(json!({"endpoint":"local","save":true,"proxy":"http://localhost:7890"}))?;
+        public["public_ssh"]="".into();
+        action(public)?;
+        assert!(matches!(policy(state,&peer.endpoint)?.1,Some(Force::Proxy(_))));
         record(state,&peer,"proxy",5042,42,true,"首选直连超时");
         let mut next=peer.clone();
         next.incarnation="new".into();

@@ -20,7 +20,7 @@ const nodeManagement = (() => {
     let group = 'care';
     let routeToken = 0;
     const routePaths = ['direct','relay','member','proxy'];
-    const routeNames = {direct:'直连',relay:'公共中继',member:'成员中继',proxy:'代理'};
+    const routeNames = {direct:'直连（系统路径，可能受 TUN 影响）',relay:'公共中继',member:'成员中继',proxy:'代理中继',public_proxy:'代理直达'};
     const routeModes = [['auto','自动'],['direct','优先直连'],['proxy','优先代理'],['only','仅代理']];
     const routeModeNames = Object.fromEntries(routeModes);
     const routeModeHints = {
@@ -478,7 +478,7 @@ const nodeManagement = (() => {
             status.setAttribute('role', 'status');
             status.textContent = '正在读取线路设置…';
             const section = el('section', '',
-                row('本机代理', '供指定的设备通过 HTTP(S) 代理访问公共中继。留空移除代理，仅代理的设备将无法建立新连接。', input, save),
+                row('本机代理', '代理直达使用本机 HTTP 代理，代理中继还支持 HTTPS。留空移除代理。', input, save),
                 status);
             let proxy = '', dirty = false, saving = false, savedOnce = false, loaded = false, requestSeq = 0;
             input.addEventListener('input', () => { dirty = true; });
@@ -539,63 +539,102 @@ const nodeManagement = (() => {
         }
         const lastDetail = create('p','正在读取最近实际线路…');
         const lastRow = el('div','row',el('div','grow',create('span','最近实际线路'),lastDetail));
-        const probeButton = btn('测试四条线路', () => startProbes());
-        const probeNote = create('p','分别测量四条线路的成员认证耗时，包含未使用代理的线路。测试不会更改连接策略。');
+        const pub = {ssh:'',port:null,manual:false};
+        const pubInput = create('input','','input');
+        pubInput.type = 'text'; pubInput.placeholder = '203.0.113.8:443'; pubInput.setAttribute('aria-label','公网 SSH 地址');
+        const pubSave = btn('保存公网地址', () => savePublic()), pubClear = btn('清空', () => savePublic(''));
+        const gwInput = create('input','','input');
+        gwInput.type = 'number'; gwInput.min = '1024'; gwInput.max = '65535'; gwInput.placeholder = '例如 38000';
+        gwInput.setAttribute('aria-label','织域网关回环端口');
+        const fold = el('details','fold',create('summary','旧版设备可手填织域网关端口'),
+            row('织域网关回环端口','填写目标设备上织域网关的本地端口，随公网地址一起保存。无需对公网开放。',gwInput));
+        const pubNote = create('p','选填目标的公网 IPv4 和 SSH 端口。保存后选择「优先代理」或「仅代理」即可通过本机 HTTP 代理直达。');
+        const pubRow = el('div','row',el('div','grow',create('span','公网 SSH 地址'),pubNote),pubInput,pubSave,pubClear);
+        const probeButton = btn('对比线路', () => startProbes());
+        const probeNote = create('p','并行测量各条线路的成员认证耗时，包含未使用代理的线路。测试不会更改连接策略。');
         const probeHead = el('div','row',el('div','grow',create('span','对比测试线路'),probeNote),probeButton);
         const probeRows = new Map(), probeList = el('div');
-        for (const path of routePaths) {
+        const addProbe = path => {
             const stateNode = WeviarUI.state('未测试');
             const detailNode = create('p','还没有测试。','sub');
-            const line = el('div','row',el('div','grow',create('span',routeNames[path]),detailNode),stateNode);
+            probeList.append(el('div','row',el('div','grow',create('span',routeNames[path]),detailNode),stateNode));
             probeRows.set(path,{state:stateNode,detail:detailNode});
-            probeList.append(line);
-        }
+        };
         const status = create('p','sub');
         status.setAttribute('role','status');
         status.textContent = '正在读取线路设置…';
+        for (const path of routePaths) addProbe(path);
         const section = el('section','',
             create('h3','连接线路'),
             el('div','row',el('div','grow',create('span','线路策略'),modeHint),seg),
             lastRow,
+            pubRow,
+            fold,
             probeHead,
             probeList,
             status);
-        let modeState = '', saving = false, savedOnce = false, loaded = false, requestSeq = 0, probing = false, probeSeq = 0;
+        let modeState = '', saving = false, savedOnce = false, loaded = false, requestSeq = 0, pubSaving = false, pubSeq = 0, probing = false, probeSeq = 0;
+        const PUB = '公网 SSH 地址', GW = '织域网关回环端口', numOrNull = v => Number.isInteger(v) && v >= 1 && v <= 65535 ? v : null;
+        const dropDrafts = () => { for (const k of [PUB, GW]) positions.get(page)?.fields?.delete(k); };
+        function applyLast(last) {
+            const value = last && typeof last === 'object' ? last : null;
+            lastDetail.textContent = value ? routeDetail(value) : '还没有实际线路记录。';
+            lastDetail.title = value ? routeWhen(value.at)?.full || '' : '';
+        }
+        function applyPub(data) {
+            if (typeof data?.public_ssh === 'string') pub.ssh = data.public_ssh;
+            if (Object.hasOwn(data || {},'gateway_port')) pub.port = numOrNull(data.gateway_port);
+            pub.manual = data?.gateway_manual === true;
+            pubInput.defaultValue = pub.ssh;
+            gwInput.defaultValue = pub.port == null ? '' : String(pub.port);
+            for (const [input,key] of [[pubInput,PUB],[gwInput,GW]]) {
+                input.value = positions.get(page)?.fields?.get(key) ?? input.defaultValue;
+            }
+        }
+        function lock() {
+            const busy = pubSaving || saving;
+            for (const item of [pubSave, pubClear]) item.disabled = busy || !loaded || probing;
+            pubInput.disabled = gwInput.disabled = busy || !loaded;
+            probeButton.disabled = probing || busy || !loaded;
+            for (const item of modeButtons.values()) item.disabled = busy || !loaded;
+        }
+        function showMode() {
+            const proxyMode = modeState === 'proxy' || modeState === 'only';
+            const hint = modeState ? routeModeHints[modeState] : '选择连接这台设备时优先使用的线路。';
+            modeHint.textContent = hint + (proxyMode && pub.ssh ? '代理直达公网 SSH，仍需通过织域成员认证。' : '');
+        }
+        function syncPub() {
+            showMode();
+            fold.hidden = pub.port != null && !pub.manual;
+            fold.open = pub.manual;
+            if (pub.ssh && !probeRows.has('public_proxy')) addProbe('public_proxy');
+            if (!pub.ssh && probeRows.size > routePaths.length) { probeList.lastElementChild.remove(); probeRows.delete('public_proxy'); }
+            lock();
+        }
         function applyMode(mode) {
             modeState = typeof mode === 'string' && Object.hasOwn(routeModeNames, mode) ? mode : '';
             for (const [key, item] of modeButtons) item.setAttribute('aria-pressed', String(key === modeState));
-            modeHint.textContent = modeState ? routeModeHints[modeState] : '选择连接这台设备时优先使用的线路。';
         }
-        function applyLast(last) {
-            const value = last && typeof last === 'object' ? last : null;
-            if (value) {
-                lastDetail.textContent = routeDetail(value);
-                lastDetail.title = routeWhen(value.at)?.full || '';
-            } else {
-                lastDetail.textContent = '还没有实际线路记录。';
-                lastDetail.title = '';
-            }
-        }
+        lock();
         routeSettings(device).then(data => {
             if (!alive() || savedOnce) return;
             loaded = true;
+            applyLast(data?.last);
             applyMode(data?.mode);
-            applyLast(data && Object.hasOwn(data,'last') ? data.last : null);
-            if (!saving) {
-                for (const item of modeButtons.values()) item.disabled = false;
-                status.textContent = '';
-            }
+            applyPub(data);
+            syncPub();
+            if (!saving && !pubSaving) status.textContent = '';
         }, error => {
             if (!alive() || savedOnce) return;
             lastDetail.textContent = '读不到最近实际线路。';
             lastDetail.title = '';
-            if (!saving) status.textContent = '读不到线路设置：' + error.message;
+            if (!saving && !pubSaving) status.textContent = '读不到线路设置：' + error.message;
         });
         async function chooseMode(mode) {
-            if (!loaded || saving || !Object.hasOwn(routeModeNames,mode) || mode === modeState) return;
+            if (!loaded || saving || pubSaving || !Object.hasOwn(routeModeNames,mode) || mode === modeState) return;
             saving = true;
             const request = ++requestSeq;
-            for (const item of modeButtons.values()) item.disabled = true;
+            lock();
             status.textContent = '正在保存线路策略…';
             try {
                 const data = await routeSettings(device,{save:true,mode});
@@ -603,6 +642,7 @@ const nodeManagement = (() => {
                 savedOnce = true;
                 applyMode(data && Object.hasOwn(routeModeNames,data.mode) ? data.mode : mode);
                 if (data && Object.hasOwn(data,'last')) applyLast(data.last);
+                showMode();
                 status.textContent = '已保存线路策略。';
             } catch (error) {
                 if (!alive() || request !== requestSeq) return;
@@ -611,7 +651,39 @@ const nodeManagement = (() => {
             } finally {
                 if (alive() && request === requestSeq) {
                     saving = false;
-                    for (const item of modeButtons.values()) item.disabled = false;
+                    lock();
+                }
+            }
+        }
+        async function savePublic(clear) {
+            if (!loaded || pubSaving || saving || probing) return;
+            const value = clear !== undefined ? clear : pubInput.value.trim();
+            const needGW = Boolean(value) && !fold.hidden;
+            const gateway = needGW ? numOrNull(gwInput.valueAsNumber) : null;
+            if (needGW && (gateway == null || gateway < 1024)) {
+                fold.open = true;
+                status.textContent = '请填写目标设备的网关回环端口（1024–65535）。';
+                return;
+            }
+            pubSaving = true;
+            const request = ++pubSeq;
+            lock();
+            status.textContent = value ? '正在保存公网地址…' : '正在清空公网地址…';
+            try {
+                const data = await routeSettings(device,{save:true,public_ssh:value,gateway_port:gateway});
+                if (!alive() || request !== pubSeq) return;
+                savedOnce = true;
+                dropDrafts();
+                applyPub(data && typeof data.public_ssh === 'string' ? data : {public_ssh:value, gateway_port:gateway, gateway_manual:gateway != null});
+                syncPub();
+                status.textContent = pub.ssh ? '已保存公网 SSH 地址。' : '已清除公网 SSH 地址。';
+            } catch (error) {
+                if (!alive() || request !== pubSeq) return;
+                status.textContent = '没有保存公网 SSH 地址：' + error.message;
+            } finally {
+                if (alive() && request === pubSeq) {
+                    pubSaving = false;
+                    lock();
                 }
             }
         }
@@ -623,19 +695,20 @@ const nodeManagement = (() => {
             entry.detail.title = title;
         }
         function startProbes() {
-            if (probing) return;
+            if (!loaded || probing || pubSaving || saving) return;
             probing = true;
             const round = ++probeSeq;
-            probeButton.disabled = true;
-            let remaining = routePaths.length;
+            const paths = [...probeRows.keys()];
+            const remaining = {n: paths.length};
+            lock();
             const finish = () => {
                 if (!alive() || round !== probeSeq) return;
-                if (--remaining === 0) {
+                if (--remaining.n === 0) {
                     probing = false;
-                    probeButton.disabled = false;
+                    lock();
                 }
             };
-            for (const path of routePaths) {
+            for (const path of paths) {
                 setProbe(path,'测试中','busy','正在测试成员认证握手…');
                 let pending;
                 try { pending = routeProbe(device,path); }

@@ -532,14 +532,14 @@ pub(super) async fn create(
     send: &mut SendStream,
     recv: &mut RecvStream,
     class: u8,
-    reused: bool,
+    wait_ready: bool,
 ) -> Result<Ticket> {
     let ticket = SecretKey::generate().to_bytes();
     let mut header = [0u8; 33];
-    header[0] = class | if reused { 4 } else { 0 };
+    header[0] = class | if wait_ready { 4 } else { 0 };
     header[1..].copy_from_slice(&ticket);
     send.write_all(&header).await?;
-    if reused {
+    if wait_ready {
         let mut ack = [0];
         recv.read_exact(&mut ack).await?;
         ensure!(ack == [class], "invalid session readiness");

@@ -1030,6 +1030,7 @@ impl Peers {
     }
 
     fn finish_probe(self: &Arc<Self>, id: &str, generation: &str, found: Result<Value>) {
+        let mut gateway_change=None;
         let mut reg = lock(&self.inner);
         reg.active.remove(id);
         let stale_disabled=reg.before_native_enable.remove(id)
@@ -1059,6 +1060,13 @@ impl Peers {
                 if node.is_object() {
                     if let Some(retired) = retired.as_ref().filter(|r| r.is_array()) {
                         directory_changed = reg.merge_retirements(retired, RETIRED_LIMIT, &self.state)?;
+                    }
+                    let entry=&reg.pairs[id].entry;
+                    if node["endpoint"]==id && entry["last_node"]["mesh_gateway_port"]!=node["mesh_gateway_port"] {
+                        if let (Some(member),Some(incarnation),Some(port))=(entry["mesh_member"].as_str(),
+                            entry["mesh_incarnation"].as_str(),node["mesh_gateway_port"].as_u64().and_then(|v|u16::try_from(v).ok())){
+                            gateway_change=Some((member.to_owned(),incarnation.to_owned(),port));
+                        }
                     }
                     reg.pairs[id].entry["last_node"] = node.clone();
                     directory_changed |= reg.apply(Some(&shared), Some((id, &node)), &self.state)?;
@@ -1100,6 +1108,10 @@ impl Peers {
         } else {
             reg.flush_probe_results(&self.state)
         };
+        drop(reg);
+        if let Some((member,incarnation,port))=gateway_change{
+            let _=super::route_settings::refresh_gateway(&self.state,id,&member,&incarnation,port);
+        }
     }
 
     pub fn operate(self: &Arc<Self>, request: &Value, local: &Value) -> Result<Value> {

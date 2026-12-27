@@ -404,6 +404,7 @@ impl Node {
         Ok(
             json!({"protocol":1,"endpoint":endpoint,"name":name,"platform":platform(),"version":self.version,"capabilities":caps,
             "mode":if self.workbench{"workbench"}else{"node"},"running":running,"ssh_enabled":ssh_enabled,"ssh_port":port,
+            "mesh_gateway_port":self.gateway.port(),
             "ssh_account":self.owner,"ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
         )
     }

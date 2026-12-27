@@ -76,6 +76,10 @@ fn launch() -> Result<()> {
     if let Some(action)=args.first().and_then(|v|v.to_str()) {
         use workbench_terminal_prototype::console;
         match action {
+            "__route-connect"=>{
+                ensure!(args.len()==3,"公网连接参数无效。");
+                return node::mesh_gateway::http_connect(args[1].to_str().unwrap_or(""),args[2].to_str().unwrap_or(""));
+            }
             "__console-certificate"=>{ensure!(args.len()==1,"控制台证书参数无效。");println!("{}",console::certificate()?);return Ok(());}
             "__console-runtime"=>{ensure!(args.len()==1,"控制台目录参数无效。");println!("{}",serde_json::json!({"path":console::runtime()?}));return Ok(());}
             "__console-proxy"=>{ensure!(args.len()==1,"控制台代理参数无效。");return console::proxy_stdio();}

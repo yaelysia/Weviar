@@ -789,7 +789,7 @@ async function exerciseManagement({id: $id, check, wait, click, tick, ready, pan
                 if(p.action==='route-probe'&&p.path==='member')
                     return httpError(503, '没有可用中转');
                 value=p.action==='route-probe'?{path:p.path,ms:42,reused:false,at:1700000000}:
-                    {mode:p.mode||'auto',last:{path:'direct',ms:5019,handshake_ms:19,reason:'首选代理超时',reused:true,at:1700000000}};
+                    {mode:p.mode||'auto',public_ssh:p.public_ssh||'',gateway_port:38000,last:{path:'direct',ms:5019,handshake_ms:19,reason:'首选代理超时',reused:true,at:1700000000}};
             }
             else if(p.action==='node-manage'){
                 calls.push(p);
@@ -917,9 +917,22 @@ async function exerciseManagement({id: $id, check, wait, click, tick, ready, pan
     check(body.textContent.includes('握手 19 ms')&&body.textContent.includes('首选代理超时'),'线路回退遗漏握手时间或首选失败原因');
     click(body,'优先代理');
     await until(()=>calls.some(x=>x.action==='route-settings'&&x.save&&x.mode==='proxy'),'没有保存目标线路');
-    click(body,'测试四条线路');
+    await until(()=>body.textContent.includes('已保存线路策略'),'线路策略未确认');
+    click(body,'对比线路');
     await until(()=>body.textContent.includes('没有可用中转')&&body.textContent.includes('42 ms'),'某条线路失败阻塞了其他结果');
     check(new Set(calls.filter(x=>x.action==='route-probe').map(x=>x.path)).size===4&&body.textContent.includes('19 ms'),'线路测试覆盖实际结果或漏测');
+    const address=body.querySelector('[aria-label="公网 SSH 地址"]');
+    address.value='1.2.3.4:443';
+    address.dispatchEvent(new Event('input'));
+    address.dispatchEvent(new Event('change'));
+    click(body,'保存公网地址');
+    await until(()=>body.textContent.includes('已保存公网 SSH 地址'),'保存公网地址失败');
+    check(calls.some(x=>x.save&&x.public_ssh==='1.2.3.4:443'&&x.gateway_port===null&&!x.mode),'改变策略或覆盖了对端上报的网关端口');
+    click(body,'对比线路');
+    await until(()=>calls.some(x=>x.action==='route-probe'&&x.path==='public_proxy'),'缺少代理直达实测');
+    await until(()=>[...body.querySelectorAll('button')].some(b=>b.textContent==='清空'&&!b.disabled),'测试结束后无法编辑地址');
+    click(body,'清空');
+    await until(()=>body.textContent.includes('已清除公网 SSH 地址')&&!address.value,'未清除公网线路');
     click(tabs,'基本');
     await until(()=>!body.inert && nameField(),'慢请求阻塞了切换');
     check(statusReads()===beforeReturn && nameField().value==='未提交名称','返回节点页重复读取或丢失草稿');

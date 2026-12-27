@@ -321,6 +321,7 @@ pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
         "Weviar native path direct" => return Some("direct"),
         "Weviar native path relay" => return Some("relay"),
         "Weviar native path proxy" => return Some("proxy"),
+        "Weviar native path public_proxy" => return Some("public_proxy"),
         _ => {},
     }
     if log.trim_end().strip_prefix("Weviar member relay ").is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -343,6 +344,7 @@ fn route_name(route: &AtomicU8) -> &'static str {
         2 => "relay",
         3 => "member_relay",
         4 => "proxy",
+        5 => "public_proxy",
         _ => "",
     }
 }
@@ -369,6 +371,7 @@ fn route_hints(stderr: impl Read, route: &AtomicU8) {
         match selected_route(&line) {
             Some("member_relay") => route.store(3, Ordering::Relaxed),
             Some("proxy") if route.load(Ordering::Relaxed) != 3 => route.store(4, Ordering::Relaxed),
+            Some("public_proxy") if route.load(Ordering::Relaxed) != 3 => route.store(5, Ordering::Relaxed),
             Some("direct") if route.load(Ordering::Relaxed) != 3 => route.store(1, Ordering::Relaxed),
             Some("relay") if route.load(Ordering::Relaxed) != 3 => route.store(2, Ordering::Relaxed),
             _ => {}

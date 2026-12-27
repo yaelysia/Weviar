@@ -853,7 +853,8 @@ function devSettings(id, d) {
   const row = (t, s, c) => `<div class="row"><div class="grow">${t}<p>${s}</p></div>${c}</div>`;
   const network = d.phone ? '' : d.note
     ? row('本机代理', '仅供选择代理的设备使用。', '<input class="input" aria-label="本机代理" placeholder="http://127.0.0.1:8080"><button class="btn" data-do="toast:已保存本机代理">保存</button>')
-    : row('连接策略', '只影响本机到这台设备的新连接。', '<select class="input" aria-label="连接策略"><option>自动</option><option>优先直连</option><option>优先代理</option><option>仅代理</option></select><button class="btn" data-do="toast:已保存连接策略">保存</button><button class="btn" data-do="toast:直连 32 毫秒，代理中继 156 毫秒（示例）">对比线路</button>');
+    : row('连接策略', '只影响本机到这台设备的新连接。', '<select class="input" aria-label="连接策略"><option>自动</option><option>优先直连</option><option>优先代理</option><option>仅代理</option></select><button class="btn" data-do="toast:已保存连接策略">保存</button><button class="btn" data-do="toast:直连 32 毫秒，代理直达 58 毫秒，代理中继 156 毫秒（示例）">对比线路</button>')
+    + row('公网 SSH 地址', '选填。使用本机 HTTP 代理直达已授权的目标设备。', '<input class="input" aria-label="公网 SSH 地址" placeholder="203.0.113.8:443"><button class="btn" data-do="toast:已保存公网地址">保存公网地址</button>');
   return `<section class="sect"><h2 class="sr">设置</h2>${row('设备名称', '其他设备也会看到这个名称。', `<input class="input" id="name-${id}" aria-label="设备名称" value="${esc(d.name)}"><button class="btn" data-do="toast:已保存名称">保存</button>`)}
     ${row('织域版本', d.st === '在线' ? '1.3.0，已是最新版本。' : '恢复连接后可以更新。', '<button class="btn" data-do="toast:已是最新版本">检查更新</button>')}
     ${d.phone ? '' : row('SSH 端口', '改动后会短暂断开连接。', '<input class="input" id="port" aria-label="SSH 端口" value="22" style="width:72px"><button class="btn" data-do="confirm:port">更改端口</button>')}

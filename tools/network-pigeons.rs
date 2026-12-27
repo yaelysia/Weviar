@@ -83,6 +83,7 @@ impl Peer {
 #[derive(Default)]
 struct Health {
     confirmed: Option<Instant>,
+    selected: Option<TransportAddr>,
     route: u8,
     rtt: Duration,
     jitter: Duration,
@@ -94,9 +95,7 @@ impl Health {
         let rtt = connection.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt()).unwrap_or_default();
         if !self.rtt.is_zero() { self.jitter = (self.jitter * 3 + self.rtt.abs_diff(rtt)) / 4; }
         self.rtt = rtt;
-        // READY and SESSION verify each reused stream on the wire. Only
-        // peers without that acknowledgement consult the last trust sample.
-        if matches!(connection.alpn(), READY | SESSION) { return; }
+        self.selected = connection.paths().iter().find(|p| p.is_selected()).map(|p|p.remote_addr().clone());
         self.route = route(connection);
         self.lost = connection.stats().lost_packets;
         self.confirmed = Some(Instant::now());
@@ -114,6 +113,17 @@ impl Health {
     fn reuse_budget(&self) -> Duration {
         (self.rtt.saturating_mul(5) + self.jitter.saturating_mul(4))
             .clamp(Duration::from_secs(1),Duration::from_secs(4))
+    }
+
+    // The first application bytes on a mesh stream are a fresh signed
+    // challenge exchange. Let that prove liveness on a recently confirmed
+    // path. Never extend this window on the strength of a local open_bi.
+    fn fresh_mesh(&self, connection:&Connection) -> bool {
+        matches!(connection.alpn(), READY | SESSION)
+            && self.confirmed.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            && self.selected.is_some()
+            && connection.paths().iter().any(|p|p.is_selected() && Some(p.remote_addr())==self.selected.as_ref())
+            && connection.stats().lost_packets == self.lost
     }
 }
 
@@ -264,6 +274,8 @@ struct Pool {
     routes: RoutePools,
 }
 struct Opened {
+    #[cfg(test)]
+    waited_ready: bool,
     connection: Connection,
     stream: BiStream,
     reused: bool,
@@ -272,23 +284,26 @@ struct Opened {
 
 impl Opened {
     async fn start(connection: Connection, target: EndpointId, reused: bool, class: u8) -> Result<Self> {
+        Self::start_stream(connection,target,reused,class,false).await
+    }
+    async fn start_stream(connection: Connection, target: EndpointId, reused: bool, class: u8, fresh:bool) -> Result<Self> {
         ensure!(connection.remote_id() == target, "transport peer mismatch");
         let (mut send, mut recv) = connection.open_bi().await?;
         send.set_priority(priority(class)?)?;
+        let wait = reused && !fresh;
         let ticket = if connection.alpn() == SESSION {
-            Some(session::create(&mut send, &mut recv, class, reused).await?)
+            Some(session::create(&mut send, &mut recv, class, wait).await?)
         } else { None };
         if connection.alpn() == READY {
-            // A new connection has just completed a handshake. On reuse prove
-            // that the peer can answer before exposing the stream to a caller.
-            send.write_all(&[class | if reused { 4 } else { 0 }]).await?;
-            if reused {
+            send.write_all(&[class | if wait { 4 } else { 0 }]).await?;
+            if wait {
                 let mut ack = [0];
                 recv.read_exact(&mut ack).await?;
                 ensure!(ack == [class], "invalid readiness acknowledgement");
             }
         }
-        Ok(Self { connection, stream: BiStream { send, recv }, reused, ticket })
+        Ok(Self { connection, stream: BiStream { send, recv }, reused, ticket,
+            #[cfg(test)] waited_ready:wait })
     }
 }
 
@@ -316,9 +331,12 @@ impl Pool {
         if key == &RouteKey::Direct {
             let slot = self.peers.lock().await.get(&target).map(|(_,s)|s.clone());
             if let Some(slot) = slot {
-                let current = slot.peer.lock().await.connection.clone();
+                let peer=slot.peer.lock().await;
+                let current = peer.connection.clone();
+                let fresh = current.as_ref().is_some_and(|c| peer.health.fresh_mesh(c));
+                drop(peer);
                 if let Some(conn) = current.filter(|c| c.close_reason().is_none() && route(c)==b'D') {
-                    if let Ok(opened) = Opened::start(conn, target, true, class).await {
+                    if let Ok(opened) = Opened::start_stream(conn, target, true, class, fresh).await {
                         return Ok((self.clone(), opened));
                     }
                 }
@@ -371,6 +389,9 @@ impl Pool {
     }
 
     async fn open_class(&self, address: EndpointAddr, class: u8) -> Result<Opened> {
+        self.open_for(address,class,true).await
+    }
+    async fn open_for(&self, address:EndpointAddr, class:u8, mesh:bool) -> Result<Opened> {
         let target = address.id;
         let slot = self.slot(target).await?;
         // Only callers already queued for a failed negotiation share that
@@ -383,13 +404,14 @@ impl Pool {
             if let Some(connection) = peer.connection.clone() {
                 let budget = peer.health.reuse_budget();
                 let trusted = peer.health.trusted(&connection);
+                let fresh = mesh && peer.health.fresh_mesh(&connection);
                 drop(peer);
                 // Waiting for stream credit must not lock out sibling opens.
                 let id = connection.stable_id();
                 if connection.close_reason().is_none() && (trusted || answers(&connection, budget).await) {
                     if let Ok(Ok(opened)) = tokio::time::timeout(budget,
-                        Opened::start(connection, target, true, class)).await {
-                        if !trusted || matches!(opened.connection.alpn(), READY | SESSION) {
+                        Opened::start_stream(connection, target, true, class,fresh)).await {
+                        if !fresh && (!trusted || matches!(opened.connection.alpn(), READY | SESSION)) {
                             if let Ok(mut live) = slot.peer.try_lock() {
                                 if live.connection.as_ref().is_some_and(|c| c.stable_id() == id) {
                                     live.health.observed(&opened.connection);
@@ -435,8 +457,7 @@ impl Pool {
         }
     }
 
-    /// Follow a successful open by a local caller. Newer peers acknowledge
-    /// every stream and never close an idle connection; they need no keeper.
+    /// Only old single-purpose mobile connections need a keeper.
     async fn note_use(self: &Arc<Self>, opened: &Opened, class: u8) {
         let alpn = opened.connection.alpn();
         if alpn == LEGACY || (alpn != MULTI && self.endpoint.direct.is_none()) { return; }
@@ -824,7 +845,7 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
         if let Some(key) = &forced {
             return pool.open_route(key, target, class).await;
         }
-        let opened = pool.open_class(EndpointAddr::new(target), class).await?;
+        let opened = pool.open_for(EndpointAddr::new(target), class, deadline & ASKS_PATH == 0).await?;
         Ok((pool.clone(), opened))
     };
     // A caller with a shorter deadline or early application bytes cancels
@@ -1064,9 +1085,9 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_streams_share_connection_and_survive_sibling_close() {
+        let (router, server, echo) = fixture(true).await;
+        let client = endpoint().await;
         tokio::time::timeout(Duration::from_secs(15), async {
-            let (router, server, echo) = fixture(true).await;
-            let client = endpoint().await;
             let pool = Pool::new(client.clone());
             let (a, b) = tokio::join!(pool.open(server.addr()), pool.open(server.addr()));
             let (a, b) = (a.unwrap(), b.unwrap());
@@ -1078,7 +1099,16 @@ mod tests {
             assert_eq!(third.connection.alpn(), READY);
             assert_eq!(third.stream.send.priority().unwrap(), 8);
             assert!(third.reused);
+            assert!(!third.waited_ready);
             roundtrip(third, b"third").await;
+            let slot=pool.slot(server.id()).await.unwrap();
+            slot.peer.lock().await.health.confirmed=Some(Instant::now()-Duration::from_secs(6));
+            let stale=pool.open(server.addr()).await.unwrap();
+            assert!(stale.waited_ready);
+            roundtrip(stale,b"stale").await;
+            let native=pool.open_for(server.addr(),0,false).await.unwrap();
+            assert!(native.waited_ready);
+            roundtrip(native,b"native").await;
             // A closed cached connection is replaced, without replaying bytes.
             let active = pool.open_class(server.addr(), 2).await.unwrap();
             assert_eq!(active.stream.send.priority().unwrap(), -8);

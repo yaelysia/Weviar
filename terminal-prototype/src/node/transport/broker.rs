@@ -58,15 +58,17 @@ pub(crate) enum Force {
     Direct,
     Relay,
     Proxy(String),
+    Public(crate::node::mesh_gateway::public::PublicRoute),
 }
 
 impl Force {
     fn magic(&self) -> &'static [u8; 4] {
-        match self { Self::Direct => b"WVD1", Self::Relay => b"WVR1", Self::Proxy(_) => b"WVP1" }
+        match self { Self::Direct => b"WVD1", Self::Relay => b"WVR1", Self::Proxy(_) => b"WVP1",
+            Self::Public(_) => unreachable!("public SSH does not use the broker") }
     }
 
     fn path(&self) -> u8 {
-        match self { Self::Direct => b'D', Self::Relay => b'R', Self::Proxy(_) => b'P' }
+        match self { Self::Direct => b'D', Self::Relay => b'R', Self::Proxy(_) => b'P', Self::Public(_) => b'S' }
     }
 }
 
@@ -158,6 +160,7 @@ pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant, class
 /// fallback: a missing or incompatible broker is reported immediately.
 pub(in crate::node) fn open_forced(state: &Path, target: &str, deadline: Instant, class: Class, force: &Force,
     observe: impl FnOnce(&TcpStream) -> Result<()>) -> Result<(TcpStream, u8, bool)> {
+    ensure!(!matches!(force,Force::Public(_)), "公网 SSH 不通过常驻端点。");
     let flags = match class { Class::Interactive => 1, Class::Normal => 0, Class::Bulk => 2 } << FORCE_CLASS_SHIFT;
     let stream = request(state, target, deadline, force.magic(), flags & FORCE_CLASS_MASK, Some(force))?
         .context("常驻网络端点不可用，无法按指定线路连接。")?;

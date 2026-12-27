@@ -161,12 +161,18 @@ impl Flight {
     }
 
     fn dial_policy(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>, class:broker::Class) -> Result<Self> {
+        let policy = crate::node::route_settings::policy(state, target)?;
+        Self::dial_selected(state, target, end, attempt, class, policy)
+    }
+
+    fn dial_selected(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>, class:broker::Class,
+        (mode,proxy):(String,Option<broker::Force>)) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
-        let (mode, proxy) = crate::node::route_settings::policy(state, target)?;
         let force = match mode.as_str() {
             "auto" => return Self::dial_route(state, target, end, attempt, class, None),
             "direct" => broker::Force::Direct,
-            "proxy" | "only" => broker::Force::Proxy(proxy),
+            "proxy" if proxy.is_none() => return Self::dial_route(state, target, end, attempt, class, None),
+            "proxy" | "only" => proxy.context("本机代理未配置。")?,
             _ => anyhow::bail!("线路策略无效。"),
         };
         let strict = mode == "only";
@@ -181,6 +187,12 @@ impl Flight {
     fn dial_route(state:&Path, target:&str, end:Instant, attempt:Option<&Attempt>,
         class:broker::Class, force:Option<&broker::Force>) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
+        if let Some(broker::Force::Public(route)) = force {
+            let mut cmd = route.command(state, target, broker::remaining(end)?)?;
+            broker::remaining(end)?;
+            let child = quiet(&mut cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+            return Self::child(child, end, attempt, b'S');
+        }
         let started = Instant::now();
         let observe = |socket: &TcpStream| {
             if let Some(a) = attempt { a.track(Arc::new(Link::Socket(socket.try_clone()?)))?; }
@@ -198,15 +210,19 @@ impl Flight {
         network_stage("pigeons_ensure", started);
         broker::remaining(end)?;
         let started = Instant::now();
-        let mut child = quiet(Command::new(binary).args(["fly","--stdio",target]))
+        let child = quiet(Command::new(binary).args(["fly","--stdio",target]))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
         network_stage("pigeons_spawn", started);
+        Self::child(child,end,attempt,b'?')
+    }
+
+    fn child(mut child:Child,end:Instant,attempt:Option<&Attempt>,native_path:u8)->Result<Self>{
         let input = child.stdin.take().map(FlightInput::Pipe);
         let output = FlightOutput::Pipe(child.stdout.take().context("设备连接缺少输出。")?);
         let link = Arc::new(Link::Child(Mutex::new(child)));
         let watched = link.clone();
         let timer=deadline(end.saturating_duration_since(Instant::now()), move || watched.abort());
-        let flight = Self { input, output, link, timer: Some(timer), member_watch: None, idle_watch:None, relay:None, native_path:b'?', reused:false };
+        let flight = Self { input, output, link, timer: Some(timer), member_watch: None, idle_watch:None, relay:None, native_path, reused:false };
         if let Some(a) = attempt { a.track(flight.link.clone())?; }
         Ok(flight)
     }
@@ -285,6 +301,7 @@ impl Flight {
             b'D' => announce(format_args!("Weviar native path direct")),
             b'R' => announce(format_args!("Weviar native path relay")),
             b'P' => announce(format_args!("Weviar native path proxy")),
+            b'S' => announce(format_args!("Weviar native path public_proxy")),
             _ => {},
         }
     }
@@ -360,6 +377,7 @@ impl Drop for Flight {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Traffic<'a> {
     Join(&'a Ticket, &'a Value),
     Sync(Option<&'a Arc<projects::CatalogSnapshot>>),
@@ -371,7 +389,21 @@ fn exchange(
     state:&Path, local:&mesh::Profile, target:&mesh::Profile, traffic:Traffic<'_>,
 ) -> Result<(Flight,Reply)> {
     let class = if matches!(traffic,Traffic::Sync(_)) {broker::Class::Bulk} else {broker::Class::Normal};
-    let flight = Flight::dial(state,&target.endpoint,Duration::from_secs(30),None,class)?;
+    let end=Instant::now()+Duration::from_secs(30);
+    let policy=crate::node::route_settings::policy(state,&target.endpoint)?;
+    // Starting ssh -W only confirms process creation. A preferred public
+    // route can fail asynchronously before a sync receives its challenge.
+    // Keep one deadline and never retry an exchange past that boundary.
+    let flight=match policy {
+        (mode,Some(force @ broker::Force::Public(_))) if mode=="proxy" && matches!(traffic,Traffic::Sync(_)) => {
+            match try_forced_exchange(state,local,target,force,PREFERENCE_WINDOW,Some(end),traffic) {
+                Ok((flight,reply,_))=>return Ok((flight,reply)),
+                Err(failure) if failure.claimed=>return Err(failure.error),
+                Err(_)=>Flight::dial_route(state,&target.endpoint,end,None,class,None)?,
+            }
+        }
+        policy=>Flight::dial_selected(state,&target.endpoint,end,None,class,policy)?,
+    };
     exchange_on(state, local, target, traffic, flight, None)
 }
 
@@ -531,7 +563,7 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
 
 pub fn probe(state:&Path, expected:&mesh::Profile, path:&str, proxy:&str) -> Result<Value> {
     let endpoint = expected.endpoint.as_str();
-    ensure!(matches!(path, "direct" | "relay" | "member" | "proxy"), "探测线路无效。");
+    ensure!(matches!(path, "direct" | "relay" | "member" | "proxy" | "public_proxy"), "探测线路无效。");
     let profiles = mesh::active(state)?;
     let member = mesh::local_member(state)?;
     let local = profiles.iter().find(|p|p.member == member).context("本机已退出织域。")?;
@@ -540,10 +572,11 @@ pub fn probe(state:&Path, expected:&mesh::Profile, path:&str, proxy:&str) -> Res
     let raw = raw_ssh_deadline()?;
     let started = Instant::now();
     let (flight, reused) = match path {
-        "direct" | "relay" | "proxy" => {
+        "direct" | "relay" | "proxy" | "public_proxy" => {
             let force = match path {
                 "direct" => broker::Force::Direct,
                 "relay" => broker::Force::Relay,
+                "public_proxy" => crate::node::route_settings::public_route(state, target)?,
                 _ => broker::Force::Proxy(proxy.to_owned()),
             };
             let limit = if path == "relay" { Duration::from_secs(super::RELAY_HANDSHAKE_SECS) }
@@ -586,6 +619,7 @@ fn route_label(native_path: u8, member_relay: bool) -> &'static str {
     if member_relay { "member" } else {
         match native_path {
             b'P' => "proxy",
+            b'S' => "public_proxy",
             b'R' => "relay",
             b'D' | b'W' => "direct",
             _ => "unknown",
@@ -773,10 +807,18 @@ fn ssh_try_forced(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile,
     force: broker::Force, limit: Duration, deadline: Option<Instant>,
 ) -> Result<(Flight, Reply, Instant), RouteFailure> {
+    try_forced_exchange(state, local, target, force, limit, deadline, Traffic::Ssh)
+}
+
+fn try_forced_exchange(
+    state: &Path, local: &mesh::Profile, target: &mesh::Profile, force: broker::Force,
+    limit: Duration, deadline: Option<Instant>, traffic: Traffic<'_>,
+) -> Result<(Flight, Reply, Instant), RouteFailure> {
+    let class = if matches!(traffic, Traffic::Sync(_)) { broker::Class::Bulk } else { broker::Class::ssh() };
     race_and_use(&[limit], Duration::ZERO, deadline, |attempt, end| {
         let started = Instant::now();
-        let dial = Flight::dial_route(state, &target.endpoint, end, Some(attempt), broker::Class::ssh(), Some(&force));
-        let result = dial.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, Some(attempt)));
+        let dial = Flight::dial_route(state, &target.endpoint, end, Some(attempt), class, Some(&force));
+        let result = dial.and_then(|flight| exchange_on(state, local, target, traffic, flight, Some(attempt)));
         if result.is_ok() {
             network_stage("route_forced", started);
         } else if !attempt.claimed() {
@@ -850,8 +892,9 @@ fn ssh_route(
     }
     let (first, second) = match mode.as_str() {
         "auto" => return ssh_route_race(state, local, target, profiles, routes, deadline, "", route_start),
-        "direct" => (broker::Force::Direct, (!proxy.is_empty()).then_some(broker::Force::Proxy(proxy))),
-        "proxy" | "only" => (broker::Force::Proxy(proxy), None),
+        "direct" => (broker::Force::Direct, proxy),
+        "proxy" if proxy.is_none() => return ssh_route_race(state, local, target, profiles, routes, deadline, "", route_start),
+        "proxy" | "only" => (proxy.context("本机代理未配置。")?, None),
         _ => anyhow::bail!("线路策略无效。"),
     };
     // Strict proxy mode cannot fall back to a member (even a spare download hop).
@@ -999,6 +1042,8 @@ mod route_policy_tests {
 
     #[test]
     fn route_labels_distinguish_proxy_relay_member_and_direct() {
+        assert_eq!(route_label(b'S', false), "public_proxy");
+        assert_eq!(route_label(b'S', true), "member");
         assert_eq!(route_label(b'P', false), "proxy");
         assert_eq!(route_label(b'R', false), "relay");
         assert_eq!(route_label(b'D', false), "direct");

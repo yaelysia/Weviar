@@ -10,6 +10,8 @@ use std::{collections::HashMap, io::{Read,Write}, net::{Ipv4Addr,Shutdown,TcpLis
 use subtle::ConstantTimeEq;
 
 mod client;
+pub(super) mod public;
+pub use public::http_connect;
 mod native;
 mod legacy;
 mod relay;
@@ -85,11 +87,21 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn open(state:&Path) -> Result<Arc<Self>> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST,0))?;
+        // A peer using only its public SSH carrier may be unable to discover
+        // a changed loopback port until that very carrier connects again.
+        let path=state.join("mesh-gateway-port.json");
+        let previous=super::json_file(&path).ok().and_then(|v|v.as_u64())
+            .and_then(|n|u16::try_from(n).ok()).filter(|p|*p>=1024);
+        let listener=match previous.and_then(|p|TcpListener::bind((Ipv4Addr::LOCALHOST,p)).ok()){
+            Some(listener)=>listener,
+            None=>TcpListener::bind((Ipv4Addr::LOCALHOST,0))?,
+        };
+        let port=listener.local_addr()?.port();
+        if previous!=Some(port){let _=super::write_json(&path,&json!(port));}
         let saved=super::json_file(&ticket_path(state)).ok()
             .and_then(|v| serde_json::from_value::<Application>(v).ok())
             .filter(|a| a.expires>now().unwrap_or(u64::MAX));
-        Ok(Arc::new(Self { state:state.to_owned(), port:listener.local_addr()?.port(),
+        Ok(Arc::new(Self { state:state.to_owned(), port,
             listener:Mutex::new(Some(listener)), next:0.into(), serving:0.into(), closed:false.into(),
             streams:Default::default(),last_members:Default::default(), ticket:Mutex::new(saved), verifying:0.into(), relaying:0.into() }))
     }
@@ -543,6 +555,19 @@ fn bridge_ssh(mut remote:TcpStream, mut service:TcpStream, state:Option<&Path>) 
 #[cfg(test)]
 mod project_stream_tests {
     use super::*;
+    #[test]
+    fn gateway_prefers_its_private_port_but_recovers_from_a_conflict() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = Gateway::open(temp.path())?.port();
+        let reopened = Gateway::open(temp.path())?;
+        assert_eq!(first, reopened.port());
+        let replacement = Gateway::open(temp.path())?;
+        assert_ne!(first, replacement.port());
+        assert!(replacement.listener.lock().unwrap().as_ref().unwrap().local_addr()?.ip().is_loopback());
+        assert_eq!(super::super::json_file(&temp.path().join("mesh-gateway-port.json"))?, json!(replacement.port()));
+        Ok(())
+    }
+
     #[test]
     fn project_stream_survives_pausing_ssh_but_closes_on_retirement() {
         let temp = tempfile::tempdir().unwrap();

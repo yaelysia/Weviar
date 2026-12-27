@@ -245,6 +245,12 @@ fn run(args: &[String]) -> io::Result<i32> {
             return Ok(0);
         }
     }
+    if let [op, proxy, destination] = args {
+        if op == "__route-connect" {
+            node::mesh_gateway::http_connect(proxy,destination).map_err(io::Error::other)?;
+            return Ok(0);
+        }
+    }
     if let [op, state, from, to] = args {
         if op == "__legacy-proxy" {
             node::mesh_gateway::legacy_proxy(Path::new(state), from, to).map_err(io::Error::other)?;

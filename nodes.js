@@ -14,7 +14,7 @@ const pages = [
 const deviceTabs = [['overview', '概览'], ['terminal', '终端'], ['care', '维护'], ['settings', '设置']];
 const settingPages = [['members', '织域成员'], ['ai', '中控 AI'], ['look', '外观与输入']];
 const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS', android: 'Android'}[value] || '');
-const route = value => ({direct: '直连', relay: '经中继', member_relay: '经成员设备中转', proxy: '经代理中继'}[value] || '');
+const route = value => ({direct: '直连', relay: '经中继', member_relay: '经成员设备中转', proxy: '经代理中继', public_proxy: '代理直达'}[value] || '');
 const time = value => WeviarUI.when(value) || '没有记录';
 const recent = stamp => {
     const age = Date.now() - Date.parse(stamp);
