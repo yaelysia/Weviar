@@ -74,6 +74,11 @@ impl Peer {
     fn remember(&mut self, connection: Connection) {
         self.health = Health::default();
         self.health.observed(&connection);
+        // A transport handshake alone cannot confirm the peer's stream handler.
+        // Require an answer before the first reuse can seed the mesh fast path.
+        if matches!(connection.alpn(), READY | SESSION) {
+            self.health.confirmed = None;
+        }
         self.connection = Some(connection);
     }
 }
@@ -1093,6 +1098,8 @@ mod tests {
             let (a, b) = (a.unwrap(), b.unwrap());
             assert_eq!(a.connection.stable_id(), b.connection.stable_id());
             assert_ne!(a.reused, b.reused);
+            assert_eq!(a.waited_ready, a.reused);
+            assert_eq!(b.waited_ready, b.reused);
             roundtrip(a, b"first").await;
             roundtrip(b, b"second").await;
             let third = pool.open_class(server.addr(), 1).await.unwrap();
