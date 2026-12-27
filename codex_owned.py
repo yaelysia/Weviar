@@ -8,7 +8,7 @@ import base64
 import codecs
 import copy
 from collections import OrderedDict
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPException
 import threading
 import json
 import os
@@ -39,23 +39,20 @@ def tool_schema(tool):
 
 
 def mcp(name, arguments, *, timeout=75):
-    from wevia_loopback import connect_owned
+    from wevia_loopback import owned_http
     port = int(os.environ.get('WEVIA_LOOPBACK_PORT', '18769'))
     request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                'params': {'name': name, 'arguments': arguments}}
-    conn = HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
-        connect_owned(conn)
-        conn.request('POST', '/mcp', json.dumps(request, ensure_ascii=False).encode('utf-8'),
-                     {'Content-Type': 'application/json'})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError(f'节点请求失败：HTTP {response.status}')
-        result = json.load(response)
+        with owned_http(port, timeout) as conn:
+            conn.request('POST', '/mcp', json.dumps(request, ensure_ascii=False).encode('utf-8'),
+                         {'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError(f'节点请求失败：HTTP {response.status}')
+            result = json.load(response)
     except HTTPException as error:
         raise OSError(f'未收到完整节点响应：{error}') from error
-    finally:
-        conn.close()
     if 'error' in result:
         raise ValueError(result['error'].get('message', '节点请求失败'))
     data = result['result']
@@ -163,7 +160,7 @@ def submit(route, options, task_id):
         # A request may already have reached the owning account. Keep the
         # reference and make the uncertainty explicit; do not replay it here.
         raise ValueError(f'派单结果未确认：{error}；保留原任务 {task_id}，使用原 ID 查询，不要重新派单') from error
-    return response(target, result['record'], creation=True)
+    return response(target, {**result['record'], 'owner_ref': ref}, creation=True)
 
 
 def read_record(target, *, timeout=75):
@@ -202,7 +199,7 @@ def response(target, record, creation=False):
                 summary['task_id'] = target.name
                 value['result'] = {**value['result'], 'content': [
                     {**content[0], 'text': json.dumps(summary, ensure_ascii=False)}, *content[1:]]}
-    value['owner_ref'] = pointer(target)['owner_ref']
+    value['owner_ref'] = record['owner_ref']
     if record.get('phase') == 'unknown':
         value['statusMessage'] = record.get('message') or record.get('stage') or '执行状态未知，请查询原任务'
     return value
@@ -215,29 +212,7 @@ def status(target):
 def ticket(target, stage, identifier, creation=False):
     record = read_record(target)
     result = response(target, record, creation)
-    result.update(taskId=identifier)
-    with codex_questions.locked(target):
-        handoff = target / ('handoff-' + stage + '.json')
-        question = wb.read(handoff)
-        if question is None and record['status'] == 'working' and not creation:
-            pending = record.get('pending', [])
-            question = next((q for q in pending if not codex_questions.dashboard_only(q)), None)
-            if question:
-                question_id = codex_questions.question_id(question.get('id'))
-                issued = target / ('issued-' + question_id + '.json')
-                if not issued.is_file():
-                    bridge.save(issued, {'id': question_id})
-                bridge.save(handoff, question)
-            elif pending:
-                result['statusMessage'] = 'Codex 有待审批或私密问题，请在协作台处理，或使用明确授权的 respond_to_task'
-        if question:
-            payload = {'state': 'question', 'task_id': target.name, 'request_id': question['id'],
-                       'questions': question['questions']}
-            result.pop('error', None)
-            result.update(status='completed', statusMessage='Codex 已提出问题',
-                          result={'resultType':'complete','isError':False,
-                                  'content':[{'type':'text','text':json.dumps(payload,ensure_ascii=False)}]})
-    return result
+    return codex_questions.handoff(target, stage, identifier, result, owner_record=record)
 
 
 def respond(target, identifier, answers, *, mcp_ticket=False):
@@ -360,9 +335,5 @@ def questions_for(route):
         threading.Thread(target=poll_questions, args=(route,target), daemon=True,
                          name='codex-owner-questions').start()
     for target, pending in cached:
-        local = targets[target]
-        for q in pending:
-            result.append({'id':q['id'],'task_id':target.name,'questions':q['questions'],
-                           'blocking':q['blocking'],'device':(local.get('execution_device') or {}).get('name'),
-                           **({'approval_details':q['details']} if 'approval' in q else {})})
+        result.extend(codex_questions.dashboard_rows(target, targets[target], pending))
     return result

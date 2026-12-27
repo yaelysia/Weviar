@@ -24,20 +24,13 @@ def run(lib, route, op, ticket=None, **options):
     base = wb.runtime_folder(route) / 'codex-tasks'
     request = {'base': str(base), 'session': wb.state(route).get('session_id'),
                'op': op, 'ticket': ticket, **options}
-    errors = []
 
-    @Running
     def managed_running(raw):
-        try:
-            import wevia_process
-            return int(wevia_process.call('process-status', Path(raw.decode()))['running'])
-        except Exception as error:
-            errors.append(error)
-            return -1
+        import wevia_process
+        return int(wevia_process.call('process-status', Path(raw.decode()))['running'])
 
-    result = native.read_json(bind(lib), 'wevia_codex_tasks', json.dumps(request).encode(), managed_running)
-    if errors:
-        raise errors[0]
+    cb, errors = native.callback(Running, managed_running, failure=-1)
+    result = native.read_json(bind(lib), 'wevia_codex_tasks', json.dumps(request).encode(), cb, errors=errors)
     if 'error' in result:
         raise ValueError(result['error'])
     return result['value']

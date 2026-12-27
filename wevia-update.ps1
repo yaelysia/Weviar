@@ -96,10 +96,8 @@ function ConvertTo-WeviaNativeArgument([string]$value) {
     $quoted.ToString()
 }
 
-function Invoke-WeviaNativeCommand([string]$program,[string[]]$arguments,[int]$timeout=70) {
-    $settings = [Diagnostics.ProcessStartInfo]::new()
-    $settings.FileName = $program
-    $settings.Arguments = ($arguments | ForEach-Object { ConvertTo-WeviaNativeArgument $_ }) -join ' '
+function Invoke-WeviaUpdateProcess([Diagnostics.ProcessStartInfo]$settings,[int]$timeout,
+                                    [string]$timeoutMessage,[switch]$OutputOnSuccess) {
     $settings.UseShellExecute = $false
     $settings.CreateNoWindow = $true
     $settings.RedirectStandardInput = $true
@@ -115,10 +113,20 @@ function Invoke-WeviaNativeCommand([string]$program,[string[]]$arguments,[int]$t
         if (!$process.WaitForExit($timeout * 1000)) {
             $process.Kill()
             $process.WaitForExit()
-            throw '原生节点命令超时，请先检查实际运行状态。'
+            throw $timeoutMessage
+        }
+        if ($OutputOnSuccess) {
+            if ($process.ExitCode -eq 0) { $output.GetAwaiter().GetResult() }
+            return
         }
         @{exit_code=$process.ExitCode;output=$output.GetAwaiter().GetResult();error=$errorOutput.GetAwaiter().GetResult()}
     } finally { $process.Dispose() }
+}
+
+function Invoke-WeviaNativeCommand([string]$program,[string[]]$arguments,[int]$timeout=70) {
+    $quoted = ($arguments | ForEach-Object { ConvertTo-WeviaNativeArgument $_ }) -join ' '
+    $settings = [Diagnostics.ProcessStartInfo]::new($program,$quoted)
+    Invoke-WeviaUpdateProcess $settings $timeout '原生节点命令超时，请先检查实际运行状态。'
 }
 
 function Get-WeviaNativeStateId($target,[string]$state) {
@@ -193,26 +201,8 @@ function Get-WeviaUpdateGitHubCli {
 
 function Invoke-WeviaUpdateGitHub([string]$program,[string]$arguments,[int]$timeout) {
     $settings = [Diagnostics.ProcessStartInfo]::new($program,$arguments)
-    $settings.UseShellExecute = $false
-    $settings.CreateNoWindow = $true
-    $settings.RedirectStandardOutput = $true
-    $settings.RedirectStandardError = $true
-    $settings.RedirectStandardInput = $true
-    $settings.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $settings.StandardErrorEncoding = [Text.Encoding]::UTF8
     $settings.EnvironmentVariables['GH_PROMPT_DISABLED'] = '1'
-    $process = [Diagnostics.Process]::Start($settings)
-    try {
-        $process.StandardInput.Close()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit($timeout * 1000)) {
-            $process.Kill()
-            $process.WaitForExit()
-            throw '连接 GitHub 超时，请重试。'
-        }
-        if ($process.ExitCode -eq 0) { $stdout.GetAwaiter().GetResult() }
-    } finally { $process.Dispose() }
+    Invoke-WeviaUpdateProcess $settings $timeout '连接 GitHub 超时，请重试。' -OutputOnSuccess
 }
 
 function Get-WeviaUpdateAsset($release,[string]$installed,[string]$arch,$manifest) {

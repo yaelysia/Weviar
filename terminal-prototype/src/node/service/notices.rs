@@ -1,17 +1,17 @@
 //! Completion notices for background commands and copies. The access node waits
 //! for the task on its owner and hands one message to the queue that already delivers
 //! GitHub events to a Claude session. It survives restarts of either node.
-use super::{dispatch::terminal_record, manage::Host, mcp, Node};
+use weviar_core::clock::seconds as now;
+use super::{dispatch::terminal_record, manage::Host, operations, Node};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Mutex, Weak},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const MAX_PENDING: usize = 64;
@@ -27,10 +27,6 @@ pub(super) struct Notices {
     directory: PathBuf,
     /// `None` until the records of an earlier process were taken over.
     pending: Mutex<Option<HashSet<String>>>,
-}
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 /// The first words of a script identify it well enough.
@@ -83,7 +79,7 @@ impl Notices {
         self.resume(node);
         task["id"].as_str().context("任务缺少 ID")?;
         // The same request ID can belong to unrelated devices or task kinds.
-        let id = format!("{:x}", Sha256::digest(serde_json::to_vec(task)?));
+        let id = weviar_core::identity::json_hash(task)?;
         let mut pending = self.pending.lock().unwrap();
         let pending = pending.as_mut().context("完成通知尚未就绪")?;
         let path = self.directory.join(format!("{id}.json"));
@@ -169,7 +165,7 @@ fn outcome(node: &Node, notice: &Value) -> Result<Option<Value>> {
         };
         return Ok(Some(copy_event(notice, &record, age)));
     }
-    let reply = match mcp::wait_command(node, task, REMOTE_WAIT) {
+    let reply = match operations::wait_command(node, task, REMOTE_WAIT) {
         Err(_) if age > KEEP => json!({"record":{"phase":"unknown","message":"长时间无法联系任务所在设备，请查询原任务"}}),
         // The submission can still be on its way.
         Ok(reply) if reply["missing"] == true && age < 60 => anyhow::bail!("任务尚未出现"),

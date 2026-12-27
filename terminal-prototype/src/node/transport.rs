@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) mod broker;
 
@@ -81,21 +81,8 @@ pub fn atomic(path: &Path, data: &[u8], executable: bool) -> Result<()> {
     }
     #[cfg(windows)]
     let _ = executable;
-    let end = Instant::now() + Duration::from_secs(1);
-    loop {
-        match tmp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(e)
-                if cfg!(windows)
-                    && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
-                    && Instant::now() < end =>
-            {
-                tmp = e.file;
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(e.error.into()),
-        }
-    }
+    super::publish(tmp, path)?;
+    Ok(())
 }
 
 // Invitation import never authorizes a key by itself. This operation is only
@@ -178,7 +165,7 @@ fn append_key(path:&Path, key:&str, endpoint:&str, allow_create:bool) -> Result<
 }
 
 pub fn authorize_invitation(state:&Path, endpoint:&str, text:&str, shared_admin:bool) -> Result<serde_json::Value> {
-    ensure!(endpoint.len()==64 && endpoint.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+    ensure!(weviar_core::identity::hex_id(endpoint, 64),
         "邀请设备 ID 无效。");
     let key=invitation_key(text)?;
     ensure!(!fs::read_to_string(state.join("ssh_ed25519.pub")).ok().and_then(|s|invitation_key(s.trim()).ok()).is_some_and(|own|own==key),
@@ -216,10 +203,7 @@ mod invitation_tests {
     use super::*;
     #[test]
     fn keys_are_validated_and_added_idempotently_without_overwriting() {
-        use base64::Engine;
-        let mut raw=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-        raw.extend([42u8;32]);
-        let text=format!("ssh-ed25519 {} fixture",base64::engine::general_purpose::STANDARD.encode(raw));
+        let text = format!("{} fixture", super::super::mesh::fixture::key(42));
         let key=invitation_key(&text).unwrap();
         assert!(invitation_key(&format!("{text}\n{key}")).is_err());
         assert!(invitation_key("ssh-ed25519 AAAA").is_err());
@@ -252,7 +236,7 @@ pub(crate) fn ssh_binding(local:&super::mesh::Profile,target:&super::mesh::Profi
         digest.update(&profile.member);
         digest.update(&profile.incarnation);
     }
-    format!("{:x}",digest.finalize())
+    weviar_core::identity::hex(&digest.finalize())
 }
 
 pub(crate) fn member_known_hosts(state: &Path, endpoint: &str, incarnation: &str) -> PathBuf {
@@ -464,7 +448,7 @@ impl Transport {
                     .take((32 << 20) + 1)
                     .read_to_end(&mut data)?;
                 ensure!(
-                    format!("{:x}", Sha256::digest(&data)) == checksum,
+                    weviar_core::identity::hash(&data) == checksum,
                     "官方 Pigeons 安装包的 SHA-256 不一致。"
                 );
                 let mut image = Vec::new();
@@ -543,10 +527,7 @@ impl Transport {
 
     pub fn ssh(&self, endpoint: &str, user: &str) -> Result<Vec<String>> {
         ensure!(
-            endpoint.len() == 64
-                && endpoint
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            weviar_core::identity::hex_id(endpoint, 64),
             "请输入完整的 Pigeons 设备 ID。"
         );
         ensure!(
@@ -613,8 +594,7 @@ impl Transport {
             let route = self.state.join("mesh").join(format!("legacy-route-{endpoint}"));
             let command = if route.try_exists()? {
                 let from = json_file(&route)?;
-                let from = from.as_str().filter(|id|id.len()==64 && id.bytes().all(|b|
-                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).context("原连接来源无效。")?;
+                let from = from.as_str().filter(|id|weviar_core::identity::hex_id(id, 64)).context("原连接来源无效。")?;
                 format!("{} __legacy-proxy {} {from} {endpoint}", quote_arg(&native(&std::env::current_exe()?))?,
                     quote_arg(&native(&self.state))?)
             } else {
@@ -843,8 +823,7 @@ pub fn roost_endpoint(text: &str) -> Option<String> {
         .filter_map(|tail| {
             let tail = tail.trim_start();
             let id = tail.get(..64)?;
-            (id.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            (weviar_core::identity::hex_id(id, 64)
                 && !tail[64..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
             .then(|| id.to_owned())
         })

@@ -1,12 +1,8 @@
 //! Durable wait conditions and shared memories. No background model polling.
 use super::*;
 use rusqlite::OptionalExtension;
-use std::time::{SystemTime, UNIX_EPOCH};
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()
 }
 
 fn memory_kind(value: &str) -> bool {
@@ -101,51 +97,43 @@ pub(super) fn restrict(s: &mut Value, cfg: &Value) -> bool {
     s["context_access"] = context_access;
     changed
 }
-fn existing_memory(db: &Connection, name: &str) -> Result<Option<(String, Option<String>)>> {
-    let row = db
-        .query_row("SELECT kind,device FROM shared_memories WHERE name=?", [name], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?,
-            ))
+
+// Both user and automatic edits inherit omitted fields. Explicitly clearing
+// a device is different from leaving an existing binding unchanged.
+fn memory_fields(
+    db: &Connection, host: &dyn Host, name: &str, edit: &Value,
+) -> Result<(String, Option<String>)> {
+    let (mut kind, device) = db
+        .query_row("SELECT kind,nullif(device,'') FROM shared_memories WHERE name=?", [name], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })
-        .optional()?;
-    Ok(row.map(|(kind, device)| {
-        (
-            if memory_kind(&kind) { kind } else { "fact".to_owned() },
-            device.filter(|d| !d.is_empty()),
-        )
-    }))
-}
-
-fn requested_kind(v: &Value, fallback: String) -> Result<String> {
-    match v.get("kind") {
-        None | Some(Value::Null) => Ok(fallback),
-        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(fallback),
+        .optional()?.unwrap_or_default();
+    if !memory_kind(&kind) {
+        kind = "fact".to_owned();
+    }
+    match edit.get("kind") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw)) if raw.trim().is_empty() => {}
+        Some(Value::String(raw)) if memory_kind(raw.trim()) => kind = raw.trim().to_owned(),
+        _ => bail!("记忆类型无效"),
+    }
+    let device = match edit.get("device") {
+        None => device,
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw.trim().is_empty() => None,
         Some(Value::String(raw)) => {
-            let kind = raw.trim();
-            ensure!(memory_kind(kind), "记忆类型无效");
-            Ok(kind.to_owned())
+            let raw = raw.trim();
+            if raw != "local" && device.as_deref() == Some(raw) {
+                device
+            } else {
+                let id = host.resolve_device_id(raw)?;
+                ensure!(id != "local" && !id.trim().is_empty(), "请使用真实设备 ID");
+                Some(id)
+            }
         }
-        Some(_) => bail!("记忆类型无效"),
-    }
-}
-
-fn resolve_memory_device(
-    host: &dyn Host,
-    existing: Option<&str>,
-    raw: &str,
-) -> Result<Option<String>> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    if existing == Some(raw) && raw != "local" {
-        return Ok(Some(raw.to_owned()));
-    }
-    let id = host.resolve_device_id(raw)?;
-    ensure!(id != "local" && !id.trim().is_empty(), "请使用真实设备 ID");
-    Ok(Some(id))
+        Some(_) => bail!("适用设备必须是文字"),
+    };
+    Ok((kind, device))
 }
 
 fn sensitive_memory(name: &str, detail: &str) -> bool {
@@ -175,25 +163,8 @@ pub(super) fn manage(
                     && (op == "memory-remove" || !value.is_empty()),
                 "记忆名称或内容为空或过长"
             );
-            let (existing_kind, existing_device) =
-                existing_memory(db, name)?.unwrap_or(("fact".to_owned(), None));
-            let kind = if op == "memory-remove" {
-                existing_kind
-            } else {
-                requested_kind(v, existing_kind)?
-            };
-            let device = if op == "memory-remove" {
-                existing_device
-            } else {
-                match v.get("device") {
-                    None => existing_device,
-                    Some(Value::Null) => None,
-                    Some(Value::String(raw)) => {
-                        resolve_memory_device(host, existing_device.as_deref(), raw)?
-                    }
-                    Some(_) => bail!("适用设备必须是文字"),
-                }
-            };
+            let edit = if op == "memory-remove" { &Value::Null } else { v };
+            let (kind, device) = memory_fields(db, host, name, edit)?;
             // A tombstone prevents an old conversation from learning a deleted key again.
             let tx = db.unchecked_transaction()?;
             let updated = now();
@@ -251,17 +222,7 @@ pub(super) fn learn(
         "记忆名称或正文无效"
     );
     ensure!(!sensitive_memory(name, value), "记忆包含密钥或敏感内容，未保存");
-    let (existing_kind, existing_device) =
-        existing_memory(db, name)?.unwrap_or(("fact".to_owned(), None));
-    let kind = requested_kind(args, existing_kind)?;
-    let device = match args.get("device") {
-        None => existing_device,
-        Some(Value::Null) => None,
-        Some(Value::String(raw)) => {
-            resolve_memory_device(host, existing_device.as_deref(), raw)?
-        }
-        Some(_) => bail!("适用设备必须是文字"),
-    };
+    let (kind, device) = memory_fields(db, host, name, args)?;
     let saved = db.execute(
         "INSERT INTO shared_memories(name,detail,source,updated,pinned,kind,device,policy)
         VALUES(?,?,?,?,0,?,?,?)
@@ -273,133 +234,89 @@ pub(super) fn learn(
     Ok(json!({"saved": saved == 1, "user_override": saved == 0}))
 }
 
-struct MemoryEntry {
-    name: String,
-    detail: String,
-    kind: String,
-    device: Option<String>,
-}
-
-fn memory_object(entry: &MemoryEntry, with_detail: bool) -> Value {
-    if entry.kind == "howto" && !with_detail {
-        return json!({"name": entry.name, "device": entry.device});
-    }
-    let mut item = json!({"name": entry.name, "kind": entry.kind});
-    if let Some(device) = &entry.device {
-        item["device"] = json!(device);
-    }
-    if with_detail {
-        item["detail"] = json!(entry.detail);
-    }
-    item
-}
-
 const MEMORY_TOKEN_LIMIT: usize = 2000;
 
 pub(super) fn omitted_memory_note(count: usize) -> String {
     format!("另有 {count} 条未放入，可用 recall 查找")
 }
 
-fn fits_entries(entries: &[Value]) -> bool {
-    context::estimate(&Value::Array(entries.to_vec())) <= MEMORY_TOKEN_LIMIT
-}
-
-fn memory_section(entries: &[Value], omitted: usize) -> Value {
-    let mut object = serde_json::Map::new();
-    if !entries.is_empty() {
-        object.insert("memory".into(), Value::Array(entries.to_vec()));
-    }
-    if omitted > 0 {
-        object.insert(
-            "memory_omitted".into(),
-            json!(omitted_memory_note(omitted)),
-        );
-    }
-    Value::Object(object)
-}
-
-fn push_snapshot_entry(out: &mut Vec<Value>, entry: &MemoryEntry) -> bool {
-    let mut candidate = out.clone();
-    candidate.push(memory_object(entry, true));
-    if fits_entries(&candidate) {
-        *out = candidate;
-        return true;
-    }
-    if entry.kind == "howto" {
-        let mut candidate = out.clone();
-        candidate.push(memory_object(entry, false));
-        if fits_entries(&candidate) {
-            *out = candidate;
-            return true;
-        }
-    }
-    false
-}
-
-pub(super) fn snapshot(db: &Connection, cfg: &Value) -> Result<(Value, usize)> {
-    let cutoff = now().saturating_sub(90 * 86400);
-    let rows = {
-        let mut q = db.prepare(
-            "SELECT name,detail,pinned,kind,device FROM shared_memories
-            WHERE detail!='' AND (pinned=1 OR (policy=? AND (kind='howto' OR updated>=?)))
-            ORDER BY name",
-        )?;
-        let mapped = q.query_map(params![memory_policy(cfg), cutoff], |r| {
-            let kind = r.get::<_, Option<String>>(3)?.unwrap_or_default();
-            Ok((
-                r.get::<_, i64>(2)? != 0,
-                MemoryEntry {
-                    name: r.get(0)?,
-                    detail: r.get(1)?,
-                    kind: if memory_kind(&kind) { kind } else { "fact".to_owned() },
-                    device: r.get::<_, Option<String>>(4)?.filter(|d| !d.is_empty()),
-                },
-            ))
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+// Snapshots prioritize pinned entries, then preferences, facts and how-to
+// notes. Recall searches all ages and keeps a prefix in name order.
+fn visible_memories(db: &Connection, cfg: &Value, query: Option<&str>) -> Result<(Vec<Value>, usize)> {
+    let cutoff = query.is_none().then(|| now().saturating_sub(90 * 86400));
+    let order = if query.is_some() {
+        "name"
+    } else {
+        "CASE WHEN pinned=1 THEN 0 WHEN kind='preference' THEN 1
+              WHEN kind='howto' THEN 3 ELSE 2 END, name"
     };
-    let mut pinned = vec![];
-    let mut preference = vec![];
-    let mut fact = vec![];
-    let mut howto = vec![];
-    for (is_pinned, entry) in rows {
-        if sensitive_memory(&entry.name, &entry.detail) {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT name,detail,kind,nullif(device,'') FROM shared_memories
+         WHERE detail!='' AND (pinned=1 OR
+             (policy=?1 AND (?2 IS NULL OR kind='howto' OR updated>=?2)))
+         ORDER BY {order}"
+    ))?;
+    let mut rows = stmt.query(params![memory_policy(cfg), cutoff])?;
+    let mut items = Vec::new();
+    let mut total = 0;
+    let mut weight = 6; // brackets
+    let mut full = false;
+    while let Some(row) = rows.next()? {
+        let name = row.get_ref(0)?.as_str()?;
+        let detail = row.get_ref(1)?.as_str()?;
+        if let Some(needle) = query {
+            if !name.to_lowercase().contains(needle) && !detail.to_lowercase().contains(needle) {
+                continue;
+            }
+        }
+        if sensitive_memory(name, detail) {
             continue;
         }
-        if is_pinned {
-            pinned.push(entry);
-        } else {
-            match entry.kind.as_str() {
-                "preference" => preference.push(entry),
-                "howto" => howto.push(entry),
-                _ => fact.push(entry),
+        total += 1;
+        if full {
+            continue;
+        }
+        let kind = row.get_ref(2)?.as_str()?;
+        let device = row.get::<_, Option<String>>(3)?;
+        let mut item = json!({"name":name, "detail":detail, "kind":if memory_kind(kind) {kind} else {"fact"}});
+        if let Some(id) = &device {
+            item["device"] = json!(id);
+        }
+        let mut append = |entry| {
+            let next = weight + context::weight(&entry) + 3 * usize::from(!items.is_empty());
+            if context::tokens(next) > MEMORY_TOKEN_LIMIT {
+                return false;
+            }
+            weight = next;
+            items.push(entry);
+            true
+        };
+        if !append(item) {
+            if query.is_some() {
+                full = true;
+            } else if kind == "howto" {
+                append(json!({"name":name, "device":device}));
             }
         }
     }
-    let mut memories = vec![];
-    let mut omitted = 0usize;
-    for entry in pinned
-        .iter()
-        .chain(preference.iter())
-        .chain(fact.iter())
-        .chain(howto.iter())
-    {
-        if !push_snapshot_entry(&mut memories, entry) {
-            omitted += 1;
+    Ok((items, total))
+}
+
+pub(super) fn snapshot(db: &Connection, cfg: &Value) -> Result<(Value, usize)> {
+    let (items, total) = visible_memories(db, cfg, None)?;
+    let mut section = json!({});
+    section["memory"] = Value::Array(items);
+    while let Some(len) = section["memory"].as_array().map(Vec::len).filter(|n| *n > 0) {
+        let omitted = total - len;
+        if omitted != 0 {
+            section["memory_omitted"] = json!(omitted_memory_note(omitted));
         }
+        if context::estimate(&section) <= MEMORY_TOKEN_LIMIT {
+            return Ok((section["memory"].take(), omitted));
+        }
+        section["memory"].as_array_mut().unwrap().pop();
     }
-    while !memories.is_empty()
-        && context::estimate(&memory_section(&memories, omitted)) > MEMORY_TOKEN_LIMIT
-    {
-        memories.pop();
-        omitted += 1;
-    }
-    let value = if memories.is_empty() {
-        Value::Null
-    } else {
-        Value::Array(memories)
-    };
-    Ok((value, omitted))
+    Ok((Value::Null, total))
 }
 
 pub(super) fn recall(db: &Connection, cfg: &Value, args: &Value) -> Result<Value> {
@@ -409,44 +326,12 @@ pub(super) fn recall(db: &Connection, cfg: &Value, args: &Value) -> Result<Value
         !query.is_empty() && query.chars().count() <= 200,
         "请填写要查找的记忆名称或文字"
     );
-    let needle = query.to_lowercase();
-    let rows = {
-        let mut q = db.prepare(
-            "SELECT name,detail,kind,device FROM shared_memories
-             WHERE detail!='' AND (pinned=1 OR policy=?) ORDER BY name",
-        )?;
-        let mapped = q.query_map([memory_policy(cfg)], |r| {
-            let kind = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-            Ok(MemoryEntry {
-                name: r.get(0)?,
-                detail: r.get(1)?,
-                kind: if memory_kind(&kind) { kind } else { "fact".to_owned() },
-                device: r.get::<_, Option<String>>(3)?.filter(|d| !d.is_empty()),
-            })
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut matches = vec![];
-    for entry in rows {
-        if (entry.name.to_lowercase().contains(&needle)
-            || entry.detail.to_lowercase().contains(&needle))
-            && !sensitive_memory(&entry.name, &entry.detail)
-        {
-            matches.push(memory_object(&entry, true));
-        }
-    }
-    let total = matches.len();
-    let mut response = json!({"matches": matches, "total": total, "truncated": false});
+    let (matches, total) = visible_memories(db, cfg, Some(&query.to_lowercase()))?;
+    let mut response = json!({"total":total,"truncated":matches.len() < total});
+    response["matches"] = Value::Array(matches);
     while context::estimate(&response) > MEMORY_TOKEN_LIMIT {
-        let len = response["matches"].as_array().map_or(0, Vec::len);
-        if len == 0 {
-            break;
-        }
-        if let Some(list) = response["matches"].as_array_mut() {
-            list.pop();
-        }
-        let kept = response["matches"].as_array().map_or(0, Vec::len);
-        response["truncated"] = json!(kept < total);
+        response["matches"].as_array_mut().unwrap().pop();
+        response["truncated"] = json!(true);
     }
     Ok(response)
 }
@@ -636,23 +521,40 @@ pub(super) fn detail(
 pub(super) fn describe(condition: &Value) -> String {
     detail(condition, None, None, None)
 }
-pub(super) fn wait_record(
-    ticket: &str,
-    revision: Value,
-    authority: Value,
+// Only confirmed registrations enter the persisted queue. Keep the actual
+// record as the source of both the acknowledgement and the later wake.
+fn add_wait<'a>(
+    s: &'a mut Value,
+    ticket: &Value,
+    revision: &Value,
+    authority: &Value,
     condition: Value,
     detail: String,
-) -> Value {
-    json!({
-        "ticket": ticket,
-        "revision": revision,
-        "authority": authority,
-        "condition": condition,
-        "detail": detail,
-        "notice": null,
-        "problem": null
-    })
+) -> Result<&'a Value> {
+    if !s["waits"].is_array() {
+        s["waits"] = json!([]);
+    }
+    let waits = s["waits"].as_array_mut().unwrap();
+    ensure!(waits.len() < MAX_WAITS, "等待数量已达上限（16 条）");
+    waits.push(json!({
+        "ticket": text(ticket), "revision": revision, "authority": authority,
+        "condition": condition, "detail": detail, "notice": null, "problem": null
+    }));
+    Ok(waits.last().unwrap())
 }
+
+pub(super) fn register(
+    s: &mut Value,
+    host: &dyn Host,
+    token: &Value,
+    condition: Value,
+    note: Option<&str>,
+) -> Result<Value> {
+    let detail = detail(&condition, Some(host), None, note);
+    let wait = add_wait(s, &token["ticket"], &token["revision"], &token["authority"], condition, detail)?;
+    Ok(registration_ack(wait))
+}
+
 pub(super) fn registration_ack(wait: &Value) -> Value {
     json!({
         "registered": true,
@@ -661,35 +563,25 @@ pub(super) fn registration_ack(wait: &Value) -> Value {
         "detail": wait["detail"]
     })
 }
-pub(super) fn add_wait(s: &mut Value, wait: Value) -> Result<()> {
-    if !s["waits"].is_array() {
-        s["waits"] = json!([]);
-    }
-    let waits = s["waits"].as_array_mut().unwrap();
-    ensure!(waits.len() < MAX_WAITS, "等待数量已达上限（16 条）");
-    waits.push(wait);
-    Ok(())
+fn tracks_task(wait: &Value, task: &Value) -> bool {
+    let condition = &wait["condition"];
+    condition["kind"] == "task"
+        && ["kind", "id", "owner_device", "owner_account"]
+            .iter()
+            .all(|key| condition["task"].get(*key) == task.get(*key))
 }
-fn same_task(a: &Value, b: &Value) -> bool {
-    ["kind", "id", "owner_device", "owner_account"]
-        .iter()
-        .all(|key| a.get(*key) == b.get(*key))
+
+pub(super) fn find_task_wait<'a>(s: &'a Value, task: &Value) -> Option<&'a Value> {
+    s["waits"].as_array()?.iter().find(|wait| tracks_task(wait, task))
 }
-pub(super) fn find_task_wait(s: &Value, task: &Value) -> Option<Value> {
-    s["waits"].as_array()?.iter().find(|wait| {
-        wait["condition"]["kind"] == "task"
-            && same_task(&wait["condition"]["task"], task)
-    }).cloned()
-}
-pub(super) fn update_task_wait_note(
-    s: &mut Value,
+
+pub(super) fn update_task_wait_note<'a>(
+    s: &'a mut Value,
     task: &Value,
     note: Option<&str>,
-) -> Option<Value> {
+) -> Option<&'a Value> {
     let waits = s["waits"].as_array_mut()?;
-    let wait = waits.iter_mut().find(|wait| {
-        wait["condition"]["kind"] == "task" && same_task(&wait["condition"]["task"], task)
-    })?;
+    let wait = waits.iter_mut().find(|wait| tracks_task(wait, task))?;
     if let Some(note) = note.map(str::trim).filter(|value| !value.is_empty()) {
         let note = sanitize_text(note);
         if !note.is_empty() {
@@ -702,37 +594,27 @@ pub(super) fn update_task_wait_note(
             }
         }
     }
-    Some(wait.clone())
+    Some(wait)
 }
-pub(super) fn remove_task_wait(s: &mut Value, task: &Value) -> bool {
-    let Some(waits) = s["waits"].as_array_mut() else {
-        return false;
-    };
-    let before = waits.len();
-    waits.retain(|wait| {
-        !(wait["condition"]["kind"] == "task" && same_task(&wait["condition"]["task"], task))
-    });
-    before != waits.len()
+
+pub(super) fn remove_task_wait(s: &mut Value, task: &Value) {
+    if let Some(waits) = s["waits"].as_array_mut() {
+        waits.retain(|wait| !tracks_task(wait, task));
+    }
 }
-pub(super) fn push_task_wait(
-    s: &mut Value,
+
+pub(super) fn push_task_wait<'a>(
+    s: &'a mut Value,
     host: &dyn Host,
     cfg: &Value,
     token: &Value,
     task: &Value,
     object: Option<&str>,
-) -> Result<Value> {
+) -> Result<&'a Value> {
     let condition = condition(&json!({"kind":"task","task":task}), host)?;
     let detail = detail(&condition, Some(host), object, None);
-    let wait = wait_record(
-        text(&token["ticket"]),
-        cfg["revision"].clone(),
-        host.authority()?,
-        condition,
-        detail,
-    );
-    add_wait(s, wait.clone())?;
-    Ok(wait)
+    // Automatic follow starts after submission. Capture authority at that point.
+    add_wait(s, &token["ticket"], &cfg["revision"], &host.authority()?, condition, detail)
 }
 
 fn needs_migration(s: &Value) -> bool {
@@ -818,18 +700,12 @@ fn ensure_pending_results(
     let Some(calls) = actions::pending(s) else {
         return Ok(());
     };
-    let wait_call = old_wait.get("call").cloned().unwrap_or(Value::Null);
-    let wait_call_id = text(&wait_call["id"]).to_owned();
-    let existing: Vec<String> = s["answers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a["tool_call_id"].as_str().map(str::to_owned))
-        .collect();
+    let wait_call_id = text(&old_wait["call"]["id"]);
+    let existing = s["answers"].as_array().into_iter().flatten();
     let mut missing = Vec::new();
-    for call in &calls {
-        let id = text(&call["id"]).to_owned();
-        if existing.iter().any(|row| *row == id) {
+    for call in calls {
+        let id = text(&call["id"]);
+        if existing.clone().any(|row| row["tool_call_id"] == id) {
             continue;
         }
         let result = if !wait_call_id.is_empty() && id == wait_call_id && !follow {
@@ -842,10 +718,10 @@ fn ensure_pending_results(
         } else {
             json!({"error":"旧等待已迁移，本次调用没有已保存的结果"})
         };
-        missing.push((call.clone(), result));
+        missing.push((call["id"].clone(), result));
     }
-    for (call, result) in missing {
-        actions::record(s, &call, result);
+    for (id, result) in missing {
+        actions::record(s, &id, result);
     }
     if s["answers"].is_array() {
         actions::finish(s);
@@ -858,6 +734,13 @@ pub(super) fn find_wait_index(s: &Value, ticket: &str) -> Option<usize> {
         .iter()
         .position(|wait| wait["ticket"] == ticket)
 }
+// A rearmed ticket can keep its ID and settings revision. A delayed probe
+// may only update or consume the exact wait it observed.
+fn current_wait(s: &Value, observed: &Value) -> Result<Option<usize>> {
+    let ticket = observed["ticket"].as_str().context("等待缺少票据")?;
+    Ok(find_wait_index(s, ticket).filter(|&i| s["waits"][i] == *observed))
+}
+
 pub(super) fn idle(s: &Value) -> bool {
     matches!(text(&s["state"]), "Completed" | "Cancelled")
         && s["approval"].is_null()
@@ -919,32 +802,11 @@ fn notice_content(wait: &Value, observation: &Value, cfg: &Value) -> String {
     let window = cfg["window"].as_u64().unwrap_or(32768) as usize;
     let cap = 10_000usize.min((window / 4).max(500));
     let rendered = observation.to_string();
-    if context::estimate(&json!(format!("{prefix}{rendered}"))) <= cap {
-        return format!("{prefix}{rendered}");
+    let overhead = context::weight(&json!(prefix));
+    if context::tokens(overhead + context::text_weight(&rendered)) <= cap {
+        return prefix + &rendered;
     }
-    let chars: Vec<char> = rendered.chars().collect();
-    let total = chars.len();
-    let build = |keep: usize| -> String {
-        let head = keep * 7 / 10;
-        let tail = keep - head;
-        let omitted = total - head - tail;
-        let mut text = String::new();
-        text.extend(chars[..head].iter());
-        text.push_str(&format!("…已省略 {omitted} 字符…"));
-        text.extend(chars[total - tail..].iter());
-        format!("{prefix}{text}")
-    };
-    let mut lo = 0usize;
-    let mut hi = total;
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        if context::estimate(&json!(build(mid))) <= cap {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    build(lo)
+    prefix + &context::preview(&rendered, rendered.chars().count(), cap, overhead)
 }
 
 // Manual continuation consumes just one ticket and never claims the
@@ -1033,33 +895,21 @@ impl Runtime {
         self.wait_entries(true)
     }
     pub fn note_wait_error(&self, id: &str, wait: &Value) -> Result<()> {
-        self.set_wait_field(id, wait, "notice", Some(json!("检查等待条件失败，正在重试")))
+        self.set_wait_field(id, wait, "notice", json!("检查等待条件失败，正在重试"))
     }
-    fn set_wait_field(
-        &self,
-        id: &str,
-        wait: &Value,
-        field: &str,
-        value: Option<Value>,
-    ) -> Result<()> {
-        let ticket = wait["ticket"].as_str().context("等待缺少票据")?;
+
+    fn set_wait_field(&self, id: &str, wait: &Value, field: &str, value: Value) -> Result<()> {
         let g = self.lock()?;
         let mut live = g.load(id)?;
-        let Some(index) = find_wait_index(&live, ticket) else {
-            return Ok(());
-        };
-        let waits = live["waits"].as_array_mut().unwrap();
-        if waits[index]["revision"] != wait["revision"] {
-            return Ok(());
+        if let Some(index) = current_wait(&live, wait)? {
+            if live["waits"][index][field] != value {
+                live["waits"][index][field] = value;
+                g.save(&live)?;
+            }
         }
-        let value = value.unwrap_or(Value::Null);
-        if waits[index][field] == value {
-            return Ok(());
-        }
-        waits[index][field] = value;
-        g.save(&live)?;
         Ok(())
     }
+
     pub fn wake(
         self: &Arc<Self>,
         id: &str,
@@ -1073,24 +923,17 @@ impl Runtime {
         {
             return Ok(());
         }
-        let ticket = wait["ticket"].as_str().context("等待缺少票据")?;
         let generation = {
             let g = self.lock()?;
             let mut s = g.load(id)?;
-            if find_wait_index(&s, ticket).is_none() {
-                return Ok(());
-            }
+            let Some(index) = current_wait(&s, wait)? else { return Ok(()) };
             if !is_idle_for_wake(&s, &g, id) {
                 return Ok(());
             }
             match prepare_session(&mut s, &cfg, false) {
-                Ok(changed) => {
-                    if changed {
-                        g.save(&s)?;
-                    }
-                }
+                Ok(true) => g.save(&s)?,
+                Ok(false) => {}
                 Err(error) => {
-                    let index = find_wait_index(&s, ticket).context("等待已变化")?;
                     let problem = json!(error.to_string());
                     if s["waits"][index]["problem"] != problem {
                         s["waits"][index]["problem"] = problem;
@@ -1101,102 +944,58 @@ impl Runtime {
             }
             count(&s, "generation")
         };
-        let authority = host.authority()?;
-        if wait["authority"] != authority {
-            return self.set_wait_field(
-                id,
-                wait,
-                "problem",
-                Some(json!("本机账户或成员身份已变化，请核对后恢复等待")),
-            );
+        let changed_account = || self.set_wait_field(
+            id, wait, "problem", json!("本机账户或成员身份已变化，请核对后恢复等待")
+        );
+        if wait["authority"] != host.authority()? {
+            return changed_account();
         }
         let c = &wait["condition"];
-        let deadline = c.get("until").and_then(Value::as_u64);
-        let expired = deadline.is_some_and(|t| now() >= t);
-        let mut result: Option<Value> = if c["kind"] == "delay" {
+        let expired = c["until"].as_u64().is_some_and(|t| now() >= t);
+        let result = if c["kind"] == "delay" {
             expired.then(|| json!({"reached":true,"time":now()}))
         } else {
             match host.condition(c) {
-                Ok(result) => {
-                    if let Some(mut value) = result {
-                        if expired && value.get("expired").is_none() {
-                            value["expired"] = json!(true);
-                        }
-                        Some(value)
-                    } else if expired {
-                        Some(timeout_observation(c, None))
-                    } else {
-                        None
+                Ok(Some(mut value)) => {
+                    if expired && value.get("expired").is_none() {
+                        value["expired"] = json!(true);
                     }
+                    Some(value)
                 }
+                Ok(None) => expired.then(|| timeout_observation(c, None)),
+                Err(error) if expired => Some(timeout_observation(c, Some(&error.to_string()))),
                 Err(error) => {
                     let msg = error.to_string();
-                    if expired {
-                        Some(timeout_observation(c, Some(&msg)))
-                    } else if ["身份", "账户", "授权", "代次", "已不在当前目录"]
-                        .iter()
-                        .any(|key| msg.contains(key))
-                    {
-                        return self.set_wait_field(
-                            id,
-                            wait,
-                            "problem",
-                            Some(json!("等待对象的身份、账户或授权已变化，请核对后恢复等待")),
-                        );
-                    } else if c["kind"] == "session" && c["trigger"] == "disconnect" {
-                        Some(json!({"finding":"unreachable","error":"未取得会话状态，不能确认已结束"}))
-                    } else {
-                        return self.set_wait_field(
-                            id,
-                            wait,
-                            "notice",
-                            Some(json!("暂时无法读取目标，正在重试")),
-                        );
+                    if ["身份", "账户", "授权", "代次", "已不在当前目录"].iter().any(|key| msg.contains(key)) {
+                        return self.set_wait_field(id, wait, "problem",
+                            json!("等待对象的身份、账户或授权已变化，请核对后恢复等待"));
                     }
+                    if c["kind"] != "session" || c["trigger"] != "disconnect" {
+                        return self.set_wait_field(id, wait, "notice", json!("暂时无法读取目标，正在重试"));
+                    }
+                    Some(json!({"finding":"unreachable","error":"未取得会话状态，不能确认已结束"}))
                 }
             }
         };
-        if result.is_none() {
+        let Some(observation) = result else {
             if !wait["notice"].is_null() {
-                self.set_wait_field(id, wait, "notice", None)?;
+                self.set_wait_field(id, wait, "notice", Value::Null)?;
             }
             return Ok(());
-        }
+        };
         if host.validate().is_err() {
             return Ok(());
         }
-        let authority_now = host.authority()?;
-        if wait["authority"] != authority_now {
-            return self.set_wait_field(
-                id,
-                wait,
-                "problem",
-                Some(json!("本机账户或成员身份已变化，请核对后恢复等待")),
-            );
+        if wait["authority"] != host.authority()? {
+            return changed_account();
         }
-        let observation = result.take().unwrap();
-        let mut g = self.lock()?;
+        let g = self.lock()?;
         let mut s = g.load(id)?;
-        if count(&s, "generation") != generation {
+        if count(&s, "generation") != generation || !is_idle_for_wake(&s, &g, id) {
             return Ok(());
         }
-        let Some(index) = find_wait_index(&s, ticket) else {
-            return Ok(());
-        };
-        if s["waits"][index]["revision"] != cfg["revision"]
-            || s["waits"][index]["authority"] != authority_now
-            || !is_idle_for_wake(&s, &g, id)
-        {
-            return Ok(());
-        }
+        let Some(index) = current_wait(&s, wait)? else { return Ok(()) };
         resume_wait(&mut s, index, &cfg, Some(observation));
-        s["state"] = json!("Running");
-        s["error"] = Value::Null;
-        s["generation"] = json!(count(&s, "generation") + 1);
-        g.save(&s)?;
-        let cancel = attach_job(&mut g, id);
-        drop(g);
-        self.spawn_job(id.to_owned(), cancel, cfg, host);
-        Ok(())
+        self.start_job(g, id.to_owned(), s, cfg, host)
     }
 }

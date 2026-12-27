@@ -5,7 +5,7 @@ const nativeHistoryAvailable=!nodeClaudeConsole||document.body.dataset.nativeHis
 const nativeRenameAvailable=!nodeClaudeConsole||document.body.dataset.nativeRename==='available';
 const nativeForkAvailable=!nodeClaudeConsole||document.body.dataset.nativeFork==='available';
 const sessionDrafts=new Map(),sessionHistory=new Map(),lastSessions=new Map();
-let sessionRows=[],sessionRowsProject='',sessionForm=null,nativeEvidenceStamp='',executionVersion=0,newSessionBusy=false;
+let sessionRows=[],sessionRowsProject='',sessionForm=null,nativeEvidenceStamp='',newSessionBusy=false;
 const sessionPaths=new Set(['/api/project','/api/events','/api/artifact','/api/test-output','/api/rules','/api/message','/api/connect','/api/stop','/api/native-control','/api/native-response','/api/codex-answer','/api/quota-cancel','/api/cancel-test','/api/context-usage','/api/native-task','/api/github-watch-cancel','/api/runtime-settings','/api/runtime-apply','/api/extensions','/api/extension-action','/api/attachment','/api/file-suggestions']);
 function sessionRequest(path,payload){
  if(!selectedSessionId||!sessionPaths.has(path.split('?')[0]))return {path,payload};
@@ -214,52 +214,51 @@ function renderNativeEvidence(body){
  }
  if(!body.children.length)body.append(node('div','empty-state',evidence==='tools'?'当前会话尚无工具执行记录。':'当前会话尚无原生后台任务。'));
 }
-async function openToolDetails(identifier){
- const version=++executionVersion,project=projectId,session=current.state.session_id;
- const dialog=$('execution-dialog'),more=$('execution-more');let offset=0,reading=false;
- $('execution-title').textContent='正在读取工具调用…';$('execution-output').textContent='';$('execution-output').hidden=false;$('execution-images').replaceChildren();$('execution-input').textContent='';$('execution-edit').hidden=true;more.hidden=true;more.disabled=false;more.textContent='继续读取输出';$('execution-arguments').hidden=false;
+function openToolDetails(id){return openExecution('tool',id)}
+function openTaskOutput(id){return openExecution('task',id)}
+async function openExecution(kind,identifier){
+ const tool=kind==='tool',project=projectId,session=current.state.session_id;
+ const dialog=$('execution-dialog'),more=$('execution-more'),output=$('execution-output');
+ const endpoint=tool?'/api/tool-detail':'/api/native-task-output';
+ const path=endpoint+'?id='+encodeURIComponent(project)+'&session='+encodeURIComponent(session)+'&'+kind+'='+encodeURIComponent(identifier);
+ $('execution-title').textContent=tool?'正在读取工具调用…':'原生任务 '+identifier;
+ $('execution-meta').textContent=tool?'':'执行位置：会话所在设备';
+ $('execution-arguments').hidden=!tool;$('execution-input').textContent='';
+ $('execution-images').replaceChildren();$('execution-edit').hidden=true;
+ output.textContent='';output.hidden=false;more.hidden=true;more.disabled=false;
  if(!dialog.open)dialog.showModal();
- const here=()=>version===executionVersion&&dialog.open;
- const read=async()=>{
-  if(reading||!here())return;
-  const start=offset;reading=true;more.disabled=true;
+ let offset=0,placeholder=false;
+ const here=()=>dialog.open&&more.onclick===read;
+ async function read(){
+  if(!here()||more.disabled)return;
+  more.disabled=true;
   try{
-   const value=await request('/api/tool-detail?id='+encodeURIComponent(project)+'&session='+encodeURIComponent(session)+'&tool='+encodeURIComponent(identifier)+'&offset='+start);
-   if(!here()||start!==offset)return;
-   $('execution-title').textContent=value.name||'工具调用';$('execution-meta').textContent=(nativeTaskLabels[value.status]||value.status)+' · '+(value.duration==null?'耗时未报告':(value.duration/1000).toFixed(2)+' 秒')+(value.exit_code==null?'':' · 退出码 '+value.exit_code);
-   $('execution-input').textContent=value.name==='Bash'?value.input.command||JSON.stringify(value.input,null,2):JSON.stringify(value.input,null,2);
-   const edit=value.name==='Edit'&&typeof value.input.old_string==='string';$('execution-edit').hidden=!edit;
-   if(edit){$('execution-old').textContent=value.input.old_string;$('execution-new').textContent=value.input.new_string||''}
-   if(start===0)for(let index=0;index<(value.image_count||0);index++){
-    const params=new URLSearchParams({id:project,session,tool:identifier,index}),link=node('a','execution-image');link.href='/api/tool-image?'+params.toString();link.target='_blank';link.rel='noopener';
-    const picture=node('img');picture.src=link.href;picture.alt='工具输出图片 '+(index+1);link.append(picture);$('execution-images').append(link);
+   const value=await request(path+'&offset='+offset);
+   if(!here())return;
+   if(tool){
+    $('execution-title').textContent=value.name||'工具调用';$('execution-meta').textContent=(nativeTaskLabels[value.status]||value.status)+' · '+(value.duration==null?'耗时未报告':(value.duration/1000).toFixed(2)+' 秒')+(value.exit_code==null?'':' · 退出码 '+value.exit_code);
+    $('execution-input').textContent=value.name==='Bash'?value.input.command||JSON.stringify(value.input,null,2):JSON.stringify(value.input,null,2);
+    const edit=value.name==='Edit'&&typeof value.input.old_string==='string';$('execution-edit').hidden=!edit;
+    if(edit){$('execution-old').textContent=value.input.old_string;$('execution-new').textContent=value.input.new_string||''}
+    if(offset===0)for(let index=0;index<(value.image_count||0);index++){
+     const params=new URLSearchParams({id:project,session,tool:identifier,index}),link=node('a','execution-image');link.href='/api/tool-image?'+params.toString();link.target='_blank';link.rel='noopener';
+     const picture=node('img');picture.src=link.href;picture.alt='工具输出图片 '+(index+1);link.append(picture);$('execution-images').append(link);
+    }
+    if(value.output)output.append(value.output);
+    output.hidden=!output.firstChild&&!!value.image_count;
+   }else if(!value.available||(!value.text&&offset===0&&value.eof)){
+    if(!placeholder)output.textContent=value.available?'任务暂未产生输出，可稍后刷新。':'原生任务尚未提供输出文件，可稍后刷新。';
+    placeholder=true;
+   }else{
+    if(placeholder)output.textContent='';
+    placeholder=false;
+    if(value.text)output.append(value.text);
    }
-   const output=$('execution-output');output.textContent+=value.output||'';output.hidden=!output.textContent&&!!value.image_count;
-   offset=value.next_offset;more.hidden=value.eof;more.textContent='继续读取输出';
+   offset=value.next_offset;more.hidden=tool&&value.eof;
+   more.textContent=!tool&&value.eof?'刷新输出':'继续读取输出';
   }catch(error){if(here()){more.hidden=false;more.textContent='重试读取';toast(error.message)}}
-  finally{reading=false;if(here())more.disabled=false}
- };
- more.onclick=read;await read();
-}
-async function openTaskOutput(identifier){
- const version=++executionVersion,project=projectId,session=current.state.session_id;
- const dialog=$('execution-dialog'),more=$('execution-more');let offset=0,placeholder=false,reading=false;
- $('execution-title').textContent='原生任务 '+identifier;$('execution-meta').textContent='执行位置：会话所在设备';$('execution-arguments').hidden=true;$('execution-edit').hidden=true;$('execution-output').textContent='';$('execution-output').hidden=false;$('execution-images').replaceChildren();more.hidden=true;more.disabled=false;
- if(!dialog.open)dialog.showModal();
- const here=()=>version===executionVersion&&dialog.open;
- const read=async()=>{
-  if(reading||!here())return;
-  const start=offset;reading=true;more.disabled=true;
-  try{
-   const value=await request('/api/native-task-output?id='+encodeURIComponent(project)+'&session='+encodeURIComponent(session)+'&task='+encodeURIComponent(identifier)+'&offset='+start);
-   if(!here()||start!==offset)return;
-   if(!value.available||(!value.text&&start===0&&value.eof)){
-    if(!placeholder){$('execution-output').textContent=value.available?'任务暂未产生输出，可稍后刷新。':'原生任务尚未提供输出文件，可稍后刷新。';placeholder=true}
-   }else{if(placeholder){$('execution-output').textContent='';placeholder=false}$('execution-output').textContent+=value.text||''}
-   offset=value.next_offset;more.textContent=value.eof?'刷新输出':'继续读取输出';more.hidden=false;
-  }catch(error){if(here()){more.hidden=false;more.textContent='重试读取';toast(error.message)}}
-  finally{reading=false;if(here())more.disabled=false}
- };
+  finally{if(here())more.disabled=false}
+ }
  more.onclick=read;await read();
 }
 $('session-browser').addEventListener('click',()=>{$('session-dialog').showModal();loadSessionRows().catch(e=>toast(e.message))});
@@ -291,4 +290,4 @@ $('context-refresh').addEventListener('click',async()=>{
 });
 $('context-compact').addEventListener('click',()=>$('compact-dialog').showModal());$('compact-close').addEventListener('click',()=>$('compact-dialog').close());
 $('compact-form').addEventListener('submit',async e=>{e.preventDefault();$('compact-submit').disabled=true;try{const extra=$('compact-instructions').value;await operation('/api/message',{text:'/compact'+(extra?' '+extra:''),message_mode:'steer'});$('compact-dialog').close()}catch(e){}finally{$('compact-submit').disabled=false}});
-$('execution-close').addEventListener('click',()=>{executionVersion++;$('execution-dialog').close()});
+$('execution-close').addEventListener('click',()=>$('execution-dialog').close());

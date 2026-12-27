@@ -12,14 +12,13 @@ import attachments
 import bridge
 import native_features
 import native_runtime
-import dashboard as ui
 import sessions
 import session_service
 from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class SessionDraftCheck(unittest.TestCase):
+class SessionDraftCheck(fixtures.ProjectCase):
     def test_live_tail_follows_committed_native_text_during_tools(self):
         import agent_panel
         import cc_terminal
@@ -200,11 +199,8 @@ class SessionDraftCheck(unittest.TestCase):
             self.assertEqual(shown(own),('own-model','medium','auto',False))
 
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-        self.remote=patch.object(wb,'rpc',return_value={'sessions':[]});self.rpc=self.remote.start()
-
-    def tearDown(self):
-        self.remote.stop();self.fixture.tearDown()
+        super().setUp()
+        self.rpc = self.fixture.override(wb, 'rpc', return_value={'sessions': []})
 
     def test_catalog_reads_one_route_snapshot_and_picks_up_the_next_rename(self):
         routes = [sessions.create(self.project) for _ in range(4)]
@@ -436,15 +432,10 @@ class SessionDraftCheck(unittest.TestCase):
         self.assertEqual(self.rpc.call_args.kwargs['session_name'],'明确改名')
 
     def test_http_new_is_idempotent_and_first_submission_saves_history(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential='fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1])
-        headers={'X-Wevia-Console':server.console_credential,'X-Workspace-Token':ui.CSRF,
-                 'Origin':base.replace('http:','https:')}
-        def post(path,**values):
-            with urlopen(Request(base+path,data=json.dumps({'id':self.project,**values}).encode(),headers=headers)) as response:return json.load(response)
-        try:
+        with fixtures.console_server() as base:
+            headers = fixtures.write_headers(base)
+            def post(path,**values):
+                with urlopen(Request(base+path,data=json.dumps({'id':self.project,**values}).encode(),headers=headers)) as response:return json.load(response)
             with patch.object(wb,'ensure_watch') as watcher,patch.object(wb,'start_remote') as start:
                 one=post('/api/session-new',title='not a required name');two=post('/api/session-new')
                 self.assertEqual(one['session_id'],two['session_id'])
@@ -454,7 +445,6 @@ class SessionDraftCheck(unittest.TestCase):
                 with urlopen(Request(base+'/api/sessions?id='+self.project,headers=headers)) as response:rows=json.load(response)['sessions']
                 self.assertEqual(rows[0]['title'],'第一条实际消息');self.assertEqual(rows[0]['session_id'],one['session_id'])
                 start.assert_not_called()
-        finally:server.shutdown();server.server_close();thread.join()
 
 class WeviarClaudeProtocolCheck(unittest.TestCase):
     def test_transient_loss_keeps_known_definition_but_confirmed_removal_clears_it(self):

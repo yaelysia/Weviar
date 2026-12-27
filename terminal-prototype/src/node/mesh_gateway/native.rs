@@ -1,7 +1,7 @@
 use super::{mesh, wire, Gateway, Node, ProjectStream, Stream};
 use anyhow::{ensure, Context, Result};
 use std::{net::TcpStream, sync::atomic::Ordering};
-use weviar_core::{identity::MemberRef, tunnel::NativeTunnel};
+use weviar_core::tunnel::NativeTunnel;
 
 impl Gateway {
     pub(super) fn serve_native(&self, node: &Node, mut socket: TcpStream) -> Result<()> {
@@ -9,9 +9,9 @@ impl Gateway {
         header.validate()?;
         let local = mesh::current_profile(&self.state)?.context("本机没有成员身份。")?;
         let active = mesh::active(&self.state)?;
-        ensure!(header.target == MemberRef::from(&local)
+        ensure!(header.target.matches(&local)
             && active.iter().any(|p|p.same_enrollment(&local) && p.native_access.is_some())
-            && active.iter().any(|p|MemberRef::from(p)==header.source && p.native_access.is_some()),
+            && active.iter().any(|p|header.source.matches(p) && p.native_access.is_some()),
             "原生通道成员不在现役名册中。");
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         {

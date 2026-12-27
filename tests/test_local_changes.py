@@ -1,6 +1,5 @@
 """Local visibility and reviewed two-way sync checks, without SSH or models."""
 import fcntl
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -12,12 +11,7 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class LocalChangesCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-
-    def tearDown(self):self.fixture.tearDown()
-
+class LocalChangesCheck(fixtures.ProjectCase):
     def test_local_only_documents_are_visible_without_ssh_and_refresh_without_rehashing(self):
         for path in ('src/CODEX_HANDOFF.md','src/docs/notes.md'):
             self.fixture.merge_inputs(path,'old\n','local document\n','old\n')
@@ -60,7 +54,7 @@ class LocalChangesCheck(unittest.TestCase):
                 ('src/script.sh','echo hi','echo hi','echo hi')]
         for args in values:self.fixture.merge_inputs(*args)
         (self.fixture.workspace/'src/script.sh').chmod(0o755)
-        with patch.object(wb,'rpc',side_effect=self.fixture.capture),patch.object(bridge,'transfer',side_effect=self.fixture.transfer):
+        with self.fixture.local_transfers():
             plan=sync.prepare(self.project)
             rows={r['path']:r for r in plan['files']}
             for path,*_ in values:

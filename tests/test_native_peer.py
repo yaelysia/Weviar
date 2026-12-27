@@ -4,11 +4,12 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
-import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import wevia_native_peer
+from tests import wait_for
+from tests.native_fixture import NativeLibraryTest, release_library
 import wevia_native_system as native
 import wevia_peer_control as control
 
@@ -46,8 +47,7 @@ while line := stdin.readline():
 class NativePeerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        root = Path(__file__).resolve().parents[1]
-        cls.lib = native.bind(root / 'terminal-prototype/target/release' / native.LIBRARY_NAME)
+        cls.lib = release_library()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -68,6 +68,12 @@ class NativePeerTest(unittest.TestCase):
 
     def rows(self, name):
         return [json.loads(s) for s in (self.root / name).read_text(encoding='utf-8').splitlines()]
+
+    def test_bad_command_stays_on_the_calling_thread(self):
+        with self.assertRaises(TypeError):
+            self.channel.request([object()], 17777, '/api/node-info', timeout=5)
+        self.assertFalse((self.root / 'starts').exists())
+        self.assertEqual(self.request()[0], 200)
 
     def test_reuse_reads_reconnect_but_uncertain_writes_are_not_replayed(self):
         pid = self.request()[1]['pid']
@@ -104,10 +110,7 @@ class NativePeerTest(unittest.TestCase):
         task = threading.Thread(target=pending)
         task.start()
         try:
-            deadline = time.monotonic() + 3
-            while not (self.root / 'blocked').exists() and time.monotonic() < deadline:
-                time.sleep(.005)
-            self.assertTrue((self.root / 'blocked').exists())
+            wait_for((self.root / 'blocked').exists, seconds=3, interval=.005, what='pending request')
             self.pool.forget(self.key[0])
         finally:
             task.join(6)
@@ -116,17 +119,7 @@ class NativePeerTest(unittest.TestCase):
         self.assertEqual(len(self.rows('starts')), 2)
 
 
-class NativeRegistryTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        root = Path(__file__).resolve().parents[1]
-        cls.lib = native.bind(root / 'terminal-prototype/target/release' / native.LIBRARY_NAME)
-
-    def setUp(self):
-        bound = patch.object(native, 'library', return_value=self.lib)
-        bound.start()
-        self.addCleanup(bound.stop)
-
+class NativeRegistryTest(NativeLibraryTest):
     def test_directory_preserves_digest_and_paired_precedence(self):
         import wevia_directory
         import wevia_native_directory
@@ -148,26 +141,30 @@ class NativeRegistryTest(unittest.TestCase):
                 node.directory_snapshot(local, [spoof] * 513)
             self.assertIs(node.directory_snapshot(local), snap)
 
+    def test_mcp_callback_rejects_unserializable_device_lists_before_returning_to_rust(self):
+        import wevia_capabilities as caps
+        request = {'id': 1, 'method': 'tools/call', 'params': {'name': 'list_capabilities'}}
+        node = Mock()
+        node.device_capabilities.return_value = [object()]
+        with self.assertRaises(TypeError):
+            caps.rpc(node, request)
+
     def test_mcp_uses_component_token_and_preserves_session_http_status(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from tests.test_native_http import FixtureHandler
         from urllib.error import HTTPError
-        from unittest.mock import Mock
         import wevia_capabilities as caps
         received = []
         calls = []
         token = 'synthetic'
         timeout_release = threading.Event()
         cold_started, cold_release = threading.Event(), threading.Event()
-        class Component(BaseHTTPRequestHandler):
+        class Component(FixtureHandler):
             def log_message(self, *unused):
                 pass
+
             def reply(self, code, value):
-                data = json.dumps(value).encode()
-                self.send_response(code)
-                self.send_header('Content-Type','application/json')
-                self.send_header('Content-Length',str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self.send_body(code, json.dumps(value).encode(), 'application/json')
+
             def do_GET(self):
                 calls.append('GET')
                 if self.path == '/api/projects' and token == 'concurrent':
@@ -175,7 +172,7 @@ class NativeRegistryTest(unittest.TestCase):
                     cold_release.wait(5)
                 self.reply(200, {'csrf':token, 'projects':[]})
             def do_POST(self):
-                value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                value = json.loads(self.read_body())
                 if self.path.startswith('/mcp/'):
                     self.reply(401, {'error':'expired'})
                 else:
@@ -189,14 +186,8 @@ class NativeRegistryTest(unittest.TestCase):
                         return self.reply(403, {'error':'请求来源校验失败'})
                     received.append((self.path,self.headers['Origin'],self.headers['X-Workspace-Token'],value))
                     self.reply(200, {'ok':True})
-        server = ThreadingHTTPServer(('127.0.0.1',0),Component)
-        self.addCleanup(server.server_close)
-        thread = threading.Thread(target=server.serve_forever,daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        node=Mock()
-        base=f'http://127.0.0.1:{server.server_port}'
+        base = Component.serve(self)
+        node = Mock()
         binding = {'url':base, 'owner_url':base, 'pairing':'first'}
         node.component_url.return_value = binding
         def invoke(op, arguments, device='local'):

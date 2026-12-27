@@ -101,17 +101,12 @@ pub(super) fn complete(s: &mut Value, answers: &mut [Value]) {
     if calls.len() != answers.len() || answers.is_empty() {
         return;
     }
-    if !s["activity"].is_object() {
-        s["activity"] = json!({})
-    }
-    s["activity"]["tools"] = json!(count(&s["activity"], "tools") + calls.len() as u64);
-    let p = s["progress"].take();
-    let mut recent: Vec<Value> = p["recent"]
+    let mut recent: Vec<Value> = s["progress"]["recent"]
         .as_array()
-        .cloned()
-        .unwrap_or_default()
         .into_iter()
+        .flatten()
         .filter(|entry| entry["key"].is_string() && entry["value"].is_string())
+        .cloned()
         .collect();
     let mut close = false;
     for (call, response) in calls.iter().zip(answers.iter_mut()) {
@@ -159,6 +154,10 @@ pub(super) fn complete(s: &mut Value, answers: &mut [Value]) {
         }
         close |= streak >= 6;
     }
+    if !s["activity"].is_object() {
+        s["activity"] = json!({})
+    }
+    s["activity"]["tools"] = json!(count(&s["activity"], "tools") + answers.len() as u64);
     s["progress"] = json!({
         "recent": recent,
         "close": close,

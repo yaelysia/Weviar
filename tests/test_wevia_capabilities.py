@@ -1,8 +1,6 @@
 """Exercise the real node and dashboard RPCs with isolated local SSH and Claude fixtures."""
 import base64
 from contextlib import contextmanager, ExitStack
-import getpass
-from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -20,7 +18,9 @@ import wevia_capabilities as capabilities
 import wevia_claude
 import workbench_node
 import wevia_directory
-from tests.ports import free_port
+from wevia_loopback import account_name
+from tests.ports import console_home, loopback_request, source_node_port
+from tests.ssh_fixture import ssh_key, start_sshd
 
 
 CLAUDE_FIXTURE = r'''
@@ -70,34 +70,18 @@ def component_ssh(root, account):
         relay.write_text(SSH_FIXTURE, encoding='utf-8')
         yield [sys.executable, str(relay), '-tt', 'peer']
         return
-    for key in ('host', 'user'):
-        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(root / key)], check=True, timeout=10)
-    port = free_port()
-    known_hosts = root / 'known_hosts'
-    known_hosts.write_text(f'[127.0.0.1]:{port} ' + (root / 'host.pub').read_text())
+    ssh_key(root / 'user')
     import pwd
     home = pwd.getpwnam(account).pw_dir
     # StrictModes checks the parent directories up to the account's home.
     # A test-only key below /tmp fails that check on normal Linux systems.
-    with tempfile.NamedTemporaryFile(dir=home, prefix='.wevia-test-key-') as authorized, (root / 'sshd.log').open('w') as log:
+    with tempfile.NamedTemporaryFile(dir=home, prefix='.wevia-test-key-') as authorized, ExitStack() as stack:
         authorized.write((root / 'user.pub').read_bytes())
         authorized.flush()
-        config = root / 'sshd_config'
-        config.write_text(f'ListenAddress 127.0.0.1\nPort {port}\nHostKey "{root}/host"\n'
-                          f'AuthorizedKeysFile "{authorized.name}"\nPidFile "{root}/sshd.pid"\n'
-                          'PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n'
-                          f'SetEnv HOME={root}/home\n'
-                          'AllowTcpForwarding local\nPermitOpen 127.0.0.1:*\nMaxSessions 10\nLogLevel VERBOSE\n')
-        server = subprocess.Popen([sshd, '-De', '-f', str(config)], stdout=log, stderr=log)
         try:
-            for _ in range(100):
-                if server.poll() is not None:
-                    raise RuntimeError((root / 'sshd.log').read_text())
-                if (root / 'sshd.pid').exists():
-                    break
-                time.sleep(.03)
-            else:
-                raise RuntimeError('Loopback SSH server did not start.')
+            port = start_sshd(stack.callback, root, account, authorized.name, program=sshd)
+            known_hosts = root / 'known_hosts'
+            known_hosts.write_text(f'[127.0.0.1]:{port} ' + (root / 'sshd_ed25519.pub').read_text())
             yield ['ssh', '-v', '-F', '/dev/null', '-p', str(port), '-l', account, '-i', str(root / 'user'),
                    '-o', 'Hostname=127.0.0.1', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
                    '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile="{known_hosts}"', '-tt', 'peer']
@@ -106,9 +90,6 @@ def component_ssh(root, account):
                 if path.is_file():
                     print(f'{path.name}\n{path.read_text(errors="replace")[-12000:]}', file=sys.stderr)
             raise
-        finally:
-            server.terminate()
-            server.wait(timeout=5)
 
 
 BACKEND = r'''
@@ -184,30 +165,18 @@ class WeviaDirectoryTest(unittest.TestCase):
                 node.local = lambda node=node, ep=ep: {
                     'endpoint': ep, 'name': node.device.get('name') or ep[0],
                     'platform': 'linux', 'capabilities': [], 'version': '1', 'protocol': 1, 'mode': 'node'}
-            server = stack.enter_context(workbench_node.NodeServer(('127.0.0.1', 0), workbench_node.Handler))
-            server.node = right
-            server.service_actions = lambda: None
-            port = server.server_port
-            stack.enter_context(patch.object(workbench_node, 'PORT', port))
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            stack.callback(thread.join)
-            stack.callback(server.shutdown)
+            port = stack.enter_context(source_node_port(right))
             calls = []
             legacy = False
 
             def exchange(path, data=None):
                 directory = path == '/api/directory'
                 calls.append(path)
-                conn = HTTPConnection('127.0.0.1', port, timeout=2)
-                try:
-                    conn.request('POST' if directory else 'GET', path, json.dumps(data).encode() if data else None,
-                                 {'Content-Type': 'application/json'} if directory else {})
-                    response = conn.getresponse()
-                    self.assertEqual(response.status, 200)
-                    data = json.load(response)
-                finally:
-                    conn.close()
+                status, response, _ = loopback_request(
+                    port, 'POST' if directory else 'GET', path, json.dumps(data).encode() if data else None,
+                    {'Content-Type': 'application/json'} if directory else {}, timeout=2)
+                self.assertEqual(status, 200)
+                data = json.loads(response)
                 if legacy and not directory:
                     del data['directory_digest']
                 return data
@@ -327,10 +296,10 @@ class WeviaDispatchTest(unittest.TestCase):
             root = Path(temp).resolve()
             home = root/'home'
             home.mkdir(mode=0o700)
-            services.enter_context(patch.dict(os.environ, {'HOME':str(home)}))
+            services.enter_context(console_home(home))
             workspace = root / '目标项目'
             workspace.mkdir()
-            own_account = getpass.getuser()
+            own_account = account_name()
             ssh = services.enter_context(component_ssh(root, own_account))
             cli = root / 'claude_fixture.py'
             cli.write_text('#!' + sys.executable + '\n' + CLAUDE_FIXTURE, encoding='utf-8')
@@ -349,7 +318,8 @@ class WeviaDispatchTest(unittest.TestCase):
             sender = workbench_node.Node(root / 'sender', restore=False)
             endpoint = 'b' * 64
             sender.peers[endpoint] = {'endpoint':endpoint,'ssh_user':own_account,'name':'目标节点',
-                                      'result':{'node':{'platform':sys.platform,'capabilities':[capabilities.CLAUDE]}}}
+                                      'result':{'node':{'platform':'windows' if os.name == 'nt' else sys.platform,
+                                                        'capabilities':[capabilities.CLAUDE]}}}
             sender.ssh_command = lambda *unused: ssh
             draft = None
             backend = None
@@ -364,14 +334,25 @@ class WeviaDispatchTest(unittest.TestCase):
                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
                 target_port = int(backend.stdout.readline())
                 import wevia_console
-                helper = home/'.local/share/claude-workbench/management'/f'Wevia-management-{workbench_node.PORT}'
-                helper.parent.mkdir(parents=True,mode=0o700)
+                runtime = wevia_console.runtime()
+                self.assertTrue(runtime.is_relative_to(home))
+                helper = runtime.parent / (f'Wevia management-{workbench_node.PORT}.exe' if os.name == 'nt' else
+                                           f'management/Wevia-management-{workbench_node.PORT}')
+                helper.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
                 shutil.copyfile(wevia_console.native_program(), helper)
                 helper.chmod(0o700)
-                locator = wevia_console.runtime()/f'node-{workbench_node.PORT}.json'
+                locator = runtime/f'node-{workbench_node.PORT}.json'
                 with os.fdopen(os.open(locator,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as output:
                     json.dump({'state':str(state),'endpoint':endpoint}, output)
-                base = sender.operate({'action':'claude-open','endpoint':endpoint})['url'].rstrip('/')
+                if os.name == 'nt':
+                    # Elevated runners may default to the Administrators owner.
+                    subprocess.run(['icacls.exe', locator, '/setowner', own_account], check=True, capture_output=True)
+                with patch.object(capabilities, 'component_json', wraps=capabilities.component_json) as health:
+                    base = sender.operate({'action':'claude-open','endpoint':endpoint})['url'].rstrip('/')
+                    cold = health.call_args.kwargs['timeout']
+                    self.assertEqual(sender.component_url(endpoint, capabilities.CLAUDE), base)
+                    self.assertEqual(health.call_args.kwargs['timeout'], .5)
+                    self.assertGreater(cold, .5)
                 with urlopen(base + '/',timeout=5) as reply:
                     page = reply.read().decode()
                     self.assertIn('id="terminal-pane"', page)

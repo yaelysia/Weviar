@@ -1,6 +1,6 @@
 //! Existing task directory format shared by the dashboard and Rust workers.
 use serde_json::Value;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::Path;
 use std::{fs, io};
 
@@ -25,12 +25,7 @@ pub fn remove(path: &Path) -> io::Result<()> {
 }
 
 pub fn lock(path: &Path, blocking: bool) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let file = crate::node::open_lock(path)?;
     if blocking {
         file.lock()?;
     } else {

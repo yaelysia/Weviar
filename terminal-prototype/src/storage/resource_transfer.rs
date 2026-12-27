@@ -3,7 +3,7 @@
 use super::{copy, locations::Location, reservation::{MemberRef,WireClaim}, runtime::{Host,Peer,Runtime,records,receipt}, rclone::{self,Env}, lifetime};
 use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
-use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
+use std::{collections::BTreeMap,fs::{self,File},io::{Read,Write},path::{Path,PathBuf}};
 
 #[derive(Clone)]
 struct Held { peer:Peer, owner:MemberRef, grant:String, ticket:String, alias:String, ssh:Vec<String>, stream_port:Option<u16>, archive:bool }
@@ -74,13 +74,6 @@ pub(crate) fn peer_owner(peer:&Peer,state:&Path)->Result<MemberRef>{
         .context("资源所属成员身份已变化。")?;
     Ok(MemberRef::from(p))
 }
-fn sftp_argv(host:&impl Host,peer:&Peer)->Result<Vec<String>>{
-    let mut argv=host.ssh(&peer.endpoint,&peer.connection)?;
-    let target=argv.pop().context("缺少 SSH 目标。")?;
-    ensure!(argv.pop().as_deref()==Some("-tt"),"SSH 参数无效。");
-    argv.extend(["-T".into(),"-o".into(),"StrictHostKeyChecking=yes".into(),target]);
-    Ok(argv)
-}
 
 pub(super) fn prove(rt:&Runtime,loc:&Location,exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
     let proofs=grant["proofs"].as_array().context("资源路径证明无效。")?;
@@ -143,9 +136,7 @@ pub(super) fn acquire(rt:&Runtime,host:&impl Host,id:&str,exe:&Path,env:&Env,sou
     if !groups.is_empty(){
         let file=result.file();
         crate::node::private_directory(file.parent().unwrap())?;
-        let guard=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(file.with_extension("lock"))?;
-        guard.lock()?;
-        result._guard=Some(guard);
+        result._guard = Some(crate::node::exclusive_lock(file.with_extension("lock"))?);
         ensure!(!file.try_exists()?,"此复制已有资源占用记录。");
     }
     for (_, (loc,peer,alias,scopes)) in groups{
@@ -164,7 +155,8 @@ pub(super) fn acquire(rt:&Runtime,host:&impl Host,id:&str,exe:&Path,env:&Env,sou
         let reply=host.resource_peer(peer,"resource-confirm",&json!({"executor":executor,"owner":owner,"grant":grant_id}))?;
         let ticket=reply["ticket"].as_str().context("缺少受管资源会话凭证。")?.to_owned();
         let held=result.held.last_mut().unwrap();
-        held.ticket=ticket;held.ssh=sftp_argv(host,peer)?;
+        held.ticket=ticket;
+        held.ssh=rclone::transfer_ssh(host.ssh(&peer.endpoint,&peer.connection)?)?;
         held.archive=reply["managed_archive"]==true;
         held.stream_port=(reply["stream_version"]==2).then(||reply["stream_port"].as_u64())
             .flatten().and_then(|n|u16::try_from(n).ok()).filter(|n|*n!=0);
@@ -197,7 +189,7 @@ impl Runtime {
             let entry=entry?;
             if entry.path().extension().and_then(|v|v.to_str())!=Some("json"){continue;}
             let lock_path=entry.path().with_extension("lock");
-            let lock=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
+            let lock=crate::node::open_lock(&lock_path)?;
             match lock.try_lock(){
                 Ok(())=>(),Err(std::fs::TryLockError::WouldBlock)=>continue,
                 Err(std::fs::TryLockError::Error(e))=>return Err(e.into()),

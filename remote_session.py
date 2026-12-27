@@ -28,16 +28,22 @@ SKIP = {'.git', '.venv', '.state', '.codegraph', '.codex', '.agents', '.aws', '.
 SKIP_PATHS = {'.claude/worktrees','.claude/projects','.claude/cache'}
 
 
-def save(path, value):
+@contextmanager
+def atomic_output(path, mode, encoding=None):
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False,encoding='utf-8') as stream:
+        with tempfile.NamedTemporaryFile(mode, dir=path.parent, delete=False, encoding=encoding) as stream:
             temporary = Path(stream.name)
-            json.dump(value,stream,ensure_ascii=False)
+            yield stream
         replace_file(temporary, path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def save(path, value):
+    with atomic_output(path, 'w', 'utf-8') as stream:
+        json.dump(value, stream, ensure_ascii=False)
 
 
 def root_paths(value):
@@ -287,6 +293,22 @@ def submit_input(control, path, state, write):
     return True
 
 
+def records(stream, offset=0, end=None):
+    """All delivery and display cursors advance only at a committed newline."""
+    stream.seek(offset)
+    while end is None or offset < end:
+        line = stream.readline()
+        if not line.endswith(b'\n'):
+            return
+        start = offset
+        offset += len(line)
+        try:
+            value = json.loads(line)
+        except (ValueError, RecursionError):
+            value = None
+        yield start, offset, value if isinstance(value, dict) else {}
+
+
 def recover_inputs(control, state, reason=None, identifiers=None):
     """Search only for positive echoes, once at a lifecycle boundary."""
     pending = {}
@@ -317,19 +339,11 @@ def recover_inputs(control, state, reason=None, identifiers=None):
                         if value.get('stream_identity') == [meta.st_dev, meta.st_ino]
                         and isinstance(value.get('stream_offset'), int) and 0 <= value['stream_offset'] <= meta.st_size}
             if eligible:
-                stream.seek(min(value['stream_offset'] for value in eligible.values()))
-                while line := stream.readline():
-                    if not line.endswith(b'\n'):
-                        break
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    delivery = eligible.get(event.get('uuid'))
-                    if delivery and stream.tell() - len(line) >= delivery['stream_offset']:
-                        confirm_input(control, event, stream.tell())
+                first = min(value['stream_offset'] for value in eligible.values())
+                for at, end, event in records(stream, first):
+                    identifier = event.get('uuid')
+                    if isinstance(identifier, str) and identifier in eligible and at >= eligible[identifier]['stream_offset']:
+                        confirm_input(control, event, end)
     except OSError:
         pass  # Missing history is not evidence that the CLI never received it.
     for identifier, delivery in pending.items():
@@ -341,15 +355,7 @@ def read_native_output(control, state, lifecycle=None):
     log = control / 'stream.jsonl'
     offset = state['control_offset']
     with log.open('rb') as stream:
-        stream.seek(offset)
-        for line in stream:
-            if not line.endswith(b'\n'):
-                break
-            offset += len(line)
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
+        for _, offset, event in records(stream, offset):
             kind = event.get('type')
             if kind == 'user':
                 confirm_input(control, event, offset)
@@ -455,11 +461,8 @@ def workspace_background_event(event, tools, active):
 
 
 def file_fingerprint(path):
-    if not path.is_file():return None
-    with path.open('rb') as stream:
-        digest=hashlib.sha256()
-        for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
-        return digest.hexdigest()+(':x' if os.fstat(stream.fileno()).st_mode & 0o111 else ':-')
+    from sync_runtime import fingerprint
+    return fingerprint(path)
 
 
 def log_tail(path, characters=5000):
@@ -470,31 +473,92 @@ def log_tail(path, characters=5000):
     except FileNotFoundError:return ''
 
 
-def log_chunk(control, offset, max_bytes=1024*1024):
+def read_page(control, offset, max_bytes):
     log = control/'stream.jsonl'
-    total = log.stat().st_size if log.exists() else 0
-    if offset < 0 or offset > total:
+    try:
+        total = log.stat().st_size
+    except FileNotFoundError:
+        total = 0
+    if not 0 <= offset <= total:
         raise ValueError('Invalid log offset')
     data = b''
     if total > offset:
         with log.open('rb') as source:
             source.seek(offset)
             data = source.read(max_bytes)
-    return {'offset':offset+len(data),'eof':offset+len(data)>=total,
-            'chunk':base64.b64encode(zlib.compress(data)).decode()}
+    return {'offset': offset + len(data), 'eof': offset + len(data) >= total, 'chunk': data}
+
+
+def session_status(control):
+    try:
+        state = json.loads((control/'session.json').read_bytes())
+    except FileNotFoundError:
+        state = {'phase': 'not_started'}
+    return {'state': state, 'alive': alive(control), 'native': native_status(control, state),
+            'stderr': log_tail(control/'cli.stderr')}
+
+
+def log_chunk(control, offset, max_bytes=1024*1024):
+    return wire_page(read_page(control, offset, max_bytes))
+
+
+def wire_page(page):
+    return {**page, 'chunk': base64.b64encode(zlib.compress(page['chunk'])).decode()}
+
+
+# 本地代理允许转发的操作和常驻 SSH 通道所需的最低协议版本。
+# 消息只能由持有会话输出队列的进程发送，不经本地代理。
+def broker_version(op, values):
+    if op in ('runtime_settings', 'control_roundtrip'):
+        return 1
+    if op == 'release':
+        return 2
+    if op == 'capture':
+        return 6 if values.get('worktree') is not None else 3
+    if op == 'git_sync_action' and values.get('action') in ('check', 'describe'):
+        return 3
+    return 4 if op.startswith('project_sync_') else 0
+
+
+def output_frames(x, control, wait):
+    """One cursor on the execution account for node readers and SSH subscriptions."""
+    offset = int(x.get('offset', 0))
+    status = version = None
+    heartbeat = 0
+    pause = .1
+    while True:
+        try:
+            stamp = (control/'session.json').stat().st_mtime_ns
+        except FileNotFoundError:
+            stamp = None
+        due = time.monotonic() >= heartbeat
+        changed = False
+        if status is None or version != stamp or due:
+            # Revalidate the workspace before publishing a fresh status.
+            _, _, control = session_paths(x)
+            current = session_status(control)
+            comparable = {**current, 'state': {k: v for k, v in current['state'].items() if k != 'control_offset'}}
+            changed = comparable != status
+            status, version, heartbeat = comparable, stamp, time.monotonic() + 5
+        # Large records must also fit through a slow SSH/Windows stdio path.
+        page = (dict(offset=offset, eof=True, chunk=b'') if x.get('control_only')
+                else read_page(control, offset, 64*1024))
+        if due or changed or page['offset'] != offset:
+            offset = page['offset']
+            yield current, changed, page
+        else:
+            yield None
+        if page['eof']:
+            # A local command wakes the subscription. Check promptly for its reply,
+            # then resume the normal cadence even when the worker is silent.
+            pause = .02 if wait(pause) else min(.1, pause * 2)
 
 
 def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
-    _root,_project,control = session_paths(x)
-    offset = int(x.get('offset',0))
-    version = None
-    previous = None
-    heartbeat = 0
-    output_lock=threading.Lock()
-    disconnected=threading.Event()
-    # A complete JSON frame must fit through a slow SSH/Windows stdio path
-    # promptly. Large image tool results still resume at exact byte offsets.
-    block_size=64*1024
+    root, _, control = session_paths(x)
+    frames = output_frames(x, control, time.sleep)
+    output_lock = threading.Lock()
+    disconnected = threading.Event()
     def emit(kind,value):
         with output_lock:
             if on_frame is not None:
@@ -511,10 +575,11 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
             try:
                 message=json.loads(line)
                 request=message['request']
-                if request.get('op') not in ('message','message_status','control_roundtrip','runtime_settings','capture','release','git_sync_action') and not request.get('op','').startswith('project_sync_'):
+                op = request.get('op', '')
+                if op not in ('message', 'message_status') and not broker_version(op, request):
+                    if op == 'git_sync_action':
+                        raise ValueError('Git mutations require a separate request')
                     raise ValueError('Unsupported live control operation')
-                if request.get('op')=='git_sync_action' and request.get('action') not in ('check','describe'):
-                    raise ValueError('Git mutations require a separate request')
                 value=dispatch({**request,'root':x['root'],'control_id':x.get('control_id'),'_sync_live':True})
                 emit('rpc',{'request_id':message['request_id'],
                             'chunk':base64.b64encode(zlib.compress(json.dumps(value,ensure_ascii=False).encode())).decode()})
@@ -527,32 +592,24 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
         disconnected.set()
     if request_stream is not None:
         threading.Thread(target=requests,daemon=True).start()
-    while not stopping() and not disconnected.is_set():
-        try:
-            stamp = (control/'session.json').stat().st_mtime_ns
-        except FileNotFoundError:
-            stamp = None
-        if previous is None or stamp != version or time.monotonic() >= heartbeat:
-            value = dispatch({'root':x['root'],'control_id':x.get('control_id'),'op':'poll','offset':offset,'max_bytes':block_size,'control_only':x.get('control_only',False)})
-            status = {k:v for k,v in value.items() if k not in ('chunk','offset','eof')}
-            status['state'] = {k:v for k,v in status['state'].items() if k != 'control_offset'}
-            if status != previous:
-                emit('status',{**value,'rpc_api_version':7} if request_stream is not None else value)
-                previous = status
-            elif value['offset'] != offset or time.monotonic() >= heartbeat:
-                emit('data',{k:value[k] for k in ('offset','chunk','eof')})
-            heartbeat = time.monotonic()+5
-            offset = value['offset']
-            version = stamp
-        else:
-            value = {'offset':offset,'eof':True} if x.get('control_only') else log_chunk(control,offset,block_size)
-            if value['offset'] != offset:
-                emit('data',value)
-                offset = value['offset']
-        time.sleep(.1 if value['eof'] else 0)
-    import sync_runtime
-    for token,(owner,handle) in list(sync_runtime.LEASES.items()):
-        if owner==str(_root):handle.close();sync_runtime.LEASES.pop(token,None)
+    try:
+        while not stopping() and not disconnected.is_set():
+            frame = next(frames)
+            if frame is None:
+                continue
+            status, changed, page = frame
+            data = wire_page(page)
+            if changed:
+                if request_stream is not None:
+                    data['rpc_api_version'] = 7
+                data.update(status)
+            emit('status' if changed else 'data', data)
+    finally:
+        import sync_runtime
+        for token, (owner, handle) in list(sync_runtime.LEASES.items()):
+            if owner == str(root):
+                handle.close()
+                sync_runtime.LEASES.pop(token, None)
 
 
 def worker(config_path):
@@ -646,9 +703,16 @@ def _worker(config):
                                      stdout=output, stderr=error, start_new_session=os.name != 'nt')
             state.update(phase='starting', cli_pid=child.pid)
             save(control / 'session.json', state)
+            # A write usually brings an immediate echo, approval or first chunk. Back off to
+            # the existing idle interval without redirecting CLI output through another reader.
+            pause = .3
+
             def write(message):
-                child.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode())
+                nonlocal pause
+                child.stdin.write((json.dumps(message, ensure_ascii=False) + '\n').encode())
                 child.stdin.flush()
+                pause = .035
+
             hooks={};active_tasks=set();task_tools={};turn_active=False
             delivered_project = None
             def lifecycle(event):
@@ -675,7 +739,7 @@ def _worker(config):
             native_sent = control/'native-sent';native_sent.mkdir(exist_ok=True)
             deadline = time.monotonic() + 45
             while child.poll() is None:
-                read_native_output(control,state,lifecycle)
+                read_native_output(control, state, lifecycle)
                 if not state['initialized']:
                     if state.get('initialize_error'):
                         raise RuntimeError(str(state['initialize_error']))
@@ -701,15 +765,18 @@ def _worker(config):
                 if (control / 'stop').exists():
                     finish_child(child, gentle=True)
                     break
-                pending=list(native_inbox.glob('*.json'))
+                waiting = native_inbox.stat().st_mtime_ns if state['pending_requests'] else None
+                pending = list(native_inbox.glob('*.json'))
                 if state['initialized']:pending.extend((control/'inbox').glob('*.json'))
                 for message in sorted(pending,key=queued_order):
                     try:data=json.loads(message.read_text(encoding='utf-8'))
                     except FileNotFoundError:continue
-                    native_user = message.parent == native_inbox and data['wire'].get('type') == 'user'
-                    if native_user and not state['initialized']:
+                    # Older workers also queued user messages in native-inbox. Both use
+                    # the same session receipt. Only control messages bind to a generation.
+                    user = message.parent != native_inbox or data['wire'].get('type') == 'user'
+                    if user and not state['initialized']:
                         continue
-                    if binding and (message.parent != native_inbox or native_user):
+                    if binding and user:
                         busy = turn_active or bool(active_tasks) or bool(hooks)
                         if waiting_for_roots and busy:
                             continue
@@ -727,24 +794,14 @@ def _worker(config):
                                 renewed.update(session_id=state['session_id'], new_session_id=None,
                                                model=None, effort=None, permission_mode=state.get('permission_mode'))
                             return renewed
-                    if message.parent != native_inbox:
-                        if not lease.acquire():continue
-                        if submit_input(control,message,state,write):
-                            has_history = True
-                            turn_active=True;state['phase']='working';save(control/'session.json',state)
+                    if user:
+                        if lease.acquire() and submit_input(control, message, state, write):
+                            has_history = turn_active = True
+                            state['phase'] = 'working'
+                            save(control/'session.json', state)
                         continue
-                    wire=data['wire']
-                    if wire.get('type')=='user':
-                        # Recover user inputs queued by older workers before a
-                        # restart. Controls are generation-scoped; user inputs
-                        # belong to the resumed session, not the old process.
-                        if not state['initialized']:continue
-                        if not lease.acquire():continue
-                        if submit_input(control,message,state,write):
-                            has_history = True
-                            turn_active=True;state['phase']='working';save(control/'session.json',state)
-                        continue
-                    elif data['generation']==state['generation']:
+                    wire = data['wire']
+                    if data['generation'] == state['generation']:
                         if wire.get('type')=='control_response':
                             path=native_request_path(control,wire['response']['request_id'])
                             if path.exists() and json.loads(path.read_text()).get('status')=='cancelled':
@@ -757,7 +814,16 @@ def _worker(config):
                             state.setdefault('pending_modes',{})[data['wire']['request_id']]=data['permission_mode']
                         save(control/'session.json',state)
                     replace_file(message, native_sent/message.name)
-                time.sleep(.3)
+                # While waiting for an answer inspect only the directory stamp between
+                # regular polls. Coarse timestamps can delay a wake, never lose a reply.
+                if waiting is not None and state['pending_requests']:
+                    for _ in range(10):
+                        time.sleep(.03)
+                        if native_inbox.stat().st_mtime_ns != waiting:
+                            break
+                else:
+                    time.sleep(pause)
+                pause = min(.3, pause * 2)
     except Exception as failure:
         state['error'] = str(failure)
         raise
@@ -799,6 +865,72 @@ def finish_child(child, gentle):
             except ProcessLookupError:
                 pass
         child.wait()
+
+
+def worker_source(name):
+    if '_sources' in globals():
+        return _sources[name]
+    return Path(__file__).with_name(name + '.py').read_text(encoding='utf-8')
+
+
+def start_tmux(project, control, tmux, *, forward_env=False):
+    command = ['python3', str(control / 'session_worker.py'), 'worker', str(control / 'launch.json')]
+    if forward_env:
+        keys = ('WEVIA_CLAUDE_STATE', 'WEVIA_CLAUDE_CLI', 'PATH', 'CLAUDE_CONFIG_DIR')
+        command = ['env', *(key + '=' + os.environ[key] for key in keys if os.environ.get(key)), *command]
+    cmd = shlex.join(command) + ' > ' + shlex.quote(str(control / 'worker.log')) + ' 2>&1'
+    subprocess.run(['tmux', 'new-session', '-d', '-s', tmux, '-c', str(project), cmd],
+                   check=True, capture_output=True)
+
+
+def start_session(project, control, request, *, managed):
+    if alive(control):
+        return {'already_running': True}
+    (control / 'inbox').mkdir(exist_ok=True)
+    (control / 'stop').unlink(missing_ok=True)
+    fields = {'source':'remote_session', 'features_source':'native_features', 'sync_source':'sync_runtime'}
+    launch = {key: value for key, value in request.items() if key not in fields}
+    starting = {'phase':'starting', 'input_delivery_version':2,
+                'session_id':request.get('session_id') or request.get('new_session_id')}
+    if managed:
+        import wevia_process
+        launch['manager'] = starting['manager'] = 'wevia'
+    else:
+        # Old callers supplied scripts explicitly. New ones use the attached modules.
+        for field, module in fields.items():
+            code = request.get(field) if 'source' in request else worker_source(module)
+            if field == 'source' or code:
+                name = 'session_worker' if field == 'source' else module
+                (control / (name + '.py')).write_text(code, encoding='utf-8')
+        tmux = 'claude-project-' + request['id']
+        if not re.fullmatch(r'[a-z0-9_-]{1,80}', tmux):
+            raise ValueError('Invalid project id')
+        launch['tmux_session'] = tmux
+        starting.update(tmux_session=tmux, launch_id=uuid.uuid4().hex)
+    save(control / 'launch.json', launch)
+    (control / 'launch.json').chmod(0o600)
+
+    # Subscribers may poll before the worker has published its first state.
+    # Roll back only our own start marker, preserving any newer worker update.
+    path = control / 'session.json'
+    previous = path.read_bytes() if path.exists() else None
+    save(path, starting)
+    try:
+        if managed:
+            result = wevia_process.start(project, control)
+        else:
+            start_tmux(project, control, tmux, forward_env=bool(os.environ.get('WEVIA_CLAUDE_STATE')))
+    except BaseException:
+        if path.exists() and json.loads(path.read_text(encoding='utf-8')) == starting:
+            if previous is None:
+                path.unlink()
+            else:
+                with atomic_output(path, 'wb') as stream:
+                    stream.write(previous)
+        raise
+    if managed:
+        return {'started':result['started'], 'already_running':not result['started'], 'manager':'wevia'}
+    return {'started':True, 'tmux_session':tmux}
 
 
 def reload_idle(root, project, lane, x):
@@ -845,15 +977,13 @@ def _reload_idle(root, project, lane, x, handle):
             wevia_process.start(project, lane)
             marker.unlink(missing_ok=True)
             return {'reload': True}
-        (lane/'session_worker.py').write_text(globals()['_worker_source'])
-        (lane/'sync_runtime.py').write_text(sync_runtime.SOURCE)
+        (lane/'session_worker.py').write_text(worker_source('remote_session'), encoding='utf-8')
+        (lane/'sync_runtime.py').write_text(worker_source('sync_runtime'), encoding='utf-8')
         tmux=launch['tmux_session']
         while subprocess.run(['tmux','has-session','-t',tmux],capture_output=True).returncode==0:
             if time.monotonic()>deadline:raise RuntimeError('正在等待旧 tmux 会话退出')
             time.sleep(.1)
-        command=shlex.join(['python3',str(lane/'session_worker.py'),'worker',str(lane/'launch.json')])
-        command+=' > '+shlex.quote(str(lane/'worker.log'))+' 2>&1'
-        subprocess.run(['tmux','new-session','-d','-s',tmux,'-c',str(project),command],capture_output=True,check=True)
+        start_tmux(project, lane, tmux)
     deadline=time.monotonic()+25
     while time.monotonic()<deadline:
         state=json.loads((lane/'session.json').read_text())
@@ -956,6 +1086,8 @@ def receive_git_context(project, bundle, x, initialize=False):
 def dispatch(x):
     if x['op'].startswith('cli_update_'):
         import cli_updates
+        if x['op'] == 'cli_update_start' and 'worker_source' not in x:
+            x['worker_source'] = worker_source('cli_updates')
         return cli_updates.dispatch(x)
     root, project, control = session_paths(x)
     project.mkdir(parents=True, exist_ok=True)
@@ -993,36 +1125,37 @@ def dispatch(x):
             return native_features.recover_node_mcp(control,x['session_id'],x['expected_generation'],
                                                     PORT,x.get('known_revision'))
         return native_features.recover_workbench_mcp(control, x['session_id'], x['expected_generation'])
-    if op == 'runtime_settings':
-        import native_features
-        if not alive(control):raise ValueError('此会话没有正在运行的 CLI')
-        state=json.loads((control/'session.json').read_text())
-        if x.get('expected_generation') and state.get('generation')!=x['expected_generation']:
-            raise ValueError('CLI 进程已变化，请重新读取当前设置')
-        applied=native_features.control_roundtrip(control,{'subtype':'apply_flag_settings','settings':x['settings']},x.get('session_id'))
-        settings=native_features.control_roundtrip(control,{'subtype':'get_settings'},x.get('session_id'))
-        if json.loads((control/'session.json').read_text()).get('generation')!=state.get('generation'):
-            raise ValueError('切换期间 CLI 进程已变化，请重新读取当前设置')
-        return {'application':applied,'settings':{'applied':{key:value for key,value in settings.get('applied',{}).items() if key in ('model','effort')}}}
-    if op == 'control_roundtrip':
+    if op in ('runtime_settings', 'control_roundtrip'):
         import native_features
         if not alive(control):
             raise ValueError('此会话没有正在运行的 CLI')
-        mode=x['request'].get('subtype')=='set_permission_mode'
-        if mode and x['request'].get('mode') not in ('default','auto','acceptEdits','plan'):
-            raise ValueError('无效的权限模式')
-        if not mode and x['request'].get('subtype') not in ('get_context_usage','background_tasks','stop_task','get_settings','apply_flag_settings',
-                'mcp_status','mcp_reconnect','get_skills_dialog','reload_skills','reload_plugins'):
+        applying = op == 'runtime_settings'
+        request = {'subtype': 'apply_flag_settings', 'settings': x['settings']} if applying else x['request']
+        kind = request.get('subtype')
+        if kind == 'set_permission_mode':
+            if request.get('mode') not in ('default', 'auto', 'acceptEdits', 'plan'):
+                raise ValueError('无效的权限模式')
+        elif kind not in ('get_context_usage', 'background_tasks', 'stop_task', 'get_settings', 'apply_flag_settings',
+                          'mcp_status', 'mcp_reconnect', 'get_skills_dialog', 'reload_skills', 'reload_plugins'):
             raise ValueError('Unknown native operation')
-        expected=x.get('expected_generation')
-        if expected and json.loads((control/'session.json').read_text()).get('generation')!=expected:
+
+        def generation():
+            return json.loads((control / 'session.json').read_text()).get('generation')
+
+        expected = x.get('expected_generation')
+        current = generation() if expected or applying else None
+        if expected and current != expected:
             raise ValueError('CLI 进程已变化，请重新读取当前设置')
-        value=native_features.control_roundtrip(control, x['request'], x.get('session_id'))
-        if expected and json.loads((control/'session.json').read_text()).get('generation')!=expected:
-            raise ValueError('CLI 进程已变化，请重新读取当前设置')
-        if x['request'].get('subtype')=='get_settings':
-            return {'applied':{key:item for key,item in value.get('applied',{}).items() if key in ('model','effort')}}
-        return value
+        identity = {'session_id': x.get('session_id'), 'expected_generation': current}
+        value = native_features.control_roundtrip(control, request, **identity)
+        if applying:
+            applied = value
+            value = native_features.control_roundtrip(control, {'subtype': 'get_settings'}, **identity)
+        if (expected or applying) and generation() != current:
+            raise ValueError('切换期间 CLI 进程已变化，请重新读取当前设置' if applying else 'CLI 进程已变化，请重新读取当前设置')
+        if applying or kind == 'get_settings':
+            value = {'applied': {k: v for k, v in value.get('applied', {}).items() if k in ('model', 'effort')}}
+        return {'application': applied, 'settings': value} if applying else value
     if op == 'project_files':
         if 'cwd' in x:
             if not os.environ.get('WEVIA_CLAUDE_STATE'):
@@ -1057,23 +1190,17 @@ def dispatch(x):
         if upload is not None and (not isinstance(upload, str) or not re.fullmatch(r'u_[0-9a-f]{24}', upload)):
             raise ValueError('无效的合并内容暂存编号')
         paths = set()
+        from sync_runtime import fingerprint, target as sync_target
+
         def destination(item):
-            relative = Path(item['path'])
-            target = project / relative
-            if (relative.is_absolute() or '..' in relative.parts or not relative.parts or
-                    any(p in SKIP or p.startswith('.env') for p in relative.parts) or
-                    any(relative.as_posix() == p or relative.as_posix().startswith(p + '/') for p in SKIP_PATHS) or
-                    target.is_symlink() or any(p.is_symlink() for p in target.parents if p != project.parent) or
-                    not target.resolve().is_relative_to(project.resolve()) or
-                    (target.exists() and not target.is_file())):
-                raise ValueError('无效的同步文件路径：' + item['path'])
-            return target
-        fingerprint = file_fingerprint
+            return sync_target(project, item['path'], reviewed=True)
+
         def check(item):
             actual = fingerprint(destination(item))
             acceptable = (item['expected'], item['result']) if 'content' in item or item.get('staged') else (item['expected'],)
             if actual not in acceptable:
                 raise ValueError('云端文件在预览后有新改动，未覆盖；请重新扫描：' + item['path'])
+            return actual
         for item in entries:
             if item['path'] in paths:
                 raise ValueError('重复的同步文件路径')
@@ -1109,10 +1236,10 @@ def dispatch(x):
             updated = 0
             check_git()
             for index, item in enumerate(entries):
-                check(item)
-                file = destination(item)
-                if ('content' not in item and not item.get('staged')) or fingerprint(file) == item['result']:
+                actual = check(item)
+                if ('content' not in item and not item.get('staged')) or actual == item['result']:
                     continue
+                file = destination(item)
                 if item['result'] is None:
                     file.unlink(missing_ok=True)
                 else:
@@ -1195,71 +1322,8 @@ def dispatch(x):
         if os.environ.get('WEVIA_CLAUDE_STATE') and os.environ.get('WEVIA_SESSION_PROGRAM'):
             with (control / 'launch.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                if alive(control):
-                    return {'already_running': True}
-                import wevia_process
-                (control / 'inbox').mkdir(exist_ok=True)
-                (control / 'stop').unlink(missing_ok=True)
-                launch = {key: value for key, value in x.items()
-                          if key not in ('source', 'features_source', 'sync_source')}
-                launch['manager'] = 'wevia'
-                save(control / 'launch.json', launch)
-                (control / 'launch.json').chmod(0o600)
-                state_path = control / 'session.json'
-                previous = state_path.read_bytes() if state_path.exists() else None
-                starting = {'phase': 'starting', 'manager': 'wevia', 'input_delivery_version': 2,
-                            'session_id': x.get('session_id') or x.get('new_session_id')}
-                save(state_path, starting)
-                try:
-                    result = wevia_process.start(project, control)
-                except BaseException:
-                    if state_path.exists() and json.loads(state_path.read_text()) == starting:
-                        if previous is None:
-                            state_path.unlink()
-                        else:
-                            save(state_path, json.loads(previous))
-                    raise
-                return {'started': result['started'], 'already_running': not result['started'], 'manager': 'wevia'}
-        if alive(control):
-            return {'already_running': True}
-        (control / 'inbox').mkdir(exist_ok=True)
-        (control / 'stop').unlink(missing_ok=True)
-        (control / 'session_worker.py').write_text(x.pop('source'), encoding='utf-8')
-        if x.get('features_source'):
-            (control / 'native_features.py').write_text(x.pop('features_source'), encoding='utf-8')
-        if x.get('sync_source'):
-            (control / 'sync_runtime.py').write_text(x.pop('sync_source'), encoding='utf-8')
-        tmux = 'claude-project-' + x['id']
-        if not re.fullmatch(r'[a-z0-9_-]{1,80}', tmux):
-            raise ValueError('Invalid project id')
-        x['tmux_session'] = tmux
-        save(control / 'launch.json', x)
-        (control / 'launch.json').chmod(0o600)
-        command = ['python3', str(control / 'session_worker.py'), 'worker', str(control / 'launch.json')]
-        if os.environ.get('WEVIA_CLAUDE_STATE'):
-            env = [key + '=' + os.environ[key] for key in ('WEVIA_CLAUDE_STATE', 'WEVIA_CLAUDE_CLI', 'PATH',
-                   'CLAUDE_CONFIG_DIR') if os.environ.get(key)]
-            command = ['env', *env, *command]
-        cmd = shlex.join(command)
-        cmd += ' > ' + shlex.quote(str(control / 'worker.log')) + ' 2>&1'
-        # Publish launch acceptance before tmux returns. The worker may not have
-        # written its first state yet when a new output subscriber polls.
-        state_path=control/'session.json'
-        previous=state_path.read_bytes() if state_path.exists() else None
-        starting={'phase':'starting','input_delivery_version':2,'session_id':x.get('session_id') or x.get('new_session_id'),
-                  'tmux_session':tmux,'launch_id':uuid.uuid4().hex}
-        save(state_path,starting)
-        try:
-            subprocess.run(['tmux', 'new-session', '-d', '-s', tmux, '-c', str(project), cmd], check=True, capture_output=True)
-        except BaseException:
-            if json.loads(state_path.read_text())==starting:
-                if previous is None:state_path.unlink()
-                else:
-                    with tempfile.NamedTemporaryFile('wb',dir=control,delete=False) as stream:
-                        stream.write(previous);temporary=Path(stream.name)
-                    temporary.replace(state_path)
-            raise
-        return {'started': True, 'tmux_session': tmux}
+                return start_session(project, control, x, managed=True)
+        return start_session(project, control, x, managed=False)
     if op == 'message':
         x = {**x,'message':dict(x['message'])}
         if not re.fullmatch(r'[a-f0-9-]{36}', x['message']['id']):
@@ -1362,12 +1426,10 @@ def dispatch(x):
         (control / 'stop').touch()
         return {'stopping': True}
     if op == 'poll':
-        state = json.loads((control / 'session.json').read_text()) if (control / 'session.json').exists() else {'phase': 'not_started'}
         offset = int(x.get('offset', 0))
-        data = {'offset':offset,'eof':True,'chunk':base64.b64encode(zlib.compress(b'')).decode()} if x.get('control_only') else log_chunk(control,offset,x.get('max_bytes',1024*1024))
-        return {'state': state, 'alive': alive(control), **data,
-                'native':native_status(control,state),
-                'stderr': log_tail(control / 'cli.stderr')}
+        page = (wire_page(dict(offset=offset, eof=True, chunk=b'')) if x.get('control_only')
+                else log_chunk(control, offset, x.get('max_bytes', 1024*1024)))
+        return {**session_status(control), **page}
     if op == 'capture':
         if not re.fullmatch(r'[a-z]_[a-f0-9]{24}', x['snapshot']):
             raise ValueError('Invalid snapshot id')

@@ -118,7 +118,8 @@ class UsageLedgerCheck(unittest.TestCase):
         import threading
         from tests import test_dashboard as fixtures
         import workbench as wb
-        fixture=fixtures.WorkbenchCheck();fixture.setUp();ready=threading.Event();release=threading.Event()
+        fixtures.workbench(self)
+        ready=threading.Event();release=threading.Event()
         def fail(args,cwd=None,data=None,stdout=None,timeout=None,env=None):
             self.assertIn('source',json.loads(data));ready.set();release.wait(3);raise RuntimeError('SSH unavailable')
         old={'checked_at':'fixture','periods':[]}
@@ -132,16 +133,14 @@ class UsageLedgerCheck(unittest.TestCase):
                     threading.Event().wait(.01)
             self.assertFalse(ledger.cached()['refreshing']);self.assertEqual(ledger.cached()['report'],old)
             self.assertIn('SSH unavailable',ledger.cached()['error'])
-        finally:release.set();fixture.tearDown()
+        finally:release.set()
 
     def test_interrupted_scan_does_not_leave_refresh_button_disabled(self):
         from tests import test_dashboard as fixtures
         import workbench as wb
-        fixture=fixtures.WorkbenchCheck();fixture.setUp()
-        try:
-            wb.bridge.save(wb.STATE/'usage-ledger.json',{'refreshing':True,'pid':99999999,'process_stamp':'lost','report':{'old':True}})
-            value=ledger.cached();self.assertFalse(value['refreshing']);self.assertEqual(value['report'],{'old':True})
-        finally:fixture.tearDown()
+        fixtures.workbench(self)
+        wb.bridge.save(wb.STATE/'usage-ledger.json',{'refreshing':True,'pid':99999999,'process_stamp':'lost','report':{'old':True}})
+        value=ledger.cached();self.assertFalse(value['refreshing']);self.assertEqual(value['report'],{'old':True})
 
 
 if __name__=='__main__':unittest.main()

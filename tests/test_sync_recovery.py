@@ -10,16 +10,7 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class SyncRecoveryCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
-        self.project=self.fixture.project_id;self.local=self.fixture.workspace;self.cloud=self.fixture.cloud
-        self.rpc=patch.object(wb,'rpc',side_effect=self.fixture.capture);self.rpc.start()
-        self.transfer=patch.object(bridge,'transfer',side_effect=self.fixture.transfer);self.transfer.start()
-
-    def tearDown(self):
-        self.transfer.stop();self.rpc.stop();self.fixture.tearDown()
-
+class SyncRecoveryCheck(fixtures.SyncCase):
     def resume(self):
         plan=sync.current(self.project)
         return sync.apply(self.project,plan['id'],plan['revision'])

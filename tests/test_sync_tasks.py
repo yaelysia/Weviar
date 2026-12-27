@@ -3,7 +3,6 @@ from pathlib import Path
 import unittest
 import subprocess
 import sys
-import time
 from unittest.mock import patch
 
 import bridge
@@ -11,21 +10,16 @@ import sync_tasks as tasks
 import sync_merge as sync
 from tests import test_dashboard as fixtures
 import workbench as wb
-import dashboard as ui
 import live_updates as live
-import threading
 import json
+from urllib.error import HTTPError
 from urllib.request import Request,urlopen
 
 
-class SyncTasksCheck(unittest.TestCase):
+class SyncTasksCheck(fixtures.SyncCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-        self.rpc=patch.object(wb,'rpc',side_effect=self.fixture.capture);self.rpc.start()
-        self.transfer=patch.object(bridge,'transfer',side_effect=self.fixture.transfer);self.transfer.start()
-        self.spawn_patch=patch.object(tasks,'spawn');self.spawn=self.spawn_patch.start()
-
-    def tearDown(self):self.spawn_patch.stop();self.transfer.stop();self.rpc.stop();self.fixture.tearDown()
+        super().setUp()
+        self.spawn = self.fixture.override(tasks, 'spawn')
 
     def test_start_returns_immediately_and_worker_publishes_persisted_result(self):
         task=tasks.start(self.project,'prepare');self.assertEqual(task['status'],'queued')
@@ -128,20 +122,24 @@ class SyncTasksCheck(unittest.TestCase):
         self.assertEqual(tasks.status(self.project,task['id'])['status'],'cancelled')
 
     def test_http_accepts_task_before_running_and_sse_observes_progress(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1]);view=live.ProjectView(self.project);view.refresh()
-        server.console_credential = 'fixture-console-credential'
-        headers = {'Content-Type':'application/json','X-Workspace-Token':ui.CSRF,
-                   'X-Wevia-Console':server.console_credential,'Origin':base.replace('http:', 'https:')}
-        try:
-            request=Request(base+'/api/sync-tasks',data=json.dumps({'id':self.project,'kind':'prepare'}).encode(),headers=headers)
+        with fixtures.console_server() as base:
+            view = live.ProjectView(self.project)
+            view.refresh()
+            url = base + '/api/sync-tasks'
+            body = json.dumps({'id': self.project, 'kind': 'prepare'}).encode()
+            headers = {'Content-Type': 'application/json', **fixtures.write_headers(base)}
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(url, data=body, headers={**headers, 'X-Wevia-Console': ''}))
+            denied.exception.close()
+            self.assertEqual(denied.exception.code, 403)
+            request = Request(url, data=body, headers=headers)
             with urlopen(request) as response:
                 self.assertEqual(response.status,202);task=json.load(response)['task']
             self.assertEqual(view.refresh()[1]['sync_task']['id'],task['id'])
             self.assertIsNone(sync.current(self.project));tasks.run(self.project,task['id'])
-            with urlopen(Request(base+'/api/sync-tasks?id='+self.project+'&task='+task['id'], headers=headers)) as response:
-                self.assertEqual(json.load(response)['task']['result']['plan']['status'],'review')
-        finally:server.shutdown();server.server_close();thread.join()
+            status = url + '?id=' + self.project + '&task=' + task['id']
+            with urlopen(Request(status, headers=fixtures.CONSOLE_AUTH)) as response:
+                self.assertEqual(json.load(response)['task']['result']['plan']['status'], 'review')
 
 
 if __name__=='__main__':unittest.main()

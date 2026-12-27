@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import codex_tasks
+from tests.native_fixture import NativeLibraryTest, release_library
 from tests.test_native_http import FixtureHandler
 from wevia_platform import ARCH, SUFFIX
 
@@ -668,14 +669,12 @@ class NativeManagementJobTest(unittest.TestCase):
             self.assertEqual(arguments.read_text().splitlines(), ["['update']", "['--version']"])
 
 
-class NativeJournalTest(unittest.TestCase):
+class NativeJournalTest(NativeLibraryTest):
     def test_partial_row_is_indexed_once_only_after_the_newline_arrives(self):
         import activity
         import wevia_native_system as native
         import wevia_native_journal as journal
-        path = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / native.LIBRARY_NAME
-        lib = native.bind(path)
-        with tempfile.TemporaryFile() as log, patch.object(native, 'library', return_value=lib):
+        with tempfile.TemporaryFile() as log:
             prefix = b'{"type":"stream_event","session_id":"fixture"}\n'
             first = b'{"type":"tool_progress","tool_use_id":"one"}\n'
             log.write(prefix + first + b'{"type":"user"')
@@ -695,13 +694,14 @@ class NativeJournalTest(unittest.TestCase):
             self.assertEqual(list(activity.source_events(log, offset, new_offset))[0][1], new_offset)
 
 
-class NativeTaskStateTest(unittest.TestCase):
+class SourceTaskStateTest(unittest.TestCase):
+    use_native = False
+
     def setUp(self):
         import bridge
         import wevia_native_system as native
 
-        root = Path(__file__).resolve().parents[1]
-        lib = native.bind(root / 'terminal-prototype/target/release' / native.LIBRARY_NAME)
+        lib = release_library() if self.use_native else None
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
@@ -764,6 +764,8 @@ class NativeTaskStateTest(unittest.TestCase):
         bridge.save(self.target / f'issued-{qid}.json',
                     {'id':qid, 'answer_key':codex_tasks.codex_questions.answer_key(answer)})
         with codex_tasks.wb.job_lock(self.target):
+            # Another poll for this question must keep the committed answer key.
+            codex_tasks.ticket_status('fixture', self.id)
             with self.assertRaises(ValueError):
                 codex_tasks.answer('fixture', self.id, qid, {'scope':'其他回答'})
             destination = self.target / f'answer-{qid}.json'
@@ -786,6 +788,10 @@ class NativeTaskStateTest(unittest.TestCase):
             self.assertEqual(codex_tasks.status('fixture', self.id)['status'], 'failed')
             self.assertEqual(codex_tasks.status('fixture', self.id)['status'], 'failed')
             self.assertEqual(service.call_count, 3)
+
+
+class NativeTaskStateTest(SourceTaskStateTest):
+    use_native = True
 
     def test_cached_model_catalog_keeps_only_list_fields_on_both_routes(self):
         hidden = 'synthetic-instructions-' * 5000

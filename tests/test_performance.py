@@ -1,4 +1,5 @@
 """Offline regressions for shared views, streaming deltas and isolated data reuse."""
+from contextlib import ExitStack
 import json
 import shutil
 from pathlib import Path
@@ -62,20 +63,19 @@ def overlay_checks(directory):
 
 
 def overlay_job_checks():
-    fixture=fixtures.WorkbenchCheck();fixture.setUp()
-    try:
+    with ExitStack() as stack:
+        fixture = fixtures.Workbench().open(stack)
         source=fixture.fixed_data_fixture()/'Config/input.json'
         for script,passed in [
             ("from pathlib import Path;p=Path('fixed-data/Config/input.json');assert p.resolve().is_relative_to(Path.cwd());assert p.read_text()=='{\"value\":42}\\n';print('OVERLAY_JOB_OK')",True),
             ("from pathlib import Path;Path('fixed-data/Config/input.json').write_text('changed')",False)]:
             job=fixture.legacy_job({'argv':['{python}','-c',script]})
-            with patch.object(wb,'rpc',side_effect=fixture.capture),patch.object(bridge,'transfer',side_effect=fixture.transfer):
+            with fixture.local_transfers():
                 wb.validate_job(fixture.project_id,job['id'],data_overlay=True)
             result=wb.read(wb.job_path(fixture.project_id,job['id'])/'status.json')
             assert result['status']==('completed' if passed else 'failed'),result
             if not passed:assert 'Source changed during validation' in result['error']
             assert source.read_text()=='{"value":42}\n'
-    finally:fixture.tearDown()
 
 
 class DataPerformanceCheck(unittest.TestCase):
@@ -90,11 +90,7 @@ class DataPerformanceCheck(unittest.TestCase):
             self.assertNotIn(directory,Path('/proc/self/mountinfo').read_text())
 
 
-class ViewPerformanceCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-    def tearDown(self):self.fixture.tearDown()
-
+class ViewPerformanceCheck(fixtures.ProjectCase):
     def test_shared_refresh_and_per_connection_snapshot(self):
         one,two=live.ProjectView(self.project),live.ProjectView(self.project)
         self.assertIs(one.source,two.source)
@@ -115,6 +111,21 @@ class ViewPerformanceCheck(unittest.TestCase):
         self.assertEqual(one.refresh()[1]['state_update']['set']['partial_text'],'重写')
         wb.update_state(self.project,partial_text='')
         self.assertEqual(one.refresh()[1]['state_update']['set']['partial_text'],'')
+
+    def test_failed_refresh_retries_state_and_messages_before_advancing_the_shared_view(self):
+        view = live.ProjectView(self.project)
+        view.refresh()
+        wb.update_state(self.project, partial_text='继续')
+        message = wb.append(self.project, 'assistant', '新消息')
+        bridge.save(wb.folder(self.project) / 'activity-stamp.json', {'revision': 2})
+        with patch('activity.snapshot', side_effect=OSError('read interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                view.refresh()
+        kind, update = view.refresh()
+        self.assertEqual(kind, 'update')
+        self.assertEqual(update['state_update']['set']['partial_text'], '继续')
+        self.assertEqual(update['messages'][-1], message)
+        self.assertEqual(view.refresh(), (None, None))
 
     def test_message_delta_handles_rolling_window_receipts_rewrites_and_old_clients(self):
         path = wb.folder(self.project) / 'messages.jsonl'

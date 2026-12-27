@@ -8,23 +8,8 @@
       "监听配置"
     ],
     "profile": "github_receiver",
-    "read_only": true,
-    "destructive": false,
-    "schema": {
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端必传当前 connection，本机省略"
-        }
-      },
-      "required": [
-        "device"
-      ]
-    }
+    "effect": "read",
+    "schema": "github_receiver"
   },
   {
     "id": "event.github.receiver_start",
@@ -35,23 +20,8 @@
       "start webhook"
     ],
     "profile": "github_receiver",
-    "read_only": false,
-    "destructive": false,
-    "schema": {
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端必传当前 connection，本机省略"
-        }
-      },
-      "required": [
-        "device"
-      ]
-    }
+    "effect": "write",
+    "schema": "github_receiver"
   },
   {
     "id": "event.github.watch",
@@ -64,20 +34,12 @@
       "webhook"
     ],
     "profile": "github_receiver",
-    "read_only": false,
-    "destructive": false,
+    "effect": "write",
     "direct_tool": "wait_for_github_event",
     "summary": "为指定 Claude 会话登记 GitHub Webhook 监听。无可用终端时排队，用 get_task_output 读取事件。",
     "schema": {
+      "base": "github_receiver",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端必传当前 connection，本机省略"
-        },
         "id": {
           "type": "string",
           "description": "list_claude_projects 返回的项目 ID"
@@ -159,7 +121,6 @@
         }
       },
       "required": [
-        "device",
         "id",
         "session",
         "request_id",

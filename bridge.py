@@ -1,14 +1,7 @@
 """Shared SSH, source synchronization and existing-environment test helpers."""
-try:
-    import fcntl
-    from os import replace as replace_file
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
-    from wevia_windows_lock import replace_file
 import base64
 import codecs
 from contextlib import nullcontext
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -18,9 +11,11 @@ import signal
 import subprocess
 import sys
 import time
-import tempfile
 from datetime import datetime, timezone
 from functools import lru_cache
+
+from sync_runtime import SKIP_PATHS, hash_file as fingerprint
+from wevia_platform import fcntl, write_json
 
 WINDOWS_SSH = Path('/mnt/c/Program Files/Git/usr/bin/ssh.exe')
 WINDOWS_POWERSHELL = Path('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
@@ -53,21 +48,14 @@ def ssh_client():
 SSH = ssh_client()
 SKIP = {".git", ".venv", ".codegraph", ".codex", ".agents", ".aws", ".ssh",
         "__pycache__", ".pytest_cache", "node_modules", ".DS_Store"}
-SKIP_PATHS = {'.claude/worktrees', '.claude/projects', '.claude/cache'}
 
 
 def save(path, data):
     if path.name == "status.json":
         data["updated_at"] = datetime.now(timezone.utc).isoformat()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary=None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',prefix=path.name+'.',suffix='.tmp',dir=path.parent,delete=False) as stream:
-            temporary=Path(stream.name)
-            stream.write(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
-        replace_file(temporary, path)
-    finally:
-        if temporary is not None:temporary.unlink(missing_ok=True)
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, data, pretty=True)
 
 
 def record_event(run_dir, actor, message, **details):
@@ -81,13 +69,6 @@ def safe_relative(value):
     if p.is_absolute() or not p.parts or any(t in ("..", ".") for t in p.parts):
         raise ValueError("Invalid project-relative path: " + value)
     return p.as_posix()
-
-
-def fingerprint(path):
-    with path.open('rb') as stream:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda:stream.read(1024*1024), b''):digest.update(chunk)
-        return digest.hexdigest() + (':x' if os.fstat(stream.fileno()).st_mode & 0o111 else ':-')
 
 
 @lru_cache(maxsize=1)

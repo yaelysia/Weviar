@@ -5,7 +5,6 @@ import json
 import shutil
 import sys
 import subprocess
-import threading
 import unittest
 from unittest.mock import patch
 from urllib.request import Request,urlopen
@@ -17,14 +16,13 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 import project_context
 import remote_session
-import dashboard as ui
 import sync_tasks
 import project_sync as ps
 
 
-class GitHistoryCheck(unittest.TestCase):
+class GitHistoryCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
+        super().setUp()
         self.local=self.fixture.workspace
         history.run(self.local,'init','-b','master')
         history.run(self.local,'config','user.name','Fixture Author')
@@ -35,7 +33,6 @@ class GitHistoryCheck(unittest.TestCase):
         self.fixture.cloud=self.cloud
         history.run(self.cloud,'config','user.name','Cloud Author')
         history.run(self.cloud,'config','user.email','cloud@example.invalid')
-        self.project=self.fixture.project_id
         self.remote=wb.config(self.project)['host']+':'+wb.state(self.project)['remote_root']+'/project'
         self.original_run=history.run
         self.network_fetches=0
@@ -45,9 +42,8 @@ class GitHistoryCheck(unittest.TestCase):
                 args=tuple(str(self.cloud) if arg==self.remote else arg for arg in args)
                 values.pop('ssh',None)
             return self.original_run(repo,*args,**values)
-        self.transport=patch.object(history,'run',side_effect=transport);self.transport.start()
-        self.rpc=patch.object(wb,'rpc',side_effect=self.fixture.capture);self.rpc.start()
-        self.transfer=patch.object(bridge,'transfer',side_effect=self.fixture.transfer);self.transfer.start()
+        self.fixture.override(history, 'run', side_effect=transport)
+        self.fixture.stack.enter_context(self.fixture.local_transfers())
         @contextmanager
         def guard(project):
             def call(op,**values):
@@ -59,10 +55,7 @@ class GitHistoryCheck(unittest.TestCase):
             controller=ps.Coordinator(project)
             controller.call=call
             yield controller,'fixture-lease'
-        self.guard=patch.object(ps,'git_guard',guard);self.guard.start()
-
-    def tearDown(self):
-        self.guard.stop();self.transfer.stop();self.rpc.stop();self.transport.stop();self.fixture.tearDown()
+        self.fixture.override(ps, 'git_guard', guard)
 
     def commit(self,repo,message,path=None,content=None):
         if path:
@@ -978,21 +971,16 @@ history.action(repo, 'align', json.loads(sys.stdin.read()), target)
 
     def test_dashboard_git_endpoint_exchanges_and_fast_forwards_native_history(self):
         cloud=self.commit(self.cloud,'cloud','src/cloud.txt','cloud\n');plan=sync.prepare(self.project)
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential='fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1])
-        def request(plan,action):
-            value={'id':self.project,'plan':plan['id'],'revision':plan['revision'],'side':'local','action':action}
-            req=Request(base+'/api/sync-git',data=json.dumps(value).encode(),headers={'Content-Type':'application/json',
-                'X-Workspace-Token':ui.CSRF,'Origin':base.replace('http:','https:'),'X-Wevia-Console':server.console_credential})
-            with urlopen(req) as response:return json.load(response)
-        try:
+        with fixtures.console_server() as base:
+            def request(plan,action):
+                value={'id':self.project,'plan':plan['id'],'revision':plan['revision'],'side':'local','action':action}
+                req=Request(base+'/api/sync-git',data=json.dumps(value).encode(),headers={'Content-Type':'application/json',
+                    **fixtures.write_headers(base)})
+                with urlopen(req) as response:return json.load(response)
             result=request(plan,'exchange');self.assertTrue(result['ok']);self.assertTrue(result['plan']['git']['exchanged'])
             result=request(result['plan'],'ff');self.assertTrue(result['ok'])
             self.assertEqual(history.output(self.local,'rev-parse','HEAD'),cloud)
             self.assertEqual(result['plan']['status'],'git_changed')
-        finally:server.shutdown();server.server_close();thread.join()
 
 
 if __name__=='__main__':unittest.main()

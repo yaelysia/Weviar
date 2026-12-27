@@ -71,12 +71,7 @@ impl Drop for StorageChild {
     }
 }
 
-pub(super) fn persist(path: &Path, value: &Value) -> Result<()> {
-    crate::node::write_json(path,value)?;
-    OpenOptions::new().write(true).open(path)?.sync_all()?;
-    #[cfg(unix)] File::open(path.parent().context("缺少复制记录目录。")?)?.sync_all()?;
-    Ok(())
-}
+pub(super) use crate::node::sync_json as persist;
 
 pub(super) enum Lease<'a> { Stdout, Stderr, Log(&'a File) }
 
@@ -406,12 +401,16 @@ pub(super) fn recover(folder: &Path, row: &mut Value) -> Result<bool> {
     Ok(active)
 }
 
+pub(super) const INTERRUPTED: &str = "复制进程已中断。已写入的文件保留，可查看文件明细。";
+
+pub(super) fn legacy_candidate(row: &Value) -> bool {
+    row["phase"] == "running" || row["failure"]["code"] == "interrupted" || row["error"] == INTERRUPTED
+}
+
 /// Upgrade only active legacy tasks, or interrupted tasks with a currently
 /// observed writable log handle. A historical error by itself is never live.
 pub(super) fn legacy(folder: &Path, row: &mut Value) -> Result<bool> {
-    let interrupted = row["failure"]["code"] == "interrupted"
-        || row["error"] == "复制进程已中断。已写入的文件保留，可查看文件明细。";
-    if row["phase"] != "running" && !interrupted { return Ok(false); }
+    if !legacy_candidate(row) { return Ok(false); }
     #[cfg(target_os="linux")] {
         use std::os::unix::fs::MetadataExt;
         if let Ok(log) = fs::metadata(folder.join("transfer.log")) {

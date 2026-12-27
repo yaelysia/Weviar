@@ -1,5 +1,6 @@
 //! Local panel adapter. Incoming messages retain their sender-scoped receipt;
 //! outgoing messages are journaled locally before the first network operation.
+use weviar_core::clock::unix_ms as now;
 use super::Node;
 use crate::node::{self, mesh};
 use anyhow::{ensure, Context, Result};
@@ -7,12 +8,9 @@ use serde_json::{json, Value};
 use std::{collections::{BTreeMap, HashMap}, fs, path::{Path, PathBuf}, sync::Arc, time::SystemTime};
 use weviar_core::{content::{ContentItem, ContentOperation}, identity::MemberRef};
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
 fn key(v: &Value) -> Result<&str> {
     let id = v["request_id"].as_str().context("缺少消息编号。")?;
-    ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "消息编号无效。");
+    ensure!(weviar_core::identity::hex_id(id, 32), "消息编号无效。");
     Ok(id)
 }
 
@@ -262,8 +260,7 @@ impl Node {
             row = json!({"owner":owner,"peer":peer,"request_id":id,"item":item,"time":now(),
                 "files":files,"delivery":"unknown"});
             // Reserve the ID before dispatch, even across concurrent browser tabs.
-            let mut journal = tempfile::NamedTempFile::new_in(&out)?;
-            serde_json::to_writer(&mut journal, &row)?;
+            let journal = crate::node::json_temp(&out, &row)?;
             journal.as_file().sync_all()?;
             journal.persist_noclobber(&path).context("此消息已经提交或无法持久保存，请查询原回执。")?;
             op

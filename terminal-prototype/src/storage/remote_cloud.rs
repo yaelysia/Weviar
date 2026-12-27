@@ -1,5 +1,6 @@
 //! Owner-local cloud generation and remote source references. Never export
 //! configuration contents or hashes of the owner's local environment.
+use weviar_core::identity::hex_id;
 use super::{rclone::{self,Env}, reservation::MemberRef, runtime::{Host,Runtime}};
 use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
@@ -14,9 +15,6 @@ pub(crate) struct CloudRef {
     pub remote:String,
 }
 
-fn hex(s:&str,len:usize)->bool{
-    s.len()==len&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
-}
 
 impl CloudRef {
     pub(crate) fn new(owner:&MemberRef,revision:&str,remote:&str)->Result<Self>{
@@ -24,8 +22,8 @@ impl CloudRef {
     }
     pub(crate) fn parse(id:&str)->Result<Self>{
         let p:Vec<_>=id.split('/').collect();
-        ensure!(p.len()==6&&p[0]=="cloud"&&hex(p[1],64)&&hex(p[2],64)
-            &&hex(p[3],32)&&hex(p[4],32)&&p[5].len()<=255&&rclone::valid_remote(p[5]),
+        ensure!(p.len()==6&&p[0]=="cloud"&&hex_id(p[1],64)&&hex_id(p[2],64)
+            &&hex_id(p[3],32)&&hex_id(p[4],32)&&p[5].len()<=255&&rclone::valid_remote(p[5]),
             "无效的跨节点云盘来源，请重新选择。");
         Ok(Self{device:p[1].into(),member:p[2].into(),incarnation:p[3].into(),revision:p[4].into(),remote:p[5].into()})
     }

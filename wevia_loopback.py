@@ -1,4 +1,6 @@
 """Identify the client half of an accepted node connection using OS socket ownership."""
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 import os
 import socket
 import struct
@@ -161,3 +163,11 @@ def connect_owned(connection):
             connection.close()
             raise PermissionError('无法确认回环服务属于当前账户')
         time.sleep(.01)
+
+
+@contextmanager
+def owned_http(port, timeout):
+    """Check the account before exposing the connected socket, including for TLS bootstrap."""
+    with closing(HTTPConnection('127.0.0.1', port, timeout=timeout)) as connection:
+        connect_owned(connection)
+        yield connection

@@ -1,5 +1,6 @@
 //! Portable member identity and authenticated native capabilities.
 //! Platform permissions and OS account selection stay in their owning adapter.
+pub mod clock;
 pub mod identity;
 pub mod ledger;
 pub mod membership;
@@ -14,6 +15,8 @@ pub mod storage;
 pub mod content;
 #[cfg(feature = "rpc")]
 pub mod android_control;
+#[cfg(feature = "rpc")]
+mod private_state;
 #[cfg(feature = "rpc")]
 mod request_receipt;
 #[cfg(feature = "network")]

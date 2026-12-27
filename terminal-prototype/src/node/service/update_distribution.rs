@@ -34,8 +34,7 @@ fn phase_active(phase:&Value)->bool{
 }
 fn record(state:&Path,row:&Value)->Result<()>{
     let path=record_path(state,str_field(row,"request_id")?)?;
-    super::super::write_json(&path,row)?;
-    fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
+    crate::node::replace_json(&path, row)?.sync_all()?;
     Ok(())
 }
 fn member(state:&Path,id:&str)->Result<MemberRef>{
@@ -263,11 +262,7 @@ impl Node{
         recipient.check(&self.state)?;
         let (generation,peer)=self.peers.pairing(&recipient.device)?;
         ensure!(peer["ssh_user"]==recipient.account,"目标安装账户已变化。");
-        let mut ssh=self.peers.ssh(&recipient.device,&recipient.account,&generation)?;
-        let host=ssh.pop().context("缺少 SSH 目标。")?;
-        ensure!(ssh.pop().as_deref()==Some("-tt"),"SSH 参数无效。");
-        ssh.extend(["-T".into(),"-o".into(),"StrictHostKeyChecking=yes".into(),host]);
-        let ssh=ssh.iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" ");
+        let ssh=rclone::sftp_command(self.peers.ssh(&recipient.device,&recipient.account,&generation)?)?;
         let exe=rclone::program(&self.app).context("缺少 Rclone。")?;
         let temp=tempfile::tempdir()?;
         let config=temp.path().join("rclone.conf");

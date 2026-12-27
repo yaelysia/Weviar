@@ -30,6 +30,28 @@ def bind_once(configure):
     return bind
 
 
+def callback(kind, operation, *, failure=None, json_result=False):
+    """Return a synchronous C callback and its error slot. Keep JSON alive until the next call."""
+    buffer, errors = None, []
+
+    @kind
+    def invoke(*args):
+        nonlocal buffer
+        if errors:
+            return failure
+        try:
+            value = operation(*args)
+            if not json_result:
+                return value
+            buffer = ctypes.create_string_buffer(json.dumps(value).encode())
+            return ctypes.addressof(buffer)
+        except BaseException as exc:
+            errors.append(exc)
+            return failure
+
+    return invoke, errors
+
+
 def bind(path):
     lib = ctypes.CDLL(str(Path(path).resolve()))
     declare(lib.wevia_system_abi, restype=ctypes.c_uint32)
@@ -75,9 +97,14 @@ def take_bytes(lib, ptr, error_type, message):
         lib.wevia_system_free(ptr)
 
 
-def read_json(lib, name, *args):
+def read_json(lib, name, *args, errors=()):
     ptr = getattr(lib, name)(*args)
-    return json.loads(take_bytes(lib, ptr, RuntimeError, '原生系统采样失败。'))
+    if errors:
+        if ptr:
+            lib.wevia_system_free(ptr)
+        raise errors[0]
+    # The ABI always returns a UTF-8 CString.
+    return json.loads(take_bytes(lib, ptr, RuntimeError, '原生系统采样失败。').decode())
 
 
 def snapshot():

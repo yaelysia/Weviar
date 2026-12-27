@@ -2,13 +2,63 @@
 use crate::node;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub(super) fn launcher(app: &Path) -> Result<PathBuf> {
+    let path = node::launcher(app).context("安装目录无效。")?;
+    Ok(if path.is_file() { path } else { std::env::current_exe()? })
+}
+
+impl super::runtime::Runtime {
+    /// The caller has already published the running receipt under the admission lock.
+    /// Always reap a spawned worker, including a failed handoff on stdin.
+    pub(super) fn launch_transfer(&self, job: &Path, mut row: Value, env: &super::rclone::Env,
+                                 request: Value, publishing: Option<File>) -> Result<()> {
+        let native = request.get("native").is_some();
+        let start = launcher(&self.app).and_then(|program| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.arg("__storage-transfer").arg(job).envs(env);
+            cmd.env("RCLONE_LOG_FILE", "").env("RCLONE_SYSLOG", "false").env("RCLONE_LOG_SYSTEMD", "false");
+            cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            node::detached(&mut cmd);
+            Ok(cmd.spawn()?)
+        });
+        let error = match start {
+            Err(error) => error,
+            Ok(mut child) => {
+                // The worker locks the attempt before reading. Release the
+                // publisher's lock before a large message can fill the pipe.
+                drop(publishing);
+                let result = child.stdin.take().context("复制工作进程缺少输入。")
+                    .and_then(|pipe| node::json_to(pipe, &request));
+                if let Err(error) = result {
+                    self.wait_for_transfer(child, row.clone());
+                    error
+                } else {
+                    self.invalidate(&row);
+                    self.wait_for_transfer(child, row);
+                    return Ok(());
+                }
+            }
+        };
+        row["phase"] = json!("error");
+        row["failure"] = json!({"code":"transfer_failed","message":error.to_string()});
+        let path = job.join("job.json");
+        if native {
+            super::lifetime::persist(&path, &row)?;
+        } else {
+            row["error"] = row["failure"]["message"].clone();
+            node::write_json(&path, &row)?;
+        }
+        Err(error)
+    }
+}
 
 fn local_directory_ready(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -170,6 +220,11 @@ fn failure(log: &Path) -> Value {
     failure_bytes(&bytes)
 }
 
+// Also recognized when reading older receipts that stored only the message.
+pub(super) const CONFLICT: &str = "目标已有同名文件，原文件已保留。可改用其他目标目录。";
+pub(super) const HOST_KEY: &str = "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。";
+pub(super) const UNSUPPORTED: &str = "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。";
+
 pub(super) fn failure_bytes(bytes: &[u8]) -> Value {
     let mut messages = Vec::new();
     for line in String::from_utf8_lossy(bytes).lines() {
@@ -194,19 +249,13 @@ pub(super) fn failure_bytes(bytes: &[u8]) -> Value {
             "已达到本次复制的流量额度，已完成的文件保留。",
         )
     } else if reason.contains("unknown flag: --inplace") {
-        ("unsupported_version", "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。")
+        ("unsupported_version", UNSUPPORTED)
     } else if reason.contains("immutable file modified") {
-        (
-            "conflict",
-            "目标已有同名文件，原文件已保留。可改用其他目标目录。",
-        )
+        ("conflict", CONFLICT)
     } else if reason.contains("host key verification failed")
         || reason.contains("remote host identification has changed")
     {
-        (
-            "host_key",
-            "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。",
-        )
+        ("host_key", HOST_KEY)
     } else {
         (
             "transfer_failed",
@@ -228,13 +277,7 @@ fn reset_log(log: &mut File, length: u64) -> Result<()> {
 }
 
 pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(folder.join("worker.lock"))?;
-    lock.lock()?;
+    let _lock = node::exclusive_lock(folder.join("worker.lock"))?;
     let path = folder.join("job.json");
     let mut row = node::json_file(&path)?;
     if row["phase"] != "running" {
@@ -242,17 +285,17 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
     }
     let log_path = folder.join("transfer.log");
     let outcome = (|| -> Result<&str> {
-        let request: Value = serde_json::from_reader(input)?;
+        let mut request: Value = serde_json::from_reader(std::io::BufReader::new(input))?;
         if request["native"].is_object() && request["native"]["attempt"] != row["attempt"] {
             // This delayed process belongs to an earlier launch. Never use
             // its plan to execute or finalize the current attempt.
             return Ok("superseded");
         }
-        let peer = request.get("peer").filter(|p| p.is_object());
+        // Older installations supply the command list directly.
         let commands = if request.is_array() {
-            request.clone()
+            request.take()
         } else {
-            request["commands"].clone()
+            request.get_mut("commands").map(Value::take).unwrap_or_default()
         };
         let commands: Vec<Vec<String>> = serde_json::from_value(commands)?;
         row["started"] = json!(true);
@@ -266,14 +309,14 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             return super::native_transfer::run(&request["native"], folder, &log);
         }
         if request["segments"].is_object() {
-            let plan = serde_json::from_value(request["segments"].clone())?;
+            let plan = serde_json::from_value(request["segments"].take())?;
             let Some(assisted) = super::segmented::receive(&plan, folder, &log, activity.as_ref())? else {
                 return Ok("cancelled");
             };
             if assisted > 0 { row["assisted_bytes"] = json!(assisted); }
             return Ok("complete");
         }
-        if let Some(plan) = peer {
+        if let Some(plan) = request.get("peer").filter(|p| p.is_object()) {
             let start = log.metadata()?.len();
             if let Some(phase) = super::controller::run(plan, folder, &mut log)? {
                 return Ok(phase);
@@ -379,11 +422,11 @@ mod tests {
         inherited.write_all(b"fallback\n").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"previous receipt\nfallback\n");
         #[cfg(windows)]
-        assert_eq!(OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(std::fs::OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
         drop(log);
         #[cfg(windows)]
-        assert_eq!(OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(std::fs::OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
         drop(inherited);
-        assert!(OpenOptions::new().write(true).open(&path).is_ok());
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_ok());
     }
 }

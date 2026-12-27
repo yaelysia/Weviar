@@ -63,7 +63,7 @@ impl Node {
         }
         let endpoint = str_field(v, "endpoint")?;
         let target_domain = str_field(v, "domain")?;
-        ensure!(endpoint.len()==64 && endpoint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        ensure!(weviar_core::identity::hex_id(endpoint, 64)
             && endpoint!=self.membership_identity(), "原连接设备身份无效。");
         if !self.legacy_allowed_peer(endpoint) {
             // With a one-way v1 connection only the initiator has an endpoint

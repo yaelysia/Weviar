@@ -5,10 +5,8 @@ from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler
 import json
 import os
-from pathlib import Path
 import socket
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -16,6 +14,7 @@ from unittest.mock import patch
 
 import dashboard
 import wevia_console
+from tests.ports import console_identity, loopback_request, serving
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -59,32 +58,24 @@ class Server(dashboard.TLSConsoleServer):
 class ConsoleProxyTest(unittest.TestCase):
     def setUp(self):
         self.stack=ExitStack();self.addCleanup(self.stack.close)
-        self.root=Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        self.stack.enter_context(patch.dict(os.environ,{'HOME':str(self.root),'USERPROFILE':str(self.root),'LOCALAPPDATA':str(self.root)}))
         if wevia_console.library() is None:self.fail('the native build is required for console proxy acceptance')
-        self.state=self.root/'state';self.state.mkdir()
-        self.identity=wevia_console.Identity(self.state)
-        self.server=Server(('127.0.0.1',0),self.identity)
+        self.state, self.identity = self.stack.enter_context(console_identity())
+        self.root = self.state.parent
+        self.server = self.stack.enter_context(Server(('127.0.0.1', 0), self.identity))
         self.server.RequestHandlerClass=Handler
         self.server.requests=[];self.server.writes=[];self.server.handshakes=0;self.server.release=threading.Event()
         self.descriptor=self.identity.publish(self.server.server_port)
-        self.stack.callback(self.identity.close)
-        self.stack.callback(self.server.server_close)
-        thread=threading.Thread(target=self.server.serve_forever,daemon=True);thread.start()
-        self.stack.callback(thread.join,5);self.stack.callback(self.server.shutdown)
+        self.stack.enter_context(serving(self.server))
         self.stack.callback(self.server.release.set)
-        self.proxies=[]
-        self.stack.callback(lambda:[proxy.close() for proxy in self.proxies])
-    def proxy(self,descriptor=None,transport=None):
-        value=wevia_console.Proxy(descriptor or self.descriptor,transport)
-        self.proxies.append(value);return value
-    def request(self,proxy,path='/',method='GET',body=None,headers=None):
-        connection=HTTPConnection('127.0.0.1',int(proxy.url.rsplit(':',1)[1]),timeout=6)
-        try:
-            connection.request(method,path,body,headers or {})
-            response=connection.getresponse()
-            return response.status,response.read(),response.headers
-        finally:connection.close()
+
+    def proxy(self, descriptor=None, transport=None):
+        value = wevia_console.Proxy(descriptor or self.descriptor, transport)
+        self.stack.callback(value.close)
+        return value
+
+    def request(self, proxy, path='/', method='GET', body=None, headers=None):
+        return loopback_request(int(proxy.url.rsplit(':', 1)[1]), method, path, body, headers, timeout=6)
+
     def test_pin_and_ca_fail_before_any_http_credential_or_body(self):
         other=wevia_console.Identity(self.state)
         for change in ({'leaf_der':other.value['leaf_der']},{'ca_der':other.value['ca_der']}):

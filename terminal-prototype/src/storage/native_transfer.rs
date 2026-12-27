@@ -6,13 +6,11 @@ use anyhow::{ensure,Context,Result};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},
-    process::{Command,Stdio},sync::atomic::Ordering};
-use weviar_core::identity::MemberRef;
+    sync::atomic::Ordering};
+use weviar_core::identity::{json_hash, MemberRef};
 
-fn token(value:&str)->bool {value.len()==32&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-fn original(req:&Value)->Value {json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]})}
 fn fingerprint(req:&Value)->Value {
-    let mut value=original(req);
+    let mut value=copy::original(req);
     // Native object references already bind the member enrollment and grant.
     // A refreshed local management connection must not change file intent.
     for field in ["source","destination"] {
@@ -22,7 +20,6 @@ fn fingerprint(req:&Value)->Value {
     }
     value
 }
-fn key(value:&Value)->Result<String> {Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))}
 fn child_name(name:&str)->Result<()> {
     ensure!(!name.is_empty()&&!matches!(name,"."|"..")&&!name.contains(['/','\\','\0'])
         && !name.chars().any(char::is_control),"来源名称不能成为一个目标文件名。");
@@ -43,7 +40,7 @@ fn resumable(row:&Value)->bool {
 // leave some bytes to clean, but must never authorize resuming a partial tree.
 pub(super) fn discard(rt:&Runtime,request:&Value)->Result<Value> {
     ensure!(request["task_scope"]=="local","只能在执行桌面放弃恢复。");
-    let id=request["job"].as_str().filter(|s|token(s)).context("复制任务编号无效。")?;
+    let id=request["job"].as_str().filter(|s|weviar_core::identity::hex_id(s,32)).context("复制任务编号无效。")?;
     let attempt=request["attempt"].as_u64().context("缺少复制尝试编号。")?;
     let _jobs=rt.jobs.lock().unwrap();
     let mut row=rt.task_record(id)?.context("找不到复制任务。")?;
@@ -72,28 +69,36 @@ pub(super) fn discard(rt:&Runtime,request:&Value)->Result<Value> {
 pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
     let mut publishing = false;
     admit(rt,host,req,source_member,dest_member,&mut publishing).map_err(|error| {
-        // Keep the queue's typed capacity signal. After publication a worker
+        // Keep typed pre-admission conflicts. After publication a worker
         // may already own the copy, so never infer a rejection from an I/O error.
-        if publishing || error.is::<copy::SlotsFull>() { error }
-        else { native_client::before_submit(weviar_core::rpc::ErrorCode::Internal,error) }
+        if publishing || matches!(error.downcast_ref(), Some(copy::CopyConflict::SlotsFull)) { return error; }
+        let conflict = error.downcast_ref::<copy::CopyConflict>().cloned();
+        let refusal = native_client::before_submit(weviar_core::rpc::ErrorCode::Internal, error);
+        match conflict {
+            Some(reason) => refusal.context(reason),
+            None => refusal,
+        }
     })
 }
 
 fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>,publishing_job:&mut bool)->Result<Value> {
     ensure!(source_member.is_some()!=dest_member.is_some(),"请选择手机与实际执行桌面之间的复制。");
     let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
-    let id=match req["request_id"].as_str() {Some(id)=>{ensure!(token(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},
-        None=>match req["assigned_id"].as_str() {Some(id)=>{ensure!(token(id),"复制任务编号无效。");id.to_owned()},None=>rclone::token()?}};
+    let id = copy::copy_id(req)?;
     let stage=rt.starts.enter(&id);
     stage.at("检查手机与桌面路径");
-    let folder=rt.folder(); let job=folder.join(&id); let request=original(req);let request_fingerprint=fingerprint(req);
-    let existing=rt.task_record(&id)?;
-    if let Some(old)=&existing {
-        ensure!(fingerprint(&old["native_request"])==request_fingerprint,"同一复制请求ID不能用于不同来源或目标。");
-        ensure!(req["resume"]!=true || resumable(old),"此任务已放弃恢复，请新建复制任务。");
-        if req["resume"]!=true || old["phase"]=="running" || old["phase"]=="complete" {
-            return Ok(json!({"job":id,"task_scope":"local","phase":old["phase"],"replayed":true}));
-        }
+    let folder = rt.folder();
+    let job = folder.join(&id);
+    let request_fingerprint = fingerprint(req);
+    let replay = |row: &Value, conflict: &str| -> Result<Option<Value>> {
+        ensure!(fingerprint(&row["native_request"]) == request_fingerprint, "{conflict}");
+        ensure!(req["resume"] != true || resumable(row), "此任务已放弃恢复，请新建复制任务。");
+        let retry = req["resume"] == true && row["phase"] != "running" && row["phase"] != "complete";
+        Ok((!retry).then(|| json!({"job":id,"task_scope":"local","phase":row["phase"],"replayed":true})))
+    };
+    let existing = rt.task_record(&id)?;
+    if let Some(old) = &existing {
+        if let Some(reply) = replay(old, "同一复制请求ID不能用于不同来源或目标。")? { return Ok(reply); }
     }
     let native_loc=if source_member.is_some(){&req["source"]}else{&req["destination"]};
     let member=source_member.as_ref().or(dest_member.as_ref()).unwrap();
@@ -140,12 +145,7 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         (regular_loc.source.clone(),regular_loc.path.clone())
     }else {("physical:local".into(),copy::canonical(&regular_path)?.to_string_lossy().into_owned())};
     let (source_identity,target_identity)=if source_member.is_some(){(native_identity,regular_identity)}else{(regular_identity,native_identity)};
-    let mut local_claims=Vec::new();
-    for (identity,write) in [(&source_identity,false),(&target_identity,true)] {
-        if identity.0=="physical:local" {
-            local_claims.push(super::reservation::Claim::new(Path::new(&identity.1),write)?);
-        }
-    }
+    let local_claims = copy::local_claims(&source_identity, &target_identity)?;
     let binds=vec![(member.endpoint.clone(),native_loc["connection"].as_str().context("缺少连接代次。")?.to_owned())];
     let cloud_scopes=cloud::scope(&req["source"],&req["destination"]);
     // Admission holds the host peer/lifecycle locks; read its metadata first.
@@ -154,13 +154,9 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         let _guard=rt.jobs.lock().unwrap();
         ensure!(!rt.closed.load(Ordering::Acquire),"节点正在退出。");
         crate::node::private_directory(&folder)?;
-        let latest=rt.task_record(&id)?;
-        if let Some(current)=&latest {
-            ensure!(fingerprint(&current["native_request"])==request_fingerprint,"同一请求ID参数冲突。");
-            ensure!(req["resume"]!=true || resumable(current),"此任务已放弃恢复，请新建复制任务。");
-            if current["phase"]=="running" || current["phase"]=="complete" || req["resume"]!=true {
-                return Ok(json!({"job":id,"task_scope":"local","phase":current["phase"],"replayed":true}));
-            }
+        let latest = rt.task_record(&id)?;
+        if let Some(current) = &latest {
+            if let Some(reply) = replay(current, "同一请求ID参数冲突。")? { return Ok(reply); }
         }
         ensure!(latest.as_ref().map(|r|&r["attempt"])==existing.as_ref().map(|r|&r["attempt"]),
             "另一恢复操作已启动，请重新核对任务。");
@@ -175,25 +171,15 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         copy::check_running(&jobs,&cloud_scopes,&source_identity,&target_identity)?;
         // Match ordinary copy and reserve_resource: jobs before admission.
         // Keep the shared path lock until this native job is published.
-        let resource_table=if !local_claims.is_empty() && rt.state.join("storage-reservations").is_dir(){
-            Some(super::reservation::Table::open(&rt.state)?)
-        }else{None};
-        if let Some(table)=&resource_table{
-            table.reap(&rt.state,&|g|rt.resource_released(g))?;
-            table.check(&local_claims,None)?;
+        let resource_table = if local_claims.is_empty() { None } else { rt.reservations()? };
+        if let Some(table) = &resource_table {
+            table.check(&local_claims, None)?;
         }
-        let clock=now();
-        let old=copy::history_to_remove(&jobs,false);
-        let mut ledger=rt.ledger.lock().unwrap();
-        ledger.retain(&old,&folder,clock)?;
-        // Charge the last attempt before enforcing limits on a new one.
-        // Sending an already staged snapshot incurs no cloud download.
-        if let Some(old)=&latest {ledger.retain(std::slice::from_ref(old),&folder,clock)?;}
-        let flags=if saved_stage.is_some() {Vec::new()} else {
-            ledger.flags(&cloud_scopes,&jobs,&folder,clock,
-                if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?
-        };
-        drop(ledger);
+        let expected = if directory { None } else { source_stat["size"].as_u64() };
+        // A verified stage needs no further download, but the previous
+        // attempt must still be charged before publishing a new one.
+        let scopes = if saved_stage.is_some() { &[][..] } else { cloud_scopes.as_slice() };
+        let (clock, old, flags) = rt.copy_budget(&folder, &jobs, scopes, expected, None, latest.as_ref())?;
         stage.check()?;
         rt.remove_history(&old)?;
         crate::node::private_directory(&job)?;
@@ -205,7 +191,7 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         let mut row=json!({"id":id,"name":name,"phase":"running","mode":"native","lifetime_version":1,
             "lifecycle":"active","created":created,"attempt":attempt,"source":req["source"],"destination":req["destination"],
             "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
-            "native_request":request,"owner_device":owner_device});
+            "native_request":copy::original(req),"owner_device":owner_device});
         // Accounting needs the full log. Live progress only belongs to this launch.
         if latest.is_some() {
             match fs::metadata(job.join("transfer.log")) {
@@ -223,23 +209,7 @@ fn admit(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,
         *publishing_job=true;
         publish_attempt(&job,&mut row)?;
         drop(resource_table);
-        let launch=(||->Result<()> {
-            let launcher=rt.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
-            let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
-            cmd.arg("__storage-transfer").arg(&job).envs(&env)
-                .env("RCLONE_LOG_FILE","").env("RCLONE_SYSLOG","false").env("RCLONE_LOG_SYSTEMD","false")
-                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-            crate::node::detached(&mut cmd);
-            let mut child=cmd.spawn()?;
-            // The worker takes this lock before reading stdin. Release it
-            // before writing a plan larger than the pipe buffer.
-            drop(publishing);
-            let mut input=child.stdin.take().context("复制工作进程缺少输入。")?;
-            let sent=serde_json::to_writer(&mut input,&json!({"commands":[],"native":plan}));let flushed=input.flush();drop(input);
-            rt.wait_for_transfer(child,row.clone());sent?;flushed?;Ok(())
-        })();
-        if let Err(e)=launch {row["phase"]=json!("error");row["failure"]=json!({"code":"transfer_failed","message":e.to_string()});super::lifetime::persist(&job.join("job.json"),&row)?;return Err(e);}
-        rt.invalidate(&row);
+        rt.launch_transfer(&job, row, &env, json!({"commands":[],"native":plan}), Some(publishing))?;
         Ok(json!({"job":id,"phase":"running","resumed":latest.is_some(),"task_scope":"local","attempt":attempt}))
     })
 }
@@ -399,7 +369,7 @@ impl Worker<'_> {
     }
     async fn pull_file(&mut self,entry:&Value,target:&Path)->Result<()> {
         self.check()?;let refvalue=&entry["object"];
-        let file_key=key(&json!([refvalue,target]))?;let mut receipt=self.load(&file_key)?;
+        let file_key=json_hash(&json!([refvalue,target]))?;let mut receipt=self.load(&file_key)?;
         if receipt["state"]=="completed" {
             ensure!(file_meta(target)?==receipt["target"],"已完成目标被改动，未覆盖。");self.bytes+=receipt["bytes"].as_u64().unwrap_or(0);return Ok(());
         }
@@ -484,7 +454,7 @@ impl Worker<'_> {
         ensure!(file_meta(path)?==*meta, "校验期间来源已变化，未续写。");
         let request=native_client::data_request(&rclone::token()?,json!({"method":"resume_write",
             "intent_id":intent,"previous":previous,"offset":offset,"length":size-offset,
-            "prefix_sha256":format!("{:x}",hash.finalize())}))?;
+            "prefix_sha256":weviar_core::identity::hex(&hash.finalize())}))?;
         let base=self.bytes+offset;
         let log=self.log;
         let mut progress=|bytes|log_event(log,&path.to_string_lossy(),"正在续写文件",base+bytes);
@@ -498,7 +468,7 @@ impl Worker<'_> {
     }
     async fn push_file(&mut self,path:&Path,parent:&Value)->Result<()> {
         self.check()?;let meta=file_meta(path)?;let name=path.file_name().and_then(|v|v.to_str()).context("来源文件名无效。")?;child_name(name)?;
-        let file_key=key(&json!([path,parent]))?;let mut saved=self.load(&file_key)?;
+        let file_key=json_hash(&json!([path,parent]))?;let mut saved=self.load(&file_key)?;
         if !saved.is_null(){ensure!(saved["source"]==meta,"恢复时来源已变化，请新建复制任务。");}
         if saved["state"]=="completed"{
             self.verify_completed(&saved["object"],meta["size"].as_u64().unwrap()).await?;
@@ -558,7 +528,7 @@ impl Worker<'_> {
             self.check()?;ensure!(depth<=64,"目录层级超过支持范围。");
             if !directory{self.push_file(&path,&parent).await?;continue}
             let name=path.file_name().and_then(|v|v.to_str()).context("来源目录名无效。")?;child_name(name)?;
-            let id=format!("d-{}-{}",&self.id,&key(&json!([&path,&parent]))?[..16]);
+            let id=format!("d-{}-{}",&self.id,&json_hash(&json!([&path,&parent]))?[..16]);
             let made=self.control(&id,json!({"method":"storage.mkdir","parent":parent,"name":name})).await?;
             ensure!(made["object"].is_object(),"提供方未返回已创建目录。");
             for child in fs::read_dir(path)? {
@@ -731,7 +701,7 @@ mod tests {
     fn late_cancel_cannot_stop_a_freshly_published_native_attempt() -> Result<()> {
         let temp=tempfile::tempdir()?;
         let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
-        let host=ReservationHost {stat:Value::Null};
+        let host=ReservationHost::new(Value::Null);
         let id="d".repeat(32);
         let folder=rt.folder().join(&id);
         fs::create_dir_all(&folder)?;
@@ -777,6 +747,8 @@ mod tests {
         let worker=File::create(folder.join("worker.lock"))?;
         worker.lock()?;
         assert!(discard(&rt,&req).is_err());
+        // A concurrent fork can retain the descriptor until exec.
+        worker.unlock()?;
         drop(worker);
         assert!(resumable(&rt.task_record(&id)?.unwrap()));
         assert!(folder.join("files/chunk").exists());
@@ -865,36 +837,17 @@ mod tests {
 
     #[test]
     fn copy_admission_reads_owner_before_host_lock() -> Result<()> {
-        struct LockedHost { admission: std::sync::Mutex<()>, endpoint: String }
-        impl Host for LockedHost {
-            fn native_control(&self,_:&str,_:&str,_:&str,_:Value)->Result<Value> {
-                Ok(json!({"directory":true}))
-            }
-            fn device(&self)->Value {
-                let _guard=self.admission.try_lock()
-                    .expect("device lookup re-entered copy admission");
-                json!({"endpoint":self.endpoint})
-            }
-            fn peers(&self)->Result<Vec<super::super::runtime::Peer>> {Ok(vec![])}
-            fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {unreachable!("no transport in admission test")}
-            fn mkdir_on_peer(&self,_:&str,_:&str,_:&str,_:&str)->Result<()> {unreachable!("no transport in admission test")}
-            fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {
-                let _guard=self.admission.lock().unwrap();
-                start()
-            }
-        }
         let temp=tempfile::tempdir()?;
         let source=temp.path().join("source.bin");fs::write(&source,b"fixture")?;
         let target=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
-        let host=LockedHost {admission:std::sync::Mutex::new(()),endpoint:"d".repeat(64)};
+        let host=ReservationHost::new(json!({"directory":true}));
         // No install directory: persist admission, then fail before spawning a worker.
         let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
         let id="1234567890abcdef1234567890abcdef";
         let request=json!({"request_id":id,"directory":false,
             "source":{"source":"local","path":source},
-            "destination":{"source":format!("peer/{}",target.endpoint),"connection":"fixture",
-                "object":{"owner":target,"root":"inbox","grant_version":1,"object_id":"root"}}});
-        let denied=ReservationHost {stat:json!({"directory":true,"capabilities":{"copy_destination":false}})};
+            "destination":reserved_native_location(&target)});
+        let denied=ReservationHost::new(json!({"directory":true,"capabilities":{"copy_destination":false}}));
         let err=start(&rt,&denied,&request,None,Some(target.clone())).unwrap_err();
         let cause=err.downcast_ref::<weviar_core::rpc::RpcError>().unwrap();
         assert_eq!(cause.code,weviar_core::rpc::ErrorCode::PermissionDenied);
@@ -903,29 +856,33 @@ mod tests {
         let launch=start(&rt,&host,&request,None,Some(target)).unwrap_err();
         assert!(!launch.is::<weviar_core::rpc::RpcError>());
         let row:Value=serde_json::from_slice(&fs::read(rt.folder().join(id).join("job.json"))?)?;
-        assert_eq!(row["owner_device"],host.endpoint);
+        assert_eq!(row["owner_device"],host.device()["endpoint"]);
         assert_eq!(row["phase"],"error");
         Ok(())
     }
 
-    struct ReservationHost { stat:Value }
+    struct ReservationHost { stat:Value, admission:std::sync::Mutex<()> }
+    impl ReservationHost {
+        fn new(stat:Value)->Self {Self {stat,admission:std::sync::Mutex::new(())}}
+    }
     impl Host for ReservationHost {
         fn native_control(&self,_:&str,_:&str,_:&str,_:Value)->Result<Value> {Ok(self.stat.clone())}
-        fn device(&self)->Value {json!({"endpoint":"d".repeat(64)})}
+        fn device(&self)->Value {
+            let _guard=self.admission.try_lock().expect("device lookup re-entered copy admission");
+            json!({"endpoint":"d".repeat(64)})
+        }
         fn peers(&self)->Result<Vec<super::super::runtime::Peer>> {Ok(vec![])}
         fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {unreachable!("native admission does not use SSH")}
         fn mkdir_on_peer(&self,_:&str,_:&str,_:&str,_:&str)->Result<()> {unreachable!("native admission does not use SSH")}
-        fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {start()}
+        fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {
+            let _guard=self.admission.lock().unwrap();
+            start()
+        }
     }
     fn reserved_local_path(state:&Path,path:&Path,write:bool)->Result<PathBuf> {
-        use base64::{Engine,engine::general_purpose::STANDARD};
         use weviar_core::{identity::{Profile,SigningIdentity,SshAccess},ledger::Proof};
         let signer=SigningIdentity::generate()?;
-        let mut key=Vec::new();
-        for field in [b"ssh-ed25519".as_slice(),&[1;32]] {
-            key.extend_from_slice(&(field.len() as u32).to_be_bytes());key.extend_from_slice(field);
-        }
-        let key=format!("ssh-ed25519 {}",STANDARD.encode(key));
+        let key=crate::node::mesh::fixture::key(1);
         let profile=Profile {endpoint:"d".repeat(64),member:signer.member(),incarnation:"a".repeat(32),
             name:"reservation fixture".into(),ssh_access:Some(SshAccess {user:"fixture".into(),
                 public_key:key.clone(),host_keys:vec![key],control_port:49101}),native_access:None};
@@ -941,7 +898,7 @@ mod tests {
         let receipt=folder.join("grant.json");
         super::super::lifetime::persist(&receipt,&json!({
             "id":id,"request_id":"b".repeat(32),"executor":owner,"owner":owner,
-            "claims":[claim],"created":now(),"phase":"reserved"}))?;
+            "claims":[claim],"created":super::super::runtime::now(),"phase":"reserved"}))?;
         Ok(receipt)
     }
     fn reserved_native_location(member:&MemberRef)->Value {
@@ -957,13 +914,14 @@ mod tests {
         let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
         let reserved=reserved_local_path(&rt.state,&target,true)?;
         let member=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
-        let host=ReservationHost {stat:json!({"name":"source.bin","directory":false,"size":7})};
+        let host=ReservationHost::new(json!({"name":"source.bin","directory":false,"size":7}));
         let id="1234567890abcdef1234567890abcdef";
         let request=json!({"request_id":id,"directory":false,
             "source":reserved_native_location(&member),"destination":{"source":"local","path":destination}});
         let refusal=start(&rt,&host,&request,Some(member),None).unwrap_err();
         assert_eq!(refusal.downcast_ref::<weviar_core::rpc::RpcError>().unwrap().execution,
             weviar_core::rpc::ExecutionState::NotStarted);
+        assert!(matches!(refusal.downcast_ref(), Some(copy::CopyConflict::Occupied(_))));
         let error=refusal.to_string();
         assert!(error.contains("路径与其他织域传输占用重叠"),"{error}");
         assert!(!rt.folder().join(id).join("job.json").exists());
@@ -982,7 +940,7 @@ mod tests {
             let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
             let reserved=reserved_local_path(&rt.state,if shared_read{&source}else{&separate},!shared_read)?;
             let member=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
-            let host=ReservationHost {stat:json!({"directory":true})};
+            let host=ReservationHost::new(json!({"directory":true}));
             let id="1234567890abcdef1234567890abcdef";
             let request=json!({"request_id":id,"directory":false,
                 "source":{"source":"local","path":source},"destination":reserved_native_location(&member)});

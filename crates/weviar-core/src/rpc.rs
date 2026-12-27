@@ -2,6 +2,7 @@
 //! Registered storage/content operations share the same authenticated dispatcher.
 //! There is no URL proxy, account selector,
 //! shell operation, automatic reconnect, or replay of an uncertain request.
+use crate::clock::bounded_ms as unix_ms;
 use crate::{content::ContentOperation, identity::MemberRef,
     android_control::{AndroidOperation, AndroidControlContext, AndroidControlDispatcher},
     storage::{StorageContext, StorageDispatcher, StorageOperation, data::{self, HttpBody}},
@@ -14,7 +15,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{convert::Infallible, future::Future, io::{self, Write}, pin::Pin,
-    sync::{Arc, RwLock}, time::{Duration, SystemTime, UNIX_EPOCH}};
+    sync::{Arc, RwLock}, time::Duration};
 use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::{timeout, timeout_at, Instant}};
 
 pub const RPC_PROTOCOL: u8 = 1;
@@ -46,26 +47,34 @@ pub enum RpcOperation {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RpcRequest {
+pub struct RpcRequest<Op = RpcOperation> {
     pub protocol: u8,
     pub request_id: String,
     pub deadline_unix_ms: u64,
-    pub operation: RpcOperation,
+    pub operation: Op,
 }
 
-impl RpcRequest {
-    pub fn new(request_id: String, operation: RpcOperation, budget: Duration) -> Self {
+impl<Op> RpcRequest<Op> {
+    pub fn new(request_id: String, operation: Op, budget: Duration) -> Self {
         Self { protocol: RPC_PROTOCOL, request_id,
             deadline_unix_ms: unix_ms().saturating_add(budget.as_millis().min(u64::MAX as u128) as u64),
             operation }
     }
 
+    pub(crate) fn remaining(&self, expired: &str) -> Result<Duration, RpcError> {
+        match self.deadline_unix_ms.saturating_sub(unix_ms()) {
+            0 => Err(RpcError::before(ErrorCode::DeadlineExceeded, expired)),
+            ms => Ok(Duration::from_millis(ms)),
+        }
+    }
+}
+
+impl RpcRequest {
     pub(crate) fn validate(&self) -> std::result::Result<Duration, RpcError> {
         if self.protocol != RPC_PROTOCOL {
             return Err(RpcError::before(ErrorCode::UnsupportedProtocol, "原生 RPC 版本不受支持。"));
         }
-        if self.request_id.is_empty() || self.request_id.len() > 128
-            || !self.request_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        if !crate::storage::identifier(&self.request_id) {
             return Err(RpcError::before(ErrorCode::InvalidRequest, "request_id 无效。"));
         }
         match &self.operation {
@@ -80,17 +89,8 @@ impl RpcRequest {
             }
             _ => {}
         }
-        let remaining = self.deadline_unix_ms.saturating_sub(unix_ms());
-        if remaining == 0 {
-            return Err(RpcError::before(ErrorCode::DeadlineExceeded, "请求到达时已经过期。"));
-        }
-        Ok(Duration::from_millis(remaining).min(MAX_CALL_TIME))
+        Ok(self.remaining("请求到达时已经过期。")?.min(MAX_CALL_TIME))
     }
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
-        .as_millis().min(u64::MAX as u128) as u64
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -384,7 +384,7 @@ impl Dispatcher {
     }
 }
 
-fn serialize_limited(value: &impl Serialize, limit: usize) -> std::result::Result<Vec<u8>, serde_json::Error> {
+pub(crate) fn serialize_limited(value: &impl Serialize, limit: usize) -> std::result::Result<Vec<u8>, serde_json::Error> {
     struct Bounded { bytes: Vec<u8>, limit: usize }
     impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -491,6 +491,33 @@ where T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     }).await.context("native HTTP response drain timed out")?
 }
 
+/// Both HTTP clients subscribe before validating the session. A revocation
+/// during the handshake must be observable by the driver on its first poll.
+pub(crate) async fn connect_http<T, B>(authenticated: AuthenticatedIo<T>, trust: &NativeTrust, revoked: &'static str)
+    -> Result<(SendRequest<B>, AuthenticatedSession, JoinHandle<()>)>
+where T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static, B::Error: Into<data::BoxError> {
+    let (io, session) = authenticated.into_parts();
+    let mut changes = trust.changes();
+    ensure!(trust.is_current(&session), "{revoked}");
+    let (sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(MAX_HEADER_BYTES).handshake(TokioIo::new(io)).await?;
+    let driver_session = session.clone();
+    let driver_trust = trust.clone();
+    let driver = tokio::spawn(async move {
+        tokio::pin!(connection);
+        loop {
+            tokio::select! {
+                _ = &mut connection => break,
+                update = changes.changed() => {
+                    if update.is_err() || !driver_trust.is_current(&driver_session) { break; }
+                }
+            }
+        }
+    });
+    Ok((sender, session, driver))
+}
+
 /// One serialized HTTP/1 control connection. Transport setup and pools belong
 /// to the runtime. Sending a request never reconnects or retries automatically.
 pub struct RpcClient {
@@ -505,24 +532,7 @@ pub struct RpcClient {
 impl RpcClient {
     pub async fn connect<T>(authenticated: AuthenticatedIo<T>, trust: NativeTrust) -> Result<Self>
     where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
-        let (io, session) = authenticated.into_parts();
-        let mut changes = trust.changes();
-        ensure!(trust.is_current(&session), "原生连接成员已撤权。");
-        let (sender, connection) = hyper::client::conn::http1::Builder::new()
-            .max_buf_size(MAX_HEADER_BYTES).handshake(TokioIo::new(io)).await?;
-        let driver_session = session.clone();
-        let driver_trust = trust.clone();
-        let driver = tokio::spawn(async move {
-            tokio::pin!(connection);
-            loop {
-                tokio::select! {
-                    _ = &mut connection => break,
-                    update = changes.changed() => {
-                        if update.is_err() || !driver_trust.is_current(&driver_session) { break; }
-                    }
-                }
-            }
-        });
+        let (sender, session, driver) = connect_http(authenticated, &trust, "原生连接成员已撤权。").await?;
         Ok(Self { sender, session, trust, driver, closed: false, last_request_started: None })
     }
 
@@ -541,6 +551,10 @@ impl RpcClient {
     pub async fn ready(&mut self) -> std::result::Result<(), RpcError> {
         self.sender.ready().await
             .map_err(|_| RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"))?;
+        self.check_ready()
+    }
+
+    fn check_ready(&self) -> std::result::Result<(), RpcError> {
         if !self.trust.is_current(&self.session) {
             return Err(RpcError::before(ErrorCode::MemberRevoked, "目标或本机成员已撤权。"));
         }
@@ -551,12 +565,7 @@ impl RpcClient {
     }
 
     pub async fn call(&mut self, request: RpcRequest) -> std::result::Result<RpcResponse, RpcError> {
-        if !self.trust.is_current(&self.session) {
-            return Err(RpcError::before(ErrorCode::MemberRevoked, "目标或本机成员已撤权。"));
-        }
-        if !self.is_reusable() {
-            return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"));
-        }
+        self.check_ready()?;
         let budget = request.validate()?;
         let deadline = Instant::now() + budget;
         let bytes = serialize_limited(&request, MAX_REQUEST_BYTES)

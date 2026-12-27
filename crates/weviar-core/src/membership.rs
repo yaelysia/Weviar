@@ -1,11 +1,10 @@
 //! The existing WVM1 membership protocol, shared by desktop and native nodes.
 //! Its signed field order and contexts are deliberately unchanged.
-use crate::{identity::{self, Profile}, ledger::{Change, Instance, Proof}};
+use crate::{identity::{self, Profile}, ledger::{Change, Instance, Proof, ReserveCheck, View}};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const MAGIC: &[u8; 4] = b"WVM1";
@@ -54,6 +53,27 @@ pub struct Request {
     pub departing: Option<Profile>,
 }
 
+impl Request {
+    /// Verify the WVM1 envelope before processing any proposed roster.
+    /// Departures instead require a signed removal for the exact enrollment.
+    pub fn verify_client(&self, hello: &Hello, challenge: &str, local_hash: &str,
+        local_domain: impl FnOnce() -> Result<Option<String>>) -> Result<()> {
+        if let Some(proof) = &self.proof {
+            ensure!(proof["domain"] == hello.domain, "织域证明与握手不匹配。");
+        } else {
+            ensure!(local_domain()?.as_deref() == Some(&hello.domain), "缺少织域变更证明。");
+        }
+        let supplied = self.proof.as_ref().map(digest).transpose()?;
+        ensure!(supplied.as_deref().unwrap_or(local_hash) == hello.digest, "织域名册摘要不匹配。");
+        if hello.action != Action::Depart {
+            ensure!(self.departing.is_none(), "无效的织域请求。");
+            let message = transcript("client", hello, challenge, local_hash, &hello.digest)?;
+            identity::verify(&hello.member, &message, &self.signature)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ProjectOffer {
     pub digest: String,
@@ -84,18 +104,10 @@ pub struct Reply {
 }
 
 pub fn nonce() -> Result<String> {
-    let mut bytes = [0;32];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(identity::hex(&bytes))
+    Ok(identity::random_hex::<32>()?)
 }
 
-pub fn hex(v: &str, n: usize) -> bool { identity::hex_id(v, n) }
-
-pub fn digest(proof: &impl Serialize) -> Result<String> {
-    let mut hash = Sha256::new();
-    serde_json::to_writer(&mut hash, proof)?;
-    Ok(format!("{:x}", hash.finalize()))
-}
+pub use identity::{hex_id as hex, json_hash as digest};
 
 pub fn transcript(role: &str, h: &Hello, n: &str, hash: &str, proof_hash: &str) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&("wevia-member-stream-v1",role,h,n,hash,proof_hash))?)
@@ -137,7 +149,12 @@ pub fn receipt(hello: &Hello, challenge: &str, reply: &Reply) -> Result<Vec<u8>>
 
 /// Only the causal history of this removal may be sent to a retired member.
 pub fn removal_proof(proof: &Proof, profile: &Profile, self_only: bool) -> Result<Option<Proof>> {
-    let view = proof.verify()?;
+    removal_from_view(proof, &proof.verify()?, profile, self_only)
+}
+
+/// Extract a departure from an already verified local snapshot without
+/// verifying every historical signature again. Never use this for admission.
+pub fn removal_from_view(proof: &Proof, view: &View, profile: &Profile, self_only: bool) -> Result<Option<Proof>> {
     let instance = Instance::from(profile);
     if !view.removed.contains(&instance) { return Ok(None); }
     let Some((id, _)) = proof.entries.iter().find(|(_, e)|
@@ -159,14 +176,19 @@ pub fn removal_proof(proof: &Proof, profile: &Profile, self_only: bool) -> Resul
 }
 
 pub fn verify_removal(proof: &Proof, profile: &Profile, self_only: bool) -> Result<bool> {
-    let view = proof.verify()?;
-    let key = Instance::from(profile);
-    let heads = proof.heads();
-    Ok(view.members.get(&key).is_some_and(|p|p.same_enrollment(profile))
-        && view.removed.contains(&key) && heads.len() == 1 && heads.first().is_some_and(|id| {
-            let event = &proof.entries[id].checkpoint;
-            (!self_only || event.actor == key) && matches!(&event.change,Change::Remove(t) if t == &key)
-        }))
+    verify_removal_for(proof, &[profile], self_only, ReserveCheck::OnCommit)
+}
+
+/// Check the signature chain and the sole tip once for both ends of a sync.
+/// This does not replace validation of the merged ledger under the writer lock.
+pub fn verify_removal_for(proof: &Proof, candidates: &[&Profile], self_only: bool, reserve: ReserveCheck) -> Result<bool> {
+    let view = reserve.verify(proof)?;
+    let mut heads = proof.heads().into_iter();
+    let (Some(id), None) = (heads.next(), heads.next()) else { return Ok(false); };
+    let event = &proof.entries[&id].checkpoint;
+    let Change::Remove(key) = &event.change else { return Ok(false); };
+    Ok((!self_only || event.actor == *key) && view.removed.contains(key)
+        && view.members.get(key).is_some_and(|p| candidates.iter().any(|profile| p.same_enrollment(profile))))
 }
 
 #[cfg(test)]

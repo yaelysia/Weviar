@@ -33,6 +33,18 @@ class LedgerQueryTest(unittest.TestCase):
                             with self.subTest(remote=remote,direction=direction,first=first,last=last,month=month):
                                 self.assertEqual(cloud.timed_uncertain(db,remote,direction,first,last,month), previous)
 
+    def test_clock_rollback_within_one_billing_minute_preserves_the_daily_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            now = 1798276632
+            row = dict(id='read', phase='complete', created=now + 1.6, cloud_month='2026-12',
+                       source={'source': 'remote/a'}, cloud_bytes=7)
+            ledger = cloud.Ledger(root)
+            ledger.save('a', {**cloud.default_policy(), 'download_day_limit': 7})
+            ledger.summary(['a'], [row], root, now)
+            with self.assertRaisesRegex(ValueError, '今日下载流量额度已用完'):
+                cloud.Ledger(root).prepare([('a', 'download')], [], root, now, ['copy', '--'], {})
+
     def test_recovered_writer_does_not_double_bill_and_tail_is_settled_once(self):
         import json
         from datetime import datetime, timezone

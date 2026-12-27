@@ -8,7 +8,6 @@ from datetime import datetime
 from html.parser import HTMLParser
 import json
 import os
-import platform
 import re
 from pathlib import Path
 import shlex
@@ -29,7 +28,9 @@ import zipfile
 
 SKILL = Path('weviar/SKILL.md')
 MANAGED = '<!-- Managed by Claude Workbench -->'
-PIGEONS_REVISION = 'v0.2.4-weviar.1'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from network_components import PIGEONS_COMMIT, PIGEONS_REVISION, component_names, host, pigeons_name  # noqa: E402
+from node_package import PIGEONS_FILES, PackageFiles, system_library  # noqa: E402
 
 
 class PageAssets(HTMLParser):
@@ -583,8 +584,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
 def verify_installed_pigeons(app, state, environment):
     build = json.loads((app / 'build.json').read_text(encoding='utf-8'))
     assert build['components']['pigeons']['revision'] == PIGEONS_REVISION
-    suffix = '.exe' if os.name == 'nt' else ''
-    source = app / 'tool-bin' / build['platform'] / f'pigeons-{PIGEONS_REVISION}{suffix}'
+    source = app / 'tool-bin' / build['platform'] / pigeons_name(build['platform'])
     installed = state / source.name
     assert installed.read_bytes() == source.read_bytes(), 'The bundled Pigeons revision was not staged into node state.'
     reported = subprocess.check_output([str(installed), 'version'], env=environment, timeout=10, text=True).strip()
@@ -987,23 +987,23 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
                 if info.external_attr >> 16 & 0o100:
                     (app / info.filename).chmod(0o700)
             release = json.loads((app / 'app/wevia-release.json').read_text(encoding='utf-8'))
-            arch = f'{platform.system().lower()}-{platform.machine().lower().replace("amd64", "x86_64")}'
-            native_library = ('workbench_terminal_prototype.dll' if windows else
-                              'libworkbench_terminal_prototype.dylib' if sys.platform == 'darwin' else
-                              'libworkbench_terminal_prototype.so')
+            arch = host()
+            native_library = system_library(arch)
             assert (app / 'app/terminal-bin' / arch / native_library).is_file(), 'Packaged Rust system library is missing.'
             build = json.loads((app / 'app/build.json').read_text(encoding='utf-8'))
             assert (build['platform'], build['version']) == (arch, release['version'])
             assert build['components']['pigeons']['revision'] == PIGEONS_REVISION
-            assert build['components']['pigeons']['upstream_commit'] == '3a3641cf0c7cd9e99ee059988b8435895ff3f883'
-            tools = app / 'app/tool-bin' / arch
-            pigeons = tools / (f'pigeons-{PIGEONS_REVISION}' + ('.exe' if windows else ''))
+            assert build['components']['pigeons']['upstream_commit'] == PIGEONS_COMMIT
+            layout = PackageFiles(arch)
+            tools = app / layout.tools
+            network_name, cli_name = component_names(arch)
+            pigeons = tools / cli_name
             assert pigeons.is_file() and os.access(pigeons, os.X_OK), 'The Pigeons component is missing or not executable.'
-            for name in ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt'):
+            for name in PIGEONS_FILES:
                 assert (tools / name).stat().st_size > 0, f'Missing Pigeons provenance or license: {name}'
-            network = app / 'app/tool-bin' / arch / ('weviar-pigeons.exe' if windows else 'weviar-pigeons')
+            network = tools / network_name
             assert network.is_file() and os.access(network, os.X_OK), 'Packaged resident transport is missing.'
-            rclone = app / 'app/tool-bin' / arch / ('rclone.exe' if windows else 'rclone')
+            rclone = tools / layout.rclone
             bundled_rclone = rclone.is_file() and os.access(rclone, os.X_OK)
             if require_rclone and not bundled_rclone:
                 raise AssertionError('The storage-enabled package is missing its bundled Rclone.')

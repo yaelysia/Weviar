@@ -1,14 +1,12 @@
 """Read-only local differences from the shared baseline, cached across UI clients."""
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import os
 from pathlib import Path
 import threading
 import time
 
 import bridge
+import sync_runtime
+from wevia_platform import fcntl
 
 INTERVAL = 3
 CACHES = {}
@@ -20,13 +18,10 @@ def wb():
 
 
 def in_scope(name, config):
-    excluded = set(config['data_paths']) | set(config['reference_files']) | bridge.SKIP_PATHS
-    if any(name == p or name.startswith(p + '/') for p in excluded):
+    path = Path(name)
+    if any(part in bridge.SKIP or part in {'.state', '.workbench'} for part in path.parts):
         return False
-    parts = Path(name).parts
-    if any(part in bridge.SKIP | {'.state', '.workbench'} for part in parts) or Path(name).name.startswith('.env') or name.endswith(('.pyc', '.pyo')):
-        return False
-    return any(p == '.' or name == p or name.startswith(p.rstrip('/') + '/') for p in config['include_paths'])
+    return not path.name.startswith('.env') and not name.endswith(('.pyc', '.pyo')) and sync_runtime.in_scope(name, config)
 
 
 def inputs(project):
@@ -64,7 +59,7 @@ def fingerprints(paths, previous, *, modes=None):
     for name, file in paths.items():
         stat = file.stat()
         if file.is_symlink():raise ValueError('本地扫描不读取符号链接：' + name)
-        version = (str(file), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_mode)
+        version = (str(file), *sync_runtime.file_version(stat))
         old = previous.get(name)
         value = old[1] if old and old[0] == version else bridge.fingerprint(file)
         result[name] = bridge.local_fingerprint(value,modes.get(name),False) if modes is not None else value
@@ -103,7 +98,9 @@ def current(project, force=False):
             except BlockingIOError:return cache['value']
             base_paths, local_paths = inputs(project)
             base, cache['base'] = fingerprints(base_paths, cache['base'])
-            modes=None if bridge.filesystem_permissions(w.config(project)['workspace'])[1] else base
+            # Native Windows has neither POSIX mode bits nor WSL's /proc/mounts.
+            posix = os.name != 'nt' and bridge.filesystem_permissions(w.config(project)['workspace'])[1]
+            modes = None if posix else base
             local, cache['local'] = fingerprints(local_paths, cache['local'],modes=modes)
         rows = [{'path': name, 'status': 'added' if name not in base else 'deleted' if name not in local else 'modified'}
                 for name in sorted(base.keys() | local.keys()) if base.get(name) != local.get(name)]

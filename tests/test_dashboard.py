@@ -3,7 +3,7 @@ import json
 import io
 import os
 import queue
-from contextlib import redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,6 +27,8 @@ import uuid
 import live_updates as live
 import sync_merge as sync
 import git_history
+from tests import wait_for as poll
+from tests.ports import http_server
 
 REAL_REMOTE_FOLLOW = live.RemoteFollow
 
@@ -35,24 +37,76 @@ META = {'io.modelcontextprotocol/protocolVersion': ui.PROTOCOL,
         'io.modelcontextprotocol/clientCapabilities': {'extensions': {ui.TASKS: {}}}}
 
 
-class WorkbenchCheck(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix='project-workbench-check-')
-        self.base = Path(self.temporary.name)
-        self.state_patch = patch.object(wb, 'STATE', self.base / 'state')
-        self.state_patch.start()
-        self.wake_patch = patch.object(wb, 'WATCH_EVENTS', {})
-        self.wake_patch.start()
-        self.quota_patch = patch.object(wb, 'QUOTA_CHECKERS', {})
-        self.quota_patch.start()
+CONSOLE_AUTH = {'X-Wevia-Console': 'fixture-console-credential'}
+
+
+def console_server():
+    return http_server(ui.Handler, credential=CONSOLE_AUTH['X-Wevia-Console'])
+
+
+def write_headers(base):
+    return {**CONSOLE_AUTH, 'X-Workspace-Token': ui.CSRF, 'Origin': base.replace('http:', 'https:')}
+
+
+@contextmanager
+def cli_process(program, *args):
+    """Keep the platform's actual process owner, but never launch an installed CLI."""
+    target = 'wevia_windows_job.JobProcess' if os.name == 'nt' else 'subprocess.Popen'
+    if os.name == 'nt':
+        from wevia_windows_job import JobProcess as launch
+    else:
+        launch = subprocess.Popen
+
+    def start(argv, **options):
+        if program is None:
+            return SimpleNamespace(pid=999999, stdin=io.BytesIO(), poll=lambda:0, returncode=0, close_job=lambda:None)
+        return launch([sys.executable, '-u', '-c', program, *args], **options)
+
+    with patch.dict(os.environ, WEVIA_CLAUDE_CLI='fixture-only-no-fallback'), patch(target, side_effect=start) as calls:
+        yield calls
+
+
+@contextmanager
+def running_worker(control, program):
+    """The caller sets up the workspace and the launch record before any input can be read."""
+    errors = []
+
+    def run():
+        try:
+            rs.worker(control/'launch.json')
+        except BaseException as error:
+            errors.append(error)
+
+    with cli_process(program) as calls:
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            yield thread, calls
+        finally:
+            (control/'stop').touch()
+            thread.join(12)
+            if thread.is_alive():
+                raise AssertionError('worker did not stop')
+            if errors:
+                raise errors[0]
+
+
+class Workbench:
+    """一个测试独享的协作台，所有临时目录和替换按获取顺序的逆序释放。"""
+    def open(self, stack):
+        self.stack = stack
+        self.base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='project-workbench-check-')))
+        self.override(wb, 'STATE', self.base / 'state')
+        self.override(wb, 'WATCH_EVENTS', {})
+        self.override(wb, 'QUOTA_CHECKERS', {})
+
         class FakeFollow:
             def __init__(self, project_id, offset, wake):self.project_id=project_id;self.offset=offset
             def next(self, timeout=.25):
                 value=wb.rpc(self.project_id,'poll',offset=self.offset)
                 self.offset=value['offset'];return value
             def close(self):pass
-        self.follow_patch=patch.object(live,'RemoteFollow',FakeFollow)
-        self.follow_patch.start()
+        self.override(live, 'RemoteFollow', FakeFollow)
         (wb.STATE / 'projects').mkdir(parents=True)
         bridge.save(wb.STATE / 'projects.json', {'projects': [], 'selected': None})
         self.workspace = self.base / 'source'
@@ -70,13 +124,16 @@ class WorkbenchCheck(unittest.TestCase):
         wb.save_config(self.project_id, c)
         wb.update_state(self.project_id, prepared=True)
         shutil.copytree(self.workspace, wb.folder(self.project_id) / 'baseline')
+        return self
 
-    def tearDown(self):
-        self.follow_patch.stop()
-        self.quota_patch.stop()
-        self.wake_patch.stop()
-        self.state_patch.stop()
-        self.temporary.cleanup()
+    def override(self, *args, **kwargs):
+        return self.stack.enter_context(patch.object(*args, **kwargs))
+
+    @contextmanager
+    def local_transfers(self):
+        with patch.object(wb, 'rpc', side_effect=self.capture), \
+                patch.object(bridge, 'transfer', side_effect=self.transfer) as transfer:
+            yield transfer
 
     def capture(self, project_id, op, **values):
         if op=='git_sync_action':return git_history.action(self.cloud,values['action'],values.get('expected'),values.get('target'),values.get('allow_unrelated',False),values.get('object_format'),values.get('import_refs'))
@@ -85,7 +142,8 @@ class WorkbenchCheck(unittest.TestCase):
                 return rs.dispatch({'root': str(self.base), 'op': op, **values})
         if op == 'release':
             return {'released':True}
-        self.assertEqual(op, 'capture')
+        if op != 'capture':
+            raise AssertionError(f'意外的协作台操作 {op}')
         target = self.base / values['snapshot']
         shutil.copytree(self.cloud, target)
         git=git_history.describe(self.cloud) if (self.cloud/'.git').exists() else {'available':False,'nested':False,'reason':'No Git in fixture'}
@@ -100,6 +158,83 @@ class WorkbenchCheck(unittest.TestCase):
         if kwargs.get('delete') and destination.exists():
             shutil.rmtree(destination)
         shutil.copytree(source, destination, dirs_exist_ok=True)
+
+    def legacy_job(self, arguments=None, route=None, capture=None):
+        """Write the on-disk request of a validation accepted before retirement."""
+        route = route or self.project_id
+        c = {**wb.config(route), 'test_timeout_seconds': 1800,
+             'validation_python': sys.executable, 'validation_env': {}}
+        check = verification.stored_check(c, arguments if arguments is not None else {
+            'name': '快照检查', 'argv': [sys.executable, '-B', 'tests/check.py'],
+        })
+        job_id = 'j_' + uuid.uuid4().hex[:24]
+        path = wb.runtime_folder(route) / 'validations' / job_id
+        path.mkdir(parents=True)
+        session = wb.state(route)
+        worktree = check.get('worktree')
+        snapshot = (capture or self.capture)(route, 'capture', snapshot=job_id, data_paths=c['data_paths'],
+                                             **({'worktree': worktree} if worktree else {}))
+        stamp = wb.now()
+        job = {'id': job_id, 'name': check['name'], 'status': 'working', 'stage': 'queued',
+               'created_at': stamp, 'updated_at': stamp, 'session_id': session.get('session_id'),
+               'route_id': route, 'project_id': wb.sessions.project_id(route)}
+        bridge.save(path / 'status.json', job)
+        bridge.save(path / 'request.json', {'config': c, 'check': check, 'capture': snapshot,
+                                            'remote_project': worktree or session['remote_root'] + '/project'})
+        wb.mark_validation_snapshot(route, path)
+        return job
+
+    def fixed_data_fixture(self):
+        data=self.workspace/'fixed-data';(data/'Config').mkdir(parents=True)
+        (data/'Config/input.json').write_text('{"value":42}\n')
+        c=wb.config(self.project_id);c['data_paths']=['fixed-data'];wb.save_config(self.project_id,c)
+        return data
+
+    def limit_fixture(self, window='five_hour', status='rejected'):
+        events=[{'type':'rate_limit_event','rate_limit_info':{'status':status,'rateLimitType':window,'resetsAt':1300,'isUsingOverage':False}},
+                {'type':'assistant',**({'error':'rate_limit'} if status=='rejected' else {}),'message':{'content':[{'type':'text','text':'limit reached'}]}},
+                {'type':'result','uuid':'quota-terminal','is_error':False}]
+        wb.update_state(self.project_id,parsed_offset=0,quota_error_seen=False,quota_wait=None,last_rate_limit=None)
+        (wb.folder(self.project_id)/'stream.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
+        with patch.object(wb.time,'time',return_value=1000):wb.parse_stream(self.project_id)
+
+    def merge_inputs(self, path, base, local, cloud):
+        for root, data in ((wb.baseline_path(self.project_id), base), (self.workspace, local), (self.cloud, cloud)):
+            file = root / path
+            if data is None:
+                file.unlink(missing_ok=True)
+            else:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data.encode() if isinstance(data, str) else data)
+                file.chmod(0o644)
+
+
+def resources(case):
+    stack = ExitStack()
+    case.addCleanup(stack.close)
+    return stack
+
+
+def workbench(case):
+    return Workbench().open(resources(case))
+
+
+class ProjectCase(unittest.TestCase):
+    def setUp(self):
+        self.fixture = workbench(self)
+        self.project = self.fixture.project_id
+
+
+class SyncCase(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        self.local, self.cloud = self.fixture.workspace, self.fixture.cloud
+        self.fixture.stack.enter_context(self.fixture.local_transfers())
+
+
+class WorkbenchCheck(Workbench, unittest.TestCase):
+    def setUp(self):
+        self.open(resources(self))
 
     def rpc(self, method, **params):
         return ui.rpc_response(self.project_id, {'jsonrpc':'2.0','id':1,'method':method,
@@ -199,6 +334,7 @@ class WorkbenchCheck(unittest.TestCase):
                 stop.set();thread.join(2)
         self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
         self.assertEqual(rs.log_chunk(control,offset)['offset'],offset)
+        self.assertEqual(zlib.decompress(base64.b64decode(rs.log_chunk(control, 0)['chunk'])), raw)
 
     def test_remote_feed_transport_reads_frames_without_invoking_claude(self):
         import base64,zlib
@@ -236,6 +372,17 @@ class WorkbenchCheck(unittest.TestCase):
         self.assertEqual(first+rest,raw);self.assertEqual(frames[-1]['offset'],len(raw))
         self.assertEqual((control/'session.json').read_bytes(),original)
 
+        # The same cursor can resume on the node, without packaging SSH sources or starting a reader.
+        wb.update_state(self.project_id, stream_offset=len(first))
+        with patch.object(wb, 'NODE_STATE', str(wb.STATE)), patch.object(rs, 'root_paths', return_value=(self.base,self.cloud,control)), \
+                patch.object(live, 'worker_sources', side_effect=AssertionError), patch.object(rs, 'alive', return_value=True):
+            reader = live.subscribe(self.project_id, wb.state(self.project_id), threading.Event())
+            pages = [next(reader) for _ in frames]
+            reader.close()
+        self.assertEqual(b''.join(page['chunk'] for page in pages), rest)
+        self.assertEqual(pages[-1]['offset'], len(raw))
+        self.assertEqual(pages[-1]['state']['session_id'], 'same')
+
     def test_follow_reconnect_uses_persisted_offset_without_duplicate_messages(self):
         import base64,zlib
         first=(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'一次'}]}})+'\n').encode()
@@ -250,19 +397,15 @@ class WorkbenchCheck(unittest.TestCase):
         self.assertEqual(sum(row['text']=='一次' for row in wb.messages(self.project_id)),1)
 
     def test_sse_stream_pushes_deltas_and_reconciles_external_job_results(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential='fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        response=urlopen(Request('http://127.0.0.1:'+str(server.server_address[1])+'/api/events?id='+self.project_id,
-                                 headers={'X-Wevia-Console':server.console_credential}),timeout=4)
-        def event():
-            kind=None;value=None
-            while True:
-                line=response.readline().decode().rstrip('\n')
-                if not line:return kind,value
-                if line.startswith('event: '):kind=line[7:]
-                if line.startswith('data: '):value=json.loads(line[6:])
-        try:
+        with console_server() as base, urlopen(Request(
+                base + '/api/events?id=' + self.project_id, headers=CONSOLE_AUTH), timeout=4) as response:
+            def event():
+                kind=None;value=None
+                while True:
+                    line=response.readline().decode().rstrip('\n')
+                    if not line:return kind,value
+                    if line.startswith('event: '):kind=line[7:]
+                    if line.startswith('data: '):value=json.loads(line[6:])
             kind,value=event();self.assertEqual(kind,'snapshot');self.assertEqual(value['csrf'],ui.CSRF)
             started=time.monotonic();wb.update_state(self.project_id,partial_text='即时输出🙂')
             kind,value=event();self.assertEqual(kind,'update')
@@ -275,8 +418,6 @@ class WorkbenchCheck(unittest.TestCase):
             bridge.save(job/'status.json',{'id':job.name,'created_at':wb.now(),'status':'completed','name':'external result','result':{'large':'not in overview'}})
             kind,value=event();self.assertEqual(value['jobs'][0]['name'],'external result')
             self.assertNotIn('result',value['jobs'][0])
-        finally:
-            response.close();server.shutdown();server.server_close();thread.join()
 
     def test_rpc_has_deadline_and_retries_preserve_message_identity(self):
         with patch.object(bridge,'command',side_effect=subprocess.TimeoutExpired(['ssh'],30)) as command:
@@ -356,7 +497,7 @@ class WorkbenchCheck(unittest.TestCase):
         task = self.rpc('tasks/get', taskId=job['id'])['result']
         self.assertEqual(task['status'], 'working')
         (self.cloud / 'src/value.txt').write_text('v2')
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             wb.validate_job(self.project_id,task['taskId'])
         result = self.rpc('tasks/get',taskId=task['taskId'])['result']
         self.assertEqual(result['status'],'completed')
@@ -450,13 +591,8 @@ for line in sys.stdin:
         def rpc(method, route_id=route, **params):
             return ui.rpc_response(route_id, {'jsonrpc':'2.0','id':1,'method':method,'params':{**params,'_meta':META}})
         def wait(task_id):
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                result = rpc('tasks/get', taskId=task_id)['result']
-                if result['status'] != 'working':
-                    return result
-                time.sleep(.05)
-            self.fail('Codex task did not finish')
+            return poll(lambda: rpc('tasks/get', taskId=task_id)['result'],
+                        lambda row: row['status'] != 'working', seconds=10, what='Codex task finished')
         tool = next(tool for tool in rpc('tools/list')['result']['tools'] if tool['name'] == 'delegate_to_codex')
         self.assertIn({'required': ['task']}, tool['inputSchema']['anyOf'])
         for bad in ({'task': ' '}, {'task': 'valid', 'project': '/tmp'}, {'task': 'valid', 'write': 'true'}):
@@ -573,11 +709,8 @@ for line in sys.stdin:
                         self.assertEqual(ui.codex_tasks.questions_for(self.project_id), [])
                         if channel == 'cancel':
                             rpc('tasks/cancel', taskId=job)
-                            deadline = time.monotonic() + 5
-                            status = ui.codex_tasks.status(route, job)['status']
-                            while status == 'working' and time.monotonic() < deadline:
-                                time.sleep(.05)
-                                status = ui.codex_tasks.status(route, job)['status']
+                            status = poll(lambda: ui.codex_tasks.status(route, job)['status'],
+                                          lambda state: state != 'working', seconds=5, what='Codex task cancellation')
                             self.assertEqual(status, 'cancelled')
                             self.assertEqual(ui.codex_tasks.questions_for(route), [])
                             task = ui.codex_tasks.path(route, job)
@@ -617,10 +750,7 @@ for line in sys.stdin:
 
             ticket = rpc('tools/call', name=tool['name'], arguments={'task': '等待取消'})['result']
             try:
-                deadline = time.monotonic() + 5
-                while not (self.base / 'codex-started').exists() and time.monotonic() < deadline:
-                    time.sleep(.05)
-                self.assertTrue((self.base / 'codex-started').exists())
+                poll((self.base / 'codex-started').exists, seconds=5, what='Codex task started')
                 self.assertEqual(rpc('tasks/get', taskId=ticket['taskId'])['result']['status'], 'working')
             finally:
                 self.assertEqual(rpc('tasks/cancel', taskId=ticket['taskId'])['result']['resultType'], 'complete')
@@ -724,34 +854,9 @@ os.execv(provider, [provider, *command[2:]])
             wb.start_remote(self.project_id)
         self.assertEqual((rpc.call_args.kwargs['model'],rpc.call_args.kwargs['effort']),('chosen-alias','high'))
 
-    def legacy_job(self, arguments=None, route=None, capture=None):
-        """Write the on-disk request of a validation accepted before retirement."""
-        route = route or self.project_id
-        c = {**wb.config(route), 'test_timeout_seconds': 1800,
-             'validation_python': sys.executable, 'validation_env': {}}
-        check = verification.stored_check(c, arguments if arguments is not None else {
-            'name': '快照检查', 'argv': [sys.executable, '-B', 'tests/check.py'],
-        })
-        job_id = 'j_' + uuid.uuid4().hex[:24]
-        path = wb.runtime_folder(route) / 'validations' / job_id
-        path.mkdir(parents=True)
-        session = wb.state(route)
-        worktree = check.get('worktree')
-        snapshot = (capture or self.capture)(route, 'capture', snapshot=job_id, data_paths=c['data_paths'],
-                                             **({'worktree': worktree} if worktree else {}))
-        stamp = wb.now()
-        job = {'id': job_id, 'name': check['name'], 'status': 'working', 'stage': 'queued',
-               'created_at': stamp, 'updated_at': stamp, 'session_id': session.get('session_id'),
-               'route_id': route, 'project_id': wb.sessions.project_id(route)}
-        bridge.save(path / 'status.json', job)
-        bridge.save(path / 'request.json', {'config': c, 'check': check, 'capture': snapshot,
-                                            'remote_project': worktree or session['remote_root'] + '/project'})
-        wb.mark_validation_snapshot(route, path)
-        return job
-
     def custom_job(self, arguments):
         job_id = self.legacy_job(arguments)['id']
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             wb.validate_job(self.project_id, job_id)
         status = wb.read(wb.job_path(self.project_id, job_id) / 'status.json')
         self.assertEqual(status['status'], 'completed', status)
@@ -843,12 +948,6 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual(wb.test_details(self.project_id, job)['source'], result['source'])
         self.assertEqual((self.cloud/'src/value.txt').read_text(), 'v1')
 
-    def fixed_data_fixture(self):
-        data=self.workspace/'fixed-data';(data/'Config').mkdir(parents=True)
-        (data/'Config/input.json').write_text('{"value":42}\n')
-        c=wb.config(self.project_id);c['data_paths']=['fixed-data'];wb.save_config(self.project_id,c)
-        return data
-
     def test_fixed_data_stays_inside_snapshot_after_resolve(self):
         data=self.fixed_data_fixture()
         request={'argv':['{python}','-'],'stdin':
@@ -870,7 +969,7 @@ os.execv(provider, [provider, *command[2:]])
         data=self.fixed_data_fixture()
         request={'argv':['{python}','-c',"from pathlib import Path;Path('fixed-data/Config/input.json').write_text('changed')"]}
         job = self.legacy_job(request)
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             wb.validate_job(self.project_id,job['id'])
         result=wb.read(wb.job_path(self.project_id,job['id'])/'status.json')
         self.assertEqual(result['status'],'failed');self.assertIn('Source changed during validation',result['error'])
@@ -881,7 +980,7 @@ os.execv(provider, [provider, *command[2:]])
         job = self.legacy_job(arguments)
         arguments['stdin']='raise RuntimeError("changed request")'
         (self.cloud/'src/value.txt').write_text('v2')
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):wb.validate_job(self.project_id,job['id'])
+        with self.local_transfers():wb.validate_job(self.project_id,job['id'])
         self.assertTrue(wb.read(wb.job_path(self.project_id,job['id'])/'status.json')['passed'])
 
     def test_custom_timeout_returns_output_and_exit_code(self):
@@ -901,7 +1000,7 @@ os.execv(provider, [provider, *command[2:]])
                  "while len(list(p.iterdir()))<2 and time.monotonic()<end:time.sleep(.02)\n"
                  "assert len(list(p.iterdir()))==2,'Independent snapshots were serialized'\n")
         jobs=[self.legacy_job({'argv':['{python}','-'],'stdin':program}) for _ in range(2)]
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             threads=[threading.Thread(target=wb.validate_job,args=(self.project_id,j['id'])) for j in jobs]
             for thread in threads:thread.start()
             for thread in threads:thread.join(timeout=8)
@@ -975,14 +1074,6 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual(git(other,'rev-parse','HEAD'),new)
         self.assertEqual(git(self.workspace,'rev-parse','HEAD'),original)
         self.assertEqual((other/'src/value.txt').read_text(),'v1')
-
-    def limit_fixture(self, window='five_hour', status='rejected'):
-        events=[{'type':'rate_limit_event','rate_limit_info':{'status':status,'rateLimitType':window,'resetsAt':1300,'isUsingOverage':False}},
-                {'type':'assistant',**({'error':'rate_limit'} if status=='rejected' else {}),'message':{'content':[{'type':'text','text':'limit reached'}]}},
-                {'type':'result','uuid':'quota-terminal','is_error':False}]
-        wb.update_state(self.project_id,parsed_offset=0,quota_error_seen=False,quota_wait=None,last_rate_limit=None)
-        (wb.folder(self.project_id)/'stream.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
-        with patch.object(wb.time,'time',return_value=1000):wb.parse_stream(self.project_id)
 
     def test_quota_warning_and_weekly_limit_do_not_schedule_five_hour_resume(self):
         self.limit_fixture(status='allowed_warning')
@@ -1150,7 +1241,7 @@ os.execv(provider, [provider, *command[2:]])
         self.assertIsNone(wb.state(self.project_id)['quota_wait'])
 
     def test_apply_checks_real_folder_conflicts_without_blocking_diff_view(self):
-        with patch.object(wb,'rpc',side_effect=self.capture), patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             self.assertEqual(wb.refresh_changes(self.project_id),['src/value.txt'])
             self.assertEqual(wb.apply_changes(self.project_id),['src/value.txt'])
             self.assertEqual((self.workspace/'src/value.txt').read_text(),'v1')
@@ -1161,22 +1252,12 @@ os.execv(provider, [provider, *command[2:]])
                 wb.apply_changes(self.project_id)
             self.assertEqual((self.workspace/'src/value.txt').read_text(),'local edit')
 
-    def merge_inputs(self, path, base, local, cloud):
-        for root, data in ((wb.baseline_path(self.project_id), base), (self.workspace, local), (self.cloud, cloud)):
-            file = root / path
-            if data is None:
-                file.unlink(missing_ok=True)
-            else:
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(data.encode() if isinstance(data, str) else data)
-                file.chmod(0o644)
-
     def test_sync_preview_auto_merge_includes_local_only_edits_in_shared_baseline(self):
         path = 'src/notes.md'
         base = 'title\n\none\ntwo\nthree\n\nend\n'
         self.merge_inputs(path, base, base.replace('title', '本机标题'), base.replace('end', '云端进度'))
         self.merge_inputs('src/local-only.md', 'old\n', 'local only\n', 'old\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer), patch.object(wb, 'ensure_watch') as watch:
+        with self.local_transfers(), patch.object(wb, 'ensure_watch') as watch:
             plan = sync.prepare(self.project_id)
             row = next(r for r in plan['files'] if r['path'] == path)
             self.assertEqual(row['resolution'], 'auto'); self.assertTrue(row['resolved'])
@@ -1197,7 +1278,7 @@ os.execv(provider, [provider, *command[2:]])
             watch.assert_not_called()
 
     def test_sync_preview_reuses_last_cloud_tree_without_changing_common_baseline(self):
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer) as transfer:
+        with self.local_transfers() as transfer:
             old=sync.prepare(self.project_id)
             self.assertEqual(transfer.call_args.kwargs['copy_dest'],wb.baseline_path(self.project_id))
             reference=sync.load(self.project_id,old['id'])[0]/'cloud'
@@ -1208,7 +1289,7 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual(old['files'],next_plan['files'])
 
     def test_sync_preview_transfer_failure_keeps_previous_plan_and_releases_snapshot(self):
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):old=sync.prepare(self.project_id)
+        with self.local_transfers():old=sync.prepare(self.project_id)
         before=bridge.manifest(wb.baseline_path(self.project_id))
         with patch.object(wb,'rpc',side_effect=self.capture) as rpc,patch.object(bridge,'transfer',side_effect=RuntimeError('connection lost')):
             with self.assertRaisesRegex(RuntimeError,'connection lost'):sync.prepare(self.project_id)
@@ -1273,7 +1354,7 @@ os.execv(provider, [provider, *command[2:]])
     def test_sync_conflict_editor_preserves_saved_results_when_rescanned(self):
         path = 'src/doc.md'
         self.merge_inputs(path, 'base\n', '本机修改\n', '云端修改\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             detail = sync.detail(self.project_id, plan['id'], path)
             self.assertEqual(plan['unresolved'], 1)
@@ -1300,7 +1381,7 @@ os.execv(provider, [provider, *command[2:]])
         self.merge_inputs('src/binary.bin', b'\0base', b'\0local', b'\0cloud')
         self.merge_inputs('src/script.sh', 'echo base\n', 'echo base\n', 'echo cloud\n')
         (self.workspace/'src/script.sh').chmod(0o755)
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             self.assertEqual(plan['unresolved'], 2)
             self.assertTrue(sync.detail(self.project_id, plan['id'], 'src/binary.bin')['versions']['local']['binary'])
@@ -1316,7 +1397,7 @@ os.execv(provider, [provider, *command[2:]])
 
     def test_sync_refuses_stale_local_cloud_and_baseline_before_applying(self):
         self.merge_inputs('src/doc.md', 'base\n', 'local\n', 'cloud\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             for location, message in ((self.workspace, '本机文件'), (self.cloud, '云端文件'), (wb.baseline_path(self.project_id), '同步基线')):
                 plan = sync.prepare(self.project_id)
                 plan = sync.resolve(self.project_id, plan['id'], plan['revision'], 'src/doc.md', 'manual', 'merged\n')
@@ -1344,7 +1425,7 @@ os.execv(provider, [provider, *command[2:]])
                 sync.apply(self.project_id, plan['id'], plan['revision'])
             self.assertEqual((self.workspace/'src/doc.md').read_text(), 'concurrent local edit\n')
             self.assertEqual((self.cloud/'src/doc.md').read_text(), 'merged\n')
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             plan = sync.resolve(self.project_id, plan['id'], plan['revision'], 'src/doc.md', 'local')
             sync.apply(self.project_id, plan['id'], plan['revision'])
@@ -1370,7 +1451,7 @@ os.execv(provider, [provider, *command[2:]])
             self.assertEqual((self.workspace/'src/doc.md').read_text(), 'merged\n')
 
     def test_sync_rejects_symlinks_and_non_preview_paths(self):
-        with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with self.local_transfers():
             plan = sync.prepare(self.project_id)
             with self.assertRaisesRegex(ValueError, '不在这份'):
                 sync.detail(self.project_id, plan['id'], '../../secret')
@@ -1381,18 +1462,13 @@ os.execv(provider, [provider, *command[2:]])
 
     def test_sync_http_preview_resolve_apply_and_push_metadata(self):
         self.merge_inputs('src/doc.md', 'base\n', 'local\n', 'cloud\n')
-        server = ui.ThreadingHTTPServer(('127.0.0.1', 0), ui.Handler)
-        server.console_credential = 'fixture-console-credential'
-        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-        base = 'http://127.0.0.1:' + str(server.server_address[1])
-        headers = {'X-Workspace-Token': ui.CSRF, 'Origin': base.replace('http:', 'https:'),
-                   'X-Wevia-Console': server.console_credential}
-        def call(path, value=None):
-            body = json.dumps(value).encode() if value is not None else None
-            with urlopen(Request(base + path, data=body, headers=headers), timeout=5) as response:
-                return json.load(response)
-        try:
-            with patch.object(wb, 'rpc', side_effect=self.capture), patch.object(bridge, 'transfer', side_effect=self.transfer):
+        with console_server() as base:
+            headers = write_headers(base)
+            def call(path, value=None):
+                body = json.dumps(value).encode() if value is not None else None
+                with urlopen(Request(base + path, data=body, headers=headers), timeout=5) as response:
+                    return json.load(response)
+            with self.local_transfers():
                 view = live.ProjectView(self.project_id); view.refresh()
                 plan = call('/api/sync-prepare', {'id': self.project_id})['plan']
                 self.assertEqual(view.refresh()[1]['sync']['id'], plan['id'])
@@ -1407,8 +1483,6 @@ os.execv(provider, [provider, *command[2:]])
                 self.assertEqual((self.workspace/'src/doc.md').read_text(), 'merged\n')
                 self.assertEqual((self.cloud/'src/doc.md').read_text(), 'merged\n')
                 self.assertEqual(wb.overview(self.project_id)['sync']['status'], 'applied')
-        finally:
-            server.shutdown(); server.server_close(); thread.join()
 
     def test_cancelled_legacy_job_does_not_run_test(self):
         job = self.legacy_job()
@@ -1420,7 +1494,7 @@ os.execv(provider, [provider, *command[2:]])
 
     def test_configured_test_files_can_be_modified_and_synced(self):
         (self.cloud/'tests/check.py').write_text('print("updated test")\n')
-        with patch.object(wb,'rpc',side_effect=self.capture),patch.object(bridge,'transfer',side_effect=self.transfer):
+        with self.local_transfers():
             self.assertIn('tests/check.py',wb.refresh_changes(self.project_id))
             wb.apply_changes(self.project_id)
         self.assertEqual((self.workspace/'tests/check.py').read_text(),'print("updated test")\n')
@@ -1443,28 +1517,23 @@ os.execv(provider, [provider, *command[2:]])
         self.assertEqual((wb.folder(self.project_id)/'stream.jsonl').read_bytes(),first+last)
 
     def test_http_authorization_and_project_endpoints(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential='fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True)
-        thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1])
-        def request(path,body=None,headers=None):
-            data=None if body is None else json.dumps(body).encode()
-            try:
-                with urlopen(Request(base+path,data=data,headers={'X-Wevia-Console':server.console_credential,**(headers or {})}),timeout=5) as response:
-                    return response.status,json.load(response)
-            except HTTPError as error:
-                if error.code==304:return 304,{'headers':dict(error.headers),'body':error.read()}
-                return error.code,json.load(error)
-        try:
+        with console_server() as base:
+            def request(path,body=None,headers=None):
+                data=None if body is None else json.dumps(body).encode()
+                try:
+                    with urlopen(Request(base+path,data=data,headers={**CONSOLE_AUTH, **(headers or {})}),timeout=5) as response:
+                        return response.status,json.load(response)
+                except HTTPError as error:
+                    if error.code==304:return 304,{'headers':dict(error.headers),'body':error.read()}
+                    return error.code,json.load(error)
             self.assertEqual(request('/api/projects',headers={'X-Wevia-Console':''})[0],403)
             self.assertEqual(request('/api/projects')[1]['projects'][0]['id'],self.project_id)
             for asset, kind in (('native-commands.zh-CN.js','application/javascript'),('slash-commands.js','application/javascript'),('slash-commands.css','text/css')):
-                with urlopen(Request(base+'/assets/'+asset,headers={'X-Wevia-Console':server.console_credential}),timeout=5) as response:
+                with urlopen(Request(base+'/assets/'+asset,headers=CONSOLE_AUTH),timeout=5) as response:
                     self.assertTrue(response.headers['Content-Type'].startswith(kind))
                     self.assertTrue(response.read())
             self.assertEqual(request('/api/project?id='+self.project_id)[0],200)
-            with urlopen(Request(base+'/api/project?id='+self.project_id,headers={'X-Wevia-Console':server.console_credential}),timeout=5) as response:
+            with urlopen(Request(base+'/api/project?id='+self.project_id,headers=CONSOLE_AUTH),timeout=5) as response:
                 tag=response.headers['ETag'];response.read()
             wb.update_state(self.project_id,last_poll_at='2026-11-09T06:00:00+00:00')
             code,cached=request('/api/project?id='+self.project_id,headers={'If-None-Match':tag})
@@ -1515,20 +1584,13 @@ os.execv(provider, [provider, *command[2:]])
             body={'jsonrpc':'2.0','id':3,'method':'server/discover','params':{'_meta':META}}
             self.assertEqual(request(mcp,body)[0],404)
             self.assertEqual(request('/api/artifact?id='+self.project_id+'&kind=../../private')[0],400)
-            mcp_server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.MCPHandler)
-            mcp_thread=threading.Thread(target=mcp_server.serve_forever,daemon=True)
-            mcp_thread.start()
-            self.addCleanup(mcp_server.server_close)
-            self.addCleanup(mcp_server.shutdown)
-            base='http://127.0.0.1:'+str(mcp_server.server_port)
-            self.assertEqual(request('/api/projects')[0],405)
-            self.assertEqual(request('/api/message',{},headers)[0],404)
-            self.assertEqual(request(mcp,body)[0],401)
-            auth={'Authorization':'Bearer '+wb.token(self.project_id)}
-            self.assertEqual(request(mcp,body,auth)[1]['result']['supportedVersions'],[ui.PROTOCOL])
-            self.assertEqual(request(mcp,body,{**auth,'Origin':'https://example.com'})[0],403)
-        finally:
-            server.shutdown();server.server_close();thread.join()
+            with http_server(ui.MCPHandler) as base:
+                self.assertEqual(request('/api/projects')[0],405)
+                self.assertEqual(request('/api/message',{},headers)[0],404)
+                self.assertEqual(request(mcp,body)[0],401)
+                auth={'Authorization':'Bearer '+wb.token(self.project_id)}
+                self.assertEqual(request(mcp,body,auth)[1]['result']['supportedVersions'],[ui.PROTOCOL])
+                self.assertEqual(request(mcp,body,{**auth,'Origin':'https://example.com'})[0],403)
 
     def test_native_worker_keeps_input_open_between_messages(self):
         project=self.base/'remote-project';control=self.base/'remote-control'
@@ -1536,48 +1598,33 @@ os.execv(provider, [provider, *command[2:]])
         cfg={'root':'fixture','model':'claude-opus-5-5','effort':'medium','session_id':None,
              'system_prompt':'use native terminal',
              'mcp_url':'http://127.0.0.1:1/mcp/fixture','mcp_token':'fixture-token','tmux_session':'fixture'}
-        launch=self.base/'launch.json';bridge.save(launch,cfg)
+        bridge.save(control/'launch.json', cfg)
         program=("import json,sys\nfor line in sys.stdin:\n e=json.loads(line)\n"
                  " if e['type']=='control_request':print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':e['request_id'],'response':{'commands':[]}}}),flush=True)\n"
                  " else:print(json.dumps({'type':'result','result':e['message']['content'],'test_priority':e.get('priority'),'test_origin':e.get('origin')}),flush=True)\n")
-        original=subprocess.Popen;captured=[]
-        def fake_claude(args,**kwargs):
-            captured.append(args)
-            return original([sys.executable,'-u','-c',program],**kwargs)
-        errors=[]
-        def run():
-            try:rs.worker(launch)
-            except BaseException as error:errors.append(error)
-        with patch.object(rs,'root_paths',return_value=(self.base,project,control)),patch.object(rs.subprocess,'Popen',side_effect=fake_claude):
-            thread=threading.Thread(target=run)
-            thread.start()
-            try:
-                for index in range(2):
-                    identifier=('00000000-0000-4000-8000-%012d'%index)
-                    bridge.save(control/'inbox'/(identifier+'.json'),{'id':identifier,'text':'message '+str(index)})
-                    deadline=time.monotonic()+6
-                    while time.monotonic()<deadline:
-                        if (control/'stream.jsonl').exists() and ('message '+str(index)) in (control/'stream.jsonl').read_text():break
-                        time.sleep(.05)
-                    else:self.fail('Persistent worker did not process input')
-                    self.assertTrue(thread.is_alive())
-                self.assertEqual(len(captured),1)
-                results=[json.loads(line) for line in (control/'stream.jsonl').read_text().splitlines() if json.loads(line).get('type')=='result']
-                self.assertEqual([row['test_priority'] for row in results],['next','next'])
-                self.assertTrue(all(row['test_origin']=={'kind':'human'} for row in results))
-                self.assertIn('stream-json',captured[0])
-                self.assertNotIn('--json-schema',captured[0])
-                self.assertNotIn('mcp__*',captured[0])
-                self.assertEqual(captured[0][captured[0].index('--permission-prompt-tool')+1],'stdio')
-                self.assertEqual((control/'system.md').read_text(),'use native terminal')
-                self.assertNotIn('--settings',captured[0])
-                self.assertNotIn('--permission-mode',captured[0])
-                for option in ('--restricted','--tools','--allowedTools','--disallowedTools','--strict-mcp-config'):
-                    self.assertNotIn(option,captured[0])
-            finally:
-                (control/'stop').touch();thread.join(timeout=12)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(errors,[])
+        with patch.object(rs, 'root_paths', return_value=(self.base, project, control)), \
+                running_worker(control, program) as (thread, calls):
+            for index in range(2):
+                identifier=('00000000-0000-4000-8000-%012d'%index)
+                bridge.save(control/'inbox'/(identifier+'.json'),{'id':identifier,'text':'message '+str(index)})
+                stream = control/'stream.jsonl'
+                poll(lambda: stream.exists() and f'message {index}' in stream.read_text(),
+                     seconds=6, what=f'persistent worker input {index}')
+                self.assertTrue(thread.is_alive())
+            calls.assert_called_once()
+            args = calls.call_args.args[0]
+            results=[json.loads(line) for line in (control/'stream.jsonl').read_text().splitlines() if json.loads(line).get('type')=='result']
+            self.assertEqual([row['test_priority'] for row in results],['next','next'])
+            self.assertTrue(all(row['test_origin']=={'kind':'human'} for row in results))
+            self.assertIn('stream-json',args)
+            self.assertNotIn('--json-schema',args)
+            self.assertNotIn('mcp__*',args)
+            self.assertEqual(args[args.index('--permission-prompt-tool')+1],'stdio')
+            self.assertEqual((control/'system.md').read_text(),'use native terminal')
+            self.assertNotIn('--settings',args)
+            self.assertNotIn('--permission-mode',args)
+            for option in ('--restricted','--tools','--allowedTools','--disallowedTools','--strict-mcp-config'):
+                self.assertNotIn(option,args)
 
     def test_native_questions_plan_permissions_and_interrupt_use_control_protocol(self):
         project=self.base/'native-project';control=self.base/'native-control'
@@ -1585,7 +1632,7 @@ os.execv(provider, [provider, *command[2:]])
         (project/'CLAUDE.md').write_text('Rules loaded by Claude, not copied into the system prompt.')
         cfg={'root':'fixture','model':'','effort':'','session_id':None,'system_prompt':'',
              'mcp_url':'http://127.0.0.1:1/mcp/fixture','mcp_token':'fixture','tmux_session':'fixture'}
-        launch=self.base/'native-launch.json';bridge.save(launch,cfg)
+        bridge.save(control/'launch.json', cfg)
         program="""import json,sys
 for line in sys.stdin:
  e=json.loads(line)
@@ -1596,46 +1643,34 @@ for line in sys.stdin:
   print(json.dumps({'type':'control_request','request_id':tool,'request':{'subtype':'can_use_tool','tool_name':tool,'input':{'questions':[{'question':'Choose?','options':[{'label':'A'},{'label':'B'}]}]} if tool=='AskUserQuestion' else {'plan':'Plan text'} if tool=='ExitPlanMode' else {'command':'echo 42'}}}),flush=True)
  else:print(json.dumps({'type':'result','result':e['response']['response']}),flush=True)
 """
-        original=subprocess.Popen;captured=[];errors=[]
-        def fake(args,**kwargs):captured.append(args);return original([sys.executable,'-u','-c',program],**kwargs)
         def wait_for(predicate):
-            deadline=time.monotonic()+6
-            while time.monotonic()<deadline:
-                if predicate():return
-                time.sleep(.03)
-            self.fail('Native protocol event was not received')
-        def run():
-            try:rs.worker(launch)
-            except BaseException as error:errors.append(error)
-        with patch.object(rs,'root_paths',return_value=(self.base,project,control)),patch.object(rs,'alive',return_value=True),patch.object(rs.subprocess,'Popen',side_effect=fake):
-            thread=threading.Thread(target=run);thread.start()
-            try:
-                wait_for(lambda:wb.read(control/'session.json',{}).get('initialized'))
-                initial=wb.read(control/'session.json');pid=initial['cli_pid']
-                self.assertNotIn('--append-system-prompt-file',captured[0])
-                self.assertEqual((control/'system.md').read_text(),'')
-                self.assertEqual(initial['commands'][0]['name'],'compact')
-                for tool in ('AskUserQuestion','ExitPlanMode','Bash'):
-                    identifier=str(__import__('uuid').uuid4())
-                    rs.dispatch({'root':'fixture','op':'message','message':{'id':identifier,'text':tool}})
-                    wait_for(lambda:rs.native_request_path(control,tool).exists())
-                    response={'behavior':'allow','updatedInput':{'answers':{'Choose?':'B'}}} if tool=='AskUserQuestion' else {'behavior':'allow','updatedInput':{'plan':'Plan text'}} if tool=='ExitPlanMode' else {'behavior':'deny','message':'User declined'}
-                    rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':tool,'response':response})
-                    wait_for(lambda:wb.read(control/'session.json').get('phase')=='idle')
-                    self.assertEqual(rs.native_status(control,wb.read(control/'session.json'))['requests'],[])
-                for request in ({'subtype':'set_permission_mode','mode':'plan'},{'subtype':'interrupt'}):
-                    identifier=str(__import__('uuid').uuid4())
-                    rs.dispatch({'root':'fixture','op':'native_control','id':identifier,'request':request})
-                    wait_for(lambda:wb.read(control/'session.json').get('last_control_result',{}).get('id')==identifier)
-                state=wb.read(control/'session.json')
-                self.assertEqual(state['cli_pid'],pid);self.assertEqual(state['permission_mode'],'plan')
-                log=(control/'stream.jsonl').read_text()
-                self.assertIn('"Choose?": "B"',log);self.assertIn('User declined',log)
-                with self.assertRaisesRegex(ValueError,'已结束'):
-                    rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':'Bash','response':{}})
-            finally:
-                (control/'stop').touch();thread.join(timeout=12)
-        self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
+            poll(predicate, seconds=6, interval=.03, what='native protocol event')
+
+        with patch.object(rs, 'root_paths', return_value=(self.base, project, control)), \
+                patch.object(rs, 'alive', return_value=True), running_worker(control, program) as (_, calls):
+            wait_for(lambda:wb.read(control/'session.json',{}).get('initialized'))
+            initial=wb.read(control/'session.json');pid=initial['cli_pid']
+            self.assertNotIn('--append-system-prompt-file',calls.call_args.args[0])
+            self.assertEqual((control/'system.md').read_text(),'')
+            self.assertEqual(initial['commands'][0]['name'],'compact')
+            for tool in ('AskUserQuestion','ExitPlanMode','Bash'):
+                identifier=str(__import__('uuid').uuid4())
+                rs.dispatch({'root':'fixture','op':'message','message':{'id':identifier,'text':tool}})
+                wait_for(lambda:rs.native_request_path(control,tool).exists())
+                response={'behavior':'allow','updatedInput':{'answers':{'Choose?':'B'}}} if tool=='AskUserQuestion' else {'behavior':'allow','updatedInput':{'plan':'Plan text'}} if tool=='ExitPlanMode' else {'behavior':'deny','message':'User declined'}
+                rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':tool,'response':response})
+                wait_for(lambda:wb.read(control/'session.json').get('phase')=='idle')
+                self.assertEqual(rs.native_status(control,wb.read(control/'session.json'))['requests'],[])
+            for request in ({'subtype':'set_permission_mode','mode':'plan'},{'subtype':'interrupt'}):
+                identifier=str(__import__('uuid').uuid4())
+                rs.dispatch({'root':'fixture','op':'native_control','id':identifier,'request':request})
+                wait_for(lambda:wb.read(control/'session.json').get('last_control_result',{}).get('id')==identifier)
+            state=wb.read(control/'session.json')
+            self.assertEqual(state['cli_pid'],pid);self.assertEqual(state['permission_mode'],'plan')
+            log=(control/'stream.jsonl').read_text()
+            self.assertIn('"Choose?": "B"',log);self.assertIn('User declined',log)
+            with self.assertRaisesRegex(ValueError,'已结束'):
+                rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':'Bash','response':{}})
 
 
 class QuotaCheck(unittest.TestCase):

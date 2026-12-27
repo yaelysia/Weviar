@@ -9,22 +9,28 @@ import sys
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 
-from tests.ports import free_port
+from tests import wait_for
+from tests.ports import console_home, free_port, loopback_request, serve_http, serving
+
+
+def completed_copy(read, job, *, seconds, interval=.05):
+    def current():
+        return next(row for row in read()['jobs'] if row['id'] == job)
+
+    row = wait_for(current, lambda r: r['phase'] != 'running',
+                   seconds=seconds, interval=interval, what=f'copy {job}')
+    if row['phase'] != 'complete':
+        raise AssertionError(row)
+    return row
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
     @classmethod
     def serve(cls, test):
-        server = ThreadingHTTPServer(('127.0.0.1', 0), cls)
-        test.addCleanup(server.server_close)
-        # shutdown() would wait forever if the serving thread failed to start.
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        test.addCleanup(server.shutdown)
-        return f'http://127.0.0.1:{server.server_port}'
+        return serve_http(test, cls)
 
     def read_body(self):
         return self.rfile.read(int(self.headers['Content-Length']))
@@ -171,17 +177,13 @@ class NodeFixture:
         return '\n'.join(output) or '(no node or transfer output)'
 
     def request(self, method, path, body=None, headers=None, timeout=3):
-        conn = HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
-            conn.request(method, path, body, headers or {})
-            res = conn.getresponse()
-            return res.status, res.read()
+            status, data, _ = loopback_request(self.port, method, path, body, headers, timeout=timeout)
+            return status, data
         except (OSError, HTTPException) as error:
             if hasattr(error, 'add_note'):
                 error.add_note(f'{method} {path}, node exit={self.child.poll()}\n{self.diagnostics()}')
             raise
-        finally:
-            conn.close()
 
     def await_get(self, path, status, matches=lambda data: True):
         deadline = time.monotonic() + 12
@@ -212,6 +214,18 @@ class NodeFixture:
         if result['isError'] != error:
             raise AssertionError(result)
         return result['structuredContent']
+
+    def await_task(self, task, matches=lambda row: row['phase'] == 'complete', *,
+                   seconds=20, interval=.1, terminal=()):
+        def ready(row):
+            if matches(row):
+                return True
+            if row['phase'] in terminal:
+                raise AssertionError(row)
+            return False
+
+        return wait_for(lambda: self.mcp('get_task', {'task': task}), ready,
+                        seconds=seconds, interval=interval, what=f"task {task['id']}")
 
     def raw_action(self, op, token, *, timeout=3):
         return self.request(
@@ -266,8 +280,7 @@ class NodeFixture:
         (console_state / 'github-owner.json').write_text(json.dumps('synthetic-owner'),encoding='utf-8')
 
         import wevia_console
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'HOME':str(self.home), 'USERPROFILE':str(self.home)}):
+        with console_home(self.home):
             identity=wevia_console.Identity(console_state)
         self.cleanup(identity.close)
 
@@ -359,22 +372,18 @@ class NodeFixture:
         # A non-default port exercises descriptor routing on fresh and cached
         # connections without depending on the host's installed console.
         import dashboard
-        secure=dashboard.TLSConsoleServer(('127.0.0.1',0),identity)
-        secure.RequestHandlerClass=Component
-        component = ThreadingHTTPServer(('127.0.0.1', 0), Component)
-        self.cleanup(component.server_close)
-        identity.value['owner_port'] = component.server_port
-        identity.publish(secure.server_port)
-        self.cleanup(secure.server_close)
-        secure_thread=threading.Thread(target=secure.serve_forever,daemon=True);secure_thread.start()
-        self.cleanup(secure_thread.join);self.cleanup(secure.shutdown)
-
+        from contextlib import ExitStack
+        listeners = ExitStack()
+        self.cleanup(listeners.close)
+        secure = listeners.enter_context(dashboard.TLSConsoleServer(('127.0.0.1', 0), identity))
+        secure.RequestHandlerClass = Component
+        component = listeners.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Component))
         # server_close waits for the clients' handlers after both nodes exit.
         component.daemon_threads = False
-        worker = threading.Thread(target=component.serve_forever)
-        worker.start()
-        self.cleanup(worker.join)
-        self.cleanup(component.shutdown)
+        identity.value['owner_port'] = component.server_port
+        identity.publish(secure.server_port)
+        listeners.enter_context(serving(secure))
+        listeners.enter_context(serving(component))
         cli = self.home / 'fixture-claude'
         cli.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; else echo '{\"loggedIn\":true}'; fi\n",
                        encoding='utf-8')
@@ -1275,7 +1284,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(task['owner_device'],target_id)
         self.assertEqual(created['phase'],'waiting_event')
         self.assertEqual(self.mcp('wait_for_github_event',watch_args)['task'],task)
-        self.assertEqual(self.mcp('list_tasks',{'owner_device':target_id,'kind':'github'})['total'],1)
+        for kind in ('transfer', 'github'):
+            end = self.mcp('list_tasks', {'owner_device': target_id, 'kind': kind, 'cursor': 1})
+            self.assertEqual((end['total'], end['tasks'], end['next_cursor']), (1, [], None))
+        self.assertIn('error', self.mcp('get_task', {'task': {**task, 'owner_account': 'wrong'}}, error=True))
         self.assertEqual(self.mcp('get_task',{'task':task})['record']['matched'],0)
         import uuid
         delivery=str(uuid.uuid4())
@@ -1362,13 +1374,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         try:
             self.mcp('write_terminal', {**session, 'input': "pwd > panel-cwd.txt\r"})
             marker = directory / 'panel-cwd.txt'
-            deadline = time.monotonic() + 6
-            while time.monotonic() < deadline:
-                if marker.exists() and marker.read_text().strip() == str(directory):
-                    break
-                time.sleep(.05)
-            else:
-                self.fail('终端未在项目登记的远端目录中执行')
+            wait_for(lambda: marker.exists() and marker.read_text().strip() == str(directory),
+                     seconds=6, what='终端在登记的远端项目目录中执行')
         finally:
             self.mcp('close_terminal', session)
 
@@ -1398,14 +1405,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         try:
             self.assertIn('error', self.mcp('read_terminal', {**binding, 'session_id': session}, error=True))
             self.assertTrue(self.mcp('write_terminal', {**terminal, 'input': "printf 'PTY-%s\\n' READY\r"})['accepted'])
-            deadline = time.monotonic() + 12
-            while time.monotonic() < deadline:
-                screen = self.mcp('read_terminal', terminal)
-                if 'PTY-READY' in screen['text']:
-                    break
-                time.sleep(.1)
-            else:
-                self.fail(screen)
+            wait_for(lambda: self.mcp('read_terminal', terminal), lambda row: 'PTY-READY' in row['text'],
+                     interval=.1, what='PTY-READY')
             resized = self.mcp('call_capability', {'id': 'terminal.session.resize',
                                'arguments': {**terminal, 'rows': 28, 'cols': 90}})
             self.assertTrue(resized['accepted'])
@@ -1414,15 +1415,6 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             self.assertTrue(any(row['id'] == session for row in self.mcp('list_terminals', binding)['sessions']))
         finally:
             self.mcp('close_terminal', terminal)
-
-        def wait(task, condition):
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                result = self.mcp('get_task', {'task': task})
-                if condition(result):
-                    return result
-                time.sleep(.1)
-            self.fail(result)
 
         gate = target.home / 'm2-release'
         args = {**binding, 'cwd': str(target.home), 'request_id': uuid.uuid4().hex,
@@ -1434,7 +1426,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             self.assertEqual(task['owner_device'], device)
             self.assertEqual(task['id'], args['request_id'])
             self.assertNotIn('connection', task)
-            wait(task, lambda row: row['phase'] == 'running')
+            self.await_task(task, lambda row: row['phase'] == 'running')
             self.assertEqual(self.mcp('start_background_command', args)['task'], task)
             self.assertIn('error', self.mcp('start_background_command', {**args, 'command': 'exit 0'}, error=True))
             self.reap()
@@ -1445,7 +1437,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             self.assertNotEqual(new_connection, connection)
             self.assertIn('error', self.mcp('cancel_task', {'task': task, 'connection': connection}, error=True))
             gate.touch()
-            result = wait(task, lambda row: row['phase'] == 'complete')
+            result = self.await_task(task)
             self.assertEqual(result['record']['exit_code'], 0)
             page = self.mcp('get_task_output', {'task': task, 'limit': 7, 'format': 'base64'})
             self.assertEqual(base64.b64decode(page['data']), b'started')
@@ -1459,9 +1451,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                 'device': device, 'connection': new_connection, 'cwd': str(target.home),
                 'request_id': uuid.uuid4().hex, 'command': '/bin/sleep 60', 'timeout_seconds': 70})['task']
             try:
-                wait(other, lambda row: row['phase'] == 'running')
+                self.await_task(other, lambda row: row['phase'] == 'running')
                 self.assertTrue(self.mcp('cancel_task', {'task': other, 'connection': new_connection})['accepted'])
-                self.assertEqual(wait(other, lambda row: row['phase'] == 'cancelled')['phase'], 'cancelled')
+                self.await_task(other, lambda row: row['phase'] == 'cancelled')
             finally:
                 target.mcp('cancel_task', {'task': other})
         finally:
@@ -1581,15 +1573,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertFalse((self.home/'terminal-fixture/codex-tasks'/task['id']).exists())
 
         def wait(predicate):
-            end=time.monotonic()+20
-            while time.monotonic()<end:
-                result=self.mcp('get_task',{'task':task})
-                if predicate(result):
-                    return result
-                if result['phase'] in ('complete','cancelled','error','unknown'):
-                    self.fail(result)
-                time.sleep(.1)
-            self.fail(result)
+            return self.await_task(task, predicate, terminal=('complete','cancelled','error','unknown'))
+
         try:
             question=wait(lambda r:r['phase']=='waiting_input')['record']['pending'][0]
             self.assertEqual(self.mcp('delegate_to_codex',args)['task'],task)
@@ -1685,13 +1670,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             import unicodedata
             expected = unicodedata.normalize('NFD', expected).casefold()
         self.assertEqual(record['source_identity'], ['sftp:' + bound['source'], expected])
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            row = next(row for row in self.mcp('list_transfers', {'device': 'local'})['jobs'] if row['id'] == job)
-            if row['phase'] != 'running':
-                break
-            time.sleep(.05)
-        self.assertEqual(row['phase'], 'complete', row.get('error'))
+        completed_copy(lambda: self.mcp('list_transfers', {'device': 'local'}), job, seconds=20)
         self.assertGreater(len(handshakes.read_text().splitlines()), 1)
         self.assertEqual((destination / 'source.bin').read_bytes(), payload)
         self.assertEqual(remote_file.read_bytes(), payload)
@@ -1726,12 +1705,6 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         (self.home / 'rclone.conf').write_text('[local]\ntype = local\ncopy_links = true\n')
         job = action(action='storage-copy', source={'source': 'local', 'path': str(upload)},
                      destination={**bound, 'path': str(directory)}, directory=True)['job']
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            row = next(row for row in action(action='storage-status')['jobs'] if row['id'] == job)
-            if row['phase'] != 'running':
-                break
-            time.sleep(.05)
-        self.assertEqual(row['phase'], 'complete', row.get('error'))
+        completed_copy(lambda: action(action='storage-status'), job, seconds=30)
         self.assertEqual(len(list((directory / upload.name).glob('*.txt'))), 128)
         self.assertFalse((self.home / 'ssh.helper').exists(), 'custom local options require the Rclone path')

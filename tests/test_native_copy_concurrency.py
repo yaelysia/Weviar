@@ -8,7 +8,8 @@ import threading
 import time
 import unittest
 
-from tests.test_native_http import NodeFixture
+from tests import wait_for
+from tests.test_native_http import NodeFixture, completed_copy
 
 
 def copy_request(source, destination, *, source_device='local', target_device='local', directory=False):
@@ -51,10 +52,11 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         self.assertEqual(status, 200, result)
         return result
 
-    def rejected(self, request, message):
+    def rejected(self, request, message, *, conflict=False):
         status, result = self.call(request)
         self.assertEqual(status, 400, result)
         self.assertIn(message, result['error'])
+        self.assertIs(result.get('copy_conflict', False), conflict)
 
     def jobs(self):
         return {row['id']: row['phase'] for row in self.accepted({'action': 'storage-status'})['jobs']}
@@ -70,6 +72,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
             replies = sorted(pool.map(submit, (first, second)), key=lambda item: item[0])
         self.assertEqual([status for status, _ in replies], [200, 400], replies)
         self.assertIn(message, replies[1][1]['error'])
+        self.assertIs(replies[1][1].get('copy_conflict'), True)
         return replies[0][1]['job']
 
     def test_concurrent_requests_reserve_distinct_slots_and_keep_live_history(self):
@@ -90,9 +93,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         for action in ('update-install', 'node-restart'):
             self.rejected({'action': action}, '复制操作结束')
         self.accepted({'action': 'storage-cancel', 'job': second})
-        deadline = time.monotonic() + 10
-        while self.jobs()[second] == 'running' and time.monotonic() < deadline:
-            time.sleep(.05)
+        wait_for(self.jobs, lambda rows: rows[second] != 'running', seconds=10, what='cancel second copy')
         jobs = self.jobs()
         self.assertEqual((jobs[first], jobs[second]), ('running', 'cancelled'))
         self.rejected({'action': 'update-install'}, '复制操作结束')
@@ -103,6 +104,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         child = self.root / 'left' / source.name / 'child' / 'item'
         child.touch()
         self.accepted(copy_request(source, self.root / 'left', directory=True))
+        self.rejected(copy_request(source, source, directory=True), '源和目标重叠')
         # The running target is left/source. Overlap is component-aware in
         # both directions, including a new write into the running source.
         parent_name = self.root / 'third' / 'left'
@@ -113,14 +115,14 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
                          (child, self.root / 'third'),
                          (child, source)]:
             with self.subTest(source=src.name, target=dst.name):
-                self.rejected(copy_request(src, dst, directory=src.is_dir()), '正在进行的复制任务重叠')
+                self.rejected(copy_request(src, dst, directory=src.is_dir()), '正在进行的复制任务重叠', conflict=True)
         unrelated = self.root / 'right' / 'item'
         unrelated.touch()
-        self.rejected(copy_request(unrelated, source), '重叠')
+        self.rejected(copy_request(unrelated, source), '重叠', conflict=True)
         if os.name == 'nt':
             case_variant = self.root / 'third' / source.name.upper()
             case_variant.mkdir()
-            self.rejected(copy_request(case_variant, self.root / 'LEFT', directory=True), '重叠')
+            self.rejected(copy_request(case_variant, self.root / 'LEFT', directory=True), '重叠', conflict=True)
 
     @unittest.skipUnless(os.name == 'posix', 'uses a POSIX control character and directory symlinks')
     def test_encoded_reservations_use_rclone_physical_names_and_follow_alias_parents(self):
@@ -134,9 +136,7 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         raw = self.root / 'source' / 'note\nfile'
         raw.write_bytes(b'encoded file')
         job = self.accepted(copy_request(self.root / 'source' / 'note␊file', self.root / 'right'))['job']
-        until = time.monotonic() + 10
-        while self.jobs()[job] == 'running' and time.monotonic() < until:
-            time.sleep(.05)
+        wait_for(self.jobs, lambda rows: rows[job] != 'running', seconds=10, what='copy encoded name')
         self.assertEqual(self.jobs()[job], 'complete')
         self.assertEqual((self.root / 'right' / raw.name).read_bytes(), raw.read_bytes())
 
@@ -150,36 +150,31 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         self.rejected(copy_request('folder?', self.root / 'custom-shortcut',
                                    source_device='remote/linked', directory=True), '源和目标重叠')
 
+    def started_receipt(self, path):
+        return wait_for(lambda: json.loads(path.read_bytes()), lambda row: row.get('started'),
+                        seconds=8, what='copy worker startup')
+
     def test_cloud_direction_and_old_receipts(self):
         (self.root / 'cloud' / 'other').touch()
         self.accepted(copy_request(self.large, '', target_device='remote/fixture'))
         self.rejected(copy_request('other', self.root / 'right', source_device='remote/fixture'),
-                      '云盘 fixture')
+                      '云盘 fixture', conflict=True)
         # Rewrite only the receipt format of this running worker. It still owns
         # its lock, exactly as an existing worker would after a node upgrade.
         job, = self.jobs()
         path = self.folder / job / 'job.json'
-        deadline = time.monotonic() + 8
-        while True:
-            row = json.loads(path.read_bytes())
-            if row.get('started'):
-                break
-            self.assertLess(time.monotonic(), deadline, 'copy worker did not start')
-            time.sleep(.05)
+        row = self.started_receipt(path)
         del row['source_identity'], row['target_identity']
         temp = path.with_suffix('.tmp')
         temp.write_text(json.dumps(row), encoding='utf-8')
         temp.replace(path)
-        self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径')
+        self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径', conflict=True)
         self.assertEqual(self.jobs(), {job: 'running'})
 
     def test_live_worker_keeps_reservation_and_can_cancel_without_a_readable_receipt(self):
         job = self.accepted(copy_request(self.large, self.root / 'left'))['job']
         path = self.folder / job / 'job.json'
-        deadline = time.monotonic() + 8
-        while not json.loads(path.read_bytes()).get('started'):
-            self.assertLess(time.monotonic(), deadline, 'copy worker did not start')
-            time.sleep(.05)
+        self.started_receipt(path)
         for broken in (b'{', b'{}', b'{"phase":"unknown"}', None):
             with self.subTest(receipt=broken):
                 if broken is None:
@@ -187,13 +182,10 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
                 else:
                     path.write_bytes(broken)
                 self.assertEqual(self.jobs(), {job: 'running'})
-                self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径')
+                self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径', conflict=True)
                 self.rejected({'action': 'update-install'}, '复制操作结束')
         self.accepted({'action': 'storage-cancel', 'job': job})
-        deadline = time.monotonic() + 10
-        while self.jobs().get(job) == 'running':
-            self.assertLess(time.monotonic(), deadline, 'worker did not cancel')
-            time.sleep(.05)
+        wait_for(self.jobs, lambda rows: rows.get(job) != 'running', seconds=10, what='worker cancellation')
         self.assertEqual(self.jobs().get(job), 'cancelled')
 
 
@@ -234,14 +226,7 @@ class NativeLocalConfigurationTest(NodeFixture, unittest.TestCase):
             config.write_text(f'[local]\ntype = local\nencoding = {encoding}\n')
         self.assertEqual(names(), [display_name])
         job = accepted(copy_request(folder / display_name, destination))['job']
-        deadline = time.monotonic() + 12
-        while True:
-            row = next(j for j in accepted({'action': 'storage-status'})['jobs'] if j['id'] == job)
-            if row['phase'] != 'running':
-                break
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(.05)
-        self.assertEqual(row['phase'], 'complete', row)
+        completed_copy(lambda: accepted({'action': 'storage-status'}), job, seconds=12)
         self.assertEqual((destination / disk_name).read_bytes(), b'local config fixture')
         if not from_env:
             config.write_text('')

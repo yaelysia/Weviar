@@ -9,10 +9,6 @@ from contextvars import ContextVar
 import json
 import hashlib
 import hmac
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import os
 from pathlib import Path
 import re
@@ -27,9 +23,9 @@ import threading
 import tempfile
 import time
 import uuid
-import zlib
 
 import bridge
+from wevia_platform import fcntl
 import subscription
 import project_context
 import live_updates as live
@@ -482,43 +478,29 @@ def rpc(project_id, op, **values):
         return remote_session.dispatch({'root': current['remote_root'], 'control_id': current.get('control_id'),
                                         'op': op, **values})
     import local_rpc
-    delegated=local_rpc.request(project_id,op,values)
-    if delegated is not None:return delegated['result']
     if op in ('message', 'message_status'):
         channel = live.control_channel(project_id)
-        if channel and (channel.status or {}).get('rpc_api_version',0) >= 7 and channel.frames.empty():
-            return channel.roundtrip({'op':op,**values}, timeout=30)
-    if op.startswith('project_sync_'):
-        channel=live.control_channel(project_id)
-        if channel is None or (channel.status or {}).get('rpc_api_version',0)<4:
+        if channel and (channel.status or {}).get('rpc_api_version', 0) >= 7 and channel.frames.empty():
+            return channel.roundtrip({'op': op, **values}, timeout=30)
+    elif required := local_rpc.broker_version(op, values):
+        delegated = local_rpc.request(project_id, op, values)
+        if delegated is not None:
+            return delegated['result']
+        channel = live.control_channel(project_id)
+        if channel is not None and (required == 1 or (channel.status or {}).get('rpc_api_version', 0) >= required):
+            request = {'op': op, **values}
+            if op == 'capture' or op.startswith('project_sync_'):
+                return channel.roundtrip(request, timeout=90)
+            return channel.roundtrip(request)
+        if op.startswith('project_sync_'):
             raise subprocess.SubprocessError('项目同步连接正在恢复')
-        return channel.roundtrip({'op':op,**values},timeout=90)
-    if op in ('control_roundtrip','runtime_settings','capture','release') or (op=='git_sync_action' and values.get('action') in ('check','describe')):
-        channel=live.control_channel(project_id)
-        min_version = 3 if op in ('capture', 'git_sync_action') else 2
-        if op == 'capture' and values.get('worktree') is not None:
-            min_version = 6
-        if channel is not None and (op in ('control_roundtrip','runtime_settings') or (channel.status or {}).get('rpc_api_version',0)>=min_version):
-            return channel.roundtrip({'op':op,**values},timeout=90) if op=='capture' else channel.roundtrip({'op':op,**values})
-    message = {'root': state(project_id)['remote_root'], 'op': op, 'control_id': state(project_id).get('control_id'), **values}
-    message['_source'] = (ROOT / 'remote_session.py').read_text(encoding='utf-8')
-    if op in ('session_operation','task_output','runtime_settings','control_roundtrip','recover_workbench_mcp'):
-        message['_features_source'] = (ROOT / 'native_features.py').read_text(encoding='utf-8')
-    if op=='message' and values['message'].get('attachments'):
-        message['_attachments_source'] = (ROOT / 'attachments.py').read_text(encoding='utf-8')
-    if op in ('capture','sync_apply') or op.startswith('git_sync_'):message['_git_source']=(ROOT/'git_history.py').read_text(encoding='utf-8')
-    if op.startswith('cli_update_'):message['_updates_source'] = (ROOT / 'cli_updates.py').read_text(encoding='utf-8')
-    bootstrap = ("import json,sys; x=json.load(sys.stdin); source=x.pop('_source'); "
-                 "import types; m=types.ModuleType('native_features'); exec(x.pop('_features_source',''),m.__dict__); sys.modules['native_features']=m; "
-                 "a=types.ModuleType('attachments'); exec(x.pop('_attachments_source',''),a.__dict__); sys.modules['attachments']=a; "
-                 "u=types.ModuleType('cli_updates'); exec(x.pop('_updates_source',''),u.__dict__); sys.modules['cli_updates']=u; "
-                 "g=types.ModuleType('git_history'); exec(x.pop('_git_source',''),g.__dict__); sys.modules['git_history']=g; "
-                 "scope={'__name__':'remote_session'}; exec(compile(source,'remote_session.py','exec'),scope); "
-                 "print(json.dumps(scope['dispatch'](x),ensure_ascii=False))")
+    current = state(project_id)
+    message = {'root': current['remote_root'], 'op': op, 'control_id': current.get('control_id'),
+               **values, **live.worker_sources(ROOT, op, values)}
     try:
         transport=live.control_ssh() if op in ('control_roundtrip','runtime_settings','recover_workbench_mcp') else bridge.SSH
         if op.startswith('git_sync_'):transport=[*transport,'-C']
-        result = bridge.command(transport + [config(project_id)['host'], 'python3 -c ' + shlex.quote(bootstrap)],
+        result = bridge.command(transport + [config(project_id)['host'], 'python3 -c ' + shlex.quote(live.SINGLE)],
                                 data=json.dumps(message, ensure_ascii=False).encode(), timeout=180 if op.startswith('git_sync_') else 90 if op in ('capture','cli_update_health','cli_update_models') else 45 if op.startswith('cli_update_') or op=='runtime_settings' else 30)
     except subprocess.TimeoutExpired:
         raise subprocess.SubprocessError('SSH ' + op + ' 请求超时，正在重新连接') from None
@@ -1121,13 +1103,11 @@ def _start_remote(project_id):
         mcp_url = f'http://127.0.0.1:{FORWARD_PORT}/mcp/{project_id}'
     binding = (sessions.route_info(project_id) or {}).get('weviar_project') if NODE_STATE else None
     update_state(project_id, phase='starting', error=None)
-    result = rpc(project_id, 'start', id=project_id, source=(ROOT / 'remote_session.py').read_text(),
+    result = rpc(project_id, 'start', id=project_id,
         model=selection.get('model'), effort=selection.get('effort'), session_id=None if s.get('fresh_session') else s.get('session_id'),
         permission_mode=s.get('launch_permission') or ((s.get('native') or {}).get('permission_mode') if not s.get('fresh_session') else None),
         new_session_id=s.get('session_id') if s.get('fresh_session') else None,
         session_name=sessions.launch_title(project_id), system_prompt=c['system_prompt'],
-        features_source=(ROOT / 'native_features.py').read_text(encoding='utf-8'),
-        sync_source=(ROOT / 'sync_runtime.py').read_text(encoding='utf-8'),
         mcp_url=mcp_url,
         mcp_token=token(project_id),
         weviar_project=binding, native_cwd=native_cwd,
@@ -1332,17 +1312,9 @@ def _parse_stream(project_id):
             if not s.get('turn_tool_ids'):
                 apply(turn_tool_ids=[identifier])
 
+    import remote_session
     with path.open('rb') as stream:
-        stream.seek(offset)
-        while True:
-            line = stream.readline()
-            if not line or not line.endswith(b'\n'):
-                break
-            offset = stream.tell()
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
+        for _, offset, event in remote_session.records(stream, offset):
             kind = event.get('type')
             if kind == 'rate_limit_event':
                 apply(last_rate_limit=event.get('rate_limit_info', {}), turn_rate_limit=event.get('rate_limit_info', {}),
@@ -1425,6 +1397,51 @@ def _parse_stream(project_id):
 
     if checkpoint:journal.unlink(missing_ok=True)
     activity.scan(project_id)
+
+
+def apply_frame(route, frame):
+    """Publish status only after writing its log bytes. Ignore a replaced worker's status."""
+    with LOCK:
+        base = folder(route)
+        previous = state(route)
+        data = frame['chunk']
+        start = previous.get('stream_offset', 0)
+        if frame['offset'] != start + len(data):
+            raise ValueError('会话日志偏移不一致')
+        if data:
+            with (base/'stream.jsonl').open('a+b') as output:
+                if output.tell() < start:
+                    raise ValueError('本地会话日志短于已保存偏移')
+                # A crash can persist bytes before state.json advances.
+                output.seek(start)
+                present = output.read(len(data))
+                if not data.startswith(present):
+                    raise ValueError('本地与云端日志内容不一致')
+                output.write(data[len(present):])
+
+        expected = previous.get('expected_native_generation')
+        native, remote = frame.get('native', {}), frame['state']
+        if expected and native.get('generation') != expected:
+            update_state(route, stream_offset=frame['offset'])
+            return False
+        update = dict(stream_offset=frame['offset'], connected=True, tmux_session=remote.get('tmux_session'),
+                      cli_exit_code=remote.get('returncode'), stderr=frame['stderr'], connection_error=None,
+                      last_poll_at=now(), cli_alive=frame['alive'], native=native,
+                      stream_transport='local' if NODE_STATE else 'ssh_stream')
+        if expected:
+            update['expected_native_generation'] = None
+        recovery = previous.get('connection_recovery') or {}
+        if recovery.get('status') in ('connecting', 'retrying'):
+            update['connection_recovery'] = {**recovery, 'status':'recovered', 'recovered_at':now(), 'retry_at':None}
+        if native.get('requests') and not previous.get('quota_wait'):
+            update['phase'] = 'waiting_input'
+        elif previous.get('phase') == 'starting' and native.get('initialized'):
+            update['phase'] = remote.get('phase', 'idle')
+        if previous.get('phase') == 'error' and str(previous.get('error', '')).startswith('SSH '):
+            update.update(phase=remote.get('phase', 'idle'), error=None)
+        update_state(route, **update)
+        _parse_stream(route)
+    return True
 
 
 def watch(project_id):
@@ -1514,74 +1531,40 @@ def watch(project_id):
                 if feed is None:
                     recovery=state(project_id).get('connection_recovery') or {}
                     if recovery.get('status')=='retrying':update_state(project_id,connection_recovery={**recovery,'status':'connecting'})
-                    feed = live.RemoteFollow(project_id, state(project_id).get('stream_offset',0), wake)
-                value = feed.next(timeout=.25)
-                if value is None:
-                    if state(project_id).get('native', {}).get('input_delivery_version') == 2 and time.monotonic() >= next_receipts:
-                        receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
-                        next_receipts = time.monotonic() + 1
-                    if time.monotonic() >= next_quota:
-                        check_quota_in_background(project_id)
-                        next_quota = time.monotonic()+1
+                    feed = live.subscribe(project_id, state(project_id), wake)
+                frame = next(feed)
+                if frame and not apply_frame(project_id, frame):
                     continue
-                s = state(project_id)
-                data = zlib.decompress(base64.b64decode(value['chunk']))
-                if value['offset'] != s.get('stream_offset', 0) + len(data):
-                    raise ValueError('会话日志偏移不一致')
-                if data:
-                    log = folder(project_id) / 'stream.jsonl'
-                    with log.open('a+b') as output:
-                        start = value['offset'] - len(data)
-                        size = output.tell()
-                        if size < start:raise ValueError('本地会话日志短于已保存偏移')
-                        # A crash can persist bytes before state.json advances.
-                        output.seek(start)
-                        present = output.read(len(data))
-                        if not data.startswith(present):raise ValueError('本地与云端日志内容不一致')
-                        output.write(data[len(present):])
-                expected=s.get('expected_native_generation')
-                if expected and value.get('native',{}).get('generation')!=expected:
-                    update_state(project_id,stream_offset=value['offset'])
-                    continue
-                if expected:update_state(project_id,expected_native_generation=None)
-                if value['alive']:awaiting_start = False
-                update_state(project_id, stream_offset=value['offset'], connected=True,
-                             tmux_session=value['state'].get('tmux_session'), cli_exit_code=value['state'].get('returncode'),
-                             stderr=value['stderr'], connection_error=None, last_poll_at=now(), cli_alive=value['alive'],
-                             native=value.get('native',{}), stream_transport='ssh_stream')
-                recovery=s.get('connection_recovery') or {}
-                if recovery.get('status') in ('connecting','retrying'):
-                    update_state(project_id,connection_recovery={**recovery,'status':'recovered','recovered_at':now(),'retry_at':None})
-                if value.get('native',{}).get('requests') and not state(project_id).get('quota_wait'):
-                    update_state(project_id,phase='waiting_input')
-                elif s.get('phase')=='starting' and value.get('native',{}).get('initialized'):
-                    update_state(project_id,phase=value['state'].get('phase','idle'))
-                if s.get('phase') == 'error' and str(s.get('error', '')).startswith('SSH '):
-                    update_state(project_id, phase=value['state'].get('phase', 'idle'),
-                                 error=None, connection_error=None)
-                parse_stream(project_id)
-                if value.get('native', {}).get('input_delivery_version') == 2 and (not value['alive'] or time.monotonic() >= next_receipts):
-                    receipt_cursor = refresh_input_receipts(project_id, receipt_cursor if value['alive'] else '',
-                                                            stopped=not value['alive'])
-                    # A stopped worker has no next tick. Finish this pass in
-                    # bounded requests before closing the output subscription.
-                    while not value['alive'] and receipt_cursor:
+                if frame and frame['alive']:
+                    awaiting_start = False
+                stopped = bool(frame and not frame['alive'])
+                current = state(project_id)
+                if (current.get('native', {}).get('input_delivery_version') == 2
+                        and (stopped or time.monotonic() >= next_receipts)):
+                    receipt_cursor = refresh_input_receipts(project_id, '' if stopped else receipt_cursor, stopped=stopped)
+                    # A stopped worker has no next tick. Finish this pass in bounded requests.
+                    while stopped and receipt_cursor:
                         receipt_cursor = refresh_input_receipts(project_id, receipt_cursor, stopped=True)
-                    if not value['alive']:
+                    if stopped:
                         update_state(project_id, input_receipts_pending=False)
                     next_receipts = time.monotonic() + 1
-                # Drain native progress before deciding to add a continuation.
-                check_quota_in_background(project_id)
-                waiting = state(project_id).get('quota_wait')
-                pending = any(outbox.glob('*.json')) and state(project_id).get('phase') != 'stopping'
-                if not waiting and not pending and not value['alive'] and value['eof'] and value['state'].get('phase') not in ('starting', 'not_started'):
-                    remote = value['state']
-                    failure = remote.get('error') or value.get('native', {}).get('initialize_error')
+                if frame or time.monotonic() >= next_quota:
+                    # Drain native progress before deciding to add a continuation.
+                    check_quota_in_background(project_id)
+                    next_quota = time.monotonic() + 1
+                if not frame:
+                    continue
+                latest = state(project_id)
+                if latest.get('quota_wait') or (latest.get('phase') != 'stopping' and any(outbox.glob('*.json'))):
+                    continue
+                remote = frame['state']
+                if remote.get('phase') == 'not_started':
+                    update_state(project_id, phase='stopped', connected=False)
+                    return
+                if stopped and frame['eof'] and remote.get('phase') != 'starting':
+                    failure = remote.get('error') or frame.get('native', {}).get('initialize_error')
                     update_state(project_id, phase=remote['phase'], connected=False,
                                  error=str(failure)[:2048] if remote['phase']=='error' and failure else None)
-                    return
-                if not waiting and not pending and value['state'].get('phase') == 'not_started':
-                    update_state(project_id, phase='stopped', connected=False)
                     return
             except (subprocess.SubprocessError, OSError) as error:
                 if feed is not None:
@@ -1881,35 +1864,14 @@ def apply_changes(project_id):
     return [row['path'] for row in plan['files']]
 
 
-def standalone_overview(project_id):
-    import project_sync
-    import sync_tasks
-    import cloud_changes
-    import cache_manager
-    return {
-        'sync_waiting_message_ids':[p.stem for p in (folder(project_id)/'outbox').glob('*.json') if read(p, {}).get('sync_before')],
-        'changes':read(folder(sessions.project_id(project_id))/'changes.json', []),
-        'local_changes':local_changes.for_view(project_id), 'sync_task':sync_tasks.latest(project_id),
-        'cloud_diff':cloud_changes.status(project_id), 'project_sync':project_sync.status(project_id),
-        'cache_management':cache_manager.status(project_id), 'sync':sync_merge.current(sessions.project_id(project_id)),
-    }
-
-
 def overview(project_id):
-    import updater
     import session_service
-    import model_catalog
-    import usage_ledger
-    return {'id': project_id, 'config': config(project_id), 'state': state(project_id),
-            'messages': activity.with_input_receipts(project_id,messages(project_id)),
-            'jobs': [] if NODE_STATE else [{k:v for k,v in row.items() if k!='result'} for row in jobs(project_id)],
-            'pending_message_ids': [p.stem for p in (folder(project_id) / 'outbox').glob('*.json')],
-            'awaiting_cli_ids':[p.name for p in (folder(project_id)/'awaiting-cli').glob('*')],
-            **({} if NODE_STATE else standalone_overview(project_id)),
-            'usage_ledger':usage_ledger.cached(), 'activity':session_service.session_activity(project_id),
-            'context': read(folder(project_id)/'context.json'), 'runtime': read(folder(project_id)/'runtime.json'),
-            'github_watches': github_watches(project_id),
-            'updates': updater.status(project_id), 'model_catalog':model_catalog.status(project_id), 'now': now()}
+    with read_scope():
+        fields = {key: load() for key, _, load in session_service.view_files(project_id)}
+        return {'id': project_id, **fields, **session_service.metadata(project_id),
+                'messages': activity.with_input_receipts(project_id, messages(project_id)),
+                'jobs': session_service.job_summaries(project_id),
+                'github_watches': github_watches(project_id), 'now': now()}
 
 
 def restore_watchers():

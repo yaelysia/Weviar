@@ -26,7 +26,7 @@ const confirmed = peer => recent(peer?.confirmed_at) && channelNames[peer?.confi
 const keyFor = tab => tab.kind + ':' + tab.endpoint;
 
 let snapshot;
-let devices = new Map();
+let devices = new Map(), orderedDevices;
 let reading;
 let operation = '';
 let exitStatus = '';
@@ -46,19 +46,12 @@ const sessionPanels = new Map();
 const trails = {};
 let arrival = '';
 
-function readLayout() {
-    const state = {active: HOME, all: true, selected: '', tab: 'overview', part: '', setting: 'members', run: ''};
-    try {
-        const saved = JSON.parse(localStorage.getItem(STORE));
-        if (typeof saved?.selected === 'string') state.selected = saved.selected;
-    } catch { /* 没有保存过。 */ }
-    return state;
-}
-
-const layout = readLayout();
+const savedDevice = WeviarUI.prefs.load(STORE)?.selected;
+const layout = {active: HOME, all: true, selected: typeof savedDevice === 'string' ? savedDevice : '',
+    tab: 'overview', part: '', setting: 'members', run: ''};
 
 function saveLayout() {
-    try { localStorage.setItem(STORE, JSON.stringify({selected: layout.selected})); } catch { /* 隐私模式下不保存。 */ }
+    WeviarUI.prefs.save(STORE, {selected: layout.selected});
 }
 
 function readAddress(hash) {
@@ -125,18 +118,7 @@ function selectDevice(endpoint, tab = 'overview', part = '') {
 }
 
 /* 元素 */
-function create(tag, text, className) {
-    const element = document.createElement(tag);
-    if (text) element.textContent = text;
-    if (className) element.className = className;
-    return element;
-}
-
-function el(tag, cls, ...children) {
-    const node = create(tag, '', cls);
-    node.append(...children.filter(child => child != null && child !== false));
-    return node;
-}
+const {create, make: el, button, btn, link} = WeviarUI;
 const txt = (value, cls = '') => create('span', String(value), cls);
 const small = (value, cls = '') => create('small', String(value), cls);
 const rowCell = (value, cls = '') => el('td', cls, value);
@@ -173,20 +155,6 @@ function updateList(id, values, build) {
     if (key) root.querySelector(key)?.focus({preventScroll: true});
 }
 
-function button(label, callback, className = '') {
-    const element = create('button', label, className);
-    element.type = 'button';
-    element.addEventListener('click', callback);
-    return element;
-}
-const btn = (label, callback, kind = '') => button(label, callback, ('btn ' + kind).trim());
-
-function link(href, cls, ...children) {
-    const node = el('a', cls, ...children);
-    node.href = href;
-    return node;
-}
-
 const resourceBytes = value => WeviarUI.size(value);
 const speedText = value => WeviarUI.rate(value) || '未知';
 
@@ -202,13 +170,13 @@ async function copyValue(value, fallback) {
 }
 
 /* 设备。成员名册决定有哪些设备，目录和检查结果只补充资料。 */
-function findPeer(endpoint) {
-    return snapshot?.peers.find(peer => peer.endpoint === endpoint);
-}
+const {byEndpoint, rowsById} = WeviarUI;
+const findPeer = endpoint => byEndpoint(snapshot?.peers).get(endpoint);
+const storageSource = id => rowsById(snapshot?.storage_devices).get(id === LOCAL ? LOCAL : 'peer/' + id);
 
 function indexDevices(panel) {
     const directory = new Map((panel.directory || []).map(device => [device.id, device]));
-    const peers = new Map(panel.peers.map(peer => [peer.endpoint, peer]));
+    const peers = byEndpoint(panel.peers);
     const rows = new Map();
     for (const member of panel.mesh?.members || []) {
         const id = member.endpoint;
@@ -222,6 +190,7 @@ function indexDevices(panel) {
         const known = directory.get(peer.endpoint) || peer.result?.node || peer.last_node;
         rows.set(peer.endpoint, {...known, id: peer.endpoint, name: known?.name || peer.name || peer.endpoint.slice(0, 12)});
     }
+    orderedDevices = null;
     return rows;
 }
 
@@ -230,17 +199,16 @@ function sharedDevice(endpoint) {
 }
 
 function clearChangedConnections(previous, next) {
-    const peers = new Map(next.peers.map(peer => [peer.endpoint, peer]));
-    const connections = new Map((next.storage_devices || []).map(source => [source.id, source.connection]));
-    const oldConnections = new Map((previous?.storage_devices || []).map(source => [source.id, source.connection]));
+    const peers = byEndpoint(next.peers), connections = rowsById(next.storage_devices);
+    const oldConnections = rowsById(previous?.storage_devices);
     const generations = new Map((next.mesh?.members || []).map(member => [member.endpoint, member]));
     const stale = new Set((previous?.mesh?.members || []).filter(member =>
         member.incarnation !== generations.get(member.endpoint)?.incarnation
         || member.member !== generations.get(member.endpoint)?.member).map(member => member.endpoint));
     for (const peer of previous?.peers || []) {
         const current = peers.get(peer.endpoint);
-        const oldConnection = peer.connection || oldConnections.get('peer/' + peer.endpoint);
-        const changed = oldConnection && oldConnection !== (current?.connection || connections.get('peer/' + peer.endpoint));
+        const oldConnection = peer.connection || oldConnections.get('peer/' + peer.endpoint)?.connection;
+        const changed = oldConnection && oldConnection !== (current?.connection || connections.get('peer/' + peer.endpoint)?.connection);
         if (!current || current.ssh_user !== peer.ssh_user || changed) stale.add(peer.endpoint);
     }
     for (const endpoint of stale) {
@@ -260,14 +228,14 @@ const selfId = () => snapshot.directory_self || snapshot.local.endpoint;
 const colorKey = id => id === LOCAL ? selfId() || LOCAL : id;
 const deviceName = id => id === LOCAL ? snapshot.local.name || '本机' : sharedDevice(id)?.name || findPeer(id)?.name || String(id).slice(0, 12);
 const deviceTag = id => WeviarUI.dev(colorKey(id), deviceName(id));
-const storageSource = id => snapshot.storage_devices?.find(source => source.id === (id === LOCAL ? LOCAL : 'peer/' + id));
 
 // 本机在前，其余按名称。设备列表、对比表、织图和各处的选择都用这个顺序。
+const compareName = new Intl.Collator('zh-CN').compare;
+const byName = (a, b) => compareName(a.name, b.name) || a.id.localeCompare(b.id);
 function deviceRows() {
     const self = selfId();
-    return [{id: LOCAL, name: snapshot.local.name || '本机', local: true},
-        ...[...devices.values()].filter(device => !device.local && device.id !== self)
-            .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id))];
+    orderedDevices ??= [...devices.values()].filter(device => !device.local).sort(byName);
+    return [{id: LOCAL, name: snapshot.local.name || '本机', local: true}, ...orderedDevices.filter(device => device.id !== self)];
 }
 
 function isPhone(peer, device) {
@@ -550,9 +518,9 @@ function renderPhone(id, peer, source) {
     updateList('phone-capacity', [id, disk, memory], () => [['可用存储', disk], ['可用内存', memory]]
         .filter(([, info]) => Number.isFinite(info?.available))
         .map(([label, info]) => metric(label, resourceBytes(info.available), info.total > 0 ? '共 ' + resourceBytes(info.total) : '', info.used, info.total)));
-    const storage = storageSource(id)?.object_storage && storageSource(id);
-    $('phone-storage').disabled = !storage?.connection;
-    setText('phone-storage-note', storage?.connection ? '要开放更多文件夹，在手机织域的「存储」页添加。' : '现在看不到手机的文件。请确认手机已联网，本机已启用手机接入。');
+    const storage = storageSource(id), connected = storage?.object_storage && storage.connection;
+    $('phone-storage').disabled = !connected;
+    setText('phone-storage-note', connected ? '要开放更多文件夹，在手机织域的「存储」页添加。' : '现在看不到手机的文件。请确认手机已联网，本机已启用手机接入。');
     $('phone-control').hidden = !node.capabilities?.includes('android.screen.inspect');
     $('phone-control').disabled = Boolean(operation) || !peer?.connection || peer.result?.unavailable === 'local_native_disabled';
     $('phone-message').hidden = !source?.member || !source.incarnation || !node.capabilities?.includes('content.receive');
@@ -855,20 +823,8 @@ async function chooseTerminal(endpoint, connection, persistent) {
         const note = $('terminal-shell-note');
         note.hidden = available && !failure;
         note.textContent = failure || '更新那台设备的织域后，才能新建 WSL 的持久终端。';
-        return await new Promise(resolve => {
-            const listeners = new AbortController();
-            function finish(event, value) {
-                event.preventDefault();
-                listeners.abort();
-                dialog.close();
-                resolve(value);
-            }
-            dialog.addEventListener('submit', event => {
-                finish(event, event.submitter?.value === 'open' && stillBound() ? select.value : null);
-            }, {signal:listeners.signal});
-            dialog.addEventListener('cancel', event => finish(event, null), {signal:listeners.signal});
-            dialog.showModal();
-        });
+        return await WeviarUI.choose(dialog, action =>
+            action === 'open' && stillBound() ? select.value : null);
     } finally {
         choosingTerminal = false;
     }
@@ -1502,6 +1458,7 @@ async function api(payload, {signal} = {}) {
     if (!response.ok) {
         const error = new Error(value?.error || '本机的织域没有完成这次请求。');
         error.status = response.status;
+        error.copyConflict = response.status === 400 && value?.copy_conflict === true;
         throw error;
     }
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('本机的织域返回了无效的响应。');
@@ -1557,11 +1514,11 @@ function applySnapshot(value, changes = value) {
         return;
     }
     installedVersion = value.local.version;
-    if (snapshot && changes.mesh && value.mesh?.domain !== snapshot.mesh?.domain) {
+    if (snapshot && value.mesh?.domain !== snapshot.mesh?.domain) {
         $('mesh-application').value = $('mesh-code').value = '';
         $('mesh-request-result').hidden = true;
     }
-    const devicesChanged = changes.mesh || changes.peers || changes.storage_devices || changes.directory || changes.local || !snapshot;
+    const devicesChanged = !snapshot || ['mesh', 'peers', 'storage_devices', 'directory', 'local'].some(key => Object.hasOwn(changes, key));
     if (devicesChanged) {
         clearChangedConnections(snapshot, value);
         devices = indexDevices(value);
@@ -1576,7 +1533,7 @@ function applySnapshot(value, changes = value) {
     connectionError = '';
     renderConnection();
     if (changes.management_jobs) document.dispatchEvent(new Event('wevia-management-jobs'));
-    if (changes.mesh || changes.local || changes.peers || changes.directory || changes.storage_devices || changes.update || changes.busy !== undefined ||
+    if (devicesChanged || changes.update || changes.busy !== undefined ||
             changes.claude_discovery || changes.agent_skills || changes.custom_name !== undefined || changes.message !== undefined ||
             changes.autostart !== undefined || changes.launcher_update) {
         render();

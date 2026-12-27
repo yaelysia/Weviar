@@ -6,13 +6,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{json, Value};
 use weviar_core::{android_control::AndroidOperation, rpc::RpcError};
 
-const OPERATIONS: &[&str] = &[
-    "android.control.open", "android.control.status", "android.control.close",
-    "android.screen.inspect", "android.input.execute", "android.input.receipt",
-];
-
 fn prepare(id: &str, args: &Value) -> Result<(String, String, String, AndroidOperation)> {
-    ensure!(OPERATIONS.contains(&id), "Android 操作未登记。");
+    let write = crate::capabilities::android_write(id).context("Android 操作未登记。")?;
     let mut fields = args.as_object().context("Android 参数应为对象。")?.clone();
     let mut take_string = |key: &str| -> Result<String> {
         fields.remove(key).and_then(|v| v.as_str().map(str::to_owned))
@@ -21,7 +16,6 @@ fn prepare(id: &str, args: &Value) -> Result<(String, String, String, AndroidOpe
     let device = take_string("device")?;
     let connection = take_string("connection")?;
     ensure!(device != "local", "请选择远端 Android 成员。");
-    let write = matches!(id, "android.control.open" | "android.control.close" | "android.input.execute");
     let request_id = match fields.remove("request_id") {
         Some(Value::String(id)) => id,
         None if !write => crate::storage::rclone::token()?,
@@ -33,6 +27,7 @@ fn prepare(id: &str, args: &Value) -> Result<(String, String, String, AndroidOpe
     fields.insert("method".into(), id.into());
     let operation: AndroidOperation = serde_json::from_value(Value::Object(fields))
         .context("Android 操作参数无效。")?;
+    ensure!(operation.is_mutation() == write, "Android 操作权限与原生定义不一致。");
     operation.validate()?;
     Ok((device, connection, request_id, operation))
 }

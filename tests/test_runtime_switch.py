@@ -2,10 +2,8 @@
 import io
 import base64
 import json
-from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
@@ -21,12 +19,10 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class RuntimeSwitchCheck(unittest.TestCase):
+class RuntimeSwitchCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
+        super().setUp()
         wb.update_state(self.project,session_id='fixture',cli_alive=True,native={'generation':'same'})
-    def tearDown(self):self.fixture.tearDown()
-
     def test_ignored_effort_is_reported_without_false_success_or_saved_launch_selection(self):
         native_runtime.save(self.project,applied={'model':'haiku','effort':'medium'})
         with patch.object(wb,'rpc',return_value={'application':{'ignored':['effortLevel']},'settings':{'applied':{'model':'haiku','effort':'medium'}}}):
@@ -48,25 +44,44 @@ class RuntimeSwitchCheck(unittest.TestCase):
         self.assertLess(len(json.dumps(result)),200,'Unused settings and environment never travel in a UI reply')
         self.assertEqual(json.loads((control/'session.json').read_text())['generation'],'same')
 
+    def test_restarted_cli_never_receives_settings_for_the_previous_generation(self):
+        control = self.fixture.base / 'control'
+        control.mkdir()
+        send = native_features.control_roundtrip
+        def restart(*args, **kwargs):
+            bridge.save(control / 'session.json', {'generation': 'new', 'session_id': 'fixture'})
+            return send(*args, timeout=0, **kwargs)
+        bridge.save(control / 'session.json', {'generation': 'old', 'session_id': 'fixture'})
+        with patch.object(remote, 'session_paths', return_value=(self.fixture.base, self.fixture.cloud, control)), \
+                patch.object(remote, 'alive', return_value=True), patch.object(native_features, 'control_roundtrip', restart):
+            with self.assertRaisesRegex(ValueError, '会话已变化'):
+                remote.dispatch({'root':'fixture', 'op':'runtime_settings', 'session_id':'fixture',
+                                 'expected_generation':'old', 'settings':{'effortLevel':'high'}})
+        self.assertFalse(list((control / 'native-inbox').glob('*.json')))
+
     def test_worker_does_not_inject_pins_and_preserves_native_environment(self):
         control=self.fixture.base/'worker';control.mkdir();(control/'stream.jsonl').touch()
         config={'root':'fixture','model':'haiku','effort':'medium','system_prompt':'','mcp_url':'http://localhost/fixture','mcp_token':'test','tmux_session':'fixture'}
         path=self.fixture.base/'launch.json';bridge.save(path,config)
-        child=SimpleNamespace(pid=999999,stdin=io.BytesIO(),poll=lambda:0,returncode=0)
-        with patch.object(remote,'session_paths',return_value=(self.fixture.base,self.fixture.cloud,control)),patch.dict(remote.os.environ,{},clear=True),patch.object(remote.subprocess,'Popen',return_value=child) as start:
-            remote.worker(path)
-        self.assertNotIn('CLAUDE_CODE_EFFORT_LEVEL',start.call_args.kwargs['env'])
-        self.assertNotIn('CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS',start.call_args.kwargs['env'])
-        self.assertEqual(start.call_args.kwargs['env']['CLAUDE_AUTO_BACKGROUND_TASKS'],'1')
-        args=start.call_args.args[0];self.assertEqual(args[args.index('--effort')+1],'medium')
+        def observe(env):
+            paths = (self.fixture.base, self.fixture.cloud, control)
+            with patch.object(remote, 'session_paths', return_value=paths), \
+                    patch.dict(remote.os.environ, env, clear=True), fixtures.cli_process(None) as start:
+                remote.worker(path)
+            return start.call_args
+
+        first = observe({})
+        self.assertNotIn('CLAUDE_CODE_EFFORT_LEVEL',first.kwargs['env'])
+        self.assertNotIn('CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS',first.kwargs['env'])
+        self.assertEqual(first.kwargs['env']['CLAUDE_AUTO_BACKGROUND_TASKS'],'1')
+        args=first.args[0];self.assertEqual(args[args.index('--effort')+1],'medium')
         self.assertNotIn('--settings',args);self.assertNotIn('--permission-mode',args)
         config.update(model=None,effort=None,permission_mode='plan');bridge.save(path,config)
-        child=SimpleNamespace(pid=999999,stdin=io.BytesIO(),poll=lambda:0,returncode=0)
-        with patch.object(remote,'session_paths',return_value=(self.fixture.base,self.fixture.cloud,control)),patch.dict(remote.os.environ,{'CLAUDE_CODE_EFFORT_LEVEL':'high','CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS':'90000'},clear=True),patch.object(remote.subprocess,'Popen',return_value=child) as start:
-            remote.worker(path)
-        self.assertEqual(start.call_args.kwargs['env']['CLAUDE_CODE_EFFORT_LEVEL'],'high')
-        self.assertEqual(start.call_args.kwargs['env']['CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS'],'90000')
-        args=start.call_args.args[0]
+        inherited = {'CLAUDE_CODE_EFFORT_LEVEL':'high', 'CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS':'90000'}
+        second = observe(inherited)
+        for name, value in inherited.items():
+            self.assertEqual(second.kwargs['env'][name], value)
+        args = second.args[0]
         self.assertEqual(args[args.index('--permission-mode')+1],'plan')
         self.assertNotIn('--model',args);self.assertNotIn('--effort',args)
 
@@ -198,10 +213,17 @@ for line in sys.stdin:
     def test_idle_heartbeats_do_not_repeat_the_full_native_command_catalog(self):
         control=self.fixture.base/'heartbeats';control.mkdir();(control/'stream.jsonl').touch()
         frames=[];clock=[0]
-        value={'state':{'phase':'idle'},'alive':True,'native':{'commands':[{'description':'native '*20000}]},'offset':0,'chunk':'','eof':True}
+        value={'state':{'phase':'idle'},'alive':True,'native':{'commands':[{'description':'native '*20000}]}}
+        done = threading.Event()
+        requests = iter(lambda: done.wait(3), True)
         def sleep(seconds):clock[0]+=6
-        with patch.object(remote,'session_paths',return_value=(self.fixture.base,self.fixture.cloud,control)),patch.object(remote,'dispatch',return_value=value),patch.object(remote.time,'monotonic',side_effect=lambda:clock[0]),patch.object(remote.time,'sleep',side_effect=sleep):
-            remote.follow({'root':'fixture'},stopping=lambda:len(frames)>=3,on_frame=lambda kind,data:frames.append((kind,data)))
+        with patch.object(remote,'session_paths',return_value=(self.fixture.base,self.fixture.cloud,control)),patch.object(remote,'session_status',return_value=value),patch.object(remote.time,'monotonic',side_effect=lambda:clock[0]),patch.object(remote.time,'sleep',side_effect=sleep):
+            try:
+                remote.follow({'root':'fixture'},stopping=lambda:len(frames)>=3,
+                              on_frame=lambda kind,data:frames.append((kind,data)), request_stream=requests)
+            finally:
+                done.set()
+        self.assertEqual(frames[0][1]['rpc_api_version'], 7)
         self.assertEqual([kind for kind,data in frames],['status','data','data'])
         self.assertLess(len(json.dumps(frames[1:])),200)
 

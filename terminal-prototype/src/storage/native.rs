@@ -34,21 +34,14 @@ fn path_error(path: &Path, error: io::Error) -> ReadError {
     }
 }
 
-pub(super) fn default_local_options(env: &rclone::Env) -> bool {
-    let local_option = |key: &str| key.to_ascii_uppercase().starts_with("RCLONE_CONFIG_LOCAL_");
-    rclone::pool_allowed(env)
-        && !env.keys().any(|key| local_option(key))
-        && !std::env::vars_os().any(|(key, _)| local_option(&key.to_string_lossy()))
-}
-
 pub(super) fn standard_local(exe: &Path, env: &rclone::Env) -> bool {
-    default_local_options(env) && super::path_names::default_local_config(exe)
+    rclone::standard_options::<true>(env) && super::path_names::default_local_config(exe)
 }
 
 pub(super) fn local_without_rclone(env: &rclone::Env) -> bool {
     // Bare paths also inherit [local] options from Rclone's config. Without
     // the executable we cannot decode a nonempty (possibly encrypted) config.
-    default_local_options(env) && rclone::no_config_without_program(env)
+    rclone::standard_options::<true>(env) && rclone::no_config_without_program(env)
 }
 
 fn try_local<T>(
@@ -178,20 +171,26 @@ fn backend_listing(exe: &Path, env: &rclone::Env, path: &str) -> anyhow::Result<
     }
 }
 
+pub(super) enum Source {
+    Memory(listing::MemoryIndex),
+    File { file: File, try_memory: bool },
+}
+
+impl Source {
+    pub(super) fn rclone(file: File) -> Self { Self::File { file, try_memory: true } }
+}
+
 pub(super) fn local_listing(
-    loc: &Location,
-    env: &rclone::Env,
-    exe: &Path,
-    budget: usize,
-    standard: bool,
-) -> anyhow::Result<Option<File>> {
+    loc: &Location, env: &rclone::Env, exe: &Path, standard: bool, budget: usize,
+    reserve: impl FnMut(usize) -> bool,
+) -> anyhow::Result<Option<Source>> {
     let mut attempted = false;
     let result = try_local(loc, standard, |path| {
         attempted = true;
-        listing(path, budget)
+        listing(path, budget, reserve)
     })?;
     if attempted && result.is_none() {
-        return backend_listing(exe, env, &loc.argument).map(Some);
+        return backend_listing(exe, env, &loc.argument).map(|file| Some(Source::rclone(file)));
     }
     Ok(result)
 }
@@ -305,16 +304,7 @@ pub(super) fn source_stat(
     })
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct LocalRow<'a> {
-    name: &'a str,
-    is_dir: bool,
-    size: i64,
-    mod_time: String,
-}
-
-fn row<'a>(name: &'a str, info: &Metadata, directory_stat: bool) -> io::Result<Option<LocalRow<'a>>> {
+fn row(name: String, info: &Metadata, directory_stat: bool) -> io::Result<Option<listing::Metadata>> {
     if info.is_symlink()
         || (info.is_dir() && !batch::ordinary(info))
         || !(info.is_file() || info.is_dir())
@@ -329,11 +319,12 @@ fn row<'a>(name: &'a str, info: &Metadata, directory_stat: bool) -> io::Result<O
     } else {
         info.len() as i64
     };
-    Ok(Some(LocalRow {
+    Ok(Some(listing::Metadata {
         name,
         is_dir: info.is_dir(),
         size,
-        mod_time: time.to_rfc3339_opts(SecondsFormat::Nanos, false),
+        mod_time: Some(time.to_rfc3339_opts(SecondsFormat::Nanos, false)),
+        id: None,
     }))
 }
 
@@ -344,57 +335,60 @@ pub(super) fn stat(path: &Path) -> Result<Value, ReadError> {
         .and_then(|n| n.to_str())
         .ok_or_else(changed)?;
     let info = fs::symlink_metadata(path).map_err(|err| path_error(path, err))?;
-    let item = row(name, &info, true)?.ok_or_else(changed)?;
+    let item = row(name.into(), &info, true)?.ok_or_else(changed)?;
     Ok(serde_json::to_value(item).map_err(io::Error::from)?)
 }
 
-pub(super) fn listing(path: &Path, budget: usize) -> Result<File, ReadError> {
+fn listing(path: &Path, budget: usize, reserve: impl FnMut(usize) -> bool) -> Result<Source, ReadError> {
     if !plain_local_path(path) {
         return Err(ReadError::UseRclone);
     }
     let entries = fs::read_dir(path).map_err(|err| path_error(path, err))?;
-    // DirEntry already carries the file metadata on Windows. The directory
-    // index handles all user-visible sorting, including folded names.
-    list_entries(entries.map(|item| item.map(|e| (e.file_name(), e.metadata()))), budget)
+    list_entries(entries.map(|item| item.map(|e| (e.file_name(), e.metadata()))), budget, reserve)
 }
 
 fn list_entries(
     entries: impl Iterator<Item = io::Result<(std::ffi::OsString, io::Result<Metadata>)>>,
     budget: usize,
-) -> Result<File, ReadError> {
+    reserve: impl FnMut(usize) -> bool,
+) -> Result<Source, ReadError> {
+    let mut bytes = 0usize;
+    let mut rows = entries.filter_map(|item| {
+        let read = || -> Result<Option<listing::Metadata>, ReadError> {
+            let (name, metadata) = item?;
+            let Ok(name) = name.into_string() else { return Ok(None) };
+            bytes = bytes.saturating_add(name.len() + std::mem::size_of::<String>());
+            if bytes > budget || !plain_name(&name) { return Err(ReadError::UseRclone); }
+            match metadata {
+                Ok(info) => Ok(row(name, &info, false)?),
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        };
+        read().transpose()
+    });
+    let normalized = rows.by_ref().filter_map(|item| item.map(listing::entry).transpose());
+    let (prefix, last) = match listing::MemoryIndex::collect(normalized, budget, reserve)? {
+        listing::Build::Ready(index) => return Ok(Source::Memory(index)),
+        listing::Build::Spill(prefix, last) => (prefix, last),
+    };
+    // Continue the original enumeration even when the memory grant was refused.
+    // Only this path needs a seekable file for SQLite and streaming fallback.
     let mut file = tempfile::tempfile()?;
+    let last = last.map(|e| listing::Metadata {
+        name: e.name, is_dir: e.directory, size: e.size, mod_time: e.modified, id: None,
+    });
+    let prior = prefix.into_metadata().chain(last).map(Ok);
     {
         let mut writer = BufWriter::new(&mut file);
-        let mut bytes = 0usize;
-        for item in entries {
-            let (name, metadata) = item?;
-            let Ok(name) = name.into_string() else { continue };
-            bytes = bytes.saturating_add(name.len() + std::mem::size_of::<String>());
-            if bytes > budget || !plain_name(&name) {
-                return Err(ReadError::UseRclone);
-            }
-            let info = match metadata {
-                Ok(info) => info,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let Some(item) = row(&name, &info, false)? else {
-                continue;
-            };
-            serde_json::to_writer(&mut writer, &item).map_err(io::Error::from)?;
+        for item in prior.chain(rows) {
+            serde_json::to_writer(&mut writer, &item?).map_err(io::Error::from)?;
             writer.write_all(b"\n")?;
         }
         writer.flush()?;
     }
     file.rewind()?;
-    Ok(file)
+    Ok(Source::File { file, try_memory: false })
 }
 
 #[cfg(test)]
@@ -414,17 +408,46 @@ mod tests {
         fs::write(&file, "abc")?;
         fs::create_dir(temp.path().join("z"))?;
         let stat = stat(&file).unwrap();
-        let data = listing(temp.path(), usize::MAX).unwrap();
-        let index = listing::Index::load(BufReader::new(data), usize::MAX, |_| true)?.unwrap();
+        let Source::Memory(memory) = listing(temp.path(), usize::MAX, |_| true).unwrap() else {
+            panic!("small directory should reach the index without a temporary file");
+        };
+        let index = listing::Index::Memory(memory);
         let view = index.view("", listing::Column::Name, false)?;
-        let page = view.rows(&index, None, 0, 2)?;
-        let rows = page.references();
+        let rows = view.page(&index, None, 0, 2)?;
         assert_eq!(rows.len(), 2);
         assert!(rows[0].directory && rows[0].name == "z");
         assert_eq!(rows[1].name, "A-测试.txt");
         assert_eq!(rows[1].size, 3);
         assert_eq!(rows[1].modified.as_deref(), stat["ModTime"].as_str());
-        assert_eq!(serde_json::to_value(&page)?, serde_json::to_value(view.page(&index, None, 0, 2)?)?);
+        let listing::Index::Memory(memory) = &index else { unreachable!() };
+        let ordered = memory.view("", listing::Column::Name, false)?;
+        let borrowed: Vec<&listing::Entry> = ordered.page(memory, None, 0, 2);
+        assert_eq!(serde_json::to_value(&borrowed)?, serde_json::to_value(&rows)?);
+        assert!(std::ptr::eq(borrowed[0], ordered.page(memory, None, 0, 1)[0]));
+        let Source::File { file, try_memory: false } = listing(temp.path(), usize::MAX, |_| false).unwrap() else {
+            panic!("refused snapshot must remain readable");
+        };
+        let spilled = listing::stream_page(BufReader::new(file), "", listing::Column::Name, false, None, 0, 2)?;
+        assert_eq!(serde_json::to_value(&rows)?, serde_json::to_value(&spilled.entries)?);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_memory_grant_keeps_the_whole_enumeration_in_order() -> anyhow::Result<()> {
+        let file = tempfile::tempfile()?;
+        let info = file.metadata()?;
+        let input = (0..5000).map(|i| Ok((format!("Straße-{i}.TXT").into(), Ok(info.clone()))));
+        let mut grants = 0;
+        let source = list_entries(input, usize::MAX, |_| { grants += 1; grants == 1 }).unwrap();
+        let Source::File { file, try_memory: false } = source else { panic!("expected a spill") };
+        let mut count = 0;
+        for entry in listing::read_entries(BufReader::new(file)) {
+            let entry = entry?;
+            assert_eq!(entry.name, format!("Straße-{count}.TXT"));
+            assert_eq!(entry.extension, "txt");
+            count += 1;
+        }
+        assert_eq!((count, grants), (5000, 2));
         Ok(())
     }
 
@@ -432,9 +455,9 @@ mod tests {
     fn root_errors_are_reported_and_interrupted_listings_fall_back() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("file");
-        assert!(select(None, || listing(&path, usize::MAX)).is_err());
+        assert!(select(None, || listing(&path, usize::MAX, |_| true)).is_err());
         File::create(&path)?;
-        assert!(select(None, || listing(&path, usize::MAX)).is_err());
+        assert!(select(None, || listing(&path, usize::MAX, |_| true)).is_err());
         assert!(select::<()>(None, || Err(path_error(
             &path,
             io::ErrorKind::PermissionDenied.into()
@@ -443,7 +466,7 @@ mod tests {
         let interrupted = [Ok(("file".into(), fs::symlink_metadata(&path))), Err(io::ErrorKind::Interrupted.into())];
         assert!(select(None, || list_entries(
             interrupted.into_iter(),
-            usize::MAX
+            usize::MAX, |_| true
         ))?
         .is_none());
         // The opened directory can be replaced by a file during the scan.
@@ -451,11 +474,11 @@ mod tests {
         #[cfg(unix)]
         assert!(select(None, || list_entries(
             [Ok(("child".into(), fs::symlink_metadata(path.join("child"))))].into_iter(),
-            usize::MAX
+            usize::MAX, |_| true
         ))?
         .is_none());
         // Over-budget native scans still fall back to Rclone's streaming pager.
-        assert!(select(None, || listing(temp.path(), 1))?.is_none());
+        assert!(select(None, || listing(temp.path(), 1, |_| true))?.is_none());
         Ok(())
     }
 
@@ -463,7 +486,6 @@ mod tests {
     #[test]
     fn invalid_names_and_links_cannot_be_selected() -> anyhow::Result<()> {
         use std::ffi::OsString;
-        use std::io::{BufRead, BufReader};
         use std::os::unix::ffi::OsStringExt;
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir()?;
@@ -479,8 +501,10 @@ mod tests {
         symlink(temp.path(), &link)?;
         assert!(matches!(stat(&invalid), Err(ReadError::Reject(_))));
         assert!(matches!(stat(&link), Err(ReadError::Reject(_))));
-        let file = select(None, || listing(temp.path(), usize::MAX))?.unwrap();
-        assert_eq!(BufReader::new(file).lines().count(), 0);
+        let Some(Source::Memory(index)) = select(None, || listing(temp.path(), usize::MAX, |_| true))? else {
+            panic!("non-UTF-8 and link rows should be skipped");
+        };
+        assert!(index.is_empty());
         Ok(())
     }
 }

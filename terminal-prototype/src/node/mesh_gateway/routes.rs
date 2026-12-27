@@ -1,24 +1,21 @@
 //! Short-lived hints shared by independent SSH ProxyCommand processes.
 //! Iroh owns IP/public-relay selection. We can only choose between the
 //! target itself and an authenticated hop through another current member.
+use weviar_core::clock::unix_ms as now;
 use super::{mesh::Profile, RELAY_ATTEMPTS};
 use crate::node::transport::ssh_binding;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::File,
     io::Read,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const TTL: u64 = 300_000;
 const MAX_PATHS: usize = 64;
 const NATIVE: &str = "native";
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
-}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Sample {
@@ -109,8 +106,7 @@ impl Routes {
     // Hints are optional. Never wait for another proxy or hold a file lock
     // across a network operation. Re-read on update to merge parallel ranges.
     fn update(&self, key: &str, change: impl FnOnce(&mut Sample, u64) -> bool) {
-        let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(self.file.with_extension("lock")) else { return };
+        let Ok(lock) = crate::node::open_lock(self.file.with_extension("lock")) else { return };
         // Other tests start processes, which briefly inherit this descriptor.
         let held = if cfg!(test) { lock.lock().is_ok() } else { lock.try_lock().is_ok() };
         if !held { return; }
@@ -126,10 +122,8 @@ impl Routes {
         // Unlike a durable receipt this hint may be dropped on contention.
         // Do not stall a live SSH stream retrying a Windows sharing violation.
         if let Some(parent) = self.file.parent() {
-            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
-                if serde_json::to_writer(&mut tmp, &history).is_ok() {
-                    let _ = tmp.persist(&self.file);
-                }
+            if let Ok(tmp) = crate::node::json_temp(parent, &history) {
+                let _ = tmp.persist(&self.file);
             }
         }
     }

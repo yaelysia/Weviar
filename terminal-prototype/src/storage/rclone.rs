@@ -15,26 +15,25 @@ use std::time::{Duration, Instant};
 pub type Env = BTreeMap<String, String>;
 const REPLY: u64 = 8 * 1024 * 1024;
 
-pub fn program(app: &Path) -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "rclone.exe"
-    } else {
-        "rclone"
-    };
-    let packaged = [
-        app.join("tool-bin").join(crate::node::arch()).join(name),
-        app.join("output/rclone")
-            .join(crate::node::arch())
-            .join(name),
-    ];
-    packaged
+pub(crate) fn packaged(app: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let arch = crate::node::arch();
+    ["tool-bin", "output/rclone"]
         .into_iter()
-        .find(|p| executable(p, true))
-        .or_else(|| {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|p| p.join(name))
-                .find(|p| executable(p, false))
-        })
+        .map(move |folder| app.join(folder).join(&arch).join(PROGRAM))
+}
+
+const PROGRAM: &str = if cfg!(windows) {
+    "rclone.exe"
+} else {
+    "rclone"
+};
+
+pub fn program(app: &Path) -> Option<PathBuf> {
+    packaged(app).find(|p| executable(p, true)).or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|p| p.join(PROGRAM))
+            .find(|p| executable(p, false))
+    })
 }
 
 #[cfg(unix)]
@@ -68,19 +67,45 @@ fn executable(path: &Path, _packaged: bool) -> bool {
 }
 
 pub fn token() -> Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(weviar_core::identity::random_hex::<16>()?)
+}
+
+// Only convert the terminal arguments returned by the authenticated peer lookup.
+pub(super) fn transfer_ssh(mut argv: Vec<String>) -> Result<Vec<String>> {
+    let target = argv.pop().context("缺少 SSH 目标。")?;
+    ensure!(argv.pop().as_deref() == Some("-tt"), "SSH 参数无效。");
+    argv.extend(["-T".into(), "-o".into(), "StrictHostKeyChecking=yes".into(), target]);
+    Ok(argv)
+}
+
+pub(super) fn ssh_setting(args: &[String]) -> String {
+    let mut result = String::with_capacity(args.iter().map(|s| s.len() + 3).sum());
+    for arg in args {
+        if !result.is_empty() { result.push(' '); }
+        result.push('"');
+        for part in arg.split_inclusive('"') {
+            result.push_str(part);
+            if part.ends_with('"') { result.push('"'); }
+        }
+        result.push('"');
+    }
+    result
+}
+
+// The cached REALPATH session must match the exact Rclone command.
+pub(crate) fn sftp_command(ssh: Vec<String>) -> Result<String> {
+    Ok(ssh_setting(&transfer_ssh(ssh)?))
 }
 
 pub fn cli(program: &Path, op: &str, paths: &[&str], flags: &[&str]) -> Vec<String> {
-    let mut args = vec![
-        program.to_string_lossy().into(),
+    let mut args = Vec::<String>::with_capacity(6 + flags.len() + paths.len());
+    args.extend([
+        program.to_string_lossy().into_owned(),
         op.into(),
         "--ask-password=false".into(),
         "--contimeout=15s".into(),
         "--timeout=60s".into(),
-    ];
+    ]);
     args.extend(flags.iter().map(|s| s.to_string()));
     args.push("--".into());
     args.extend(paths.iter().map(|s| s.to_string()));
@@ -158,11 +183,25 @@ pub fn valid_remote(s: &str) -> bool {
 }
 
 pub fn pool_allowed(env: &Env) -> bool {
-    let custom = |k: &str| {
-        k.starts_with("RCLONE_") && k != "RCLONE_CONFIG" && !k.starts_with("RCLONE_CONFIG_")
+    standard_options::<false>(env)
+}
+
+// The relevant prefixes are ASCII even when a process key is not UTF-8.
+pub(super) fn standard_options<const CHECK_LOCAL: bool>(env: &Env) -> bool {
+    const LOCAL: &[u8] = b"RCLONE_CONFIG_LOCAL_";
+    let allowed = |k: &[u8]| {
+        (!k.starts_with(b"RCLONE_") || k == b"RCLONE_CONFIG" || k.starts_with(b"RCLONE_CONFIG_"))
+            && !(CHECK_LOCAL && k.get(..LOCAL.len()).is_some_and(|p| p.eq_ignore_ascii_case(LOCAL)))
     };
-    !env.keys().any(|k| custom(k))
-        && !std::env::vars_os().any(|(k, _)| custom(&k.to_string_lossy()))
+    env.keys().all(|k| allowed(k.as_bytes())) && std::env::vars_os().all(|(k, _)| allowed(k.as_encoded_bytes()))
+}
+
+// Segmented copies and archive helpers cannot reproduce inherited remote overrides.
+pub(super) fn helper_allowed() -> bool {
+    std::env::vars_os().all(|(key, _)| {
+        let key = key.as_encoded_bytes();
+        !key.starts_with(b"RCLONE_") || key == b"RCLONE_CONFIG"
+    })
 }
 
 pub fn stamp(path: &Path) -> std::io::Result<String> {
@@ -202,7 +241,13 @@ pub fn stamp(path: &Path) -> std::io::Result<String> {
     }
 }
 
-fn config_paths(program: Option<&Path>, vars: &BTreeMap<std::ffi::OsString, std::ffi::OsString>) -> Option<Vec<PathBuf>> {
+type ConfigVars = BTreeMap<std::ffi::OsString, std::ffi::OsString>;
+
+fn config_vars(env: &Env) -> ConfigVars {
+    std::env::vars_os().chain(env.iter().map(|(k, v)| (k.into(), v.into()))).collect()
+}
+
+fn config_paths(program: Option<&Path>, vars: &ConfigVars) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     if let Some(explicit) = vars.get(std::ffi::OsStr::new("RCLONE_CONFIG")) {
         if !explicit.is_empty() {
@@ -234,8 +279,7 @@ fn config_paths(program: Option<&Path>, vars: &BTreeMap<std::ffi::OsString, std:
 }
 
 pub(super) fn no_config_without_program(env: &Env) -> bool {
-    let vars: BTreeMap<_, _> = std::env::vars_os()
-        .chain(env.iter().map(|(k, v)| (k.into(), v.into()))).collect();
+    let vars = config_vars(env);
     config_paths(None, &vars).is_some_and(|paths| paths.into_iter().all(|path| {
         match path.metadata() {
             // An absent or empty config cannot change local name encoding.
@@ -253,9 +297,7 @@ pub fn config_key(program: &Path, env: &Env) -> Option<String> {
         digest.update(v);
     };
     add(program.as_os_str().as_encoded_bytes());
-    let vars: BTreeMap<_, _> = std::env::vars_os()
-        .chain(env.iter().map(|(k, v)| (k.into(), v.into())))
-        .collect();
+    let vars = config_vars(env);
     let paths = config_paths(Some(program), &vars)?;
     for path in paths {
         add(path.as_os_str().as_encoded_bytes());
@@ -645,6 +687,15 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_preserves_arguments_and_rejects_non_terminal_input() {
+        let args = ["ssh", "带 空格", "a\"b\"", "", "-tt", "peer"].map(String::from);
+        assert_eq!(sftp_command(args.to_vec()).unwrap(),
+            r#""ssh" "带 空格" "a""b""" "" "-T" "-o" "StrictHostKeyChecking=yes" "peer""#);
+        assert!(transfer_ssh(vec![]).is_err());
+        assert!(transfer_ssh(args[..4].to_vec()).is_err());
+    }
 
     #[test]
     fn proof_read_uses_bounded_file_operation_and_preserves_backend_root() {

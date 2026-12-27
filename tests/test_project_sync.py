@@ -17,32 +17,30 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class AutomaticSyncCheck(unittest.TestCase):
+class AutomaticSyncCheck(fixtures.Workbench, unittest.TestCase):
     def setUp(self):
-        fixtures.WorkbenchCheck.setUp(self)
+        self.open(fixtures.resources(self))
         c=wb.config(self.project_id);c['automatic_sync']=True;wb.save_config(self.project_id,c)
         self.control=self.base/'control';self.control.mkdir()
         self.cache=self.base/'remote-cache'
-        self.location_patch=patch.object(remote,'locations',return_value=(self.control,self.cache));self.location_patch.start()
+        self.override(remote, 'locations', return_value=(self.control, self.cache))
         # The protocol uses project/root; maintain the fixture's real cloud tree.
         self.remote_root=self.base/'remote';self.remote_root.mkdir();shutil.move(str(self.cloud),self.remote_root/'project');self.cloud=self.remote_root/'project'
         self.transport=self.base/'transport'
         for name in ('incoming','outgoing'):(self.transport/name).mkdir(parents=True)
         self.coordinator=ps.Coordinator(self.project_id)
         self.coordinator.call=lambda op,**args:remote.dispatch(self.remote_root,{'op':'project_sync_'+op,**args})
-        self.sessions_patch=patch.object(ps.mutagen_backend,'sessions',return_value=(self.transport,['up','down']));self.sessions_patch.start()
+        self.override(ps.mutagen_backend, 'sessions', return_value=(self.transport, ['up', 'down']))
         def flush(name,revision=None):
             source,dest=(self.transport/'outgoing',self.cache/'incoming') if name=='up' else (self.cache/'outgoing',self.transport/'incoming')
             # Mutagen one-way replica mirrors deletions and file/directory transitions.
             shutil.rmtree(dest)
             shutil.copytree(source,dest)
-        self.flush_patch=patch.object(ps.mutagen_backend,'flush',side_effect=flush);self.flush_patch.start()
+        self.override(ps.mutagen_backend, 'flush', side_effect=flush)
 
     def tearDown(self):
         for _,handle in list(remote.LEASES.values()):handle.close()
         remote.LEASES.clear()
-        self.flush_patch.stop();self.sessions_patch.stop();self.location_patch.stop()
-        fixtures.WorkbenchCheck.tearDown(self)
 
     def test_sync_before_only_releases_messages_present_at_scan_start(self):
         self.coordinator.cycle()

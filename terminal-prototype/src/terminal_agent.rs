@@ -4,6 +4,8 @@
 mod capture;
 pub(crate) use capture::capture_short;
 
+use weviar_core::clock::fractional_seconds as now;
+use weviar_core::identity::hex_id;
 use crate::{agent::transport::ChildGroup, node, terminal_client as terminal};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -14,7 +16,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// 2: receipts for short commands, WSL and bash scripts, `background-wait`
@@ -27,12 +29,6 @@ const MAX_OUTPUT: u64 = 65536;
 // framing and Windows PowerShell may append a transport CRLF.
 pub(crate) const MAX_RPC_JSON: usize = 4 * 1024 * 1024;
 const MAX_REQUEST: u64 = (MAX_RPC_JSON.div_ceil(3) * 4 + 2) as u64;
-fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
-}
-fn hex(id: &str, len: usize) -> bool {
-    id.len() == len && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().context(format!("无效参数 {key}"))
 }
@@ -103,12 +99,12 @@ fn shell(v: &Value) -> Result<Command> {
     Ok(cmd)
 }
 fn lock(path: &Path) -> Result<File> {
-    let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    let f=crate::node::open_lock(path)?;
     f.try_lock().context("该请求正在处理，请查询原任务")?;
     Ok(f)
 }
 fn held(path:&Path)->Result<bool> {
-    let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    let f=crate::node::open_lock(path)?;
     match f.try_lock() {
         Ok(())=>Ok(false),
         Err(std::fs::TryLockError::WouldBlock)=>Ok(true),
@@ -171,7 +167,7 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str, live:bool
 const RUN_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 const TAIL: u64 = 2048;
 fn root()->Result<PathBuf> { store("command-jobs") }
-fn store(name:&str)->Result<PathBuf> {
+pub(crate) fn store(name:&str)->Result<PathBuf> {
     let home=terminal::home()?;
     node::private_directory(&home)?;
     #[cfg(unix)]
@@ -183,7 +179,7 @@ fn store(name:&str)->Result<PathBuf> {
     Ok(dunce::canonicalize(root)?)
 }
 pub(crate) fn job_dir(id:&str)->Result<PathBuf> {
-    ensure!(hex(id,32),"后台任务 ID 无效");
+    ensure!(hex_id(id,32),"后台任务 ID 无效");
     Ok(root()?.join(id))
 }
 /// Background jobs and short commands share one ID space for queries.
@@ -258,7 +254,7 @@ fn run_short(v:&Value)->Result<Value> {
     let timeout=number(v,"timeout_seconds",15,1,30)?;
     let limit=number(v,"output_limit",32768,1,MAX_OUTPUT)?;
     let Some(id)=v.get("receipt") else {return capture_short(&mut shell(v)?,timeout,limit,||false);};
-    let id=id.as_str().filter(|id|hex(id,32)).context("命令回执 ID 无效")?;
+    let id=id.as_str().filter(|id|hex_id(id,32)).context("命令回执 ID 无效")?;
     let root=store("command-runs")?;
     let dir=root.join(id);
     node::private_directory(&dir)?;
@@ -307,7 +303,7 @@ fn prune_runs(root:&Path,current:&Path) {
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let old=entry.metadata().and_then(|m|m.modified()).ok()
             .and_then(|at|at.elapsed().ok()).is_some_and(|age|age>RUN_KEEP);
-        if old && entry.path()!=current && hex(&entry.file_name().to_string_lossy(),32) {
+        if old && entry.path()!=current && hex_id(&entry.file_name().to_string_lossy(),32) {
             let _=fs::remove_dir_all(entry.path());
         }
     }
@@ -370,9 +366,7 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     terminal::client(&terminal::home()?,"ping","").context("当前执行账户的持久进程服务不可用")?;
     // The durable receipt precedes submission; retry with the same ID never
     // launches a second process even when the transport result is unknown.
-    let mut bytes=[0u8;8];
-    getrandom::getrandom(&mut bytes).map_err(|e|anyhow::anyhow!("{e}"))?;
-    let worker_key:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
+    let worker_key = weviar_core::identity::random_hex::<8>()?;
     let payload=managed_payload(&dir,&worker,&["command-worker",dir.to_str().context("任务目录无法表示")?])?;
     node::write_json(&request,&spec)?;
     let mut initial=json!({"id":id,"phase":"queued","created":now(),"worker_key":worker_key});
@@ -396,7 +390,7 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
 }
 pub fn worker(dir:&Path)->Result<()> {
     let id=dir.file_name().and_then(|s|s.to_str()).context("任务目录无效")?;
-    ensure!(hex(id,32) && dunce::canonicalize(dir)?==job_dir(id)?,"任务目录无效");
+    ensure!(hex_id(id,32) && dunce::canonicalize(dir)?==job_dir(id)?,"任务目录无效");
     let _runner=lock(&dir.join("runner.lock"))?;
     let path=dir.join("status.json");
     let mut record=node::json_file(&path)?;
@@ -451,7 +445,7 @@ impl CommandIndex {
         let mut pending=vec![];
         for entry in fs::read_dir(root)? {
             let entry=entry?;
-            let Some(id)=entry.file_name().to_str().filter(|id|hex(id,32)).map(str::to_owned) else {continue};
+            let Some(id)=entry.file_name().to_str().filter(|id|hex_id(id,32)).map(str::to_owned) else {continue};
             if !entry.file_type()?.is_dir() {continue;}
             let dir=entry.path();
             let created=match self.times.get(&id).copied().map(f64::from_bits).filter(|t|t.is_finite()) {
@@ -527,7 +521,7 @@ fn terminal_op(v:&Value,op:&str)->Result<Value> {
     let directory=terminal::home()?;
     let create = matches!(op,"agent-new"|"agent-new-wsl");
     let id=if op=="list" || create {""}else{string(v,"session_id")?};
-    ensure!(op=="list" || create || hex(id,16),"终端会话 ID 无效");
+    ensure!(op=="list" || create || hex_id(id,16),"终端会话 ID 无效");
     let payload=match op {
         "agent-new"|"agent-new-wsl"=>{
             if op!="agent-new-wsl" || !v["cwd"].as_str().is_some_and(|p|p.starts_with('/')) {

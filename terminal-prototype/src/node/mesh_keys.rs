@@ -174,7 +174,7 @@ fn unlabelled_entries(data: &[u8]) -> BTreeSet<String> {
 }
 
 fn hex64(id: &str) -> bool {
-    id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    weviar_core::identity::hex_id(id, 64)
 }
 
 const SHARED_ADMIN_CONFIRMATION: &str = "需要确认使用本机 Windows 管理员共享 SSH 授权文件。";
@@ -404,15 +404,12 @@ mod tests {
 
     #[test]
     fn old_helper_projects_v1_but_preserves_grants_when_the_roster_becomes_v2() {
-        use base64::{engine::general_purpose::STANDARD, Engine};
         use weviar_core::{identity::{MemberRef, SigningIdentity, SshAccess}, ledger::{Change, Proof}, tls::NativeCredentials};
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path();
         private_directory(&state.join("mesh")).unwrap();
         let signer = SigningIdentity::from_seed(&[71; 32]).unwrap();
-        let mut raw = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-        raw.extend([72; 32]);
-        let key = format!("ssh-ed25519 {}", STANDARD.encode(raw));
+        let key = crate::node::mesh::fixture::key(72);
         let local = Profile { endpoint:"73".repeat(32), member:signer.member(), incarnation:"74".repeat(16),
             name:"projection fixture".into(), native_access:None,
             ssh_access:Some(SshAccess {user:"fixture".into(), public_key:key.clone(), host_keys:vec![key.clone()], control_port:18769}) };

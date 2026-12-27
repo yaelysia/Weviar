@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::{Read,Write}, net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},
     path::{Path,PathBuf}, sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering}},
-    thread, time::{Duration, SystemTime, UNIX_EPOCH}};
+    thread, time::{Duration, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
 
 mod client;
@@ -65,7 +65,7 @@ struct Application {
     reserved_domain: Option<String>,
 }
 
-fn now() -> Result<u64> { Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()) }
+fn now() -> Result<u64> { Ok(UNIX_EPOCH.elapsed()?.as_secs()) }
 
 fn ticket_path(state:&Path) -> PathBuf { state.join("mesh/join-request.json") }
 
@@ -340,17 +340,7 @@ impl Gateway {
         let signature = sign_for(&self.state,&local,&transcript("server",&h,&nonce,&local_hash,"")?)?;
         write(&mut socket,&Challenge { nonce:nonce.clone(),digest:local_hash.clone(),signature,ended:None },HEADER_LIMIT)?;
         let req:Request = read(&mut socket,PROOF_LIMIT)?;
-        if let Some(proof)=&req.proof {
-            ensure!(proof["domain"] == h.domain,"织域证明与握手不匹配。");
-        } else {
-            ensure!(mesh::domain(&self.state)?.as_deref()==Some(h.domain.as_str()),"缺少织域变更证明。");
-        }
-        let supplied = req.proof.as_ref().map(digest).transpose()?.unwrap_or_else(||local_hash.clone());
-        ensure!(h.digest == supplied,"织域名册摘要不匹配。");
-        if h.action != Action::Depart {
-            ensure!(req.departing.is_none(), "无效的织域请求。");
-            mesh::verify(&h.member,&transcript("client",&h,&nonce,&local_hash,&supplied)?,&req.signature)?;
-        }
+        req.verify_client(&h, &nonce, &local_hash, ||mesh::domain(&self.state))?;
         let answer = |socket:&mut TcpStream,reply:Reply,account_locked:Option<u32>| -> Result<()> {
             let signature=sign_for(&self.state,&local,&receipt(&h,&nonce,&reply)?)?;
             write(socket,&SignedReply {reply,signature,account_locked},PROOF_LIMIT)
@@ -438,7 +428,7 @@ impl Gateway {
             return respond(&mut socket,Reply {projects:None,proof:mesh::removal_proof(&self.state,&local)?,applied:node.mesh_revocations_applied()});
         }
         let snapshot = mesh::export_for_snapshot(&self.state,&local,&h.from,&h.member,&h.incarnation)?;
-        let proof = (snapshot.digest != supplied).then(|| (*snapshot.value).clone());
+        let proof = (snapshot.digest != h.digest).then(|| (*snapshot.value).clone());
         if h.action == Action::Sync {
             let mut reply = Reply {projects:None,proof,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation)};
             if let Some(offer) = &req.projects {

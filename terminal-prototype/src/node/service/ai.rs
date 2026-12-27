@@ -10,13 +10,11 @@ mod sharing;
 mod vault;
 pub(super) use delegate::Worker;
 
-fn directory() -> &'static [Value] {
-    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
-    ROWS.get_or_init(||{
-        let mut rows=capabilities::ai_catalog().to_vec();
-        // These are local panel intents, never public MCP methods. Membership
-        // changes always come back to the panel for a specific user decision.
-        for (op,description,keys) in [
+// Panel intents stay local. They only join the public catalog after entering
+// the assistant's authorization path, never the public MCP dispatcher.
+fn panel() -> &'static [capabilities::Operation] {
+    static OPS: std::sync::LazyLock<Vec<capabilities::Operation>> = std::sync::LazyLock::new(|| {
+        [
             ("refresh-resources","刷新本机与成员资源状态",""),
             ("detect-claude","重新检测本机 Claude Code 控制台，未完成前不能视为已恢复",""),
             ("set-autostart","Windows 登录时自动启动本机节点","enabled"),
@@ -27,27 +25,25 @@ fn directory() -> &'static [Value] {
             ("mesh-retire","退役指定代次的织域成员","endpoint member incarnation"),
             ("mesh-native-enable","启用手机原生接入",""),
             ("mesh-enable-shared-admin","请求安装 Windows SSH 授权助手",""),
-        ]{
-            if !cfg!(windows) && matches!(op,"set-autostart"|"mesh-enable-shared-admin"){continue}
-            let id=format!("panel.local.{op}");
-            let required=keys.split_whitespace().collect::<Vec<_>>();
-            let mut props=json!({});
-            for k in &required{props[*k]=json!({"type":if *k=="enabled"{"boolean"}else{"string"}})}
-            rows.push(json!({"id":id,"description":description,"confirm":op.starts_with("mesh-"),
-                "annotations":{"readOnlyHint":false,"destructiveHint":op.starts_with("mesh-")},
-                "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}}));
-        }
-        rows
-    })
+        ].into_iter()
+            .filter(|(name, ..)| cfg!(windows) || !matches!(*name, "set-autostart" | "mesh-enable-shared-admin"))
+            .map(|(name, description, keys)| capabilities::Operation::panel(name, description, keys))
+            .collect()
+    });
+    &OPS
 }
-fn lookup(id: &str) -> Option<&'static Value> {
-    directory().iter().find(|row| row["id"] == id)
+
+fn directory() -> &'static [Value] {
+    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| capabilities::ai_catalog().iter().chain(panel())
+        .map(capabilities::Operation::grant_row).collect())
 }
-fn schema(id: &str) -> Option<Value> {
+
+fn lookup(id: &str) -> Option<&'static capabilities::Operation> {
     if id.starts_with("panel.") {
-        lookup(id).cloned()
+        panel().iter().find(|op| op.id == id)
     } else {
-        capabilities::ai_schema(id)
+        capabilities::ai_find(id).ok()
     }
 }
 
@@ -67,24 +63,12 @@ impl Default for Policy {
     }
 }
 
-fn tool_category(id: &str) -> u8 {
-    if id.starts_with("device.") || id.starts_with("system.") {
-        0
-    } else if id.starts_with("terminal.") {
-        1
-    } else if id.starts_with("storage.") {
-        2
-    } else if id.starts_with("task.") {
-        3
-    } else if id.starts_with("project.") {
-        4
-    } else if id.starts_with("agent.claude.") {
-        5
-    } else if id.starts_with("agent.codex.") {
-        6
-    } else {
-        7
+fn tool_category(id: &str) -> usize {
+    const ORDER: [&str; 7] = ["device.", "terminal.", "storage.", "task.", "project.", "agent.claude.", "agent.codex."];
+    if id.starts_with("system.") {
+        return 0;
     }
+    ORDER.iter().position(|prefix| id.starts_with(prefix)).unwrap_or(ORDER.len())
 }
 
 impl Policy {
@@ -104,15 +88,11 @@ impl Policy {
             window: p.window as usize,
         }
     }
-    fn mode(&self, row: &Value) -> Access {
-        match self
-            .grants
-            .get(row["id"].as_str().unwrap())
-            .map(String::as_str)
-        {
+    fn mode(&self, op: &capabilities::Operation) -> Access {
+        match self.grants.get(&op.id).map(String::as_str) {
             Some("ask") => Access::Ask,
-            Some("allow") if row["confirm"] == true => Access::Ask,
-            Some("allow") if row["annotations"]["readOnlyHint"] == true => Access::Read,
+            Some("allow") if op.confirm() => Access::Ask,
+            Some("allow") if op.read_only() => Access::Read,
             Some("allow") => Access::Write,
             _ => Access::Deny,
         }
@@ -121,25 +101,15 @@ impl Policy {
         let mut tools = Vec::new();
         let limit = self.window / 8;
         let mut used = 0usize;
-        let mut granted: Vec<&Value> = directory()
-            .iter()
-            .filter(|row| {
-                row["direct_tool"].is_string()
-                    && row["id"]
-                        .as_str()
-                        .is_some_and(|id| self.grants.contains_key(id))
-            })
+        let mut granted: Vec<_> = capabilities::ai_catalog().iter()
+            .filter(|op| op.direct_tool.is_some() && self.grants.contains_key(&op.id))
             .collect();
-        granted.sort_by_key(|row| {
-            let id = row["id"].as_str().unwrap_or_default();
-            (tool_category(id), id.to_owned())
-        });
-        for row in granted {
-            let id = row["id"].as_str().unwrap_or_default();
-            let Some(t) = schema(id) else { continue };
-            let tool = json!({"type":"function","function":{
-                "name":t["direct_tool"],"description":row["description"],"parameters":t["inputSchema"]
+        granted.sort_by_key(|op| (tool_category(&op.id), &op.id));
+        for op in granted {
+            let mut tool = json!({"type":"function","function":{
+                "name":op.direct_tool,"description":op.summary()
             }});
+            tool["function"]["parameters"] = op.schema.clone();
             let cost = weviar_agent::estimate(&tool);
             if used + cost > limit {
                 break;
@@ -210,7 +180,7 @@ impl PanelHost {
         })
     }
     fn device(&self, id: &str) -> Result<Value> {
-        mcp::snapshot(&self.node)?
+        operations::snapshot(&self.node)?
             .into_iter()
             .find(|row| row["id"] == id || (id == "local" && row["local"] == true))
             .context("设备已不在当前目录中")
@@ -230,117 +200,54 @@ impl PanelHost {
     }
     fn execute(&self, id: &str, args: &Value) -> Result<Value> {
         if let Some(action) = id.strip_prefix("panel.local.") {
-            let entry = lookup(id).context("未知面板操作")?;
-            let props = entry["inputSchema"]["properties"].as_object().unwrap();
-            ensure!(
-                args.as_object().is_some_and(|a| a.len() == props.len())
-                    && props.iter().all(|(k, p)| if p["type"] == "boolean" {
-                        args[k].is_boolean()
-                    } else {
-                        args[k].is_string()
-                    }),
-                "面板参数不匹配"
-            );
+            lookup(id).context("未知面板操作")?.validate(args)
+                .map_err(|_| anyhow::anyhow!("面板参数不匹配"))?;
             let mut request = args.clone();
             request["action"] = json!(action);
             return self.node.operate(&request);
         }
-        capability_call(&self.node, id, args)
-    }
-    fn fill_connection(&self, id: &str, params: &mut Value) {
-        let Some(row) = lookup(id) else { return };
-        if self.mode(row) == Access::Deny {
-            return;
-        }
-        let Some(definition) = schema(id) else { return };
-        let properties = definition["inputSchema"]["properties"].as_object();
-        let top = row["annotations"]["readOnlyHint"] != true
-            && properties.is_some_and(|p| p.get("connection").is_some());
-        let locations = location_fields(&definition);
-        if (!top && locations.is_empty()) || !params.is_object() {
-            return;
-        }
-        let Ok(rows) = mcp::snapshot(&self.node) else {
-            return;
-        };
-        if top
-            && params
-                .get("connection")
-                .is_none_or(Value::is_null)
-        {
-            let connection = {
-                let resolved = mcp::resolve(&self.node, params).ok();
-                let view = resolved.as_deref().unwrap_or(params);
-                default_connection(&rows, view)
-            };
-            if let Some(connection) = connection {
-                if let Some(object) = params.as_object_mut() {
-                    object.insert("connection".into(), json!(connection));
-                }
-            }
-        }
-        fill_location_connections(&definition, params, |source| {
-            connection_for_source(&self.node, &rows, source)
-        });
+        capabilities::assistant_call(&mut self.node.as_ref(), id, args).map_err(anyhow::Error::msg)
     }
 }
 
-fn location_fields(definition: &Value) -> Vec<String> {
-    definition["inputSchema"]["properties"]
-        .as_object()
-        .map(|properties| {
-            properties
-                .iter()
-                .filter(|(_, spec)| {
-                    spec["type"] == "object"
-                        && spec["properties"].get("source").is_some()
-                        && spec["properties"].get("connection").is_some()
-                })
-                .map(|(name, _)| name.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+fn location_fields(schema: &Value) -> impl Iterator<Item = &str> {
+    schema["properties"].as_object().into_iter().flatten().filter_map(|(field, spec)| {
+        let props = &spec["properties"];
+        (spec["type"] == "object" && props.get("source").is_some() && props.get("connection").is_some())
+            .then_some(field.as_str())
+    })
+}
+
+// Native objects carry their own grant and version. Only ordinary peer paths
+// use the desktop connection generation.
+fn peer_source(location: &Value) -> Option<&str> {
+    if !location["object"].is_null() {
+        return None;
+    }
+    location["source"].as_str().filter(|s| s.starts_with("peer/"))
 }
 
 fn fill_location_connections(
-    definition: &Value,
+    schema: &Value,
     params: &mut Value,
     resolve: impl Fn(&str) -> Option<String>,
-) {
-    for field in location_fields(definition) {
-        let Some(location) = params.get_mut(&field).and_then(Value::as_object_mut) else {
-            continue;
-        };
-        if location
-            .get("connection")
-            .is_some_and(|value| !value.is_null())
-        {
-            continue;
+) -> bool {
+    let mut changed = false;
+    for field in location_fields(schema) {
+        let Some(location) = params.get_mut(field) else { continue };
+        if location["connection"].is_null() {
+            if let Some(id) = peer_source(location).and_then(&resolve) {
+                location["connection"] = Value::String(id);
+                changed = true;
+            }
         }
-        if location
-            .get("object")
-            .is_some_and(|value| !value.is_null())
-        {
-            continue;
-        }
-        let Some(source) = location
-            .get("source")
-            .and_then(Value::as_str)
-            .filter(|source| source.starts_with("peer/"))
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let Some(connection) = resolve(&source) else {
-            continue;
-        };
-        location.insert("connection".into(), json!(connection));
     }
+    changed
 }
 
 fn connection_for_source(node: &Node, rows: &[Value], source: &str) -> Option<String> {
     let probe = json!({"source": source});
-    let resolved = mcp::resolve(node, &probe).ok()?;
+    let resolved = operations::resolve(node, &probe).ok()?;
     let device = resolved["source"].as_str()?.strip_prefix("peer/")?;
     default_connection(rows, &json!({"device": device}))
 }
@@ -357,10 +264,9 @@ fn canonical_call(name: &str, args: &Value) -> Result<(String, Value)> {
         ensure!(params.is_object(), "工具参数必须为对象");
         return Ok((id.to_owned(), params));
     }
-    if let Some(row) = directory().iter().find(|row| row["direct_tool"] == name) {
-        let id = row["id"].as_str().context("能力 ID 无效")?.to_owned();
+    if let Some(op) = capabilities::ai_direct(name) {
         ensure!(args.is_object(), "工具参数必须为对象");
-        return Ok((id, args.clone()));
+        return Ok((op.id.clone(), args.clone()));
     }
     Ok((name.to_owned(), args.clone()))
 }
@@ -406,45 +312,43 @@ fn default_connection(rows: &[Value], params: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn check_connection(
-    definition: &Value,
+fn write_connection(schema: &Value, read_only: bool) -> bool {
+    !read_only && schema["properties"].get("connection").is_some()
+}
+
+fn connections<'a>(
+    schema: &'a Value,
     read_only: bool,
-    rows: &[Value],
+    params: &'a Value,
+) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    let device = call_device(params)
+        .filter(|d| *d != "local" && write_connection(schema, read_only))
+        .map(|d| (d, &params["connection"]));
+    let paths = location_fields(schema).filter_map(move |field| {
+        let location = &params[field];
+        let peer = peer_source(location)?.strip_prefix("peer/")?;
+        let connection = &location["connection"];
+        (!connection.is_null()).then_some((peer, connection))
+    });
+    device.into_iter().chain(paths)
+}
+
+fn check_connection(
+    schema: &Value,
+    read_only: bool,
+    snapshot: impl FnOnce() -> Result<Vec<Value>>,
     params: &Value,
 ) -> Result<()> {
-    if !read_only
-        && definition["inputSchema"]["properties"]
-            .get("connection")
-            .is_some()
-    {
-        if let Some(device) = call_device(params).filter(|value| *value != "local") {
-            let target = diagnostics::target(rows, device, true)?;
-            if target["local"] != true {
-                ensure!(
-                    params["connection"].is_string() && params["connection"] == target["connection"],
-                    "请先查询当前设备连接代次，再使用最新 connection"
-                );
-            }
-        }
+    let mut checks = connections(schema, read_only, params).peekable();
+    if checks.peek().is_none() {
+        return Ok(());
     }
-    for field in location_fields(definition) {
-        let Some(location) = params.get(&field).filter(|value| value.is_object()) else {
-            continue;
-        };
-        if location.get("object").is_some_and(|value| !value.is_null()) {
-            continue;
-        }
-        let Some(peer) = location["source"].as_str().and_then(|source| source.strip_prefix("peer/")) else {
-            continue;
-        };
-        if location["connection"].is_null() {
-            continue;
-        }
-        let target = diagnostics::target(rows, peer, true)?;
+    let rows = snapshot()?;
+    for (device, connection) in checks {
+        let target = diagnostics::target(&rows, device, true)?;
         if target["local"] != true {
             ensure!(
-                location["connection"].is_string()
-                    && location["connection"] == target["connection"],
+                connection.is_string() && *connection == target["connection"],
                 "请先查询当前设备连接代次，再使用最新 connection"
             );
         }
@@ -452,33 +356,13 @@ fn check_connection(
     Ok(())
 }
 
-fn connection_check_needed(definition: &Value, read_only: bool, params: &Value) -> bool {
-    if !read_only
-        && definition["inputSchema"]["properties"]
-            .get("connection")
-            .is_some()
-        && call_device(params).is_some_and(|device| device != "local")
-    {
-        return true;
-    }
-    location_fields(definition).iter().any(|field| {
-        params.get(field).is_some_and(|location| {
-            location.is_object()
-                && location.get("object").is_none_or(Value::is_null)
-                && location["source"]
-                    .as_str()
-                    .is_some_and(|source| source.starts_with("peer/"))
-                && !location["connection"].is_null()
-        })
-    })
-}
-
 fn read_external_tools(node: &Arc<Node>, device: &str, connection: Option<&str>) -> Result<Value> {
     let mut args = json!({"device":device,"limit":64});
     if let Some(connection) = connection {
         args["connection"] = json!(connection);
     }
-    capability_call(node.as_ref(), "device.external_tools.list", &args)
+    capabilities::assistant_call(&mut node.as_ref(), "device.external_tools.list", &args)
+        .map_err(anyhow::Error::msg)
 }
 
 fn fetch_external_tools(
@@ -666,42 +550,6 @@ fn fit_external_tools(lists: &mut HashMap<usize, Value>) -> usize {
     total - kept
 }
 
-fn capability_call(node: &Node, id: &str, args: &Value) -> Result<Value> {
-    let mut host = node;
-    let reply=capabilities::rpc(&mut host,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-        "name":"call_capability","arguments":{"id":id,"arguments":args},"_meta":{"wevia/resultMode":"structured"}
-    }}),&node.version).context("未收到能力响应")?;
-    let result = &reply["result"];
-    ensure!(
-        reply["error"].is_null() && result["isError"] != true,
-        "{}",
-        result["content"][0]["text"]
-            .as_str()
-            .or_else(|| reply["error"]["message"].as_str())
-            .unwrap_or("能力调用失败")
-    );
-    let mut value = result
-        .get("structuredContent")
-        .unwrap_or(&result["content"])
-        .clone();
-    // Only accept media validated and emitted by the MCP image adapter.
-    if let Some(object) = value.as_object_mut() {
-        object.remove("_weviar_images");
-        let images: Vec<_> = result["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v["type"] == "image")
-            .collect();
-        if !images.is_empty() {
-            if object.get("encoding").is_some_and(|v| v == "base64") {
-                object.remove("data");
-            }
-            object.insert("_weviar_images".into(), json!(images));
-        }
-    }
-    Ok(value)
-}
 impl Host for PanelHost {
     fn validate_image(&self, url: &str) -> Result<()> {
         capabilities::validate_image_url(url)
@@ -710,7 +558,7 @@ impl Host for PanelHost {
         if !self.allowed_read("device.directory.list") {
             return Value::Null;
         }
-        let Ok(mut rows) = mcp::snapshot(&self.node) else {
+        let Ok(mut rows) = operations::snapshot(&self.node) else {
             return Value::Null;
         };
         // Keep the hub host visible even when the directory has many members.
@@ -779,57 +627,43 @@ impl Host for PanelHost {
     fn canonical(&self, name: &str, args: &Value) -> Result<(String, Value)> {
         canonical_call(name, args)
     }
-    fn prepare_message(&self, message: &mut Value) {
-        if message["role"] != "assistant" {
-            return;
+    fn prepare_params(&self, id: &str, params: &mut Value) -> bool {
+        let Some(row) = lookup(id) else { return false };
+        if self.mode(row) == Access::Deny {
+            return false;
         }
-        let Some(calls) = message
-            .get_mut("tool_calls")
-            .and_then(Value::as_array_mut)
-        else {
-            return;
-        };
-        for call in calls {
-            let Some(raw) = call["function"]["name"].as_str().map(str::to_owned) else {
-                continue;
-            };
-            let Ok(mut args) = serde_json::from_str::<Value>(
-                call["function"]["arguments"].as_str().unwrap_or(""),
-            ) else {
-                continue;
-            };
-            if !args.is_object() {
-                continue;
-            }
-            let Ok((id, mut params)) = self.canonical(&raw, &args) else {
-                continue;
-            };
-            if !params.is_object() {
-                continue;
-            }
-            let before = params.clone();
-            self.fill_connection(&id, &mut params);
-            if params == before {
-                continue;
-            }
-            if raw == "call_capability" {
-                args["arguments"] = params;
-            } else {
-                args = params;
-            }
-            call["function"]["arguments"] = json!(args.to_string());
+        let schema = &row.schema;
+        let top = write_connection(schema, row.read_only())
+            && params["connection"].is_null();
+        if !top && !location_fields(schema).any(|field| {
+            let location = &params[field];
+            location["connection"].is_null() && peer_source(location).is_some()
+        }) {
+            return false;
         }
+        let Ok(rows) = operations::snapshot(&self.node) else { return false };
+        let mut changed = false;
+        if top {
+            let resolved = operations::resolve(&self.node, params).ok();
+            if let Some(connection) = default_connection(&rows, resolved.as_deref().unwrap_or(params)) {
+                params["connection"] = Value::String(connection);
+                changed = true;
+            }
+        }
+        fill_location_connections(schema, params, |source| {
+            connection_for_source(&self.node, &rows, source)
+        }) || changed
     }
     fn can_follow_task(&self) -> bool {
         self.events && self.allowed_read("task.record.get")
     }
     fn device_name(&self, device: &str) -> String {
-        mcp::snapshot(&self.node)
+        operations::snapshot(&self.node)
             .map(|rows| device_label(&rows, device))
             .unwrap_or_else(|_| device.to_owned())
     }
     fn resolve_device_id(&self, device: &str) -> Result<String> {
-        let rows = mcp::snapshot(&self.node)?;
+        let rows = operations::snapshot(&self.node)?;
         resolve_device_ref(&rows, device)
     }
     fn preflight(&self, id: &str, params: &Value) -> Result<()> {
@@ -850,9 +684,8 @@ impl Host for PanelHost {
             return Ok(());
         }
         let row = lookup(id).context("未知操作")?;
-        let params = &*mcp::resolve(&self.node, params)?;
-        let definition = schema(id).context("未知操作")?;
-        capabilities::ai_validate(params, &definition["inputSchema"])
+        let params = &*operations::resolve(&self.node, params)?;
+        row.validate(params)
             .map_err(anyhow::Error::msg)?;
         // Only a new local request can be ruled out before submission.
         // Existing receipts remain readable after a worker is removed.
@@ -866,18 +699,13 @@ impl Host for PanelHost {
                 "当前执行账户缺少 Workbench 工作进程组件，命令未提交"
             );
         }
-        let read_only = row["annotations"]["readOnlyHint"] == true;
-        if connection_check_needed(&definition, read_only, params) {
-            let rows = mcp::snapshot(&self.node)?;
-            check_connection(&definition, read_only, &rows, params)?;
-        }
-        Ok(())
+        check_connection(&row.schema, row.read_only(), || operations::snapshot(&self.node), params)
     }
     fn recover(&self, id: &str, params: &Value) -> Option<Value> {
         if self.validate().is_err() || self.mode(lookup("task.record.get")?) != Access::Read {
             return None;
         }
-        let resolved = mcp::resolve(&self.node, params).ok()?;
+        let resolved = operations::resolve(&self.node, params).ok()?;
         let p = &*resolved;
         let request = p["request_id"].as_str()?;
         let (kind, task_id) = match id {
@@ -886,7 +714,7 @@ impl Host for PanelHost {
             "terminal.background.start" => ("command", request.to_owned()),
             _ => return None,
         };
-        let rows = mcp::snapshot(&self.node).ok()?;
+        let rows = operations::snapshot(&self.node).ok()?;
         let device = diagnostics::target(&rows, p["device"].as_str()?, true).ok()?;
         if device["local"] != true
             && (p["connection"].is_null() || p["connection"] != device["connection"])
@@ -939,7 +767,7 @@ impl Host for PanelHost {
                 &mut self.node.as_ref(),
                 id,
                 &params,
-                directory(),
+                panel(),
                 |id| self.grants.contains_key(id),
             )
             .map_err(anyhow::Error::msg);
@@ -954,8 +782,8 @@ impl Host for PanelHost {
             .filter(|r| self.mode(r) != Access::Deny)
             .context("未授权的工具")?;
         ensure!(params.is_object(), "工具参数无效");
-        let result = self.execute(row["id"].as_str().unwrap(), &params);
-        if row["annotations"]["readOnlyHint"] == true {
+        let result = self.execute(&row.id, &params);
+        if row.read_only() {
             return Ok(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
         }
         result
@@ -972,16 +800,16 @@ impl Host for PanelHost {
         } else {
             ("device.directory.get", args["device"].as_str())
         };
+        let required = lookup(op).context("缺少查询定义")?;
         ensure!(
-            self.mode(lookup(op).unwrap()) == Access::Read,
+            self.mode(required) == Access::Read,
             "等待事件需要持续的对应查询权限"
         );
         let mut condition = args.clone();
         condition["identity"] = self.bound(device.context("缺少目标设备")?)?;
         if args["kind"] == "task" {
             let task = &args["task"];
-            let spec = schema(op).context("缺少任务查询定义")?;
-            capabilities::ai_validate(&json!({"task":task}), &spec["inputSchema"])
+            required.validate(&json!({"task":task}))
                 .map_err(anyhow::Error::msg)?;
             ensure!(
                 task["owner_account"] == condition["identity"][3],
@@ -1047,7 +875,7 @@ impl Node {
         Ok(slot.clone().unwrap())
     }
     fn assistant_settings(&self, mut data: Value) -> Value {
-        data["catalog"] = json!(directory());
+        data["catalog"] = Value::Array(directory().to_vec());
         data["members"] = delegate::choices(self);
         data
     }
@@ -1214,78 +1042,31 @@ mod tests {
 
     #[test]
     fn direct_tools_follow_stable_category_order_and_window_budget() {
-        let direct_ids: Vec<String> = directory()
-            .iter()
-            .filter_map(|row| {
-                row["direct_tool"]
-                    .as_str()
-                    .map(|_| row["id"].as_str().unwrap().to_owned())
-            })
-            .collect();
-        assert!(direct_ids.len() >= 30, "{}", direct_ids.len());
-        let make = |window: usize| {
-            let mut policy = Policy::default();
-            policy.window = window;
-            for id in &direct_ids {
-                policy.grants.insert(id.clone(), "allow".into());
-            }
-            policy
+        // Build expectations from the settings projection, independently of
+        // the typed operation iterator used by the policy.
+        let direct: HashMap<_, _> = directory().iter().filter_map(|row| {
+            Some((row["direct_tool"].as_str()?, row["id"].as_str()?))
+        }).collect();
+        assert!(direct.len() >= 30);
+        let make = |window| Policy {
+            window,
+            grants: direct.values().map(|id| (id.to_string(), "allow".into())).collect(),
+            ..Policy::default()
         };
         let full = make(1_000_000);
         let tools = full.tools();
         assert_eq!(full.tools(), tools);
-        let direct: Vec<Value> = tools
-            .iter()
-            .filter(|tool| {
-                tool["function"]["name"]
-                    .as_str()
-                    .is_some_and(|name| directory().iter().any(|row| row["direct_tool"] == name))
-            })
-            .cloned()
-            .collect();
-        assert_eq!(direct.len(), direct_ids.len());
-        let category = |tool: &Value| {
-            let name = tool["function"]["name"].as_str().unwrap();
-            let id = directory()
-                .iter()
-                .find(|row| row["direct_tool"] == name)
-                .unwrap()["id"]
-                .as_str()
-                .unwrap();
-            tool_category(id)
-        };
-        assert!(direct.windows(2).all(|pair| category(&pair[0]) <= category(&pair[1])));
-        let mut expected: Vec<&Value> = directory()
-            .iter()
-            .filter(|row| row["direct_tool"].is_string())
-            .collect();
-        expected.sort_by_key(|row| {
-            let id = row["id"].as_str().unwrap();
-            (tool_category(id), id.to_owned())
-        });
-        let names: Vec<&str> = direct
-            .iter()
-            .map(|tool| tool["function"]["name"].as_str().unwrap())
-            .collect();
-        let expected_names: Vec<&str> = expected
-            .iter()
-            .map(|row| row["direct_tool"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, expected_names);
-        let costs: Vec<usize> = direct.iter().map(weviar_agent::estimate).collect();
-        let limit = costs[0] + costs[1];
-        let limited = make(limit * 8);
-        let limited_tools = limited.tools();
-        let limited_names: Vec<String> = limited_tools
-            .iter()
-            .filter_map(|tool| tool["function"]["name"].as_str())
-            .filter(|name| directory().iter().any(|row| row["direct_tool"] == *name))
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(limited_names, names[..2].iter().map(|n| n.to_string()).collect::<Vec<_>>());
-        assert!(limited_tools
-            .iter()
-            .any(|tool| tool["function"]["name"] == "call_capability"));
+        let name = |tool: &Value| tool["function"]["name"].as_str().unwrap().to_owned();
+        let names = |tools: &[Value]| tools.iter().map(name)
+            .filter(|n| direct.contains_key(n.as_str())).collect::<Vec<_>>();
+        let mut expected: Vec<_> = direct.keys().copied().collect();
+        expected.sort_by_key(|name| (tool_category(direct[name]), direct[name]));
+        assert_eq!(names(&tools), expected);
+        let cost: usize = tools.iter().filter(|t| direct.contains_key(name(t).as_str()))
+            .take(2).map(weviar_agent::estimate).sum();
+        let limited = make(cost * 8).tools();
+        assert_eq!(names(&limited), expected[..2]);
+        assert!(limited.iter().any(|t| t["function"]["name"] == "call_capability"));
 
         let mut one = Policy::default();
         one.grants.insert("terminal.command.run".into(), "allow".into());
@@ -1322,22 +1103,22 @@ mod tests {
         ] {
             assert_eq!(default_connection(&rows, &skipped), None, "{skipped}");
         }
-        let definition = schema("terminal.command.run").unwrap();
+        let definition = &lookup("terminal.command.run").unwrap().schema;
         let fresh = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-1"});
-        assert!(check_connection(&definition, false, &rows, &fresh).is_ok());
+        assert!(check_connection(definition, false, || Ok(rows.clone()), &fresh).is_ok());
         let stale = json!({"device":"b".repeat(64),"command":"echo","connection":"gen-old"});
-        let error = check_connection(&definition, false, &rows, &stale)
+        let error = check_connection(definition, false, || Ok(rows.clone()), &stale)
             .unwrap_err()
             .to_string();
         assert!(error.contains("连接代次"), "{error}");
-        assert!(check_connection(&definition, true, &rows, &stale).is_ok());
+        assert!(check_connection(definition, true, || Ok(rows.clone()), &stale).is_ok());
         let ambiguous = json!({"device":"Server","command":"echo","connection":"gen-1"});
-        let error = check_connection(&definition, false, &rows, &ambiguous)
+        let error = check_connection(definition, false, || Ok(rows.clone()), &ambiguous)
             .unwrap_err()
             .to_string();
         assert!(error.contains("设备名称不唯一"), "{error}");
         let task = json!({"task":{"owner_device":"b".repeat(64)},"connection":"gen-1"});
-        assert!(check_connection(&schema("task.record.cancel").unwrap(), false, &rows, &task).is_ok());
+        assert!(check_connection(&lookup("task.record.cancel").unwrap().schema, false, || Ok(rows.clone()), &task).is_ok());
     }
 
     #[test]
@@ -1403,13 +1184,13 @@ mod tests {
                 None
             }
         };
-        let transfer = schema("storage.transfer.start").unwrap();
+        let transfer = &lookup("storage.transfer.start").unwrap().schema;
         let mut params = json!({
             "source": {"source": format!("peer/{id}"), "path": "/a"},
             "destination": {"source": "peer/Desk", "path": "/b"},
             "directory": false
         });
-        fill_location_connections(&transfer, &mut params, resolve);
+        fill_location_connections(transfer, &mut params, resolve);
         assert_eq!(params["source"]["connection"], "gen-1");
         assert_eq!(params["destination"]["connection"], "gen-1");
 
@@ -1418,33 +1199,33 @@ mod tests {
             "destination": {"source": "cloud/drive", "path": "/b"},
             "directory": false
         });
-        fill_location_connections(&transfer, &mut fixed, resolve);
+        fill_location_connections(transfer, &mut fixed, resolve);
         assert_eq!(fixed["source"]["connection"], "kept");
         assert!(fixed["destination"].get("connection").is_none());
 
         let mut local = json!({"location": {"source": "local", "path": "/x"}});
-        let browse = schema("storage.directory.browse").unwrap();
-        fill_location_connections(&browse, &mut local, resolve);
+        let browse = &lookup("storage.directory.browse").unwrap().schema;
+        fill_location_connections(browse, &mut local, resolve);
         assert!(local["location"].get("connection").is_none());
 
         let mut read = json!({"location": {"source": "peer/Desk", "path": "/x"}});
-        fill_location_connections(&browse, &mut read, resolve);
+        fill_location_connections(browse, &mut read, resolve);
         assert_eq!(read["location"]["connection"], "gen-1");
 
         let object = json!({"owner": {"endpoint": id, "member": "m", "incarnation": "i"},
             "root": "/r", "grant_version": 1, "object_id": "o"});
         let mut native = json!({"location": {"source": format!("peer/{id}"), "object": object}});
-        fill_location_connections(&browse, &mut native, resolve);
+        fill_location_connections(browse, &mut native, resolve);
         assert!(native["location"].get("connection").is_none());
 
         for source in ["peer/Server", "peer/Offline"] {
             let mut skipped = json!({"location": {"source": source, "path": "/x"}});
-            fill_location_connections(&browse, &mut skipped, resolve);
+            fill_location_connections(browse, &mut skipped, resolve);
             assert!(skipped["location"].get("connection").is_none(), "{source}");
         }
 
         let mut bare = browse.clone();
-        bare["inputSchema"]["properties"]["location"]["properties"]
+        bare["properties"]["location"]["properties"]
             .as_object_mut()
             .unwrap()
             .remove("connection");
@@ -1455,13 +1236,16 @@ mod tests {
         let rows = snapshot_rows();
         let fresh = json!({"location": {"source": format!("peer/{id}"), "path": "/x", "connection": "gen-1"}});
         let stale = json!({"location": {"source": format!("peer/{id}"), "path": "/x", "connection": "gen-old"}});
-        assert!(check_connection(&browse, true, &rows, &fresh).is_ok());
-        let error = check_connection(&browse, true, &rows, &stale)
+        assert!(check_connection(browse, true, || Ok(rows.clone()), &fresh).is_ok());
+        let error = check_connection(browse, true, || Ok(rows.clone()), &stale)
             .unwrap_err()
             .to_string();
         assert!(error.contains("连接代次"), "{error}");
-        assert!(connection_check_needed(&browse, true, &stale));
-        assert!(connection_check_needed(&browse, true, &fresh));
+        assert_eq!(connections(browse, true, &stale).count(), 1);
+        assert_eq!(connections(browse, true, &fresh).count(), 1);
+        for params in [local, native, json!({"location":{"source":"peer/Desk"}})] {
+            check_connection(browse, true, || panic!("unexpected directory lookup"), &params).unwrap();
+        }
     }
 
     #[test]

@@ -1,24 +1,18 @@
+pub(super) use weviar_core::clock::fractional_seconds as now;
 use super::super::{
-    arch,
     components::{self, bin, executable},
-    data_home, detached, json_file, private_directory, write_json,
+    data_home, detached, json_file, operation_lock, private_directory, write_json,
 };
 use crate::agent::transport::ChildGroup;
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, io};
+use std::time::Duration;
+use std::env;
 
-pub(super) fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-}
 pub fn busy(v: &Value) -> bool {
     matches!(
         v["phase"].as_str(),
@@ -62,74 +56,66 @@ fn text_output(cmd: &mut Command) -> String {
         .unwrap_or_default()
 }
 
-// cli-info runs the version probe with the provider's resolved environment
-// (including an nvm Node directory when the node service lacks it in PATH).
-fn provider_info(provider: &Path) -> Option<(PathBuf, String)> {
-    let bytes = output(
-        Command::new(provider).args(["codex-provider", "cli-info"]),
-        8,
-        None,
-        65_536,
-    )
-    .ok()?;
-    let (path, version) = std::str::from_utf8(&bytes).ok()?.split_once('\0')?;
-    Some((PathBuf::from(path), version.trim().to_owned()))
+struct Cli {
+    path: PathBuf,
+    version: Option<String>,
 }
-fn installed_provider() -> Option<PathBuf> {
-    let path = data_home()
-        .ok()?
-        .join("bin")
-        .join(format!("workbench{}", env::consts::EXE_SUFFIX));
-    path.is_file().then_some(path)
-}
-fn cli(app: &Path, name: &str) -> Option<PathBuf> {
-    if name == "codex" {
-        if let Some(provider) = installed_provider() {
-            return provider_info(&provider).map(|(path, _)| path);
-        }
-        if let Some(value) = env::var_os("WORKBENCH_CODEX") {
-            return executable(&value.to_string_lossy());
-        }
-    }
-    if name == "rclone" {
-        for d in ["tool-bin", "output/rclone"] {
-            let p = app
-                .join(d)
-                .join(arch())
-                .join(format!("rclone{}", env::consts::EXE_SUFFIX));
-            if let Some(p) = executable(&p.to_string_lossy()) {
-                return Some(p);
+
+fn cli(app: &Path, name: &str) -> Option<Cli> {
+    let path = match name {
+        "codex" => {
+            // cli-info probes the provider's resolved environment, including nvm.
+            // A failed installed provider must not fall back to another CLI.
+            let provider = data_home().ok().map(|home| {
+                home.join("bin")
+                    .join(format!("workbench{}", env::consts::EXE_SUFFIX))
+            });
+            if let Some(provider) = provider.filter(|p| p.is_file()) {
+                let bytes = output(
+                    Command::new(provider).args(["codex-provider", "cli-info"]),
+                    8,
+                    None,
+                    65_536,
+                )
+                .ok()?;
+                let (path, version) = std::str::from_utf8(&bytes).ok()?.split_once('\0')?;
+                return Some(Cli {
+                    path: path.into(),
+                    version: Some(version.trim().to_owned()),
+                });
+            }
+            match env::var_os("WORKBENCH_CODEX") {
+                Some(value) => executable(&value.to_string_lossy()),
+                None => components::user_executable(name),
             }
         }
-    }
-    if name == "claude" {
-        return components::claude_cli();
-    }
-    components::user_executable(name)
+        // A version probe must not repair the file mode or start a copy.
+        "rclone" => crate::storage::rclone::packaged(app)
+            .find(|path| components::executable_file(path))
+            .or_else(|| components::user_executable(name)),
+        "claude" => components::claude_cli(),
+        _ => components::user_executable(name),
+    }?;
+    Some(Cli {
+        path,
+        version: None,
+    })
 }
+
 pub(super) fn version(app: &Path, name: &str) -> Value {
-    if name == "codex" {
-        if let Some(provider) = installed_provider() {
-            return match provider_info(&provider) {
-                Some((_, version)) => version_row(true, &version),
-                None => version_row(false, ""),
-            };
-        }
-    }
-    let path = cli(app, name);
-    let value = path
-        .as_ref()
-        .map(|p| {
-            text_output(
-                Command::new(p)
-                    .arg("--version")
-                    .env("COREPACK_ENABLE_NETWORK", "0")
-                    .env("COREPACK_ENABLE_AUTO_PIN", "0")
-                    .env("RUSTUP_AUTO_INSTALL", "0"),
-            )
-        })
-        .unwrap_or_default();
-    version_row(path.is_some(), &value)
+    let Some(cli) = cli(app, name) else {
+        return version_row(false, "");
+    };
+    let value = cli.version.unwrap_or_else(|| {
+        text_output(
+            Command::new(cli.path)
+                .arg("--version")
+                .env("COREPACK_ENABLE_NETWORK", "0")
+                .env("COREPACK_ENABLE_AUTO_PIN", "0")
+                .env("RUSTUP_AUTO_INSTALL", "0"),
+        )
+    });
+    version_row(true, &value)
 }
 fn version_row(installed: bool, value: &str) -> Value {
     json!({"installed":installed,"version":value.lines().next().filter(|s|!s.is_empty()).map(|s|s.chars().take(256).collect::<String>())})
@@ -145,14 +131,6 @@ fn folder(state: &Path, kind: &str) -> Result<PathBuf> {
 fn read_status(dir: &Path) -> Value {
     json_file(&dir.join("status.json")).unwrap_or_else(|_| json!({"phase":"idle"}))
 }
-fn lock(dir: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("operation.lock"))
-}
 fn fresh(v: &Value) -> bool {
     v["phase"] == "queued" && now() - v["created"].as_f64().unwrap_or(0.) < 30.
 }
@@ -162,7 +140,7 @@ pub fn job_status(state: &Path, kind: &str) -> Result<Value> {
     if !busy(&row) || fresh(&row) {
         return Ok(row);
     }
-    let file = lock(&dir)?;
+    let file = operation_lock(&dir)?;
     match file.try_lock() {
         Ok(()) => {
             row = read_status(&dir);
@@ -232,7 +210,7 @@ fn agent(app: &Path, kind: &str, action: &str) -> Result<Command> {
         matches!(kind, "codex" | "claude-code") && matches!(action, "install" | "update"),
         "未知 Agent 或安装操作。"
     );
-    let path = cli(app, if kind == "codex" { "codex" } else { "claude" });
+    let path = cli(app, if kind == "codex" { "codex" } else { "claude" }).map(|cli| cli.path);
     match (action, path.as_ref()) {
         ("update", None) => bail!("尚未安装该 Agent。"),
         ("install", Some(_)) => bail!("Agent 已安装，请使用更新。"),
@@ -246,7 +224,7 @@ fn agent(app: &Path, kind: &str, action: &str) -> Result<Command> {
         }
         _ => {}
     }
-    let npm = cli(app, "npm").context("目标账户没有 npm，无法通过 npm 安装或更新。")?;
+    let npm = components::user_executable("npm").context("目标账户没有 npm，无法通过 npm 安装或更新。")?;
     let package = if kind == "codex" {
         "@openai/codex"
     } else {
@@ -292,10 +270,8 @@ pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str,
     fixed_command(app, kind, action)?;
     let dir = folder(state, kind)?;
     private_directory(&dir)?;
-    let mut key = [0; 16];
-    getrandom::getrandom(&mut key).map_err(|e| anyhow!("{e}"))?;
-    let id: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let lock = lock(&dir)?;
+    let id = weviar_core::identity::random_hex::<16>()?;
+    let lock = operation_lock(&dir)?;
     lock.try_lock().context("该管理任务正在执行。")?;
     let old = read_status(&dir);
     ensure!(!fresh(&old), "该管理任务正在执行。");
@@ -333,7 +309,7 @@ pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str,
 }
 pub fn run_job(app: &Path, state: &Path, kind: &str, id: &str, action: &str) -> Result<()> {
     let dir = folder(state, kind)?;
-    let lock = lock(&dir)?;
+    let lock = operation_lock(&dir)?;
     // The parent holds this lock across spawn, then releases as it returns.
     // Matching the queued identity also makes duplicate worker starts harmless.
     lock.lock()?;

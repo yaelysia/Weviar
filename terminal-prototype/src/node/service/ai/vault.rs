@@ -149,8 +149,7 @@ fn linux_key(kind: &str, create: bool) -> Result<Vec<u8>> {
         } else {
             key
         };
-        let mut temp = tempfile::NamedTempFile::new_in(&path)?;
-        serde_json::to_writer(&mut temp, &serde_json::json!({"value":value}))?;
+        let temp = crate::node::json_temp(&path, &serde_json::json!({"value":value}))?;
         temp.as_file().sync_all()?;
         if let Err(e) = temp.persist_noclobber(&locator) {
             if e.error.kind() != std::io::ErrorKind::AlreadyExists {

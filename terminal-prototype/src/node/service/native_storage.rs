@@ -1,12 +1,12 @@
 //! Fixed-account native storage adapter. Only registered storage/content methods
 //! reach the existing storage runtime; remote callers cannot select an account.
 use super::Node;
+use crate::storage::CopyConflict;
 use crate::node::{self,mesh};
 use anyhow::{anyhow,bail,ensure,Context,Result};
 use serde_json::{json,Value};
-use sha2::{Digest,Sha256};
 use std::{fs,path::{Path,PathBuf},sync::{Arc,Weak}};
-use weviar_core::{identity::MemberRef,content::ContentOperation,
+use weviar_core::{identity::{MemberRef, json_hash},content::ContentOperation,
     rpc::{RpcError,ErrorCode},
     storage::{StorageDispatcher,StorageProvider,StorageContext,StorageOperation,StorageFuture,
         ObjectRef,ReadRequest,WriteRequest,ReadStream,WriteStream}};
@@ -14,7 +14,7 @@ use weviar_core::{identity::MemberRef,content::ContentOperation,
 pub(super) struct Provider {node:Weak<Node>}
 fn failure(e:impl std::fmt::Display)->RpcError {RpcError::unknown(ErrorCode::Internal,e.to_string())}
 fn control_failure(error: anyhow::Error) -> RpcError {
-    if error.is::<crate::storage::SlotsFull>() {
+    if matches!(error.downcast_ref(), Some(CopyConflict::SlotsFull)) {
         return RpcError::before(ErrorCode::CapabilityUnavailable, error.to_string());
     }
     for cause in error.chain() {
@@ -25,7 +25,6 @@ fn control_failure(error: anyhow::Error) -> RpcError {
     failure(error)
 }
 
-fn digest(value:&Value)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))}
 fn durable(path:&Path,value:&Value)->Result<()> {mesh::durable_replace(path,&serde_json::to_vec(value)?)}
 
 // Keep the original transfer IDs with the message. Querying a receipt never
@@ -57,7 +56,7 @@ fn advance_attachments(
             Err(anyhow!("上次接收尚未取得回执，请核对原任务。"))
         } else { submit(i, id) };
         match result {
-            Err(e) if e.is::<crate::storage::SlotsFull>() => {
+            Err(e) if matches!(e.downcast_ref(), Some(CopyConflict::SlotsFull)) => {
                 durable(cursor,&json!({"next":i}))?;
                 return Ok(false);
             }
@@ -93,13 +92,13 @@ fn lookup_location(folder:&Path,reference:&ObjectRef)->Result<Value>{
             [&reference.object_id],|row|row.get(0)).context("桌面存储对象映射缺失。")?;
         serde_json::from_str(&data)?
     };
-    ensure!(digest(&json!([reference.owner,location]))?==reference.object_id,"桌面存储对象映射损坏。");
+    ensure!(json_hash(&json!([reference.owner,location]))?==reference.object_id,"桌面存储对象映射损坏。");
     Ok(location)
 }
 
 fn map_entry(db:&rusqlite::Connection,owner:&MemberRef,location:&Value,mut entry:Value)->Result<Value>{
-    let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
-    let object_id=digest(&json!([owner,location]))?;
+    let version=if entry["directory"]==false{Some(json_hash(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
+    let object_id=json_hash(&json!([owner,location]))?;
     db.prepare_cached("INSERT OR IGNORE INTO objects (id,location) VALUES (?1,?2)")?
         .execute(rusqlite::params![object_id,serde_json::to_string(location)?])?;
     entry["object"]=json!(ObjectRef{owner:owner.clone(),root:"desktop".into(),grant_version:1,object_id,version:version.clone()});
@@ -126,7 +125,7 @@ impl Node {
         if target=="local"||target==local.endpoint {
             ensure!(args["connection"].is_null(),"本机内容操作不接受远端连接代次。");
             let context=StorageContext{member:local.clone(),owner_account:self.owner.clone(),request_id:id,
-                deadline_unix_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64+30000};
+                deadline_unix_ms:std::time::UNIX_EPOCH.elapsed()?.as_millis() as u64+30000};
             let dispatcher=self.storage_dispatcher(&local)?;
             return crate::storage::native_client::executor()?.block_on(dispatcher.content(context,operation)).map_err(Into::into)
         }
@@ -178,7 +177,7 @@ impl Node {
             }
             return Ok(location)
         }
-        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==object.owner),
+        ensure!(mesh::member_active(&self.state, &object.owner)?,
             "来源对象的成员入域代次已失效。");
         let (connection,entry)=self.peers.pairing(&object.owner.endpoint)?;
         if !entry["ssh_user"].is_null() {
@@ -197,7 +196,7 @@ impl Node {
     }
     fn native_storage_control(&self,context:&StorageContext,operation:StorageOperation)->Result<Value>{
         let (_,_,local)=self.native_context()?;
-        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==context.member),"调用成员已撤权。");
+        ensure!(mesh::member_active(&self.state, &context.member)?,"调用成员已撤权。");
         match operation {
             StorageOperation::AndroidRelease { download, alpha } => {
                 let (mut info, path) = self.native_runtime.apk.query(&self.state, download, alpha)?;
@@ -263,7 +262,7 @@ impl Node {
             StorageOperation::Copy{request}=>{
                 let fields=request.as_object().context("复制请求格式无效。")?;
                 ensure!(fields.keys().all(|k|matches!(k.as_str(),"source"|"destination"|"directory"|"request_id"|"resume")),"复制请求包含未登记字段。");
-                ensure!(context.request_id.len()==32&&context.request_id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"复制request_id需为32位小写十六进制。");
+                ensure!(weviar_core::identity::hex_id(&context.request_id, 32),"复制request_id需为32位小写十六进制。");
                 ensure!(request["request_id"].is_null()||request["request_id"]==context.request_id,"复制提交ID与外层请求不一致。");
                 // A failed stat during normalization is a read error. The copy
                 // has not reached the storage runtime at this point.
@@ -277,7 +276,7 @@ impl Node {
                 Ok(result)
             },
             StorageOperation::TaskGet{id}=>{
-                ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务编号无效。");
+                ensure!(weviar_core::identity::hex_id(&id, 32),"任务编号无效。");
                 let job=self.storage.task_snapshot(&id)?;
                 Ok(json!({"found":job.is_some(),"job":job,"task":{"kind":"transfer","id":id,"owner_device":local.endpoint,"owner_account":self.owner}}))
             },
@@ -321,8 +320,7 @@ impl Node {
             }
             // The receiver journals all task IDs before launching preflights.
             // A receipt may arrive before even the first task is registered.
-            let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?
-                .as_millis().saturating_sub(row["received_at_ms"].as_u64().unwrap_or(0) as u128);
+            let age = std::time::UNIX_EPOCH.elapsed()?.as_millis().saturating_sub(row["received_at_ms"].as_u64().unwrap_or(0) as u128);
             let pending = phases.iter().any(|p| p == "unknown") && (queued || age < 60_000);
             row["attachment_state"] = json!(if pending { "pending" } else { attachment_state(&phases) });
         }
@@ -379,7 +377,7 @@ impl Node {
         let folder=self.state.join("native-content");node::private_directory(&folder)?;
         let item_id=|id:&str|->Result<PathBuf>{
             ensure!(!id.is_empty()&&id.len()<=128&&id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),"内容ID无效。");
-            Ok(folder.join(format!("{}.json",digest(&json!([context.member,id]))?)))
+            Ok(folder.join(format!("{}.json",json_hash(&json!([context.member,id]))?)))
         };
         match operation {
             ContentOperation::Receive{item}=>{
@@ -391,7 +389,7 @@ impl Node {
                 let local = mesh::current_profile(&self.state)?.context("本机成员身份不可用。")?;
                 let recipient = MemberRef::from(&local);
                 let mut row=json!({"item_id":path.file_stem().and_then(|v|v.to_str()).context("内容路径无效。")?,
-                    "request_id":context.request_id,"sender":context.member,"recipient":recipient,"item":body,"received_at_ms":(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64),
+                    "request_id":context.request_id,"sender":context.member,"recipient":recipient,"item":body,"received_at_ms":(std::time::UNIX_EPOCH.elapsed()?.as_millis() as u64),
                     "persisted":true,"read":false});
                 if let Some(files) = body["files"].as_array() {
                     let refs: Vec<ObjectRef> = serde_json::from_value(json!(files))?;
@@ -420,7 +418,7 @@ impl Node {
                 Ok(json!({"items":items}))
             },
             ContentOperation::MarkRead{item_id:id}=>{
-                ensure!(id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"收件项ID无效。");
+                ensure!(weviar_core::identity::hex_id(&id, 64),"收件项ID无效。");
                 let path=folder.join(format!("{id}.json"));let mut row=node::json_file(&path)?;
                 row["read"]=json!(true);durable(&path,&row)?;Ok(row)
             },
@@ -493,7 +491,7 @@ mod tests {
         durable(&cursor,&json!({"next":0}))?;
         assert!(!advance_attachments(&cursor,&ids,temp.path(),||Ok(true),|_,_|panic!())?);
         assert!(!advance_attachments(&cursor,&ids,temp.path(),||Ok(false),|i,id|{
-            if i==2 {return Err(crate::storage::SlotsFull.into());}
+            if i==2 {return Err(CopyConflict::SlotsFull.into());}
             launched.push(id.to_owned());Ok(())
         })?);
         assert_eq!(node::json_file(&cursor)?["next"],2);
@@ -513,7 +511,7 @@ mod tests {
 
     #[test]
     fn control_error_preserves_typed_before_and_unknown_boundary() {
-        let full=control_failure(crate::storage::SlotsFull.into());
+        let full=control_failure(CopyConflict::SlotsFull.into());
         assert_eq!(full.execution, ExecutionState::NotStarted);
         assert_eq!(full.code, ErrorCode::CapabilityUnavailable);
         let expected = RpcError::before(ErrorCode::DeadlineExceeded, "target stat timed out");
@@ -568,11 +566,10 @@ mod acceptance {
 
     impl AndroidFixtureRequest {
         fn validate(&self, ticket: &str) -> Result<()> {
-            ensure!(matches!(self.id.as_str(), "android.control.open" | "android.control.status"
-                | "android.control.close" | "android.screen.inspect" | "android.input.execute"
-                | "android.input.receipt"), "fixture only accepts the six Android operations");
+            let write = crate::capabilities::android_write(&self.id)
+                .context("fixture only accepts the six Android operations")?;
             ensure!(self.arguments.is_object(), "fixture arguments must be an object");
-            if matches!(self.id.as_str(), "android.control.open" | "android.control.close" | "android.input.execute") {
+            if write {
                 ensure!(self.arguments["request_id"] == ticket,
                     "mutation request_id must equal its immutable file ticket");
             }
@@ -878,7 +875,7 @@ mod exchange_tests {
         assert_eq!(lookup_location(folder.path(),&refs[99])?["path"],"/99");
         let old=json!({"source":"local","path":"/legacy"});
         let mut reference=refs[0].clone();
-        reference.object_id=digest(&json!([owner,old]))?;
+        reference.object_id=json_hash(&json!([owner,old]))?;
         durable(&folder.path().join(format!("{}.json",reference.object_id)),&json!({"owner":owner,"location":old}))?;
         assert_eq!(lookup_location(folder.path(),&reference)?,old);
         Ok(())

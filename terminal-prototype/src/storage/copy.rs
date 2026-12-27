@@ -2,15 +2,15 @@ use super::{
     cloud,
     locations::{self, Location},
     native,
+    path_names::casefold,
     rclone::{self, Env},
     runtime::{now, records, Host, Runtime},
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
 pub(super) const COPY_FLAGS: [&str; 12] = [
@@ -110,8 +110,8 @@ pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<boo
     }
     #[cfg(windows)]
     {
-        let left = caseless::default_case_fold_str(&left.to_string_lossy());
-        let right = caseless::default_case_fold_str(&right.to_string_lossy());
+        let left = casefold(&left.to_string_lossy());
+        let right = casefold(&right.to_string_lossy());
         if path_matches(Path::new(&left), Path::new(&right), directory) {
             return Ok(true);
         }
@@ -154,8 +154,8 @@ pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<boo
             let matches = path_matches(&normalize(suffix), &normalize(rest), directory);
             #[cfg(windows)]
             let matches = path_matches(
-                Path::new(&caseless::default_case_fold_str(&suffix.to_string_lossy())),
-                Path::new(&caseless::default_case_fold_str(&rest.to_string_lossy())),
+                Path::new(&casefold(&suffix.to_string_lossy())),
+                Path::new(&casefold(&rest.to_string_lossy())),
                 directory,
             );
             #[cfg(not(any(windows, target_os = "macos")))]
@@ -179,6 +179,25 @@ pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<boo
 }
 
 type PathIdentity = (String, String);
+
+pub(super) fn original(req: &Value) -> Value {
+    json!({"source":req["source"], "destination":req["destination"], "directory":req["directory"]})
+}
+
+pub(super) fn copy_id(req: &Value) -> Result<String> {
+    let request = req["request_id"].as_str();
+    let Some(id) = request.or(req["assigned_id"].as_str()) else { return rclone::token(); };
+    ensure!(super::dispatch_receipt::valid_id(id),
+        if request.is_some() { "复制 request_id 必须为32位小写十六进制。" } else { "复制任务编号无效。" });
+    Ok(id.to_owned())
+}
+
+pub(super) fn local_claims(source: &PathIdentity, target: &PathIdentity) -> Result<Vec<super::reservation::Claim>> {
+    [(source, false), (target, true)].into_iter()
+        .filter(|(identity, _)| identity.0 == "physical:local")
+        .map(|(identity, write)| super::reservation::Claim::new(Path::new(&identity.1), write))
+        .collect()
+}
 
 fn local_identity(exe: &Path, path: PathBuf, backend: &str) -> Result<PathIdentity> {
     match super::path_names::local(exe, &path, backend) {
@@ -278,14 +297,21 @@ fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
     Ok(contains_path(a, b, true)? || contains_path(b, a, true)?)
 }
 
-#[derive(Debug)]
-pub(crate) struct SlotsFull;
-impl std::fmt::Display for SlotsFull {
-    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-        f.write_str("最多同时进行 2 个复制任务，请等待当前任务完成。")
+/// Only contention detected before publishing a job permits the panel to queue it again.
+#[derive(Clone, Debug)]
+pub(crate) enum CopyConflict {
+    SlotsFull,
+    Occupied(String),
+}
+impl std::fmt::Display for CopyConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SlotsFull => "最多同时进行 2 个复制任务，请等待当前任务完成。",
+            Self::Occupied(message) => message,
+        })
     }
 }
-impl std::error::Error for SlotsFull {}
+impl std::error::Error for CopyConflict {}
 
 pub(super) fn check_running(
     jobs: &[Value],
@@ -297,8 +323,16 @@ pub(super) fn check_running(
     let Some(job) = running.next() else {
         return Ok(());
     };
-    if running.next().is_some() { return Err(SlotsFull.into()); }
+    if running.next().is_some() { return Err(CopyConflict::SlotsFull.into()); }
+    check_occupied(job, remotes, source, target).map_err(|e| CopyConflict::Occupied(e.to_string()).into())
+}
 
+fn check_occupied(
+    job: &Value,
+    remotes: &[(&str, &str)],
+    source: &PathIdentity,
+    target: &PathIdentity,
+) -> Result<()> {
     for (remote, _) in cloud::scope(&job["source"], &job["destination"]) {
         ensure!(
             !remotes.iter().any(|(name, _)| *name == remote),
@@ -378,7 +412,7 @@ fn admit_source_proof(
                     || proofs_released(
                         &folder.join(job["id"].as_str().context("复制任务编号无效。")?)
                     ),
-                "对端正在此目录中验证复制路径，请稍后重试。"
+                CopyConflict::Occupied("对端正在此目录中验证复制路径，请稍后重试。".into())
             );
         }
     }
@@ -492,7 +526,7 @@ impl Runtime {
                 ),None));
             }
             if peer.platform == "windows" {
-                path = caseless::default_case_fold_str(&path);
+                path = casefold(&path);
             } else if peer.platform == "darwin" {
                 // SFTP does not advertise APFS's volume-specific case setting.
                 path = super::batch::name_key(&path);
@@ -542,7 +576,7 @@ impl Runtime {
                 .get(&format!("RCLONE_CONFIG_{}_SHELL_TYPE", name.to_uppercase()))
                 .is_some_and(|s| s == "powershell")
         {
-            value = caseless::default_case_fold_str(&value);
+            value = casefold(&value);
         }
         Ok(((format!("remote/{name}"), value),None))
     }
@@ -560,21 +594,13 @@ impl Runtime {
     }
     fn copy_impl(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>, forced_id: Option<&str>)
         -> Result<(Value, Option<super::transfer::InlineRead>)> {
-        let requested_id = if forced_id.is_none() { req["request_id"].as_str().map(str::to_owned) } else { None };
-        let original_request = json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]});
-        if let Some(id) = &requested_id {
-            ensure!(id.len()==32 && id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
-                "复制 request_id 必须为32位小写十六进制。");
-            if let Some(reply)=self.replay_copy(id,&original_request)? {
-                return Ok((reply, None));
-            }
+        // Only an explicit request ID promises replay. An assigned or dispatched
+        // ID just names the job, and dispatch has its own durable start gate.
+        let id = match forced_id { Some(id) => id.to_owned(), None => copy_id(req)? };
+        let original_request = (forced_id.is_none() && req["request_id"].is_string()).then(|| original(req));
+        if let Some(reply) = self.replay_copy(&id, original_request.as_ref())? {
+            return Ok((reply, None));
         }
-        // An assigned ID only names the job. It does not promise a replay.
-        let id = match forced_id.or(requested_id.as_deref()).or(req["assigned_id"].as_str()) {
-            Some(id) => id.to_owned(),
-            None => rclone::token()?,
-        };
-        ensure!(super::dispatch_receipt::valid_id(&id), "复制任务编号无效。");
         let stage = self.starts.enter(&id);
         stage.at("检查来源和目标");
         let directory = req["directory"]
@@ -742,15 +768,14 @@ impl Runtime {
         };
         let src = json!({"source":source.source,"name":label(&source),"path":source.path});
         let dst = json!({"source":dest.source,"name":label(&dest),"path":dest.path});
+        let ordinary_local = |identity: &PathIdentity, location: &Location, env: &Env| {
+            identity.0 == "physical:local" && native::standard_local(&exe, env)
+                && native::plain_local_path(Path::new(&location.path))
+        };
         let mut segments = None;
         if max_file_bytes.is_none() && !directory && dest.source == "local"
             && source.peer.as_ref().is_some_and(|peer| peer.mesh_incarnation.is_some())
-            && target_identity.0 == "physical:local" && native::standard_local(&exe, &env)
-            && native::plain_local_path(Path::new(&target.path))
-            && !std::env::vars_os().any(|(key, _)| {
-                let key = key.to_string_lossy();
-                key.starts_with("RCLONE_") && key != "RCLONE_CONFIG"
-            })
+            && ordinary_local(&target_identity, &target, &env) && rclone::helper_allowed()
         {
             if let Some(size) = actual["Size"].as_u64().filter(|size| *size >= super::segmented::MIN_SIZE) {
                 if actual["ModTime"].as_str().is_some_and(|value| !value.is_empty()) {
@@ -776,9 +801,7 @@ impl Runtime {
                 Some("copy")
             } else if source.source == "local"
                 && directory
-                && source_identity.0 == "physical:local"
-                && native::standard_local(&exe, &env)
-                && native::plain_local_path(Path::new(&source.path))
+                && ordinary_local(&source_identity, &source, &env)
                 && canonical(Path::new(&source.path))
                     .is_ok_and(|p| p == Path::new(&source_identity.1))
             {
@@ -786,26 +809,13 @@ impl Runtime {
             } else {
                 None
             };
-            let options = std::env::vars_os().any(|(k, _)| {
-                let k = k.to_string_lossy();
-                k.starts_with("RCLONE_") && k != "RCLONE_CONFIG"
-            });
-            if let Some(op) = op.filter(|_| !options) {
-                let mut ssh = dest_ssh.context("缺少目标设备的 SSH 连接。")?;
-                let destination = ssh.pop().context("缺少 SSH 目标。")?;
-                ensure!(ssh.pop().as_deref() == Some("-tt"), "SSH 参数无效。");
-                ssh.extend([
-                    "-T".into(),
-                    "-o".into(),
-                    "StrictHostKeyChecking=yes".into(),
-                    destination,
-                ]);
+            if let Some(op) = op.filter(|_| rclone::helper_allowed()) {
+                let ssh = rclone::transfer_ssh(dest_ssh.context("缺少目标设备的 SSH 连接。")?)?;
                 plan = json!({"op":op,"ssh":ssh,"endpoint":p.endpoint,"connection":p.connection,"platform":p.platform,"native_helper":p.native_helper,"rclone":exe,"remote":dest.argument.split(':').next(),
                     "source":source.path,"folder":dest.path,"target":target.path,"directory":directory,
                     "sourceStat":{"IsDir":actual["IsDir"],"Size":actual["Size"],"ModTime":actual["ModTime"]}});
             }
         }
-        let op = if directory { "copy" } else { "copyto" };
         let folder = self.folder();
         let task_owner=host.resource_member().ok().flatten();
         stage.at("确认读写位置");
@@ -815,8 +825,8 @@ impl Runtime {
             Err(error)=>{
                 // Another submission may have published this same ID while
                 // we waited for its owner-resource acquisition lock.
-                if requested_id.is_some() {
-                    if let Some(reply)=self.replay_copy(&id,&original_request)? {return Ok((reply,None));}
+                if let Some(reply) = self.replay_copy(&id, original_request.as_ref())? {
+                    return Ok((reply, None));
                 }
                 return Err(error);
             }
@@ -833,37 +843,27 @@ impl Runtime {
             // when supported; otherwise retain the guarded SFTP fallback.
             grants.configure_archive(&mut plan,&source_arg,&target_arg)?;
         }
-        let mut local_claims=Vec::new();
-        for (identity,write) in [(&source_identity,false),(&target_identity,true)] {
-            if identity.0=="physical:local" {
-                local_claims.push(super::reservation::Claim::new(Path::new(&identity.1),write)?);
-            }
-        }
+        let local_claims = local_claims(&source_identity, &target_identity)?;
         // Only an ordinary member file with a confirmed owner grant can
         // bypass the staged copy. Cloud/legacy/custom backends are unchanged.
         let direct_limit = max_file_bytes.filter(|_| !directory && !uses_remote
             && source.peer.is_some() && grants.managed()
             && source_identity.0.starts_with("sftp:")
-            && target_identity.0 == "physical:local"
-            && native::standard_local(&exe, &env)
-            && native::plain_local_path(Path::new(&target.path))
-            && rclone::pool_allowed(&env));
+            && ordinary_local(&target_identity, &target, &env));
         // Rclone copy --create-empty-src-dirs still needs an explicit mkdir
         // for an entirely empty root. For an ordinary local target that
         // already exists after a successful copy, that second process is
         // redundant. Leave remote and custom local paths unchanged.
         let mkdir_if_missing = (directory && dest.source == "local"
-            && target_identity.0 == "physical:local"
-            && native::standard_local(&exe, &env)
-            && native::plain_local_path(Path::new(&target.path)))
+            && ordinary_local(&target_identity, &target, &env))
             .then(|| PathBuf::from(&target_identity.1));
         let mut inline = None;
         stage.at("启动复制");
         let reply = host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
-            if requested_id.is_some() {
-                if let Some(reply)=self.replay_copy(&id,&original_request)? {return Ok(reply);}
+            if let Some(reply) = self.replay_copy(&id, original_request.as_ref())? {
+                return Ok(reply);
             }
             if let Some(id)=forced_id{
                 // Inbound receipt pruning shares this admission lock. Do
@@ -880,15 +880,12 @@ impl Runtime {
             // Keep the account-local admission lock until job publication.
             // The independently launched archive helper can add proof
             // claims without taking this node process's jobs mutex.
-            let resource_table=if self.state.join("storage-reservations").is_dir(){
-                Some(super::reservation::Table::open(&self.state)?)
-            }else{None};
-            if let Some(table)=&resource_table{
-                table.reap(&self.state,&|g|self.resource_released(g))?;
-                if table.busy()? {
-                    ensure!(![&source_identity,&target_identity].iter().any(|i|i.0=="unverified:local"),"无法验证本机资源占用路径。");
-                    table.check(&local_claims,None)?;
+            let resource_table = self.reservations()?;
+            if let Some(table) = &resource_table {
+                if [&source_identity, &target_identity].iter().any(|i| i.0 == "unverified:local") {
+                    ensure!(!table.busy()?, CopyConflict::Occupied("无法验证本机资源占用路径。".into()));
                 }
+                table.check(&local_claims, None)?;
             }
             let mut proof_parent = source_proof_parent(&plan, &source_identity);
             for job in jobs.iter().filter(|row| row["phase"] == "running") {
@@ -898,22 +895,8 @@ impl Runtime {
                 }
             }
             if proof_parent.is_some() { plan["proof_notice"] = json!(true); }
-            let now = now();
-            // Internal reads share admission and accounting with copies, but
-            // never evict a user's twelve transfer-history rows.
-            let old = history_to_remove(&jobs, max_file_bytes.is_some());
-            let mut ledger=self.ledger.lock().unwrap();ledger.retain(&old,&folder,now)?;
-            let cloud_flags=ledger.flags(&remotes,&jobs,&folder,now,if directory{None}else{actual["Size"].as_u64()},
-                &std::env::var("RCLONE_DISABLE").unwrap_or_default(),max_file_bytes)?;drop(ledger);
-            let mut command_flags=flags(directory);
-            // WSL's UNC provider can expose the allocation unit as the file
-            // length. Keep Rclone's actual length and checksum verification.
-            if cfg!(windows) && dest.source=="local" && super::dispatch::wsl_share(&dest.path).is_some() {
-                command_flags.push("--local-no-preallocate");
-            }
-            command_flags.extend(cloud_flags.iter().map(String::as_str));
-            let mut commands=vec![rclone::cli(&exe,op,&[&source_arg,&target_arg],&command_flags)];
-            if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target_arg],&["--dry-run=false","--use-json-log"]));}
+            let expected = if directory { None } else { actual["Size"].as_u64() };
+            let (now, old, cloud_flags) = self.copy_budget(&folder, &jobs, &remotes, expected, max_file_bytes, None)?;
             self.remove_history(&old)?;
             let job=folder.join(&id);
             ensure!(!job.try_exists()?,"复制任务编号已存在。");
@@ -922,7 +905,7 @@ impl Runtime {
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
-            if requested_id.is_some() { row["original_request"] = original_request.clone(); }
+            if let Some(request) = original_request { row["original_request"] = request; }
             if let Some(owner)=&task_owner {row["task_owner"]=serde_json::to_value(owner)?;}
             if forced_id.is_some(){row["dispatch_request_id"]=json!(id);}
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
@@ -950,39 +933,59 @@ impl Runtime {
                 let args = rclone::cli(&exe, "cat", &[&source_arg], &flags);
                 inline = Some(super::transfer::InlineRead {
                     folder: job, row, lock, args, env,
-                    limit, expected: actual["Size"].as_u64().context("正文大小未知。")?,
+                    limit, expected: expected.context("正文大小未知。")?,
                 });
-                return Ok(json!({"job":id,"task_owner":task_owner}));
+            } else {
+                let op = if directory { "copy" } else { "copyto" };
+                let mut command_flags = flags(directory);
+                // WSL may expose allocation length on UNC. Keep length and checksum verification.
+                if cfg!(windows) && dest.source == "local" && super::dispatch::wsl_share(&dest.path).is_some() {
+                    command_flags.push("--local-no-preallocate");
+                }
+                command_flags.extend(cloud_flags.iter().map(String::as_str));
+                let mut commands = vec![rclone::cli(&exe, op, &[&source_arg, &target_arg], &command_flags)];
+                if directory {
+                    commands.push(rclone::cli(&exe, "mkdir", &[&target_arg], &["--dry-run=false", "--use-json-log"]));
+                }
+                self.launch_transfer(&job, row, &env, json!({"commands":commands,"peer":plan,
+                    "segments":segments,"mkdir_if_missing":mkdir_if_missing}), None)?;
             }
-            let launch=(||->Result<()>{
-                let launcher=self.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
-                let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
-                cmd.arg("__storage-transfer").arg(&job).envs(&env).env("RCLONE_LOG_FILE","").env("RCLONE_SYSLOG","false").env("RCLONE_LOG_SYSTEMD","false")
-                    .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-                crate::node::detached(&mut cmd);
-                let mut p=cmd.spawn()?;
-                let mut input=p.stdin.take().context("复制工作进程缺少输入。")?;
-                let request=json!({"commands":commands,"peer":plan,"segments":segments,
-                    "mkdir_if_missing":mkdir_if_missing});
-                let sent=serde_json::to_writer(&mut input,&request);let flush=input.flush();drop(input);
-                self.wait_for_transfer(p,row.clone());
-                sent?;flush?;Ok(())
-            })();
-            if let Err(err)=launch{row["phase"]=json!("error");row["error"]=json!(err.to_string());row["failure"]=json!({"code":"transfer_failed","message":err.to_string()});
-                crate::node::write_json(&job.join("job.json"),&row)?;return Err(err);}
-            self.invalidate(&row);Ok(json!({"job":id,"task_owner":task_owner}))
+            Ok(json!({"job":id,"task_owner":task_owner}))
         })?;
         Ok((reply, inline))
     }
 
-    fn replay_copy(&self,id:&str,request:&Value)->Result<Option<Value>> {
+    // Called under the job admission lock. Settle old cloud receipts before pruning
+    // even for a local copy. Internal reads never evict user history.
+    pub(super) fn copy_budget(
+        &self, folder: &Path, jobs: &[Value], scopes: &[(&str, &str)],
+        expected: Option<u64>, read_limit: Option<u64>, previous: Option<&Value>,
+    ) -> Result<(f64, Vec<Value>, Vec<String>)> {
+        let clock = now();
+        let old = history_to_remove(jobs, read_limit.is_some());
+        if old.is_empty() && scopes.is_empty() && read_limit.is_none() && previous.is_none() {
+            return Ok((clock, old, Vec::new()));
+        }
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.retain(&old, folder, clock)?;
+        if let Some(row) = previous {
+            ledger.retain(std::slice::from_ref(row), folder, clock)?;
+            if scopes.is_empty() { return Ok((clock, old, Vec::new())); }
+        }
+        let flags = ledger.flags(scopes, jobs, folder, clock, expected,
+            &std::env::var("RCLONE_DISABLE").unwrap_or_default(), read_limit)?;
+        Ok((clock, old, flags))
+    }
+
+    fn replay_copy(&self, id: &str, request: Option<&Value>) -> Result<Option<Value>> {
+        let Some(request) = request else { return Ok(None); };
         let Some(old)=self.task_record(id)? else{return Ok(None);};
         ensure!(old["original_request"]==*request,"同一复制请求ID不能用于不同参数。");
         Ok(Some(json!({"job":id,"phase":old["phase"],"replayed":true,"task_owner":old["task_owner"]})))
     }
 }
 
-pub(super) fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
+fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
     if reading {
         return Vec::new();
     }
@@ -1049,14 +1052,14 @@ mod tests {
         let path=runtime.folder().join(&id);
         crate::node::private_directory(&path)?;
         super::super::lifetime::persist(&path.join("job.json"),&row)?;
-        let before=runtime.replay_copy(&id,&request)?.unwrap();
+        let before=runtime.replay_copy(&id, Some(&request))?.unwrap();
         runtime.remove_history(&[row])?;
         assert!(!path.exists());
-        let after=runtime.replay_copy(&id,&request)?.unwrap();
+        let after=runtime.replay_copy(&id, Some(&request))?.unwrap();
         assert_eq!(after,before);
         assert_eq!(after["task_owner"],owner);
         let mut changed=request;changed["destination"]["path"]=json!("/another");
-        assert!(runtime.replay_copy(&id,&changed).is_err());
+        assert!(runtime.replay_copy(&id, Some(&changed)).is_err());
         assert!(runtime.task_record("../../another-account").is_err());
         Ok(())
     }

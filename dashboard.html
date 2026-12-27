@@ -410,7 +410,7 @@ async function showValidationLog(job){
  let page=await read(0);if(!page.total_bytes){stream='worker';page=await read(0)}
  dialog(job.name,page.text||job.error||'尚无日志');const version=detailVersion,more=$('dialog-more');
  const update=()=>{more.hidden=page.eof;more.textContent='继续读取（'+page.next_offset+'/'+page.total_bytes+' 字节）'};update();
- more.onclick=async()=>{more.disabled=true;try{const next=await read(page.next_offset);if(version!==detailVersion)return;const content=$('dialog-content'),top=content.scrollTop;content.textContent+=next.text;content.scrollTop=top;page=next;update()}catch(e){toast(e.message)}finally{if(version===detailVersion)more.disabled=false}};
+ more.onclick=async()=>{more.disabled=true;try{const next=await read(page.next_offset);if(version!==detailVersion)return;$('dialog-content').append(next.text);page=next;update()}catch(e){toast(e.message)}finally{if(version===detailVersion)more.disabled=false}};
 }
 function settingsMessage(text,error=false){$('settings-message').textContent=text;$('settings-message').classList.toggle('error',error)}
 function fillSettings(value){

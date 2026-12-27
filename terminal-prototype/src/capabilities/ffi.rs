@@ -2,7 +2,6 @@ use super::{rpc, session_rpc, Component, Failure, Host};
 use serde_json::{json, Value};
 use std::ffi::{c_char, CStr, CString};
 use std::panic::AssertUnwindSafe;
-use std::ptr;
 
 type Callback = unsafe extern "C" fn(*const c_char) -> *const c_char;
 struct Bridge(Callback);
@@ -43,11 +42,8 @@ impl Host for Bridge {
 
 #[no_mangle]
 pub unsafe extern "C" fn wevia_capabilities_rpc(input: *const c_char, cb: Callback) -> *mut c_char {
-    if input.is_null() {
-        return ptr::null_mut();
-    }
-    crate::system::export_json(AssertUnwindSafe(|| {
-        let v: Value = serde_json::from_slice(CStr::from_ptr(input).to_bytes()).ok()?;
+    crate::ffi::export_json(AssertUnwindSafe(|| {
+        let v: Value = crate::ffi::decode(input)?;
         let req = &v["request"];
         let version = v["version"].as_str()?;
         let mut host = Bridge(cb);

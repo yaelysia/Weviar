@@ -2,7 +2,6 @@
 //! ordered views are constructed in a B-tree, never an unbounded external sort.
 use super::listing::{self, Boundary, Column, Entry};
 use rusqlite::{params, Connection, Row};
-use std::cmp::Ordering as Cmp;
 use std::io::{self, BufRead};
 use std::sync::{atomic::{AtomicUsize,Ordering}, Arc, Mutex, Once};
 
@@ -155,9 +154,9 @@ impl Index {
             let mut insert=db.prepare("INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?)").map_err(error)?;
             for entry in listing::read_entries(reader) {
                 let entry=entry?;
-                let key=entry.modification_key();
+                let key=entry.modification_key("");
                 insert.execute(params![count as i64,entry.name,entry.folded,entry.directory,entry.extension,entry.size,
-                    entry.modified,entry.object_id,entry.ambiguous,key.unwrap_or(""),key.is_some()]).map_err(error)?;
+                    entry.modified,entry.object_id,entry.ambiguous,key.as_deref().unwrap_or(""),key.is_some()]).map_err(error)?;
                 count+=1;
             }
         }
@@ -194,6 +193,19 @@ impl Index {
         let file=tempfile::Builder::new().prefix("view-").suffix(".sqlite").tempfile_in(self.0.directory.path())?;
         let db=Connection::open(file.path()).map_err(error)?;
         configure(&db,grant,2048)?;
+        // Escape the original OS bytes, including '%' and URI delimiters. No
+        // lossy conversion of Unix temp paths or Windows extended prefixes.
+        use std::fmt::Write;
+        let mut uri = String::from("file:");
+        for b in self.0.directory.path().join("entries.sqlite").as_os_str().as_encoded_bytes() {
+            write!(uri, "%{b:02X}").unwrap();
+        }
+        uri.push_str("?mode=ro");
+        db.execute("ATTACH DATABASE ? AS snapshot", [uri]).map_err(error)?;
+        if !db.is_readonly("snapshot").map_err(error)? || super::database_moved(base) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        db.execute_batch("PRAGMA snapshot.cache_size=-512; PRAGMA snapshot.mmap_size=0;").map_err(error)?;
         let order=if descending{"DESC"}else{"ASC"};
         let fields=format!("rank ASC,value {order},folded {order},name {order},object_id {order},seq ASC");
         let kind=if column==Column::Size{"INTEGER"}else{"TEXT"};
@@ -202,13 +214,8 @@ impl Index {
         {
             // Folded name is already the next key, so don't store it twice.
             let value=match column{Column::Name=>"''",Column::Type=>"extension",Column::Size=>"size",Column::Modified=>"modified_key"};
-            let mut source=base.prepare(&format!("SELECT NOT directory,{value},folded,name,object_id,seq FROM entries WHERE instr(folded,?)>0")).map_err(error)?;
-            let mut rows=source.query([query]).map_err(error)?;
-            let mut insert=db.prepare("INSERT INTO sort_keys VALUES(?,?,?,?,?,?)").map_err(error)?;
-            while let Some(row)=rows.next().map_err(error)? {
-                let field = |i: usize| row.get_ref(i).map(rusqlite::types::ToSqlOutput::Borrowed).map_err(error);
-                insert.execute(params![field(0)?, field(1)?, field(2)?, field(3)?, field(4)?, field(5)?]).map_err(error)?;
-            }
+            db.execute(&format!("INSERT INTO sort_keys SELECT NOT directory,{value},folded,name,object_id,seq
+                FROM snapshot.entries WHERE instr(folded,?)>0"), [query]).map_err(error)?;
         }
         let count = db.execute(&format!("INSERT INTO positions(seq) SELECT seq FROM sort_keys ORDER BY {fields}"), []).map_err(error)?;
         db.execute_batch("DROP TABLE sort_keys; COMMIT;").map_err(error)?;
@@ -226,36 +233,24 @@ impl Index {
 impl View {
     pub fn len(&self)->usize{self.count}
     pub fn page(&self,after:Option<&Boundary>,consumed:usize,limit:usize)->io::Result<Vec<Entry>>{
-        let base=self.base.0.db.lock().unwrap();
         let Some(ordered)=&self.ordered else {
+            let base=self.base.0.db.lock().unwrap();
             let mut statement=base.prepare(&format!("SELECT {FIELDS} FROM entries ORDER BY seq")).map_err(error)?;
             let entries=statement.query_map([],row_entry).map_err(error)?.map(|row|row.map_err(error));
             return Ok(listing::stream_entries(entries,&self.query,self.column,self.descending,after,consumed,limit)?.entries);
         };
         let view=ordered.db.lock().unwrap();
-        let mut positions = view.prepare_cached(
-            "SELECT seq FROM positions WHERE pos BETWEEN ? AND ? ORDER BY pos"
-        ).map_err(error)?;
-        let mut entry = base.prepare_cached(&format!("SELECT {FIELDS} FROM entries WHERE seq=?")).map_err(error)?;
-        let mut bound=|key:&Boundary,upper:bool|->io::Result<usize>{
-            let(mut low,mut high)=(0,self.count);
-            while low<high {
-                let middle=low+(high-low)/2;
-                let seq = positions.query_row([middle + 1; 2], |r| r.get::<_, i64>(0)).map_err(error)?;
-                let row = entry.query_row([seq], row_entry).map_err(error)?;
-                let compare=self.column.compare_boundary(&row,key,self.descending);
-                if compare==Cmp::Less || (upper && compare==Cmp::Equal) {low=middle+1;}else{high=middle;}
-            }
-            Ok(low)
-        };
-        let start=if let Some(key)=after {
-            let end=bound(key,true)?;
-            if consumed==0{end}else{bound(key,false)?.saturating_add(consumed).min(end)}
-        }else{0};
-        let end = self.count.min(start.saturating_add(limit));
-        let rows = positions.query_map([start + 1, end], |r| {
-            entry.query_row([r.get::<_, i64>(0)?], row_entry)
-        }).map_err(error)?;
+        // LEFT JOIN makes a missing snapshot row fail decoding instead of
+        // silently returning a short page. The position range drives both lookups.
+        let mut entries = view.prepare_cached(&format!(
+            "SELECT {FIELDS} FROM positions LEFT JOIN snapshot.entries USING(seq)
+             WHERE pos BETWEEN ? AND ? ORDER BY pos"
+        )).map_err(error)?;
+        let range = listing::window(self.count, after, consumed, limit, |pos, key| {
+            let row = entries.query_row([pos + 1; 2], row_entry).map_err(error)?;
+            Ok::<_, io::Error>(self.column.compare_boundary(&row, key, self.descending, ""))
+        })?;
+        let rows = entries.query_map([range.start + 1, range.end], row_entry).map_err(error)?;
         rows.map(|r| r.map_err(error)).collect()
     }
 }
@@ -299,6 +294,16 @@ mod tests {
                     }
                 }
             }
+        }
+        #[cfg(unix)]
+        {
+            // The open snapshot remains authoritative after its path is replaced.
+            let file = disk.0.directory.path().join("entries.sqlite");
+            std::fs::rename(&file, file.with_extension("saved")).unwrap();
+            Connection::open(&file).unwrap();
+            let view = disk.view("", Column::Name, false).unwrap();
+            assert!(view.ordered.is_none());
+            assert_eq!(view.page(None, 0, 100).unwrap().len(), memory.len());
         }
     }
 }

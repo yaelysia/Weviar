@@ -1,12 +1,12 @@
 """Live output transport and local view updates. Uses the existing SSH connection settings."""
 from collections import deque
+from functools import lru_cache
 import base64
 import json
 import os
 import queue
 import shlex
 import subprocess
-import sys
 import threading
 import time
 import weakref
@@ -63,6 +63,78 @@ def close_channels():
     for feed in feeds:feed.close()
 
 
+# 控制台和远端可能没有共享安装。启动脚本只从本次随附的固定模块加载代码。
+_LOAD = """
+import base64, json, sys, types, zlib
+x = json.loads(sys.stdin.readline())
+data = zlib.decompress(base64.b64decode(x.pop('_bundle'))).decode()
+files = dict(part.split('\\n', 1) for part in data.split(chr(0)))
+for name in ('sync_runtime', 'cli_updates', 'native_features', 'attachments', 'git_history'):
+    module = sys.modules[name] = types.ModuleType(name)
+    if name in files and (x.get('op') != 'start' or x.get('native_cwd')):
+        exec(compile(files[name], name + '.py', 'exec'), module.__dict__)
+scope = {'__name__': 'remote_session', '_sources': files}
+exec(compile(files['remote_session'], 'remote_session.py', 'exec'), scope)
+"""
+SINGLE = _LOAD + "print(json.dumps(scope['dispatch'](x), ensure_ascii=False))"
+FOLLOW = _LOAD + "scope['follow'](x, request_stream=sys.stdin)"
+
+
+@lru_cache(maxsize=8)
+def _bundle(files, level):
+    # Only the fixed module sources are cached. Session data stays in the request.
+    # Python sources cannot contain NUL. Keep the module names with their
+    # source and skip escaping a second copy of every string as JSON.
+    if any('\0' in source for _, source in files):
+        raise SyntaxError('source code string cannot contain null bytes')
+    data = '\0'.join(name + '\n' + source for name, source in files).encode()
+    return base64.b64encode(zlib.compress(data, level)).decode()
+
+
+def frame_value(frame):
+    return json.loads(zlib.decompress(base64.b64decode(frame['chunk']))) if 'chunk' in frame else frame['value']
+
+
+def worker_sources(root, op=None, values=None):
+    names = ['remote_session']
+    if op in (None, 'start', 'capture', 'sync_apply', 'context_config'):
+        names.append('sync_runtime')
+    if op is None or op == 'message' and values['message'].get('attachments'):
+        names.append('attachments')
+    if op in (None, 'start', 'session_operation', 'task_output', 'runtime_settings', 'control_roundtrip', 'recover_workbench_mcp'):
+        names.append('native_features')
+    if op in (None, 'capture', 'sync_apply') or op.startswith('git_sync_'):
+        names.append('git_history')
+    if op and op.startswith('cli_update_'):
+        names.append('cli_updates')
+    files = tuple((name, (root / (name + '.py')).read_text(encoding='utf-8')) for name in names)
+    return {'_bundle': _bundle(files, 6 if op is None else 1)}
+
+
+def subscribe(project_id, state, wake):
+    import workbench as wb
+    offset = state.get('stream_offset', 0)
+    if wb.NODE_STATE:
+        import remote_session
+        request = {'root': state['remote_root'], 'control_id': state.get('control_id'), 'offset': offset}
+        try:
+            _, _, control = remote_session.session_paths(request)
+            for frame in remote_session.output_frames(request, control, wake.wait):
+                yield {**frame[0], **frame[2]} if frame else None
+        except (RuntimeError, ValueError) as error:
+            raise subprocess.SubprocessError(str(error)) from error
+        return
+    channel = RemoteFollow(project_id, offset, wake)
+    try:
+        while True:
+            value = channel.next(timeout=.25)
+            if value:
+                value = {**value, 'chunk': zlib.decompress(base64.b64decode(value['chunk']))}
+            yield value
+    finally:
+        channel.close()
+
+
 class RemoteFollow:
     """Read durable remote log offsets over one SSH process, independently of CLI stdin."""
     def __init__(self, project_id, offset, wake, control_only=False):
@@ -79,33 +151,17 @@ class RemoteFollow:
         self.project_id = project_id
         self.control_only=control_only
         self.identity_fd = None
-        bootstrap = ("import json,sys,base64,zlib; x=json.loads(sys.stdin.readline()); "
-                     "x.update(json.loads(zlib.decompress(base64.b64decode(x.pop('_bundle'))))); source=x.pop('_source'); "
-                     "import types; s=types.ModuleType('sync_runtime'); s.SOURCE=x.pop('_sync_source'); exec(s.SOURCE,s.__dict__); sys.modules['sync_runtime']=s; "
-                     "import types; m=types.ModuleType('native_features'); exec(x.pop('_features_source'),m.__dict__); sys.modules['native_features']=m; "
-                     "a=types.ModuleType('attachments'); exec(x.pop('_attachments_source'),a.__dict__); sys.modules['attachments']=a; "
-                     "g=types.ModuleType('git_history'); exec(x.pop('_git_source'),g.__dict__); sys.modules['git_history']=g; "
-                     "scope={'__name__':'remote_session','_worker_source':source}; exec(compile(source,'remote_session.py','exec'),scope); "
-                     "scope['follow'](x,request_stream=sys.stdin)")
-        message = {'root':wb.state(project_id)['remote_root'], 'offset':offset,
-                   'control_only':control_only,
-                   'control_id':wb.state(project_id).get('control_id'),
-                   '_source':(wb.ROOT/'remote_session.py').read_text(encoding='utf-8'),
-                   '_sync_source':(wb.ROOT/'sync_runtime.py').read_text(encoding='utf-8'),
-                   '_attachments_source':(wb.ROOT/'attachments.py').read_text(encoding='utf-8'),
-                   '_features_source':(wb.ROOT/'native_features.py').read_text(encoding='utf-8'),
-                   '_git_source':(wb.ROOT/'git_history.py').read_text(encoding='utf-8')}
-        sources={key:message.pop(key) for key in list(message) if key.endswith('_source')}
-        message['_bundle']=base64.b64encode(zlib.compress(json.dumps(sources,ensure_ascii=False).encode(),6)).decode()
+        state = wb.state(project_id)
+        message = {'root': state['remote_root'], 'offset': offset, 'control_only': control_only,
+                   'control_id': state.get('control_id'), **worker_sources(wb.ROOT)}
         host = wb.config(project_id)['host']
         command = [*control_ssh(), host]
-        recovery = wb.state(project_id).get('connection_recovery') or {}
-        if (not wb.NODE_STATE and not control_only and bridge.SSH[0] == str(bridge.WINDOWS_SSH)
+        recovery = state.get('connection_recovery') or {}
+        if (not control_only and bridge.SSH[0] == str(bridge.WINDOWS_SSH)
                 and host == wb.legacy_ssh_host(wb.STATE) and recovery.get('status') in ('connecting','retrying')
                 and recovery.get('attempt',0) % 2 == 1):
             command, self.identity_fd = direct_ssh.recovery_command(control_ssh(), host)
-        launch = ([sys.executable, '-u', '-c', bootstrap] if wb.NODE_STATE else
-                  [*command, 'python3 -u -c '+shlex.quote(bootstrap)])
+        launch = [*command, 'python3 -u -c ' + shlex.quote(FOLLOW)]
         try:
             self.process = subprocess.Popen(launch,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -153,7 +209,7 @@ class RemoteFollow:
                     if frame.get('type')=='rpc':
                         value=frame['value']
                         if 'chunk' in value:
-                            value={**value,'result':json.loads(zlib.decompress(base64.b64decode(value['chunk'])))}
+                            value = {**value, 'result': frame_value(value)}
                         with self.pending_lock:
                             pending=self.pending.get(value.get('request_id'))
                             if pending is not None:pending['value']=value;pending['ready'].set()
@@ -162,11 +218,11 @@ class RemoteFollow:
                         # transfer waits. Heartbeats must not fill the log queue
                         # and block the reader in front of a pending RPC reply.
                         if frame.get('type')=='status':
-                            self.status=json.loads(zlib.decompress(base64.b64decode(frame['chunk']))) if 'chunk' in frame else frame['value']
+                            self.status = frame_value(frame)
                         elif frame.get('type')!='data':raise ValueError('SSH 控制通道状态帧无效')
                         self.wake.set()
                     else:self._put(frame)
-        except (OSError, ValueError, zlib.error) as error:
+        except (OSError, KeyError, TypeError, ValueError, zlib.error) as error:
             self._put(error)
         finally:
             self._fail_pending('同步控制连接已断开，恢复后重新核对' if getattr(self,'control_only',False) else 'SSH 长连接已断开；设置结果尚未确认，请重新读取当前设置')
@@ -218,8 +274,8 @@ class RemoteFollow:
             raise subprocess.SubprocessError(str(frame) + (': '+detail if detail else ''))
         if frame.get('type') == 'status':
             try:
-                self.status = json.loads(zlib.decompress(base64.b64decode(frame['chunk']))) if 'chunk' in frame else frame['value']
-            except (KeyError,ValueError,zlib.error) as error:
+                self.status = frame_value(frame)
+            except (KeyError, TypeError, ValueError, zlib.error) as error:
                 raise subprocess.SubprocessError('SSH 状态帧无效，正在重新连接：'+str(error)) from error
         elif frame.get('type') == 'data' and self.status is not None:
             return {**self.status, **frame['value']}
@@ -270,8 +326,8 @@ class ProjectSource:
     """One file reader per route, shared by all connected viewers."""
     def __init__(self, project_id):
         import workbench as wb
+        wb.folder(project_id)
         self.project_id = project_id
-        self.base = wb.folder(project_id)
         self.versions = {}
         self.value = {}
         self.next_jobs = 0
@@ -283,11 +339,12 @@ class ProjectSource:
 
     def read(self):
         import workbench as wb
-        with self.lock, wb.read_scope():
+        with self.lock:
             version = revision(self.project_id)
             if time.monotonic() < self.next_read and self.revision == version and self.metadata_revision == METADATA_REVISION:
                 return self.value
-            value = self._read()
+            with wb.read_scope():
+                value = self._read()
             self.revision = version
             self.next_read = time.monotonic() + .05
             return value
@@ -296,63 +353,54 @@ class ProjectSource:
         import workbench as wb
         import session_service
         import subscription
-        import updater
-        import model_catalog
-        previous = self.value
-        value = {**previous, 'id':self.project_id, 'now':wb.now()}
-        if time.monotonic() >= self.next_metadata or self.metadata_revision != METADATA_REVISION:
-            value.update(session_title=wb.sessions.title(self.project_id),draft=not wb.sessions.has_conversation(self.project_id),
-                         updates=updater.status(self.project_id),
-                         model_catalog=model_catalog.status(self.project_id))
-            if not wb.NODE_STATE:
-                value["local_changes"] = wb.local_changes.for_view(self.project_id)
-            self.next_metadata = time.monotonic() + 1
-            self.metadata_revision = METADATA_REVISION
-        sources = {
-            'state':('state.json', lambda:wb.state(self.project_id)),
-            'config':(wb.folder(wb.sessions.project_id(self.project_id))/'config.json', lambda:wb.config(self.project_id)),
-            'messages':('messages.jsonl', lambda:session_service.live_messages(self.project_id)),
-            'usage_ledger':(subscription.cache_path(wb.STATE,'usage-ledger.json'),lambda:__import__('usage_ledger').cached()),
-            'activity':('activity-stamp.json', lambda:session_service.session_activity(self.project_id)),
-            'context':('context.json', lambda:wb.read(self.base/'context.json')),
-            'runtime':('runtime.json', lambda:wb.read(self.base/'runtime.json')),
-            'awaiting_cli_ids':('awaiting-cli',lambda:[p.name for p in (self.base/'awaiting-cli').glob('*')]),
-            'pending_message_ids':('outbox', lambda:[p.stem for p in (self.base/'outbox').glob('*.json')]),
-        }
-        if not wb.NODE_STATE:
-            sources.update({
-                'changes':(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', [])),
-                'sync':(wb.folder(wb.sessions.project_id(self.project_id))/'sync.json', lambda:wb.sync_merge.current(wb.sessions.project_id(self.project_id))),
-                'sync_task':(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json')),
-                'cloud_diff':(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json',{})),
-                'project_sync':(wb.folder(wb.sessions.project_id(self.project_id))/'project-sync.json',lambda:__import__('project_sync').status(self.project_id)),
-                'cache_management':(wb.folder(wb.sessions.project_id(self.project_id))/'cache-management.json',lambda:__import__('cache_manager').status(self.project_id)),
-                'sync_waiting_message_ids':('outbox',lambda:[p.stem for p in (self.base/'outbox').glob('*.json') if wb.read(p, {}).get('sync_before')]),
-            })
-        for key,(name,load) in sources.items():
-            version = file_version(self.base/name)
-            if key not in value or self.versions.get(key) != version:
+        import activity
+        route = self.project_id
+        value = {**self.value, 'id': route, 'now': wb.now()}
+        versions = {}
+        metadata_revision = METADATA_REVISION
+        next_jobs, next_metadata = self.next_jobs, self.next_metadata
+
+        def update(key, path, load, *depends):
+            versions[key] = (file_version(path), *depends)
+            if versions[key] != self.versions.get(key):
                 value[key] = load()
-                self.versions[key] = version
-                if key=='state' and value[key].get('cli_confirmed_at')!=previous.get('state',{}).get('cli_confirmed_at'):
-                    self.versions.pop('messages',None)
-                if key=='awaiting_cli_ids':
-                    self.versions.pop('messages',None)
-                if key == 'config':self.next_metadata = 0
-                if key=='state' and value[key].get('session_id')!=previous.get('state',{}).get('session_id'):
-                    self.versions.pop('messages',None)
-                    self.versions.pop('activity',None)
-                    self.next_jobs=0
-        quota_version = file_version(subscription.cache_path(wb.STATE))
-        if 'quota' not in value or self.versions.get('quota') != quota_version:
-            value['quota'] = wb.read(subscription.cache_path(wb.STATE))
-            self.versions['quota'] = quota_version
-        if time.monotonic() >= self.next_jobs or 'jobs' not in value:
-            value['jobs'] = [] if wb.NODE_STATE else session_service.live_jobs(self.project_id)
-            value['codex_questions'] = __import__('codex_tasks').questions_for(self.project_id)
-            value['github_watches'] = wb.github_watches(self.project_id)
-            self.next_jobs = time.monotonic() + 1
-        self.value = value
+
+        for key, path, load in session_service.view_files(route):
+            if key == 'activity':
+                update(key, path, load, value['state'].get('session_id'))
+            else:
+                update(key, path, load)
+        state = value['state']
+        session = state.get('session_id')
+        changed_session = session != self.value.get('state', {}).get('session_id')
+
+        def messages():
+            original = session_service.legacy_id(wb.sessions.project_id(route))
+            rows = wb.messages(route)
+            if session:
+                rows = session_service.session_rows(rows, session, original)
+            return activity.with_input_receipts(route, rows)
+
+        update('messages', wb.folder(route) / 'messages.jsonl', messages,
+               session, state.get('cli_confirmed_at'), versions['awaiting_cli_ids'])
+        quota = subscription.cache_path(wb.STATE)
+        update('quota', quota, lambda: wb.read(quota))
+
+        if (changed_session or time.monotonic() >= next_metadata or metadata_revision != self.metadata_revision
+                or versions['config'] != self.versions.get('config')):
+            value.update(session_service.metadata(route), **wb.sessions.label(route, state))
+            next_metadata = time.monotonic() + 1
+        if changed_session or time.monotonic() >= next_jobs:
+            original = None if wb.NODE_STATE else session_service.legacy_id(wb.sessions.project_id(route))
+            value['jobs'] = session_service.job_summaries(route, session, original)
+            value['codex_questions'] = __import__('codex_tasks').questions_for(route)
+            value['github_watches'] = wb.github_watches(route)
+            next_jobs = time.monotonic() + 1
+
+        # Commit the observed versions only if the full snapshot was read.
+        self.versions, self.value = versions, value
+        self.metadata_revision = metadata_revision
+        self.next_metadata, self.next_jobs = next_metadata, next_jobs
         return value
 
 
@@ -393,10 +441,12 @@ class ProjectView:
         self.value = value
         if not previous:
             return 'snapshot', value
-        patch = {'now':value['now']}
-        for key in ('config','changes','local_changes','sync','sync_task','cloud_diff','project_sync','usage_ledger','cache_management','activity','context','runtime','updates','model_catalog','jobs','codex_questions','github_watches','pending_message_ids','awaiting_cli_ids','sync_waiting_message_ids','quota','session_title','draft'):
-            if key in value and value[key] != previous.get(key):
-                patch[key] = value[key]
+        if value is previous:
+            return None, None
+        patch = {'now': value['now']}
+        for key, field in value.items():
+            if key not in ('id', 'now', 'state', 'messages') and field != previous.get(key):
+                patch[key] = field
         old, new = previous.get('state',{}), value['state']
         same_session = old.get('session_id') == new.get('session_id')
         if not same_session or previous['messages'] != value['messages']:
@@ -411,7 +461,7 @@ class ProjectView:
         removed = [k for k in old if k not in new]
         text = changed.get('partial_text')
         before = old.get('partial_text', '')
-        if isinstance(text, str) and text.startswith(before) and text and before:
+        if isinstance(text, str) and isinstance(before, str) and before and text.startswith(before):
             changed.pop('partial_text')
             patch['partial_append'] = {'offset':len(before.encode('utf-16-le'))//2, 'text':text[len(before):]}
         if changed or removed:

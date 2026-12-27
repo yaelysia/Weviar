@@ -1,22 +1,20 @@
-//! M0 adapters for existing node services. Never route based on shared
-//! metadata alone. Storage locations and remote management keep their
-//! distinct SSH-account semantics.
-use super::{manage, storage, Node};
-use anyhow::{bail, ensure, Context, Result};
+//! Device directory and unambiguous handle resolution. Cached discovery
+//! describes the device. Only an account-bound Target can authorize access.
+use super::{Node, storage};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-mod m1;
-mod m2;
-pub(super) use m2::COMMAND_V2;
-mod m3;
-mod m4;
+use weviar_core::identity::{hex_id, lower_hex_digits};
 
-fn identity(node: &Node, local: &Value) -> String {
-    let device = node.device();
-    local["endpoint"].as_str().filter(|s| !s.is_empty())
-        .or_else(|| device["endpoint"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("local").to_owned()
+fn stored_identity(node: &Node) -> String {
+    node.device()["endpoint"].as_str().filter(|s| !s.is_empty()).unwrap_or("local").to_owned()
+}
+
+// Resolving a TaskRef needs no capability scan or SSH key read.
+pub(super) fn identity(node: &Node) -> String {
+    let live = node.lifecycle.lock().unwrap().endpoint.clone();
+    if live.is_empty() { stored_identity(node) } else { live }
 }
 
 fn membership(mesh: &Value) -> &'static str {
@@ -30,7 +28,7 @@ fn membership(mesh: &Value) -> &'static str {
 
 // Keep public diagnostics independent of future additions to the internal view.
 // In particular, no enrollment tickets, signatures or private keys are exposed.
-fn mesh_status(mesh: &Value) -> Value {
+pub(super) fn mesh_status(mesh: &Value) -> Value {
     let rows = |field: &str| -> Vec<Value> {
         mesh[field].as_array().into_iter().flatten().map(|row| {
             let mut public = json!({"endpoint":row["endpoint"],"member":row["member"],
@@ -55,9 +53,10 @@ fn mesh_status(mesh: &Value) -> Value {
         "pending_sync":strings("pending_sync"),"projects_revision":mesh["projects_revision"]})
 }
 
-pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
+pub(in crate::node::service) fn snapshot(node: &Node) -> Result<Vec<Value>> {
     let local = node.local()?;
-    let local_id = identity(node,&local);
+    let local_id = local["endpoint"].as_str().filter(|s|!s.is_empty())
+        .map(str::to_owned).unwrap_or_else(||stored_identity(node));
     let directory: BTreeMap<String,Value> = node.peers.directory(&local,None)?.0
         .into_iter().filter_map(|v| {
             let id = v["id"].as_str()?.to_owned();
@@ -362,7 +361,7 @@ mod tests {
         assert_eq!(mesh_status(&mesh)["membership"], "left");
     }
 }
-fn devices(node:&Node,args:&Value) -> Result<Value> {
+pub(super) fn devices(node:&Node,args:&Value) -> Result<Value> {
     Ok(device_page(snapshot(node)?,args))
 }
 
@@ -372,12 +371,10 @@ fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
     rows.retain(|row| (!paired || row["paired"] == true || row["local"] == true)
         && args["requires"].as_array().is_none_or(|requires| requires.iter().all(|cap|
             row["capabilities"].as_array().is_some_and(|caps| caps.contains(cap)))));
-    let total = rows.len();
-    let cursor = args["cursor"].as_u64().unwrap_or(0).min(total as u64) as usize;
-    let limit = args["limit"].as_u64().unwrap_or(50) as usize;
-    let next = cursor.saturating_add(limit);
+    let (mut result, rows) = crate::node::offset_page(rows, args["cursor"].as_u64().unwrap_or(0),
+        args["limit"].as_u64().unwrap_or(50) as usize);
     let brief = args["detail"] == "brief";
-    let page = rows.into_iter().skip(cursor).take(limit).map(|mut row| {
+    let page = rows.map(|mut row| {
         if let Some(fields) = row.as_object_mut() {
             if brief {
                 fields.retain(|field,_| matches!(field.as_str(),
@@ -386,7 +383,7 @@ fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
                     || (with_resources && field == "resources"));
                 // Every operation accepts this prefix of the same generation.
                 if let Some(short) = fields.get("connection").and_then(Value::as_str)
-                    .filter(|c| c.len()==32 && hex(c)).map(|c| c[..SHORT_CONNECTION].to_owned()) {
+                    .filter(|c| hex_id(c, 32)).map(|c| c[..SHORT_CONNECTION].to_owned()) {
                     fields.insert("connection".into(), short.into());
                 }
             } else if !with_resources {
@@ -395,12 +392,11 @@ fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
         }
         row
     }).collect::<Vec<_>>();
-    let mut result = json!({"total":total,"next_cursor":(next < total).then_some(next)});
     result["devices"] = Value::Array(page);
     result
 }
 
-fn brief_directory(result:&mut Value) {
+pub(super) fn brief_directory(result:&mut Value) {
     // Preserve paths, ambiguity markers, ObjectRefs, versions and continuation
     // cursors exactly. Never reconstruct a path from a display name.
     if let Some(entries) = result["entries"].as_array_mut() {
@@ -411,117 +407,10 @@ fn brief_directory(result:&mut Value) {
         }
     }
 }
-fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> Result<Value> {
-    let local = node.local()?;
-    let local_id = identity(node,&local);
-    let id = args["device"].as_str().context("缺少目标设备")?;
-    let (target,connection) = if id == "local" || id == local_id {
-        if !args["connection"].is_null() {
-            bail!("本机管理操作不应携带远端连接代次");
-        }
-        ("local",Value::Null)
-    } else if write || !args["connection"].is_null() {
-        let generation = args["connection"].as_str().filter(|s|!s.is_empty())
-            .context("远端管理写操作须携带 get_device_status 返回的 connection")?;
-        (id,json!(generation))
-    } else {
-        let (generation,_) = node.peers.pairing(id)?;
-        (id,json!(generation))
-    };
-    let mut result = manage::invoke(node,target,op,params,&connection)?;
-    result["device"] = json!(if target=="local" {local_id.as_str()}else{id});
-    Ok(result)
-}
-fn manage_read(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
-    let mut result = manage_operation(node,args,op,params,false)?;
-    if matches!(op, "status" | "config") && result.get("ssh_enabled").is_none() {
-        // Older targets report gateway liveness without reporting SSH ingress.
-        result["ssh_enabled"] = Value::Null;
-    }
-    Ok(result)
-}
-fn manage_write(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
-    manage_operation(node,args,op,params,true)
-}
-fn cloud_source_operation(node:&Node,args:&Value,op:&str)->Result<Value>{
-    let reference=crate::storage::remote_cloud::CloudRef::parse(args["remote"].as_str().context("云盘来源无效。")?)?;
-    anyhow::ensure!(args["device"]==reference.device,"device 必须等于云盘所属节点。");
-    let mut request=json!({"action":op,"remote":args["remote"],"connection":args["connection"]});
-    if op=="storage-cloud-policy"{request["policy"]=args["policy"].clone();}
-    else{request["refresh"]=json!(args["refresh"].as_bool().unwrap_or(false));}
-    let mut result=node.operate(&request)?;
-    result["device"]=json!(reference.device);
-    Ok(result)
-}
-pub(super) fn panel_claude(node:&Node,id:&str,args:&Value) -> Result<Value> {
-    let action = crate::capabilities::panel_claude_action(id,args).map_err(anyhow::Error::msg)?;
-    let target = m2::select(node,args,"device",action["method"]!="GET")?;
-    let mut params = args.as_object().context("组件参数无效")?.clone();
-    for key in ["device","connection","owner_account"] { params.remove(key); }
-    let result = target.component_action(node,&action,&Value::Object(params))?;
-    let mut page = claude_page(id,result);
-    page["owner_account"] = target.account.into();
-    page["device"] = target.id.into();
-    Ok(page)
-}
-
-// Do not copy component configuration, tool payloads or inline media into
-// the device panel's short-lived conversation cache.
-fn claude_page(id:&str, mut data:Value) -> Value {
-    match id {
-        "agent.claude.options" | "agent.claude.live" | "agent.claude.tool" | "agent.claude.configure" => data,
-        "agent.claude.limits" => json!({"usage":data["usage"].take(),"checked_at":data["checked_at"]}),
-        "agent.claude.projects" => json!({"projects":data["projects"].take(),"selected":data["selected"]}),
-        "agent.claude.sessions" => json!({"sessions":data["sessions"].take(),"warning":data["warning"]}),
-        "agent.claude.messages" | "agent.claude.state" => {
-            let messages:Vec<_> = data["messages"].as_array().into_iter().flatten()
-                .filter(|m| matches!(m["kind"].as_str(),Some("user"|"assistant")))
-                .map(|m| json!({"role":m["kind"],"text":if m["native_images"].is_array() {
-                    "[图片]" } else { m["text"].as_str().unwrap_or("") }})).collect();
-            json!({"messages":messages,"before":data["before"],"after":data["after"],"source":data["source"],"reset":data["reset"],
-                "session_id":data["state"]["session_id"],"phase":data["state"]["phase"]})
-        }
-        // Server entries carry launch settings and skills carry their full text.
-        "agent.claude.extensions" | "agent.claude.mcp_reconnect" => {
-            let servers:Vec<_> = data["runtime"]["mcp_servers"].as_array().into_iter().flatten()
-                .map(|row| json!({"name":row["name"],"status":row["status"]})).collect();
-            json!({"servers":servers})
-        }
-        _ => json!({"id":data["id"], "session_id":data["session_id"], "delivery":data["delivery"]}),
-    }
-}
-
-#[test]
-fn claude_panel_lists_connected_tools_without_their_settings() {
-    let page=claude_page("agent.claude.extensions",json!({"runtime":{"skills":[{"name":"private"}],
-        "mcp_servers":[{"name":"wevia","status":"connected","config":{"env":{"TOKEN":"private"}}},{"name":"docs","status":"failed"}]}}));
-    assert_eq!(page,json!({"servers":[{"name":"wevia","status":"connected"},{"name":"docs","status":"failed"}]}));
-    assert_eq!(claude_page("agent.claude.extensions",json!({})),json!({"servers":[]}));
-}
-
-#[test]
-fn claude_panel_projects_chat_without_inline_media_or_component_settings() {
-    let page=claude_page("agent.claude.messages",json!({"config":"private","source":"s","before":15,"after":123,
-        "messages":[{"kind":"assistant","text":"answer"},{"kind":"tool","text":"private"},
-                    {"kind":"user","native_images":[{"data":"private"}]}]}));
-    assert_eq!(page["before"],15);
-    assert_eq!(page["after"],123);
-    assert_eq!(page["messages"],json!([{"role":"assistant","text":"answer"},{"role":"user","text":"[图片]"}]));
-    assert!(!page.to_string().contains("private"));
-}
-
-/// Wait on the owner of a background command. The local owner is asked in short
-/// steps, so that a stopping node does not have to wait for the command.
-pub(super) fn wait_command(node:&Node, task:&Value, seconds:u64) -> Result<Value> {
-    ensure!(task["kind"]=="command" && task["owner_account"].is_string(),"任务引用无效");
-    let target = m2::select(node, task, "owner_device", false)?;
-    target.terminal(node, "background-wait", &json!({"id":task["id"],
-        "seconds":if target.local() {1} else {seconds}}))
-}
 
 /// Agents may name a device, or shorten its ID and connection. Everything below
 /// this point sees complete identities. An unclear handle is refused here.
-pub(super) fn resolve<'a>(node:&Node, args:&'a Value) -> Result<std::borrow::Cow<'a,Value>> {
+pub(in crate::node::service) fn resolve<'a>(node:&Node, args:&'a Value) -> Result<std::borrow::Cow<'a,Value>> {
     if !shortened(args) { return Ok(std::borrow::Cow::Borrowed(args)); }
     let rows = snapshot(node)?;
     let mut args = args.clone();
@@ -534,9 +423,8 @@ const CONNECTION_ROLES: [(&str,&str);3] = [
 ];
 const NESTED_KEYS: [&str;4] = ["task","source","destination","location"];
 const SHORT_CONNECTION: usize = 12;
-fn hex(text:&str) -> bool { !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
-fn whole_device(text:&str) -> bool { text.is_empty() || text=="local" || (text.len()==64 && hex(text)) }
-fn part_connection(text:&str) -> bool { (8..32).contains(&text.len()) && hex(text) }
+fn whole_device(text:&str) -> bool { text.is_empty() || text=="local" || hex_id(text, 64) }
+fn part_connection(text:&str) -> bool { (8..32).contains(&text.len()) && lower_hex_digits(text) }
 fn shortened(args:&Value) -> bool {
     args.as_object().is_some_and(|fields| fields.iter().any(|(key,value)| match (key.as_str(),value.as_str()) {
         (key,Some(text)) if DEVICE_KEYS.contains(&key) => !whole_device(text),
@@ -579,7 +467,7 @@ fn device_id<'a>(handle:&str, rows:&'a [Value]) -> Result<&'a str> {
         test(row["name"].as_str().unwrap_or(""),row["id"].as_str().unwrap_or(""))).collect::<Vec<_>>();
     let mut found = select(&|name,_| name==handle);
     if found.is_empty() { found = select(&|name,_| name.to_lowercase()==folded); }
-    if handle.len()>=8 && hex(handle) {
+    if handle.len()>=8 && lower_hex_digits(handle) {
         for row in select(&|_,id| id.starts_with(handle)) {
             if !found.iter().any(|other| other["id"]==row["id"]) { found.push(row); }
         }
@@ -590,63 +478,5 @@ fn device_id<'a>(handle:&str, rows:&'a [Value]) -> Result<&'a str> {
         rows => bail!("{handle} 对应多台设备，请改用设备 ID：{}", rows.iter().map(|row|
             format!("{}（{}）",row["id"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
                 row["name"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("、")),
-    }
-}
-
-pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
-    let args = &*resolve(node,args)?;
-    if let Some((action, write)) = crate::capabilities::component_action(id) {
-        let target = m2::select(node, args, "device", write)?;
-        let mut params = args.as_object().context("组件参数无效")?.clone();
-        params.remove("device");
-        params.remove("connection");
-        params.remove("owner_account");
-        return target.component_action(node, action, &Value::Object(params));
-    }
-    match id {
-        _ if id.starts_with("android.") => node.android_control(id, args),
-        "project.workspace.get" => {
-            node.project_context(args["project_id"].as_str().context("缺少项目 ID")?,
-                args["execution_device"].as_str().unwrap_or("local"), args["directory_id"].as_str().unwrap_or(""),
-                args["allow_missing"].as_bool().unwrap_or(false))
-        }
-        "device.directory.list" => devices(node,args),
-        "device.mesh.status" => {
-            let mut result = mesh_status(&node.mesh_panel());
-            result["access_device"] = identity(node, &node.local()?).into();
-            Ok(result)
-        }
-        "device.directory.get" => {
-            let id = args["device"].as_str().context("缺少目标设备")?;
-            snapshot(node)?.into_iter().find(|row| row["id"] == id || (id=="local" && row["local"]==true))
-                .context("未找到设备")
-        }
-        "system.resources.get" => manage_read(node,args,"resources",&json!({})),
-        "storage.cloud.capacity" if args["remote"].as_str().is_some_and(|s|s.starts_with("cloud/")) =>
-            cloud_source_operation(node,args,"storage-cloud-capacity"),
-        "storage.cloud.capacity" => manage_read(node,args,"cloud-capacity",
-            &json!({"remote":args["remote"],"refresh":args["refresh"].as_bool().unwrap_or(false)})),
-        "storage.source.list" | "storage.directory.browse" => {
-            let mut req = args.clone();
-            if let Some(fields) = req.as_object_mut() { fields.remove("detail"); }
-            req["action"] = json!(if id == "storage.source.list" {"storage-sources"}else{"storage-browse"});
-            let mut result = node.operate(&req)?;
-            result["access_device"] = json!(identity(node,&node.local()?));
-            if id == "storage.directory.browse" {
-                result["source"] = args["location"]["source"].clone();
-                if args["detail"] == "brief" { brief_directory(&mut result); }
-            }
-            Ok(result)
-        }
-        "storage.file.info" | "storage.file.read" => {
-            let mut request = args.clone();
-            request["action"] = json!(if id == "storage.file.info" { "storage-file-info" } else { "storage-file-read" });
-            node.operate(&request)
-        }
-        _ if id.starts_with("event.github.") ||
-            (id.starts_with("task.record.") && (args["kind"]=="github" || args["task"]["kind"]=="github")) => m4::invoke(node,id,args),
-        _ if id.starts_with("agent.codex.") || matches!(id,"task.record.respond"|"project.agent.sessions"|"agent.claude.project_open") => m3::invoke(node,id,args),
-        _ if id.starts_with("terminal.") || id.starts_with("task.") => m2::invoke(node,id,args),
-        _ => m1::invoke(node,id,args),
     }
 }

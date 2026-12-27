@@ -616,6 +616,17 @@ function Send($response,[int]$status,[string]$type,[string]$body) {
     }
 }
 
+function Get-PanelAssets($Root) {
+    $assets = @{'GET /' = @([IO.Path]::Combine($Root, 'nodes.html'), 'text/html')}
+    $names = [IO.File]::ReadAllText([IO.Path]::Combine($Root,'wevia-panel.json')) | ConvertFrom-Json
+    foreach ($name in $names) {
+        if ($name -cnotmatch '\A(?:vendor/)?[A-Za-z0-9._-]+\.(?:js|css)\z') { throw "无效的面板资源 $name" }
+        $type = if ($name.EndsWith('.css')) { 'text/css' } else { 'application/javascript' }
+        $assets["GET /$name"] = @([IO.Path]::Combine($Root, $name), $type)
+    }
+    $assets
+}
+
 function Handle($context) {
     $r = $context.Request
     $response = $context.Response
@@ -623,32 +634,10 @@ function Handle($context) {
         Send $response 403 'text/plain' 'Node account required'
         return
     }
-    $asset = $null
     $type = 'application/json'
     $status = 200
     try {
         $value = switch ("$($r.HttpMethod) $($r.Url.AbsolutePath)") {
-            'GET /' { $asset = 'nodes.html'; $type = 'text/html' }
-            'GET /projects.js' { $asset = 'projects.js'; $type = 'application/javascript' }
-            'GET /console-ui.js' { $asset = 'console-ui.js'; $type = 'application/javascript' }
-            'GET /projects.css' { $asset = 'projects.css'; $type = 'text/css' }
-            'GET /resources.css' { $asset = 'resources.css'; $type = 'text/css' }
-            'GET /messages.js' { $asset = 'messages.js'; $type = 'application/javascript' }
-            'GET /messages.css' { $asset = 'messages.css'; $type = 'text/css' }
-            'GET /android-control.js' { $asset = 'android-control.js'; $type = 'application/javascript' }
-            'GET /vendor/markdown-it.min.js' { $asset = 'vendor/markdown-it.min.js'; $type = 'application/javascript' }
-            'GET /agents.js' { $asset = 'agents.js'; $type = 'application/javascript' }
-            'GET /streaming-markdown.js' { $asset = 'streaming-markdown.js'; $type = 'application/javascript' }
-            'GET /ai-runtime.js' { $asset = 'ai-runtime.js'; $type = 'application/javascript' }
-            'GET /ai-runtime.css' { $asset = 'ai-runtime.css'; $type = 'text/css' }
-            'GET /agent-tools.js' { $asset = 'agent-tools.js'; $type = 'application/javascript' }
-            'GET /agents.css' { $asset = 'agents.css'; $type = 'text/css' }
-            'GET /management.js' { $asset = 'management.js'; $type = 'application/javascript' }
-            'GET /nodes.js' { $asset = 'nodes.js'; $type = 'application/javascript' }
-            'GET /storage.css' { $asset = 'storage.css'; $type = 'text/css' }
-            'GET /storage.js' { $asset = 'storage.js'; $type = 'application/javascript' }
-            'GET /wevia-ui.css' { $asset = 'wevia-ui.css'; $type = 'text/css' }
-            'GET /nodes.css' { $asset = 'nodes.css'; $type = 'text/css' }
             'GET /favicon.ico' { $status = 204; $type = 'image/x-icon' }
             'GET /mcp' { $status = 405; @{error='Use JSON-RPC POST'} }
             'GET /api/node-info' {
@@ -672,10 +661,17 @@ function Handle($context) {
                 $rpc = Invoke-WeviaMcp $r
                 if ($null -eq $rpc) { $status = 202 } else { $rpc }
             }
-            default { $status = 404; @{error='入口不存在。'} }
+            default {
+                $asset = $panelAssets[$_]
+                if ($asset) {
+                    Send $response 200 $asset[1] ([IO.File]::ReadAllText($asset[0],$utf8))
+                    return
+                }
+                $status = 404
+                @{error='入口不存在。'}
+            }
         }
-        $body = if ($asset) { [IO.File]::ReadAllText((Join-Path $PSScriptRoot $asset),$utf8) }
-        elseif ($status -in 202,204) { '' }
+        $body = if ($status -in 202,204) { '' }
         else { ConvertTo-Json -InputObject $value -Depth 40 -Compress }
     } catch {
         $status = if ($_.Exception -is [UnauthorizedAccessException]) { 403 } else { 400 }
@@ -745,6 +741,7 @@ try {
         exit 0
     }
 
+    $panelAssets = Get-PanelAssets $PSScriptRoot
     $listener = [Net.HttpListener]::new()
     $listener.IgnoreWriteExceptions = $true
     $listener.Prefixes.Add("$origin/")

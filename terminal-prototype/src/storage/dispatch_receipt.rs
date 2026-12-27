@@ -3,13 +3,13 @@
 use super::{lifetime, runtime};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}};
+use std::{fs::{self, File}, io, path::{Path, PathBuf}};
 
 const WINDOW: i64 = 24 * 60 * 60;
 const SKEW: i64 = 5 * 60;
 
 pub(crate) fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    weviar_core::identity::hex_id(id, 32)
 }
 
 /// Empty journals and lock files survive completed transfers. This is only
@@ -40,13 +40,6 @@ fn root(state: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn lock(dir: &Path) -> Result<File> {
-    let f = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(dir.join("submission.lock"))?;
-    f.lock()?;
-    Ok(f)
-}
-
 fn read(path: &Path) -> Result<Option<Value>> {
     match fs::read(path) {
         Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
@@ -65,7 +58,7 @@ impl Journal {
     /// it while doing network I/O or launching a copy.
     pub(crate) fn open(state: &Path, outbound: bool) -> Result<Self> {
         let dir = root(state, if outbound {"storage-dispatch-out"} else {"storage-dispatch-in"})?;
-        let guard = lock(&dir)?;
+        let guard = crate::node::exclusive_lock(dir.join("submission.lock"))?;
         Ok(Self {dir, _lock:guard})
     }
 

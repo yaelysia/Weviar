@@ -415,9 +415,12 @@ fn inside(root: &Path, candidate: &str, file: bool) -> io::Result<String> {
     }
     path(&p)
 }
+pub(super) fn timestamp() -> String {
+    chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339()
+}
+
 pub(super) fn store_status(target: &Path, status: &mut Value) -> io::Result<()> {
-    let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
-    status["updated_at"] = now.to_rfc3339().into();
+    status["updated_at"] = timestamp().into();
     store::save(&target.join("status.json"), status)?;
     if status["owner_managed"] == true && status["status"] != "working" {
         // status.json is the commit point. A missing/stale summary is rebuilt

@@ -7,15 +7,11 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import uuid
 
 import activity
 import base64
-import bridge
-import dashboard as ui
-import live_updates as live
 import native_features as nf
 import remote_session as rs
 import session_service as service
@@ -27,7 +23,7 @@ from tests import test_dashboard as fixtures
 class NativeProjectDiscoveryTest(unittest.TestCase):
     def test_existing_native_projects_and_history_use_the_original_working_directory(self):
         with tempfile.TemporaryDirectory() as folder:
-            base = Path(folder)
+            base = Path(folder).resolve()
             state = base / 'console'
             state.mkdir()
             manual = base / 'manual'
@@ -94,7 +90,7 @@ class NativeProjectDiscoveryTest(unittest.TestCase):
                 alive.assert_called_once_with(lane)
 
 
-class NativeCheck(unittest.TestCase):
+class NativeCheck(fixtures.ProjectCase):
     def test_logged_tool_result_keeps_text_and_serves_its_local_image(self):
         sid = wb.state(self.project).get('session_id') or 'image-session'
         png = b'\x89PNG\r\n\x1a\nfixture'
@@ -115,13 +111,9 @@ class NativeCheck(unittest.TestCase):
             activity.tool_image(self.project,'other-session','tool-image',0)
 
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
-        self.project=self.fixture.project_id
+        super().setUp()
         self.sid=str(uuid.uuid4())
         wb.update_state(self.project,session_id=self.sid,cli_alive=True,phase='working')
-
-    def tearDown(self):
-        self.fixture.tearDown()
 
     def test_new_session_isolated_routes_queues_tokens_and_shared_project_files(self):
         before=wb.state(self.project)
@@ -270,13 +262,8 @@ class NativeCheck(unittest.TestCase):
     def test_http_session_views_and_messages_are_isolated(self):
         route=sessions.create(self.project);sid=wb.state(route)['session_id']
         wb.append(self.project,'assistant','原会话内容')
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
-        server.console_credential = 'fixture-console-credential'
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        host = '127.0.0.1:' + str(server.server_address[1])
-        base = 'http://' + host
-        headers = {'X-Wevia-Console':server.console_credential,'X-Workspace-Token':ui.CSRF,'Origin':'https://' + host}
-        try:
+        with fixtures.console_server() as base:
+            headers = fixtures.write_headers(base)
             with urlopen(Request(base+'/api/project?id='+self.project+'&session='+sid, headers=headers)) as response:value=json.load(response)
             self.assertEqual(value['id'],self.project);self.assertEqual(value['route_id'],route);self.assertEqual(value['messages'],[])
             with patch.object(wb,'ensure_watch'):
@@ -284,7 +271,6 @@ class NativeCheck(unittest.TestCase):
             self.assertEqual(sent['session_id'],sid)
             self.assertEqual(wb.messages(self.project)[-1]['text'],'原会话内容')
             self.assertEqual(wb.messages(route)[-1]['text'],'仅发送到新会话')
-        finally:server.shutdown();server.server_close();thread.join()
 
 
 if __name__=='__main__':unittest.main()

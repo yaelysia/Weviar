@@ -276,6 +276,12 @@ pub(super) fn details(host: &dyn Host, g: &Inner, s: &Value, req: &Value) -> Res
     );
     let offset = count(req, "offset") as usize;
     let name = text(&req["section"]);
+    let page = |raw: &str, skip| {
+        let mut chars = raw.chars().skip(skip);
+        let text: String = chars.by_ref().take(8192).collect();
+        let next = chars.next().map(|_| offset + 8192);
+        json!({"operation":actions::label(host, call),"text":text,"next":next})
+    };
     if offset > 0 {
         use rusqlite::OptionalExtension;
         // Only share an already sanitized page while the session version still matches.
@@ -285,10 +291,7 @@ pub(super) fn details(host: &dyn Host, g: &Inner, s: &Value, req: &Value) -> Res
             params![offset, text(&s["id"]), seq, name], |r| r.get(0)
         ).optional()?;
         if let Some(raw) = cached {
-            let mut chars = raw.chars();
-            let page: String = chars.by_ref().take(8192).collect();
-            let next = chars.next().map(|_| offset + 8192);
-            return Ok(json!({"operation":actions::label(host, call),"text":page,"next":next}));
+            return Ok(page(&raw, 0));
         }
     }
     let mut section = match req["section"].as_str() {
@@ -298,13 +301,7 @@ pub(super) fn details(host: &dyn Host, g: &Inner, s: &Value, req: &Value) -> Res
             let mut result: Value = serde_json::from_str(text(&answer["content"]))?;
             let reference = format!("r{seq}");
             if result["ref"] == reference || result["result_ref"] == reference {
-                let body: String =
-                    g.db.query_row(
-                        "SELECT body FROM results WHERE session=? AND ref=?",
-                        params![text(&s["id"]), reference],
-                        |row| row.get(0),
-                    )
-                    .context("原结果已失效")?;
+                let body = g.result_body(text(&s["id"]), &reference).context("原结果已失效")?;
                 let observation = result["observation"].clone();
                 result = serde_json::from_str(&body)?;
                 if !observation.is_null() && result.is_object() {
@@ -325,8 +322,5 @@ pub(super) fn details(host: &dyn Host, g: &Inner, s: &Value, req: &Value) -> Res
         )?;
     }
     ensure!(offset <= raw.len(), "结果位置无效");
-    let mut chars = raw.chars().skip(offset);
-    let page: String = chars.by_ref().take(8192).collect();
-    let next = chars.next().map(|_| offset + 8192);
-    Ok(json!({"operation":actions::label(host, call),"text":page,"next":next}))
+    Ok(page(&raw, offset))
 }

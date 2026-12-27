@@ -280,11 +280,9 @@ mod dispatch_identity_tests{
     #[test]
     fn archived_direct_copy_keeps_original_task_owner_checks() -> Result<()> {
         use crate::node::{self,mesh};
-        use base64::{Engine,engine::general_purpose::STANDARD};
         let state=tempfile::tempdir()?;
         let runtime=Runtime::new(state.path().into(),state.path().into());
-        let mut key=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();key.extend([1;32]);
-        let key=format!("ssh-ed25519 {}",STANDARD.encode(key));
+        let key=mesh::fixture::key(1);
         let profile=mesh::Profile {endpoint:"a".repeat(64),member:mesh::local_member(state.path())?,
             incarnation:"b".repeat(32),name:"synthetic owner".into(),native_access:None,
             ssh_access:Some(mesh::SshAccess {user:"fixture".into(),control_port:49101,

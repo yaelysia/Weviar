@@ -5,7 +5,6 @@ use super::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -42,7 +41,7 @@ struct Snapshot {
 impl Snapshot {
     fn capture(mut bytes: Vec<u8>, metadata: Value, sampled_at: f64) -> Result<Self> {
         let size = bytes.len();
-        let revision = format!("{:x}", Sha256::digest(&bytes));
+        let revision = weviar_core::identity::hash(&bytes);
         let (text, encoding) = match bytes.as_slice() {
             [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
                 ensure!(rest.len() % 2 == 0, "UTF-16 文件在字符中途结束。");
@@ -394,7 +393,7 @@ impl Runtime {
         }
         row["id"] = json!(job.file_name().and_then(|s| s.to_str()).context("读取任务编号无效。")?);
         self.ledger.lock().unwrap().retain(std::slice::from_ref(&row), &self.folder(), now())?;
-        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(job.join("worker.lock"))?;
+        let lock = crate::node::open_lock(job.join("worker.lock"))?;
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => return Ok(()),
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),

@@ -1,11 +1,73 @@
-//! Native Codex access uses the same selected account and transport as
-//! structured commands. The owning Worker and original task records live
-//! entirely on the execution device.
-use super::{m2::{select,wrap},snapshot,Node};
-use anyhow::{bail,ensure,Context,Result};
-use serde_json::{json,Value};
+//! Claude and Codex use the same owner and component endpoints for panel,
+//! model and MCP calls. Only the panel receives a restricted projection.
+use super::{snapshot, target::{payload, select, Target}, tasks::wrap, Node};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
 
-pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
+fn component(node: &Node, args: &Value, action: &Value, write: bool) -> Result<(Target, Value)> {
+    let target = select(node, args, "device", write)?;
+    let result = target.component_action(node, action, &payload(args))?;
+    Ok((target, result))
+}
+
+pub(in crate::node::service) fn panel_claude(node: &Node, id: &str, args: &Value) -> Result<Value> {
+    let action = crate::capabilities::panel_claude_action(id, args).map_err(anyhow::Error::msg)?;
+    let (target, result) = component(node, args, &action, action["method"] != "GET")?;
+    let mut page = claude_page(id,result);
+    page["owner_account"] = target.account.into();
+    page["device"] = target.id.into();
+    Ok(page)
+}
+
+// Do not copy component configuration, tool payloads or inline media into
+// the device panel's short-lived conversation cache.
+fn claude_page(id:&str, mut data:Value) -> Value {
+    match id {
+        "agent.claude.options" | "agent.claude.live" | "agent.claude.tool" | "agent.claude.configure" => data,
+        "agent.claude.limits" => json!({"usage":data["usage"].take(),"checked_at":data["checked_at"]}),
+        "agent.claude.projects" => json!({"projects":data["projects"].take(),"selected":data["selected"]}),
+        "agent.claude.sessions" => json!({"sessions":data["sessions"].take(),"warning":data["warning"]}),
+        "agent.claude.messages" | "agent.claude.state" => {
+            let messages:Vec<_> = data["messages"].as_array().into_iter().flatten()
+                .filter(|m| matches!(m["kind"].as_str(),Some("user"|"assistant")))
+                .map(|m| json!({"role":m["kind"],"text":if m["native_images"].is_array() {
+                    "[图片]" } else { m["text"].as_str().unwrap_or("") }})).collect();
+            json!({"messages":messages,"before":data["before"],"after":data["after"],"source":data["source"],"reset":data["reset"],
+                "session_id":data["state"]["session_id"],"phase":data["state"]["phase"]})
+        }
+        // Server entries carry launch settings and skills carry their full text.
+        "agent.claude.extensions" | "agent.claude.mcp_reconnect" => {
+            let servers:Vec<_> = data["runtime"]["mcp_servers"].as_array().into_iter().flatten()
+                .map(|row| json!({"name":row["name"],"status":row["status"]})).collect();
+            json!({"servers":servers})
+        }
+        _ => json!({"id":data["id"], "session_id":data["session_id"], "delivery":data["delivery"]}),
+    }
+}
+
+#[test]
+fn claude_panel_lists_connected_tools_without_their_settings() {
+    let page=claude_page("agent.claude.extensions",json!({"runtime":{"skills":[{"name":"private"}],
+        "mcp_servers":[{"name":"wevia","status":"connected","config":{"env":{"TOKEN":"private"}}},{"name":"docs","status":"failed"}]}}));
+    assert_eq!(page,json!({"servers":[{"name":"wevia","status":"connected"},{"name":"docs","status":"failed"}]}));
+    assert_eq!(claude_page("agent.claude.extensions",json!({})),json!({"servers":[]}));
+}
+
+#[test]
+fn claude_panel_projects_chat_without_inline_media_or_component_settings() {
+    let page=claude_page("agent.claude.messages",json!({"config":"private","source":"s","before":15,"after":123,
+        "messages":[{"kind":"assistant","text":"answer"},{"kind":"tool","text":"private"},
+                    {"kind":"user","native_images":[{"data":"private"}]}]}));
+    assert_eq!(page["before"],15);
+    assert_eq!(page["after"],123);
+    assert_eq!(page["messages"],json!([{"role":"assistant","text":"answer"},{"role":"user","text":"[图片]"}]));
+    assert!(!page.to_string().contains("private"));
+}
+
+pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
+    if let Some((action, write)) = crate::capabilities::component_action(id) {
+        return Ok(component(node, a, action, write)?.1);
+    }
     match id {
         "agent.codex.devices"=>{
             let devices:Vec<_>=snapshot(node)?.into_iter().filter(|row|
@@ -26,7 +88,7 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
         }
         "agent.codex.limits"=>{
             let target=select(node,a,"device",false)?;
-            let mut data=super::manage_read(node,a,"codex-limits",&json!({}))?;
+            let mut data = target.management(node, "codex-limits", &json!({}))?;
             target.check_connection(node)?;
             data["device"]=target.id.into();
             data["owner_account"]=target.account.into();
@@ -82,16 +144,6 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
                 "id":reference["id"],"session":reference["session"],"session_ref":reference,
                 "draft":row["draft"],"phase":row["phase"],"model_turn_enqueued":false}))
         }
-        "task.record.respond"=>{
-            let task=&a["task"];
-            ensure!(task["kind"]=="codex" && task["owner_account"].is_string(),"请选择原 Codex 任务及执行账户");
-            let mut selected=task.clone();
-            selected["connection"]=a["connection"].clone();
-            let target=select(node,&selected,"owner_device",true)?;
-            let job=task["id"].as_str().context("缺少 Codex 任务 ID")?;
-            let result=target.terminal(node,"codex-respond",&json!({"id":job,"request_id":a["request_id"],"answers":a["answers"]}))?;
-            Ok(json!({"task":target.reference("codex",&task["id"],None),"accepted":result["accepted"]}))
-        }
         _=>bail!("未知 Agent 能力"),
     }
 }
@@ -102,9 +154,9 @@ fn project_result_string<'a>(value:&'a Value,key:&str)->Result<&'a str> {
 }
 
 fn project_submission(a:&Value)->Result<Value> {
-    let mut arguments=a.as_object().context("派单参数必须是对象")?.clone();
+    let mut body = payload(a);
+    let arguments = body.as_object_mut().context("派单参数必须是对象")?;
     let project=arguments.remove("weviar_project").context("缺少织域项目选择")?;
-    for key in ["device","connection","owner_account"] { arguments.remove(key); }
     ensure!(["workspace","worktree","cwd"].iter().all(|key| !arguments.contains_key(*key)),
         "织域项目派单使用所选主目录，不能另选 workspace、worktree 或 cwd");
     Ok(json!({"project":project,"arguments":arguments}))

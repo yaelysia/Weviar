@@ -7,7 +7,6 @@ use crate::{node::{self, json_file, mesh, state_id, windows_ssh::{interactive_de
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString, c_void},
@@ -238,17 +237,8 @@ pub fn install(state: &Path, owner: &str) -> Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
     io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut staged)?;
     staged.as_file().sync_all()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match staged.persist(&target) {
-            Ok(_) => break,
-            Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < deadline => {
-                staged = error.file;
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => return Err(error.error).context("无法替换受保护的 SSH 授权助手。"),
-        }
-    }
+    node::replace_with_retry(staged, &target, Duration::from_secs(3), Duration::from_millis(100))
+        .context("无法替换受保护的 SSH 授权助手。")?;
     record.revision = PROJECTION_REVISION;
     write_json(&dir.join("binding.json"), &serde_json::to_value(&record)?)?;
     // A retry after interruption verifies the existing service configuration
@@ -426,7 +416,7 @@ struct Job {
 
 impl Job {
     fn digest(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(&self.wanted, &self.migrated))?)))
+        weviar_core::identity::json_hash(&(&self.wanted, &self.migrated))
     }
     fn status_file(&self) -> &'static str {
         if self.wanted.is_some() { "status.json" } else { "check.json" }
@@ -443,12 +433,8 @@ fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<B
     let _roster = projection_reader_guard(state, record.revision, wanted.is_some()).context(UPDATE_REQUIRED)?;
     let work = state.join("mesh");
     node::private_directory(&work)?;
-    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(work.join("ssh-grants.lock"))?;
-    lock.lock()?;
-    let mut nonce = [0u8; 32];
-    getrandom::getrandom(&mut nonce).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let id: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let _lock = node::exclusive_lock(work.join("ssh-grants.lock"))?;
+    let id = weviar_core::identity::random_hex::<32>()?;
     let request = work.join("ssh-grants-request.json");
     let name = state_id(state)?;
     let job = Job { id: id.clone(), wanted, migrated };

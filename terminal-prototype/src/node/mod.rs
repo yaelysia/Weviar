@@ -1,7 +1,6 @@
 //! Node installation layout and lifecycle shared by the launcher and updater.
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -80,6 +79,21 @@ pub(crate) fn snapshot_stamp(file: &File) -> Option<FileStamp> {
     Some((file_identity(file, &meta)?, metadata_stamp(&meta)?, change))
 }
 
+// Windows 文件锁要求可读或可写的句柄。打开已有锁文件时保留内容。
+pub(crate) fn open_lock(path: impl AsRef<Path>) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+}
+
+pub(crate) fn exclusive_lock(path: impl AsRef<Path>) -> io::Result<File> {
+    let file = open_lock(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn operation_lock(folder: &Path) -> io::Result<File> {
+    open_lock(folder.join("operation.lock"))
+}
+
 pub fn private_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -118,6 +132,16 @@ pub fn arch() -> String {
     format!("{os}-{cpu}")
 }
 
+/// Slice a sorted result before rendering it. The caller validates its own
+/// cursor and limit and attaches the rows under the protocol-specific field.
+pub(crate) fn offset_page<T>(rows: Vec<T>, cursor: u64, limit: usize) -> (Value, impl Iterator<Item = T>) {
+    let total = rows.len();
+    let start = cursor.min(total as u64) as usize;
+    let next = start.saturating_add(limit);
+    let result = json!({"total":total, "next_cursor":(next < total).then_some(next)});
+    (result, rows.into_iter().skip(start).take(limit))
+}
+
 pub fn json_file(path: &Path) -> Result<Value> {
     let bytes = fs::read(path)?;
     Ok(serde_json::from_slice(
@@ -125,26 +149,61 @@ pub fn json_file(path: &Path) -> Result<Value> {
     )?)
 }
 
-pub fn write_json(path: &Path, value: &Value) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("状态文件缺少父目录")?)?;
-    serde_json::to_writer(&mut temp, value)?;
-    writeln!(temp)?;
-    temp.flush()?;
-    let deadline = Instant::now() + Duration::from_secs(1);
+/// Keep serialization bounded even for large journals. A failed flush must
+/// leave the previous file intact, so only publish after this returns.
+pub(crate) fn json_to(writer: impl Write, value: &impl serde::Serialize) -> Result<()> {
+    let mut out = io::BufWriter::new(writer);
+    serde_json::to_writer(&mut out, value)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub(crate) fn json_temp(parent: &Path, value: &impl serde::Serialize) -> Result<tempfile::NamedTempFile> {
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    json_to(&mut temp, value)?;
+    Ok(temp)
+}
+
+// Publish the already prepared file. Only the caller knows which ACL, mode
+// and durability its contents require.
+pub(crate) fn publish(temp: tempfile::NamedTempFile, path: &Path) -> Result<File> {
+    replace_with_retry(temp, path, Duration::from_secs(1), Duration::from_millis(20))
+}
+
+fn replace_with_retry(mut temp: tempfile::NamedTempFile, path: &Path,
+                      timeout: Duration, interval: Duration) -> Result<File> {
+    let deadline = Instant::now() + timeout;
     loop {
         match temp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(e)
-                if cfg!(windows)
-                    && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
-                    && Instant::now() < deadline =>
+            Ok(file) => return Ok(file),
+            Err(e) if cfg!(windows) && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
+                && Instant::now() < deadline =>
             {
                 temp = e.file;
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(interval);
             }
             Err(e) => return Err(e.error.into()),
         }
     }
+}
+
+fn replace_json(path: &Path, value: &Value) -> Result<File> {
+    let mut temp = json_temp(path.parent().context("状态文件缺少父目录")?, value)?;
+    writeln!(temp)?;
+    temp.flush()?;
+    publish(temp, path)
+}
+
+pub fn write_json(path: &Path, value: &Value) -> Result<()> {
+    replace_json(path, value)?;
+    Ok(())
+}
+
+pub(crate) fn sync_json(path: &Path, value: &Value) -> Result<()> {
+    replace_json(path, value)?.sync_all()?;
+    #[cfg(unix)]
+    File::open(path.parent().context("状态文件缺少目录。")?)?.sync_all()?;
+    Ok(())
 }
 
 pub fn version(app: &Path) -> Result<String> {
@@ -315,13 +374,13 @@ impl LocalNode {
 pub fn state_id(path: &Path) -> Result<String> {
     let normalized = dunce::canonicalize(path)?;
     #[cfg(windows)]
-    let bytes = normalized.to_string_lossy().to_lowercase().into_bytes();
+    let bytes = &normalized.to_string_lossy().to_lowercase().into_bytes();
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
         normalized.as_os_str().as_bytes()
     };
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(weviar_core::identity::hash(bytes))
 }
 
 pub fn read_pid(state: &Path) -> Result<Option<u32>> {

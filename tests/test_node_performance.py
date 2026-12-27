@@ -15,6 +15,7 @@ import wevia_manage
 import wevia_peer_control
 import wevia_storage
 import workbench_node as wb
+from tests.ports import loopback_request, source_node_port
 
 
 RELAY = """
@@ -48,18 +49,9 @@ class NodePerformanceTest(unittest.TestCase):
             'version': 'fixture', 'protocol': 1, 'mode': 'node', 'running': True, 'ssh_port': 22}
         self.node.receiver_status = lambda: (True, self.endpoint)
         self.stack.callback(self.node.executor.shutdown)
-        self.server = self.stack.enter_context(wb.NodeServer(('127.0.0.1', 0), wb.Handler))
-        self.port = self.server.server_port
-        self.stack.enter_context(patch.object(wb, 'PORT', self.port))
         self.stack.enter_context(patch.object(wb.wevia_resources.sampler, 'snapshot', return_value=None))
         self.stack.enter_context(patch.object(wb.wevia_loopback, 'owned_by_node_account', return_value=True))
-        self.server.node = self.node
-        self.server.trial_slot = None
-        self.server.service_actions = lambda: None
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        thread.start()
-        self.stack.callback(thread.join)
-        self.stack.callback(self.server.shutdown)
+        self.port = self.stack.enter_context(source_node_port(self.node))
         self.stack.callback(self.node.panel_events.close)
 
     def test_probe_directory_and_authorized_management_share_one_ssh_channel(self):
@@ -89,6 +81,24 @@ class NodePerformanceTest(unittest.TestCase):
         with self.assertRaises(wevia_peer_control.ConnectionLost):
             channel.request(native, self.port, '/api/node-info', timeout=1)
         child.wait(timeout=5)
+
+    def test_panel_only_queues_a_copy_refused_by_the_worker_slot(self):
+        source, target = self.root / 'file', self.root / 'out'
+        source.touch()
+        target.mkdir()
+        request = dict(action='storage-copy', source=dict(source='local', path=str(source)),
+                       destination=dict(source='local', path=str(target)))
+        headers = {'Origin': wb.ORIGIN, 'Content-Type': 'application/json', 'X-Workbench-Node': self.node.csrf}
+        self.node.storage.jobs['pending'] = {'pending': True}
+        with patch.object(wevia_storage, 'program', return_value='rclone'), \
+                patch.object(self.node.storage, 'query', return_value='{"IsDir":false}'):
+            for directory in (False, True):
+                body = json.dumps(dict(request, directory=directory))
+                status, response, _ = loopback_request(self.port, 'POST', '/api/nodes', body, headers, timeout=5)
+                self.assertEqual(status, 400)
+                error = json.loads(response)
+                self.assertIn('来源类型已变化' if directory else '已有文件复制', error['error'])
+                self.assertIs(error.get('copy_conflict', False), not directory)
 
     def test_events_send_a_snapshot_then_just_the_changed_fields(self):
         connection = HTTPConnection('127.0.0.1', self.port, timeout=5)

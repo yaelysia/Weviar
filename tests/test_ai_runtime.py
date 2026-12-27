@@ -1,10 +1,19 @@
 """Exercise a real panel turn without a provider account or any real peers."""
 import json
 import os
-import time
 import unittest
 
+from tests import wait_for
 from tests.test_native_http import FixtureHandler, NodeFixture
+
+
+def wait_for_turn(action, session, state="Completed", *, seconds=20, interval=.1):
+    row = wait_for(lambda: action("get", session=session),
+                   lambda r: r["state"] in (state, "Paused", "Failed", "Completed"),
+                   seconds=seconds, interval=interval, what=f"session {session}: {state}")
+    if row["state"] != state:
+        raise AssertionError(f"expected {state}, got {row!r}")
+    return row
 
 
 class ModelGateway(FixtureHandler):
@@ -90,12 +99,7 @@ class AiPanel(unittest.TestCase):
         action("save", 400, profile={**profile, "max_tokens": 32768})
         self.assertEqual(len(calls), 2)
         sid = action("start", text="first turn")["id"]
-        for _ in range(100):
-            data = action("get", session=sid)
-            if data["state"] == "Completed":
-                break
-            time.sleep(.05)
-        self.assertEqual(data["state"], "Completed", data)
+        wait_for_turn(action, sid, seconds=5, interval=.05)
         path, auth, body = calls[-1]
         self.assertEqual((path, auth), ("/v1/chat/completions", "Bearer " + secret))
         self.assertEqual((body["model"], body["max_tokens"], body["reasoning_effort"]), ("demo-model", 2048, "high"))
@@ -157,13 +161,7 @@ class AiPanel(unittest.TestCase):
             return result
 
         def wait(state="Completed"):
-            for _ in range(150):
-                result = action("get", session=session)
-                if result["state"] in ("Paused", "Failed", "Completed"):
-                    break
-                time.sleep(.05)
-            self.assertEqual(result["state"], state, result["error"])
-            return result
+            return wait_for_turn(action, session, state, seconds=7.5, interval=.05)
 
         session = action("start", text="列出设备")["id"]
         result = wait()

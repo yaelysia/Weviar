@@ -1,4 +1,7 @@
-use crate::node::transport::quiet;
+use crate::node::{
+    components::{executable_file, home},
+    transport::quiet,
+};
 use std::env;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,19 +18,6 @@ fn error(message: &str) -> io::Error {
     io::Error::other(message)
 }
 
-pub(crate) fn executable(path: &Path) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(windows)]
-    metadata.is_file()
-}
-
 #[cfg(windows)]
 fn desktop_codex() -> Option<PathBuf> {
     // Resolving the AppX installation starts PowerShell. Keep the result for
@@ -36,7 +26,7 @@ fn desktop_codex() -> Option<PathBuf> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, PathBuf)>> = std::sync::Mutex::new(None);
     let mut cached=CACHE.lock().unwrap_or_else(|e|e.into_inner());
     if let Some((at,path))=cached.as_ref() {
-        if at.elapsed()<std::time::Duration::from_secs(60) && executable(path) {
+        if at.elapsed()<std::time::Duration::from_secs(60) && executable_file(path) {
             return Some(path.clone());
         }
     }
@@ -62,7 +52,7 @@ Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue |
         return None;
     }
     let path = Path::new(installed).join(r"app\resources\codex.exe");
-    if !executable(&path) {return None;}
+    if !executable_file(&path) {return None;}
     *cached=Some((std::time::Instant::now(),path.clone()));
     Some(path)
 }
@@ -143,10 +133,7 @@ fn resolve_codex() -> io::Result<Command> {
         return Err(error("WORKBENCH_CODEX does not point to an executable"));
     }
     let path = env::var_os("PATH").unwrap_or_default();
-    #[cfg(unix)]
-    let home = env::var_os("HOME").map(PathBuf::from);
-    #[cfg(windows)]
-    let home = env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = home().ok();
     let locations = env::split_paths(&path)
         .chain(home.iter().map(|p| p.join(".local/bin")))
         .chain(env::var_os("APPDATA").map(|p| PathBuf::from(p).join("npm")));
@@ -157,7 +144,7 @@ fn resolve_codex() -> io::Result<Command> {
     for directory in locations.filter(|dir| dir.is_absolute()) {
         for name in names {
             let file = directory.join(name);
-            if executable(&file) {
+            if executable_file(&file) {
                 return Ok(Command::new(file));
             }
         }
@@ -190,7 +177,7 @@ fn resolve_codex() -> io::Result<Command> {
                         Path::new(node.trim()).parent().filter(|p| p.is_absolute())
                     {
                         let file = directory.join("codex");
-                        if executable(&file) {
+                        if executable_file(&file) {
                             let mut command = Command::new(file);
                             command.env(
                                 "PATH",
@@ -225,7 +212,7 @@ fn resolve_codex() -> io::Result<Command> {
                     .output()?;
                 if translated.status.success() {
                     let path = PathBuf::from(String::from_utf8_lossy(&translated.stdout).trim());
-                    if executable(&path) {
+                    if executable_file(&path) {
                         return Ok(Command::new(path));
                     }
                 }

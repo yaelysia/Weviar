@@ -1,10 +1,7 @@
 """Recover the queued message and surface failures from the native Claude worker."""
 import json
-from pathlib import Path
 import os
 import sys
-import tempfile
-import unittest
 from unittest.mock import patch
 
 import bridge
@@ -15,13 +12,7 @@ import workbench as wb
 from tests import test_dashboard as fixtures
 
 
-class RecoveryTest(unittest.TestCase):
-    def setUp(self):
-        self.fixture = fixtures.WorkbenchCheck()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.tearDown)
-        self.project = self.fixture.project_id
-
+class RecoveryTest(fixtures.ProjectCase):
     def test_durable_outbox_restores_exactly_one_transcript_entry(self):
         with patch.object(wb, 'ensure_watch'), patch.object(wb, 'append', side_effect=OSError('interrupted')):
             item = wb.send(self.project, '保存原始消息')

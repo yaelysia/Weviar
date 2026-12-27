@@ -1,11 +1,9 @@
 """Authenticated node MCP discovery, task dispatch and detached worker ownership."""
-from http.server import ThreadingHTTPServer
+from tests.ports import loopback_request, serve_http, start_server
 import json
 import os
 import subprocess
 import sys
-import threading
-import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 import uuid
@@ -17,23 +15,14 @@ import workbench as wb
 from tests import test_dashboard as fixtures
 
 
-class NodeDispatchTest(unittest.TestCase):
+class NodeDispatchTest(fixtures.ProjectCase):
     def setUp(self):
-        fixture = fixtures.WorkbenchCheck()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
-        self.fixture = fixture
-        self.route = wb.sessions.create(fixture.project_id)
-        self.other = wb.sessions.create(fixture.project_id)
-        ctx = patch.object(wb, 'NODE_STATE', str(wb.STATE))
-        ctx.start()
-        self.addCleanup(ctx.stop)
-        server = ThreadingHTTPServer(('127.0.0.1', 0), dashboard.OwnerHandler)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
+        super().setUp()
+        self.route = wb.sessions.create(self.project)
+        self.other = wb.sessions.create(self.project)
+        self.fixture.override(wb, 'NODE_STATE', str(wb.STATE))
         self.node = Mock()
-        self.node.component_url.return_value = 'http://127.0.0.1:' + str(server.server_port)
+        self.node.component_url.return_value = serve_http(self, dashboard.OwnerHandler)
 
     def request(self, method, route=None, key=None, **params):
         route = route or self.route
@@ -88,25 +77,17 @@ class NodeDispatchTest(unittest.TestCase):
         import github_events as github
         import hashlib
         import hmac
-        from http.client import HTTPConnection
         config={'repository_id':321,'secret':'fixture-signing-key','events':['issues']}
         (wb.STATE/github.CONFIG).write_text(json.dumps({'owner/project':config}),encoding='utf-8')
         session=wb.state(self.route)['session_id']
         # Register on the owner endpoint without a browser, running CLI or PTY.
         wb.update_state(self.route,native={},phase='stopped',cli_alive=False)
-        receiver=github.receiver(wb.STATE,0)
-        self.addCleanup(receiver.server_close)
-        thread=threading.Thread(target=receiver.serve_forever,daemon=True)
-        thread.start()
-        self.addCleanup(receiver.shutdown)
+        receiver = start_server(self.addCleanup, github.receiver(wb.STATE, 0))
         base=self.node.component_url.return_value
-        from urllib.request import Request
         def owner(operation, arguments=None, credential=dashboard.GITHUB_OWNER_TOKEN):
-            body = json.dumps({'operation':operation,'arguments':arguments or {}}).encode()
-            request = Request(base+'/api/github-owner', data=body,
-                              headers={'Content-Type':'application/json','X-Wevia-Github-Owner':credential})
-            with caps.NO_PROXY.open(request) as response:
-                return json.load(response)
+            headers = {'Content-Type': 'application/json', 'X-Wevia-Github-Owner': credential}
+            return caps.owner_post(base, '/api/github-owner', headers,
+                                   {'operation': operation, 'arguments': arguments or {}}, 3)
         with self.assertRaises(HTTPError) as rejected:
             owner('list', credential=dashboard.CSRF)
         self.assertEqual(rejected.exception.code, 403)
@@ -126,16 +107,10 @@ class NodeDispatchTest(unittest.TestCase):
             payload=json.dumps({'repository':{'id':321,'full_name':'owner/project'},'action':'closed','issue':{'number':7}}).encode()
             delivery=str(uuid.uuid4())
             def deliver(secret):
-                client=HTTPConnection('127.0.0.1',receiver.server_port,timeout=3)
-                try:
-                    client.request('POST','/github/webhooks/owner/project',payload,{
-                        'Content-Type':'application/json','X-GitHub-Event':'issues','X-GitHub-Delivery':delivery,
-                        'X-Hub-Signature-256':'sha256='+hmac.new(secret.encode(),payload,hashlib.sha256).hexdigest()})
-                    result=client.getresponse()
-                    result.read()
-                    return result.status
-                finally:
-                    client.close()
+                status, _, _ = loopback_request(receiver.server_port, 'POST', '/github/webhooks/owner/project', payload, {
+                    'Content-Type': 'application/json', 'X-GitHub-Event': 'issues', 'X-GitHub-Delivery': delivery,
+                    'X-Hub-Signature-256': 'sha256=' + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()})
+                return status
             self.assertEqual(deliver('bad-key'),401)
             self.assertEqual(deliver(config['secret']),204)
             self.assertEqual(deliver(config['secret']),204)
@@ -219,10 +194,7 @@ for line in sys.stdin:
         uploaded = attachments.upload(self.route, 'fixture.bin', base64.b64encode(data).decode('ascii'))
         identity = wevia_console.Identity(wb.STATE)
         self.addCleanup(identity.close)
-        server = dashboard.TLSConsoleServer(('127.0.0.1', 0), identity)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
+        server = start_server(self.addCleanup, dashboard.TLSConsoleServer(('127.0.0.1', 0), identity))
         proxy = wevia_console.Proxy(identity.publish(server.server_port))
         self.addCleanup(proxy.close)
         base = proxy.url

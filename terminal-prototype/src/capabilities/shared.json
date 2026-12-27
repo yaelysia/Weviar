@@ -100,6 +100,22 @@
       "required_capabilities": [
         "event.github.watch.v1"
       ]
+    },
+    "android_control": {
+      "keywords": [
+        "Android",
+        "手机",
+        "Computer Use",
+        "屏幕",
+        "控制",
+        "截图"
+      ],
+      "tags": [
+        "android",
+        "computer_use"
+      ],
+      "scope": "device",
+      "result_format": "android"
     }
   },
   "parameters": {
@@ -124,12 +140,8 @@
       "description": "原账户终端 ID，16 位十六进制"
     },
     "task": {
-      "type": "object",
+      "base": "task_reference",
       "properties": {
-        "owner_device": {
-          "type": "string",
-          "description": "任务所有者设备 ID"
-        },
         "owner_account": {
           "type": "string",
           "description": "原执行账户，任务及已有远端终端必传"
@@ -152,28 +164,8 @@
             "github"
           ],
           "description": "按原任务类型填写"
-        },
-        "id": {
-          "type": "string",
-          "description": "任务 ID，非 PID"
-        },
-        "category": {
-          "type": "string",
-          "enum": [
-            "codex",
-            "claude-code",
-            "power"
-          ],
-          "description": "仅 management 必填"
         }
       },
-      "required": [
-        "owner_device",
-        "kind",
-        "id",
-        "owner_account"
-      ],
-      "additionalProperties": false,
       "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
     },
     "owner_account": {
@@ -197,15 +189,11 @@
       "description": "保留原成员及 owner_incarnation"
     },
     "location": {
-      "type": "object",
+      "base": "storage_location",
       "properties": {
         "source": {
           "type": "string",
           "description": "list_storage_sources 的原始 id"
-        },
-        "path": {
-          "type": "string",
-          "description": "文件路径。原生根用空串，子项用 object"
         },
         "connection": {
           "type": "string",
@@ -214,81 +202,8 @@
         "object_id": {
           "type": "string",
           "description": "原样保留对象 ID"
-        },
-        "path_error": {
-          "type": [
-            "string",
-            "boolean",
-            "null"
-          ],
-          "description": "原样保留路径歧义标记"
-        },
-        "object": {
-          "type": "object",
-          "properties": {
-            "owner": {
-              "type": "object",
-              "properties": {
-                "endpoint": {
-                  "type": "string"
-                },
-                "member": {
-                  "type": "string"
-                },
-                "incarnation": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "endpoint",
-                "member",
-                "incarnation"
-              ],
-              "additionalProperties": false
-            },
-            "root": {
-              "type": "string"
-            },
-            "grant_version": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "object_id": {
-              "type": "string"
-            },
-            "version": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "owner",
-            "root",
-            "grant_version",
-            "object_id"
-          ],
-          "additionalProperties": false,
-          "description": "原生 ObjectRef，含授权和版本，原样传回"
         }
-      },
-      "required": [
-        "source"
-      ],
-      "additionalProperties": false,
-      "anyOf": [
-        {
-          "required": [
-            "path"
-          ]
-        },
-        {
-          "required": [
-            "object"
-          ]
-        }
-      ]
+      }
     },
     "project_id": {
       "type": "string",
@@ -345,6 +260,392 @@
     "attachment": {
       "type": "string",
       "description": "附件 ID。"
+    },
+    "tool": {
+      "type": "string",
+      "description": "工具调用 ID。"
+    },
+    "index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "图片序号，默认0。"
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "输出或历史分页位置，默认0。"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65536,
+      "description": "每次读取字节数，默认65536。"
+    }
+  },
+  "inputs": {
+    "empty": {
+      "required": []
+    },
+    "device": {
+      "required": [
+        "device"
+      ]
+    },
+    "device_connection": {
+      "required": [
+        "device"
+      ],
+      "optional": [
+        "connection"
+      ]
+    },
+    "terminal_command": {
+      "required": [
+        "device",
+        "command"
+      ],
+      "optional": [
+        "connection",
+        "cwd"
+      ]
+    },
+    "transfer_access": {
+      "optional": [
+        "owner_member",
+        "owner_incarnation",
+        "connection"
+      ],
+      "properties": {
+        "owner_account": {
+          "type": "string",
+          "description": "原任务账户，携带成员身份时必填"
+        }
+      }
+    },
+    "project_agent": {
+      "required": [
+        "device",
+        "project_id"
+      ],
+      "optional": [
+        "connection"
+      ],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "织域项目 ID"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "原执行账户，恢复时原样传回"
+        }
+      }
+    },
+    "storage_location": {
+      "type": "object",
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "path"
+          ]
+        },
+        {
+          "required": [
+            "object"
+          ]
+        }
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "文件路径。原生根用空串，子项用 object"
+        },
+        "path_error": {
+          "type": [
+            "string",
+            "boolean",
+            "null"
+          ],
+          "description": "原样保留路径歧义标记"
+        },
+        "object": "object_ref"
+      }
+    },
+    "managed_write": {
+      "required": [
+        "device"
+      ],
+      "properties": {
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
+        }
+      }
+    },
+    "content_device": {
+      "required": [
+        "device"
+      ],
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标完整设备ID；本机为 local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必须保留当前连接代次。"
+        }
+      }
+    },
+    "terminal_session": {
+      "required": [
+        "device",
+        "session_id"
+      ],
+      "optional": [
+        "connection",
+        "owner_account"
+      ]
+    },
+    "codex_device": {
+      "required": [
+        "device"
+      ],
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "connection": {
+          "type": "string"
+        },
+        "owner_account": {
+          "type": "string"
+        }
+      }
+    },
+    "claude_session": {
+      "required": [
+        "device",
+        "id",
+        "session"
+      ]
+    },
+    "claude_project": {
+      "required": [
+        "device",
+        "id"
+      ]
+    },
+    "github_receiver": {
+      "required": [
+        "device"
+      ],
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必传当前 connection，本机省略"
+        }
+      }
+    },
+    "android_device": {
+      "required": [
+        "device",
+        "connection"
+      ],
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        }
+      }
+    },
+    "object_ref": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "string"
+            },
+            "member": {
+              "type": "string"
+            },
+            "incarnation": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "endpoint",
+            "member",
+            "incarnation"
+          ],
+          "additionalProperties": false
+        },
+        "root": {
+          "type": "string"
+        },
+        "grant_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "object_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "owner",
+        "root",
+        "grant_version",
+        "object_id"
+      ],
+      "additionalProperties": false,
+      "description": "原生 ObjectRef，含授权和版本，原样传回"
+    },
+    "selected_location": {
+      "base": "storage_location",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "list_storage_sources 的原始 id，勿拼接"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端来源的原连接代次"
+        },
+        "object_id": {
+          "type": "string",
+          "description": "原样保留对象 ID"
+        }
+      }
+    },
+    "transfer_location": {
+      "base": "selected_location",
+      "properties": {
+        "native_path": {
+          "type": "boolean",
+          "description": "保留项目返回的原生路径标记"
+        }
+      }
+    },
+    "task_reference": {
+      "type": "object",
+      "properties": {
+        "owner_device": {
+          "type": "string",
+          "description": "任务所有者设备 ID"
+        },
+        "id": {
+          "type": "string",
+          "description": "任务 ID，非 PID"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "claude-code",
+            "power"
+          ],
+          "description": "仅 management 必填"
+        }
+      },
+      "required": [
+        "owner_device",
+        "kind",
+        "id",
+        "owner_account"
+      ],
+      "additionalProperties": false
+    },
+    "project_binding": {
+      "properties": {
+        "working_directory": {
+          "type": "string",
+          "description": "登记的原生绝对路径，须一致"
+        },
+        "member": {
+          "type": "string",
+          "description": "原目录成员 ID"
+        },
+        "incarnation": {
+          "type": "string",
+          "description": "原目录入域代次"
+        }
+      }
+    },
+    "android_request_id": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
+    },
+    "android_inspection": {
+      "properties": {
+        "max_nodes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24
+        },
+        "screenshot": {
+          "type": "boolean",
+          "description": "可选截图；无图时仍返回结构树和原因。"
+        }
+      }
+    },
+    "android_node_action": {
+      "type": "object",
+      "properties": {
+        "node_ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "node_ref"
+      ],
+      "additionalProperties": false
+    },
+    "coordinate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 32767
+    },
+    "android_touch": {
+      "type": "object",
+      "properties": {
+        "x": "coordinate",
+        "y": "coordinate"
+      },
+      "required": [
+        "kind",
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
     }
   }
 }

@@ -7,7 +7,7 @@ const projectView = (() => {
     let editing, initialized = false, catalogStamp = '', pageStamp = '';
     const project = () => catalog?.projects.find(p => p.id === preferences?.selected);
     const device = id => catalog?.devices.find(d => d.device_id === id);
-    const source = id => snapshot.storage_devices?.find(s => s.id === (id === catalog.local_device_id ? 'local' : 'peer/' + id));
+    const source = id => storageSource(id === catalog.local_device_id ? LOCAL : id);
     const sameMember = (a,b) => !!a && !!b && a.member === b.member && a.incarnation === b.incarnation;
     function currentScope() {
         const local = snapshot?.mesh?.members?.find(member => member.local);
@@ -15,9 +15,7 @@ const projectView = (() => {
     }
     const prefsKey = () => 'wevia.projects.' + scope;
 
-    function save() {
-        try { localStorage.setItem(prefsKey(), JSON.stringify(preferences)); } catch {}
-    }
+    const save = () => WeviarUI.prefs.save(prefsKey(), preferences);
 
     const context = () => project() ? '项目「' + project().name + '」' : '';
 
@@ -32,7 +30,7 @@ const projectView = (() => {
     function bind(owner) {
         if (!owner || !catalog) return null;
         const entry = source(owner.device_id);
-        const actual = snapshot.mesh?.members?.find(m => m.endpoint === owner?.device_id);
+        const actual = byEndpoint(snapshot.mesh?.members).get(owner.device_id);
         const current = device(owner?.device_id);
         if (!entry || !actual || !sameMember(actual, owner) || !sameMember(current, owner) ||
                 !current.available || owner.active === false || !owner.available ||
@@ -43,7 +41,7 @@ const projectView = (() => {
 
     function checked(target) {
         if (target?.pickerSource) {
-            const source=snapshot.storage_devices?.find(s=>s.id===target.source);
+            const source=rowsById(snapshot.storage_devices).get(target.source);
             if (!source || source.connection!==target.connection || currentScope()!==scope)
                 throw Error('这个目录所在的设备已经变化，请重新选择。');
             return target;
@@ -68,7 +66,7 @@ const projectView = (() => {
         if (picker().open) picker().close();
         field('project-filter').value = '';
         editing = null;
-        try { preferences = JSON.parse(localStorage.getItem(prefsKey())); } catch { preferences = null; }
+        preferences = WeviarUI.prefs.load(prefsKey());
         if (!preferences || typeof preferences !== 'object') preferences = {};
         show('project-error', '');
         renderPage();
@@ -570,7 +568,7 @@ const projectView = (() => {
         resetDomain();
         if (choose) {
             const id=target.local ? LOCAL : 'peer/'+target.device;
-            const entry=snapshot.storage_devices?.find(s=>s.id===id);
+            const entry=rowsById(snapshot.storage_devices).get(id);
             if (!entry || (!target.local && (!entry.connection || entry.connection!==target.connection)))
                 throw Error('现在浏览不了 '+target.name+' 的文件夹，请检查连接。');
             if (!picker().open && current()) openPicker(null,null,null,choose,{

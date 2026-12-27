@@ -36,7 +36,6 @@ pub(super) fn check_file(path:&Path)->Result<()> {
 }
 
 pub(super) fn write_json(path:&Path,value:&serde_json::Value)->Result<()> {
-    use std::{io::Write,time::{Duration,Instant}};
     let parent=path.parent().context("控制台定位记录缺少父目录。")?;
     #[cfg(windows)]
     let mut temporary=tempfile::Builder::new().make_in(parent,windows::file)?;
@@ -46,20 +45,9 @@ pub(super) fn write_json(path:&Path,value:&serde_json::Value)->Result<()> {
     // descriptor must name the actual account, just like its private parent.
     // Establish both ownership and the DACL when creating the temporary file,
     // before it contains a credential or becomes visible as a JSON descriptor.
-    serde_json::to_writer(&mut temporary,value)?;
-    temporary.flush()?;
-    let deadline=Instant::now()+Duration::from_secs(1);
-    loop {
-        match temporary.persist(path) {
-            Ok(_)=>return Ok(()),
-            Err(error) if cfg!(windows) && matches!(error.error.raw_os_error(),Some(5|32|33))
-                && Instant::now()<deadline=>{
-                temporary=error.file;
-                std::thread::sleep(Duration::from_millis(20));
-            },
-            Err(error)=>return Err(error.error.into()),
-        }
-    }
+    crate::node::json_to(&mut temporary, value)?;
+    crate::node::publish(temporary, path)?;
+    Ok(())
 }
 
 #[cfg(windows)]

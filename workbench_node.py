@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import getpass
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,6 @@ import signal
 import socket
 import sqlite3
 import stat
-from socketserver import TCPServer
 import subprocess
 import sys
 import tarfile
@@ -40,6 +38,7 @@ import wevia_resources
 import wevia_update
 import wevia_manage
 import wevia_loopback
+from wevia_http import BoundedServer, JsonHandler, json_text
 from wevia_platform import ARCH, BACKGROUND, DETACHED, HOME, SUFFIX, WINDOWS, replace_file, shell_command, ssh_program, stop_marker
 
 ROOT = Path(__file__).resolve().parent
@@ -74,29 +73,11 @@ SKILL_TEMPLATE = ROOT / 'skills' / SKILL_NAME / 'SKILL.md'
 ENDPOINT = re.compile(r'[a-f0-9]{64}')
 USERNAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
-ASSETS = {
-    '/': ('nodes.html', 'text/html'),
-    '/wevia-ui.css': ('wevia-ui.css', 'text/css'),
-    '/nodes.css': ('nodes.css', 'text/css'),
-    '/projects.js': ('projects.js', 'application/javascript'),
-    '/console-ui.js': ('console-ui.js', 'application/javascript'),
-    '/projects.css': ('projects.css', 'text/css'),
-    '/nodes.js': ('nodes.js', 'application/javascript'),
-    '/android-control.js': ('android-control.js', 'application/javascript'),
-    '/storage.css': ('storage.css', 'text/css'),
-    '/resources.css': ('resources.css', 'text/css'),
-    '/storage.js': ('storage.js', 'application/javascript'),
-    '/messages.js': ('messages.js', 'application/javascript'),
-    '/agents.js': ('agents.js', 'application/javascript'),
-    '/streaming-markdown.js': ('streaming-markdown.js', 'application/javascript'),
-    '/ai-runtime.js': ('ai-runtime.js', 'application/javascript'),
-    '/ai-runtime.css': ('ai-runtime.css', 'text/css'),
-    '/agent-tools.js': ('agent-tools.js', 'application/javascript'),
-    '/vendor/markdown-it.min.js': ('vendor/markdown-it.min.js', 'application/javascript'),
-    '/agents.css': ('agents.css', 'text/css'),
-    '/messages.css': ('messages.css', 'text/css'),
-    '/management.js': ('management.js', 'application/javascript'),
-}
+ASSETS = {'/': ('nodes.html', 'text/html')}
+for _asset in json.loads((ROOT / 'wevia-panel.json').read_text(encoding='utf-8')):
+    if not re.fullmatch(r'(?:vendor/)?[A-Za-z0-9._-]+\.(?:js|css)', _asset):
+        raise ValueError(f'无效的面板资源 {_asset}')
+    ASSETS['/' + _asset] = (_asset, 'text/css' if _asset.endswith('.css') else 'application/javascript')
 
 
 def state_id(state):
@@ -136,12 +117,13 @@ def atomic(path, value, executable=False):
         if executable:
             temporary.chmod(0o700)
         replace_file(temporary, path)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
 
 
 def save(path, value):
-    atomic(path, (json.dumps(value, ensure_ascii=False) + '\n').encode())
+    atomic(path, (json_text(value) + '\n').encode())
 
 
 def save_receiver(path, enabled, port):
@@ -1080,7 +1062,7 @@ class Node:
             # Closing the pairing cannot see or dispose of this proxy yet.
             try:
                 checked()
-                if not capabilities.component_ready(proxy.url, capability, account):
+                if not capabilities.component_ready(proxy.url, capability, account, opening_remote=not is_local):
                     raise ValueError('无法验证控制台健康状态，请检查组件和连接')
                 checked()
                 value = result(proxy, descriptor['instance'])
@@ -1260,10 +1242,13 @@ class Node:
         return {'accepted': True}
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(JsonHandler):
     @property
     def node(self):
         return self.server.node
+
+    def json_request(self):
+        return self.headers.get('Content-Type', '').partition(';')[0].strip().lower() == 'application/json'
 
     def has_panel_token(self):
         token = self.headers.get('X-Workbench-Node', '')
@@ -1272,7 +1257,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             self.close_connection = True
 
     def finish(self):
@@ -1282,7 +1267,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(self, 'control_held', False):
                 self.server.control_slots.release()
 
-    def reply(self, value, code=200, kind='application/json'):
+    def send_value(self, code, value, kind='application/json'):
         control = (code < 400 and self.path in wevia_peer_control.ROUTES and self.request_version == 'HTTP/1.1'
                    and self.headers.get('X-Wevia-Control') == '1' and self.headers.get('Origin') is None
                    and self.headers.get('Host') == f'127.0.0.1:{PORT}' and not getattr(self.server, 'trial_slot', None))
@@ -1291,7 +1276,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = not (control and self.control_held)
         self.protocol_version = 'HTTP/1.1' if not self.close_connection else 'HTTP/1.0'
         self.connection.settimeout(50 if not self.close_connection else 10)
-        data = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
+        data = value if isinstance(value, bytes) else json_text(value).encode()
         self.send_response(code)
         self.send_header('Content-Type', kind + '; charset=utf-8')
         self.send_header('Content-Length', str(len(data)))
@@ -1304,28 +1289,30 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.headers.get('Host') != f'127.0.0.1:{PORT}':
-            return self.reply({'error': '仅允许从回环地址访问'}, 403)
+            return self.send_value(403, {'error': '仅允许从回环地址访问'})
+        if not self.begin_get():
+            return
         trial = getattr(self.server, 'trial_slot', None)
         # Updaters through 0.8.2 check /api/node-info before committing the slot.
         if self.path == '/api/node-health' or (trial and self.path == '/api/node-info'):
             _, endpoint = self.node.receiver_status()
-            return self.reply({'protocol': 1, 'version': VERSION, 'endpoint': endpoint,
+            return self.send_value(200, {'protocol': 1, 'version': VERSION, 'endpoint': endpoint,
                                'state_id': state_id(self.node.state)})
         if trial:
-            return self.reply({'error': '新版正在验证，请稍后重试。'}, 503)
+            return self.send_value(503, {'error': '新版正在验证，请稍后重试。'})
         if self.path in ASSETS:
             name, kind = ASSETS[self.path]
-            return self.reply((WEB / name).read_bytes(), kind=kind)
+            return self.send_value(200, (WEB / name).read_bytes(), kind)
         if self.path == '/favicon.ico':
-            return self.reply(b'', 204, 'image/x-icon')
+            return self.send_value(204, b'', 'image/x-icon')
         if self.path == '/mcp':
-            return self.reply({'error': 'Use JSON-RPC POST'}, 405)
+            return self.send_value(405, {'error': 'Use JSON-RPC POST'})
         if self.path == '/api/nodes-events':
             if (self.headers.get('Origin') not in (None, ORIGIN)
                     or not wevia_loopback.owned_by_node_account(self.connection)):
-                return self.reply({'error': '无法确认面板连接属于节点运行账户。'}, 403)
+                return self.send_value(403, {'error': '无法确认面板连接属于节点运行账户。'})
             if not self.node.panel_events.subscribe():
-                return self.reply({'error': '面板订阅繁忙。'}, 503)
+                return self.send_value(503, {'error': '面板订阅繁忙。'})
             try:
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
@@ -1341,10 +1328,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/api/nodes':
             # Only the account that runs the node may bootstrap a browser session.
             if not self.has_panel_token() and not wevia_loopback.owned_by_node_account(self.connection):
-                return self.reply({'error': '无法确认面板连接属于节点运行账户。'}, 403)
+                return self.send_value(403, {'error': '无法确认面板连接属于节点运行账户。'})
             panel = self.node.panel()
             panel['local_resources'] = wevia_resources.sampler.snapshot()
-            return self.reply(panel)
+            return self.send_value(200, panel)
         if self.path == '/api/node-info':
             with self.node.lock:
                 local = self.node.local()
@@ -1356,135 +1343,117 @@ class Handler(BaseHTTPRequestHandler):
                     except (OSError, ValueError):
                         pass  # Node information remains available if the directory cannot be published.
             info['resources'] = wevia_resources.sampler.snapshot()
-            return self.reply(info)
-        return self.reply({'error': '入口不存在。'}, 404)
+            return self.send_value(200, info)
+        return self.send_value(404, {'error': '入口不存在。'})
 
     def do_POST(self):
         if getattr(self.server, 'trial_slot', None):
-            return self.reply({'error': '新版正在验证，请稍后重试。'}, 503)
-        if self.path == '/api/node-manage':
-            if (self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') is not None
-                    or self.headers.get('X-Wevia-Management') != '1'
-                    or self.headers.get_content_type() != 'application/json'):
-                return self.reply({'error': '请求来源无效。'}, 403)
+            return self.reject_post(503, '新版正在验证，请稍后重试。')
+        if self.headers.get('Host') != f'127.0.0.1:{PORT}':
+            return self.reject_post(403, '请求来源无效。')
+        origin = self.headers.get('Origin')
+        if self.path in ('/api/node-manage', '/api/directory'):
+            if origin is not None or not self.json_request():
+                return self.reject_post(403, '请求来源无效。')
+            if self.path == '/api/directory':
+                return self.directory_post()
+            if self.headers.get('X-Wevia-Management') != '1':
+                return self.reject_post(403, '请求来源无效。')
             if not wevia_loopback.owned_by_node_account(self.connection):
-                return self.reply({'error': '无法确认管理连接属于目标节点运行账户。'}, 403)
-            try:
-                length = int(self.headers.get('Content-Length', '0'))
-                if not 1 <= length <= 8192:
-                    raise ValueError('节点管理请求长度无效。')
-                request = json.loads(self.rfile.read(length))
-                result = wevia_manage.target_request(self.node, request)
-                if request['operation'] not in ('status', 'environment', 'process-list', 'cloud-capacity',
-                                               'agent-info', 'transfer-list', 'logs', 'transfer-log'):
-                    self.node.panel_events.wake()
-                return self.reply(result)
-            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
-                return self.reply({'error': str(error)}, 400)
-        if self.path == '/api/directory':
-            if (self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') is not None
-                    or self.headers.get_content_type() != 'application/json'):
-                return self.reply({'error': '请求来源无效。'}, 403)
-            try:
-                length = int(self.headers.get('Content-Length', '0'))
-                if not 1 <= length <= 4 * 1024 * 1024:
-                    raise ValueError('共享目录请求长度无效。')
-                data = json.loads(self.rfile.read(length))
-                with self.node.lock:
-                    local = self.node.local()
-                    if not local['endpoint'] or data['recipient'] != local['endpoint']:
-                        raise ValueError('节点身份不匹配。')
-                    rows = self.node.directory_rows(local, data['devices'])
-                return self.reply({'endpoint': local['endpoint'], 'devices': rows})
-            except (OSError, ValueError, TypeError, KeyError) as error:
-                return self.reply({'error': str(error)}, 400)
+                return self.reject_post(403, '无法确认管理连接属于目标节点运行账户。')
+            return self.manage_post()
         if self.path == '/mcp' or self.path.startswith('/mcp/'):
-            if self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') not in (None, ORIGIN):
-                return self.reply({'error': '请求来源无效。'}, 403)
+            if origin not in (None, ORIGIN):
+                return self.reject_post(403, '请求来源无效。')
             if self.path == '/mcp' and not wevia_loopback.owned_by_node_account(self.connection):
-                return self.reply({'error': '无法确认 MCP 连接属于节点运行账户。'}, 403)
-            try:
-                length = int(self.headers.get('Content-Length', '0'))
-                if not 1 <= length <= 4 * 1024 * 1024 or self.headers.get_content_type() != 'application/json':
-                    return self.reply({'error': '请求格式无效。'}, 400)
-                message = json.loads(self.rfile.read(length))
-                if not isinstance(message, dict) or message.get('jsonrpc') != '2.0':
-                    return self.reply({'error': '仅接受 JSON-RPC 对象。'}, 400)
-                if self.path == '/mcp':
-                    reply = capabilities.rpc(self.node, message)
-                else:
-                    reply = capabilities.session_rpc(self.node, self.path[5:], self.headers.get('Authorization', ''), message)
-                return self.reply(reply if reply is not None else b'', 200 if reply is not None else 202)
-            except HTTPError as error:
-                error.close()
-                return self.reply({'error': str(error)}, error.code)
-            except PermissionError as error:
-                return self.reply({'error': str(error)}, 401)
-            except (OSError, ValueError, TypeError) as error:
-                return self.reply({'error': str(error)}, 400)
-        if (self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') != ORIGIN
-                or not self.has_panel_token()):
-            return self.reply({'error': '请求来源无效。'}, 403)
+                return self.reject_post(403, '无法确认 MCP 连接属于节点运行账户。')
+            if not self.json_request():
+                return self.reject_post(400, '请求格式无效。')
+            return self.mcp_post()
+        if origin != ORIGIN or not self.has_panel_token():
+            return self.reject_post(403, '请求来源无效。')
         if self.path != '/api/nodes':
-            return self.reply({'error': '入口不存在。'}, 404)
+            return self.reject_post(404, '入口不存在。')
+        if not self.json_request():
+            return self.reject_post(400, '请求格式无效。')
         try:
-            length = int(self.headers.get('Content-Length', '0'))
-            if not 1 <= length <= 8192 or self.headers.get_content_type() != 'application/json':
-                raise ValueError('请求格式无效。')
-            data = json.loads(self.rfile.read(length))
+            data = self.read_json(8192, '请求格式无效。')
             if not isinstance(data, dict):
                 raise ValueError('请求格式无效。')
             if data.get('action') == 'exit-node':
                 with self.node.lock:
                     if self.node.update_in_progress('update-install'):
                         raise ValueError('织域正在安装更新，请等更新完成后退出。')
-                    self.reply({'accepted': True})
+                    self.send_value(200, {'accepted': True})
                     self.node.exit_requested = True
                 return
-            self.reply(self.node.operate(data))
+            self.send_value(200, self.node.operate(data))
             if data.get('action') not in ('storage-browse', 'storage-status', 'storage-results', 'storage-sources',
                                           'storage-cloud-summary', 'storage-cloud-capacity'):
                 self.node.panel_events.wake()
+        except wevia_storage.CopyConflict as error:
+            self.send_value(400, {'error': str(error), 'copy_conflict': True})
         except (OSError, ValueError, RuntimeError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
-            self.reply({'error': str(error)}, 400)
+            self.send_value(400, {'error': str(error)})
+
+    def manage_post(self):
+        try:
+            request = self.read_json(8192, '节点管理请求长度无效。')
+            result = wevia_manage.target_request(self.node, request)
+            if request['operation'] not in ('status', 'environment', 'process-list', 'cloud-capacity',
+                                             'agent-info', 'transfer-list', 'logs', 'transfer-log'):
+                self.node.panel_events.wake()
+            self.send_value(200, result)
+        except (OSError, ValueError, RuntimeError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            self.send_value(400, {'error': str(error)})
+
+    def directory_post(self):
+        try:
+            data = self.read_json(4 * 1024 * 1024, '共享目录请求长度无效。')
+            with self.node.lock:
+                local = self.node.local()
+                if not local['endpoint'] or data['recipient'] != local['endpoint']:
+                    raise ValueError('节点身份不匹配。')
+                rows = self.node.directory_rows(local, data['devices'])
+            self.send_value(200, {'endpoint': local['endpoint'], 'devices': rows})
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            self.send_value(400, {'error': str(error)})
+
+    def mcp_post(self):
+        try:
+            message = self.read_json(4 * 1024 * 1024, '请求格式无效。')
+            if not isinstance(message, dict) or message.get('jsonrpc') != '2.0':
+                return self.send_value(400, {'error': '仅接受 JSON-RPC 对象。'})
+            if self.path == '/mcp':
+                reply = capabilities.rpc(self.node, message)
+            else:
+                reply = capabilities.session_rpc(self.node, self.path[5:], self.headers.get('Authorization', ''), message)
+            if reply is None:
+                return self.send_value(202, b'')
+            self.send_value(200, reply)
+        except HTTPError as error:
+            error.close()
+            self.send_value(error.code, {'error': str(error)})
+        except PermissionError as error:
+            self.send_value(401, {'error': str(error)})
+        except (OSError, ValueError, TypeError) as error:
+            self.send_value(400, {'error': str(error)})
 
     def log_message(self, format, *args):
         if len(args) >= 2 and str(args[1]).startswith(('4', '5')):
             super().log_message(format, *args)
 
 
-class NodeServer(ThreadingHTTPServer):
+class NodeServer(BoundedServer):
+    busy_reply = b'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+
     def __init__(self, *args, **kwargs):
-        self.request_slots = threading.BoundedSemaphore(32)
         self.control_slots = threading.BoundedSemaphore(12)
         super().__init__(*args, **kwargs)
 
-    def server_bind(self):
-        # This server uses a numeric loopback address and has no DNS name to advertise.
-        TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
-
     def process_request(self, request, client_address):
         request.settimeout(10)
-        if not self.request_slots.acquire(blocking=False):
-            try:
-                request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
-            except OSError:
-                pass
-            finally:
-                self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self.request_slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self.request_slots.release()
+        super().process_request(request, client_address)
 
     def service_actions(self):
         if self.node.exit_requested or stop_marker(self.node.state, os.getpid()).exists():

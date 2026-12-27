@@ -36,17 +36,7 @@ fn windows_reserved(name: &str) -> bool {
         .unwrap_or("")
         .trim_end()
         .to_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|p| {
-        stem.strip_prefix(p).is_some_and(|s| {
-            matches!(
-                s,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    })
+    super::path_names::windows_device(&stem)
 }
 
 impl Runtime {
@@ -87,12 +77,9 @@ impl Runtime {
                 let _jobs=self.jobs.lock().unwrap();
                 let jobs=super::runtime::records(&self.folder())?;
                 super::reservation::Table::check_jobs(std::slice::from_ref(&claim),&jobs)?;
-                let table=if self.state.join("storage-reservations").is_dir(){
-                    Some(super::reservation::Table::open(&self.state)?)
-                }else{None};
-                if let Some(table)=&table{
-                    table.reap(&self.state,&|g|self.resource_released(g))?;
-                    table.check(std::slice::from_ref(&claim),None)?;
+                let table = self.reservations()?;
+                if let Some(table) = &table {
+                    table.check(std::slice::from_ref(&claim), None)?;
                 }
                 fs::create_dir(&child).with_context(|| format!("无法新建文件夹 {path}"))?;
                 Ok(json!({"accepted":true}))

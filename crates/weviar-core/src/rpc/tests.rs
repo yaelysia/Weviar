@@ -33,6 +33,23 @@ fn request(id: &str) -> RpcRequest {
     RpcRequest::new(id.into(), RpcOperation::DeviceStatus, Duration::from_secs(3))
 }
 
+#[test]
+fn shared_deadline_preserves_control_cap_and_data_budget() {
+    use crate::storage::{DataOperation, DataRequest};
+    let mut control = RpcRequest::new("rpc".into(), RpcOperation::DeviceStatus, Duration::MAX);
+    let write = DataOperation::Write { intent_id: "upload".into(), offset: 0, length: None };
+    let mut data = DataRequest::new("data".into(), write, Duration::MAX);
+    assert_eq!(control.deadline_unix_ms, u64::MAX);
+    assert_eq!(data.deadline_unix_ms, u64::MAX);
+    assert_eq!(control.validate().unwrap(), MAX_CALL_TIME);
+    assert!(data.validate().unwrap() > MAX_CALL_TIME);
+    control.deadline_unix_ms = 0;
+    data.deadline_unix_ms = 0;
+    for error in [control.validate().unwrap_err(), data.validate().unwrap_err()] {
+        assert_eq!((error.code, error.execution), (ErrorCode::DeadlineExceeded, ExecutionState::NotStarted));
+    }
+}
+
 fn wire(request: &RpcRequest) -> Request<Full<Bytes>> {
     Request::builder().method(Method::POST).uri(RPC_PATH)
         .header("Host", "weviar.native").header("Content-Type", "application/json")
@@ -89,7 +106,12 @@ async fn readiness_failure_or_timeout_does_not_submit() {
         let next = client.call(request);
         tokio::pin!(next);
         assert!(std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await.is_pending());
-        if close { abort.abort(); }
+        if close {
+            abort.abort();
+        } else {
+            // A runnable HTTP driver can prevent paused time from auto-advancing.
+            tokio::time::advance(budget).await;
+        }
         let error = next.await.unwrap_err();
         assert_eq!(error.execution, ExecutionState::NotStarted);
         assert_eq!(error.code, if close { ErrorCode::ConnectionClosed } else { ErrorCode::DeadlineExceeded });

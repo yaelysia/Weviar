@@ -6,7 +6,6 @@ import os
 import queue
 import subprocess
 import threading
-import time
 import unittest
 from unittest.mock import Mock,patch
 
@@ -19,11 +18,7 @@ import native_features
 import native_runtime
 
 
-class ConnectionRecoveryCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
-    def tearDown(self):self.fixture.tearDown()
-
+class ConnectionRecoveryCheck(fixtures.ProjectCase):
     def silent(self):
         feed=fixtures.REAL_REMOTE_FOLLOW.__new__(fixtures.REAL_REMOTE_FOLLOW)
         feed.frames=queue.Queue();feed.closed=threading.Event();feed.process=Mock();feed.process.poll.return_value=None
@@ -43,7 +38,8 @@ class ConnectionRecoveryCheck(unittest.TestCase):
 
     def test_recovery_transport_preserves_offset_and_leaves_sync_on_normal_ssh(self):
         wb.update_state(self.project, connection_recovery={'status':'retrying','attempt':1})
-        identity = os.memfd_create('test-ssh-identity')
+        # The mocked SSH command passes ownership of an open descriptor, never a real key.
+        identity = os.memfd_create('test-ssh-identity') if hasattr(os, 'memfd_create') else os.open(os.devnull, os.O_RDONLY)
         frames = io.BytesIO(b'{"type":"status","value":{}}\n')
         process = Mock(stdout=frames, stderr=io.BytesIO())
         process.poll.return_value = 0
@@ -334,6 +330,26 @@ class ConnectionRecoveryCheck(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 remote.dispatch({'root':'fixture','op':'start','id':'fixture','source':'# worker'})
         self.assertEqual(wb.read(control/'session.json'),previous)
+
+    def test_failed_managed_launch_only_rolls_back_its_own_marker(self):
+        control = self.fixture.base / 'control'
+        control.mkdir()
+        path = control / 'session.json'
+        request = {'op':'start', 'root':'fixture', 'new_session_id':'new'}
+
+        def fail(*_):
+            self.assertEqual(wb.read(path)['phase'], 'starting')
+            if advanced:
+                remote.save(path, {'phase':'idle', 'generation':'newer'})
+            raise OSError('lost reply')
+
+        for advanced in (False, True):
+            with patch.dict(os.environ, WEVIA_CLAUDE_STATE=str(self.fixture.base), WEVIA_SESSION_PROGRAM='fake'), \
+                 patch.object(remote, 'root_paths', return_value=(self.fixture.base,self.fixture.cloud,control)), \
+                 patch.object(remote, 'alive', return_value=False), patch('wevia_process.start', side_effect=fail), \
+                 self.assertRaisesRegex(OSError, 'lost reply'):
+                remote.dispatch(request)
+            self.assertEqual(wb.read(path), {'phase':'idle','generation':'newer'} if advanced else None)
 
 
 if __name__=='__main__':unittest.main()

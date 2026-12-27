@@ -20,6 +20,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tools')]
 from network_components import host  # noqa: E402
+from node_package import PackageFiles  # noqa: E402
 
 GROUPS = {
     # Release tooling. Needs no built node.
@@ -44,6 +45,11 @@ WINDOWS = (
     'agent_console.AgentConsoleTest.test_history_and_each_sdk_mutation_are_independent',
     'agent_platform.AgentPlatformTest.test_windows_cache_leaves_nested_junction_target_intact',
     'agent_recovery.RecoveryTest.test_native_rejected_handshake_ends_worker_and_keeps_input',
+    'dashboard.WorkbenchCheck.test_native_worker_keeps_input_open_between_messages',
+    'dashboard.WorkbenchCheck.test_native_questions_plan_permissions_and_interrupt_use_control_protocol',
+    'dashboard.WorkbenchCheck.test_large_output_is_bounded_and_reconnects_at_exact_partial_record_offset',
+    'failure_recovery.FailureRecoveryCheck.test_messages_survive_restart_and_stale_controls_do_not_replay',
+    'runtime_switch.RuntimeSwitchCheck.test_worker_does_not_inject_pins_and_preserves_native_environment',
     'native_mesh.ProjectStoragePathsTest',
     'node_routing.NodeRoutingTest.test_panel_exit_stops_node_and_receiver_preserves_receiver_settings',
 )
@@ -97,27 +103,19 @@ def inherited():
 def programs(arch):
     """Point the tests at this build. Return what is still missing."""
     windows = arch.startswith('windows-')
-    suffix = '.exe' if windows else ''
-    native = ROOT / 'terminal-prototype/target/release'
-    rclone = ROOT / 'output/rclone' / arch / f'rclone{suffix}'
-    library = 'workbench_terminal_prototype.dll' if windows else 'libworkbench_terminal_prototype.so'
-    required = [native / f'wevia{suffix}', native / f'workbench{suffix}',
-                native / f'workbench-terminal{suffix}', native / library, rclone]
-    env = {**inherited(), 'WEVIA_TEST_BINARY': str(required[0])}
+    package = PackageFiles(arch)
+    required = [ROOT / path for path in package.restore.values()]
+    rclone = ROOT / package.restore[package.tools + package.rclone]
+    env = {**inherited(), 'WEVIA_TEST_BINARY': str(ROOT / package.restore[package.launcher])}
     if rclone.is_file():
         env['PATH'] = str(rclone.parent) + os.pathsep + env.get('PATH', '')
         env['WEVIA_TEST_LIFETIME_RCLONE'] = str(rclone)
         if not windows:
             env['WEVIA_TEST_PAIRED_RCLONE'] = str(rclone)
-    if not windows:
-        env['WEVIA_TEST_TERMINAL'] = str(required[2])
+    env['WEVIA_TEST_TERMINAL'] = str(ROOT / package.restore[package.terminal])
     missing = [str(path.relative_to(ROOT)) for path in required if not path.is_file()]
-    if not windows:
-        if not (shutil.which('sshd') or Path('/usr/sbin/sshd').is_file()):
-            missing.append('OpenSSH Server')
-        # The disposable sshd needs a privileged monitor.
-        if os.geteuid() and subprocess.run(['sudo', '-n', 'true'], capture_output=True).returncode:
-            missing.append('免密 sudo')
+    if not windows and not (shutil.which('sshd') or Path('/usr/sbin/sshd').is_file()):
+        missing.append('OpenSSH Server')
     return env, missing
 
 
@@ -150,6 +148,11 @@ def main():
     env = inherited()
     if args.group == 'node':
         env, missing = programs(arch)
+        # Only the cross-UID tests need to launch a process as another user.
+        if not args.tests and 'account_boundaries' in names and not arch.startswith('windows-'):
+            if not shutil.which('sudo') or subprocess.run(
+                    ['sudo', '-n', '-u', 'nobody', '--', 'true'], capture_output=True).returncode:
+                parser.error('完整 Linux 套件的 account_boundaries 需要 sudo -n -u nobody 来验证跨账户隔离。')
         if missing and not args.tests:
             parser.error('缺少 ' + '、'.join(missing) + '。先构建发行包，或用 tools/prepare-node-release.py restore 取出已有 ZIP 的组件。')
     order = {name: index for index, name in enumerate(FIRST)}

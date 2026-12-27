@@ -83,7 +83,7 @@ impl Peers {
         let argv=self.ssh(id,user,token)?;
         let mut cmd=Command::new(&argv[0]);
         cmd.args(&argv[1..argv.len()-2]).args(["-T","-o","StrictHostKeyChecking=yes","peer",script]).stdin(Stdio::null());
-        let deadline_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()
+        let deadline_ms = std::time::UNIX_EPOCH.elapsed()?.as_millis()
             + u128::from(timeout) * 1000;
         cmd.env("WEVIAR_TRAFFIC", "interactive");
         cmd.env(super::super::mesh_gateway::RAW_SSH_DEADLINE_ENV, deadline_ms.to_string());

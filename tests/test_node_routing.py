@@ -1,6 +1,5 @@
 """Regression coverage for node routing, account selection and terminal discovery."""
 from concurrent.futures import Future
-from http.client import HTTPConnection
 from io import BytesIO, StringIO
 import json
 import sys
@@ -15,6 +14,7 @@ import wevia_capabilities as capabilities
 import wevia_directory as directory
 import wevia_platform
 import workbench_node as wb
+from tests.ports import loopback_request
 
 
 class NodeRoutingTest(unittest.TestCase):
@@ -70,14 +70,9 @@ class NodeRoutingTest(unittest.TestCase):
             origin = f'http://127.0.0.1:{port}'
 
             def request_exit(source, token):
-                connection = HTTPConnection('127.0.0.1', port, timeout=3)
-                try:
-                    connection.request('POST', '/api/nodes', '{"action":"exit-node"}',
-                                       {'Origin': source, 'Content-Type': 'application/json', 'X-Workbench-Node': token})
-                    response = connection.getresponse()
-                    return response.status, json.load(response)
-                finally:
-                    connection.close()
+                headers = {'Origin': source, 'Content-Type': 'application/json', 'X-Workbench-Node': token}
+                status, response, _ = loopback_request(port, 'POST', '/api/nodes', '{"action":"exit-node"}', headers)
+                return status, json.loads(response)
 
             exited = Future()
 

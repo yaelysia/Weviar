@@ -37,11 +37,15 @@ python -B tools/prepare-node-release.py status --revision <提交或标签>
 | 节点能力、管理、性能 | 按问题选 `tests.test_wevia_capabilities`、`tests.test_wevia_manage` 或 `tests.test_node_performance` 中的用例 |
 | 存储浏览、元数据、读写 | 按问题选 `tests.test_storage_browse`、`tests.test_storage_metadata`、`tests.test_wevia_storage` 或 `tests.test_native_http` 中的用例 |
 | 名册、项目同步、项目 Agent | `node::mesh::tests`、`tests.test_native_mesh`、`tests.test_project_agents_mcp`，项目 Agent 使用合成 App Server |
-| 界面 | 先按[前端界面规范](ui-guide.md)自查。从仓库根运行对应的 `tests/test_*.cjs`。需要完整界面回归时使用 `python -B tools/test-ui.py`。浏览器用例需要 Chrome/Chromium |
+| 界面 | 先按[前端界面规范](ui-guide.md)自查。从仓库根运行对应的 `tests/test_*.cjs`。需要完整界面回归时使用 `python -B tools/test-ui.py`。浏览器用例复用 `tests/browser.cjs` 的 `pageTest`，在真实页面上替换网络边界。用 `panelApi` 验证节点路由、POST 与当前令牌，用 `consoleApi` 模拟协作台，用 `panelEvents` 交付状态帧。场景里的 `check` 失败即使被页面捕获也会报错。用 `CHROME_BIN` 指定 Chrome/Chromium，`--group browser` 单跑浏览器组 |
 | 手头已有的发行 ZIP | `python -B tools/test-node-package.py <ZIP> --smoke --require-rclone`。修改冒烟脚本的判断时，可用这个入口直接复现 |
 | 实际发行包的完整验收 | 用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建。`tools/test-node-package.py` 验证启动、页面资源、资源采样、存储、终端和更新，Linux CI 用 `--browser` 验证实际 HTTP 页面 |
 
+主控台的脚本与样式只允许 [wevia-panel.json](../wevia-panel.json) 中的相对文件名。添加或移除资源时同步修改 `nodes.html` 和这份清单。Rust 在构建时生成精确的 GET 路由，Python 和 PowerShell 源码兼容入口从同一清单建立映射。页面引用、文件内容和 MIME 类型由 `agent_console`、`windows_compat` 和实际发行包分别核对。独立协作台继续使用自己的资源范围。
+
 实际 ZIP 的冒烟验证隔离节点能启动，健康接口返回匹配的版本、协议和状态标识，页面响应与包内文件一致。首次启动尚未入域时织域端点允许为空。完整包验收复用此次构建及 ZIP。Rust 测试和 release 构建分别核对退出码，release 构建可用 `cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml`。依赖可用后运行真实 SSH、发行版 Rclone 和原生库相关用例，缺依赖导致的跳过要如实记录。
+
+桌面包的启动器、终端程序、系统库、网络组件和 Rclone 路径由 [PackageFiles](../tools/node_package.py) 按目标平台声明。构建、解包回归和发布前资产检查共用此清单。平台、文件内容、执行权限、版本和许可证仍由各入口单独核对。计算清单和构建缓存的文件摘要时分块读取，Python 3.10 也可运行验包测试。
 
 CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Node 24，旧 Git 容器使用发行版 Python。发行包绑定验收提交。同一 PR 的新提交取消旧运行。仅修改根 `README.md`、`AGENTS.md` 或 `docs/` 的普通说明时跳过自动工作流。`NODE-README.md`、Skills、发行配置和代码变动保留 Windows 和 Linux 验证，手动验收运行完整流程。
 
@@ -58,6 +62,14 @@ CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Nod
 
 - 两个网络组件（`tools/network_components.py`）按源码、补丁、工具链和构建步骤的摘要复用。组件先通过自身测试才会被记录，任何输入变化都会重新编译和测试。
 - `tests/` 下新增的 `test_*.py` 默认进入 Linux 节点回归。Windows 只重复依赖系统差异或直接驱动发行程序的部分，清单在 `tools/test-node.py`。旧协作台的文件同步模块不进入发行包，相应测试列在该脚本的 `retired` 组，CI 不运行。成员出借带宽的用例依赖机器有余力，在其余用例跑完后单独运行。
+- Windows 旧安装迁移用 `tests/test_wevia_update.py` 的临时安装槽、合成发行源和 `check_powershell`。原生命令保留退出码及两路 UTF-8 输出，GitHub CLI 在禁用提示的子进程中只取成功输出。两者共用超时回收，升级失败时通过真实启动器核对运行版本与原状态目录。
+- 前端快速回归每次并行运行两个独立的 Node 进程，浏览器脚本逐个执行。由 `tests/frontend.cjs` 的 `controls()` 隔离元素和事件，`loadScripts` 加载页面脚本，异步用例交给 `checkAsync` 验证是否真正结束。模拟请求在 10 秒内没有完成会报错。实际布局、滚动和浏览器焦点另用 Chrome 验证。
+- 协作台的工具详情与任务输出共用 `session-ui.js` 的 `openExecution`。继续读取时只追加新文本，切换详情后原请求不能再改写内容和按钮。工具读完隐藏按钮，任务读完仍可刷新。回归见 `tests/test_session_async.cjs`。
+- 本地 HTTP 夹具由 `tests/ports.py` 管理回环端口、线程和关闭顺序。源码节点用 `source_node_port` 在临时端口响应，普通单次请求用 `loopback_request` 读完正文并归还连接。验证推送、连接复用和中途关闭时，测试自行控制套接字。协作台测试复用 `tests/test_dashboard.py` 的 `console_server`、`CONSOLE_AUTH` 和 `write_headers`，实际校验控制台实例凭据、HTTPS 来源和 CSRF。
+- 控制台 TLS 与定位测试使用 `tests/ports.py` 的 `console_identity()` 或 `console_home()` 隔离用户目录。`tools/test-node.py` 会给两个桌面平台传入本次构建的会话服务路径，验证浏览器和 Agent 能续接同一会话。
+- 协作台项目测试复用 `tests/test_dashboard.py` 的 `ProjectCase`，只在个别用例中需要项目时调用 `workbench(self)`。同步测试可用 `SyncCase` 或在指定步骤进入 `fixture.local_transfers()`。这些夹具在登记项目之前就注册清理，初始化失败也会还原状态和传输函数。
+- `tests/test_native_mesh.py` 的 `MeshNode.group` 与 `CatalogNode.group` 为每组进程分配一个临时路由目录，所有节点结束后再清理。传输用例用 `MeshNode.storage_group` 取得本次构建的 Rclone，先设置夹具再启动。只需成员通道时使用 `CatalogNode`，它不启动 SSH 服务。
+- Linux 成员和会话测试通过 `tests/ssh_fixture.py` 启动回环 OpenSSH，限定测试账户、公钥和本机转发。成员测试保持 PAM、交互终端和 SFTP，支持免密 `sudo` 的 CI 使用特权监控进程，其他环境直接验证当前账户。会话测试保留严格文件权限检查和独立的临时公钥文件。完整 Linux 套件另含 `account_boundaries`，需能用 `sudo -n -u nobody` 启动其他 UID 的临时对端。
 - 用例会同时运行。夹具需要先定端口时使用 `tests/ports.py` 的 `free_port`，不要依赖进程在极短时间内启动。
 - 编译缓存只由 `master` 写入，PR 只读。仓库缓存上限为 10 GB，超过后 GitHub 会先删最久未用的缓存。
 

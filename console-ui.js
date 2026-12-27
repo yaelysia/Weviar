@@ -42,7 +42,62 @@ const WeviarFormat = (() => {
         rate: value => Number.isFinite(value) ? size(value) + '/s' : '',
         percent: value => Number.isFinite(value) && value >= 0 && value <= 100 ? Math.round(value) + '%' : '未知'};
 })();
-if (typeof module === 'object' && module.exports) module.exports = WeviarFormat;
+// 页面与回归用例共用这些构造函数，文本不经过 HTML 解析。
+function consoleElements(doc) {
+    function create(tag, text, cls) {
+        const node = doc.createElement(tag);
+        if (text) node.textContent = text;
+        if (cls) node.className = cls;
+        if (tag === 'button') node.type = 'button';
+        return node;
+    }
+    function make(tag, cls, ...children) {
+        const node = create(tag, '', cls);
+        if (children.length) node.append(...children.filter(child => child != null && child !== false));
+        return node;
+    }
+    function button(label, callback, cls) {
+        const node = create('button', label, cls);
+        node.addEventListener('click', callback);
+        return node;
+    }
+    const btn = (label, callback, kind = '') => button(label, callback, ('btn ' + kind).trim());
+    const link = (href, cls, ...children) => Object.assign(make('a', cls, ...children), {href});
+    // 只移动次序变化的元素，保留展开项、焦点和已有事件绑定。
+    function placeChildren(host, nodes) {
+        let i = 0;
+        for (const node of nodes) {
+            const slot = host.children[i++];
+            if (node !== slot) host.insertBefore(node, slot || null);
+        }
+        while (host.children.length > i) host.lastElementChild.remove();
+    }
+    return {create, make, button, btn, link, placeChildren};
+}
+
+// 推送和目录读取总是替换整组记录。索引跟随数组释放，重复键仍取 find 原来会命中的第一项。
+function indexBy(key) {
+    const indexes = new WeakMap(), empty = new Map();
+    return rows => {
+        if (!rows) return empty;
+        let index = indexes.get(rows);
+        if (!index) {
+            index = new Map();
+            for (const row of rows) if (!index.has(row[key])) index.set(row[key], row);
+            indexes.set(rows, index);
+        }
+        return index;
+    };
+}
+const WeviarIndex = {byEndpoint: indexBy('endpoint'), rowsById: indexBy('id')};
+
+// 本机偏好允许存储不可用。发送收据另走严格读写，防止重复发送。
+const WeviarPrefs = {
+    load(key) { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } },
+    save(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 空间不足或禁用存储。 */ } }
+};
+
+if (typeof module === 'object' && module.exports) module.exports = {...WeviarFormat, consoleElements, ...WeviarIndex, prefs: WeviarPrefs};
 
 if (typeof document !== 'undefined') (() => {
     const root = document.documentElement;
@@ -66,12 +121,7 @@ if (typeof document !== 'undefined') (() => {
     window.addEventListener('storage', event => { if (event.key === themeKey || event.key === null) applyTheme(event.newValue); });
 
     /* 部件 */
-    function make(tag, className = '', ...children) {
-        const node = document.createElement(tag);
-        if (className) node.className = className;
-        node.append(...children.filter(child => child != null && child !== false));
-        return node;
-    }
+    const elements = consoleElements(document), {make} = elements;
     function icon(name) {
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         const use = document.createElementNS(svg.namespaceURI, 'use');
@@ -98,17 +148,19 @@ if (typeof document !== 'undefined') (() => {
 
     // 归属色按设备 ID 的顺序取没用过的颜色，记在本机。成员增减不改已有分配。
     const COLORS = 8, threads = new Map();
-    try { for (const [id, color] of JSON.parse(read(threadKey)) || []) if (typeof id === 'string' && color >= 1 && color <= COLORS) threads.set(id, color); } catch { /* 损坏的记录重新分配。 */ }
+    try { for (const [id, color] of WeviarPrefs.load(threadKey) || []) if (typeof id === 'string' && color >= 1 && color <= COLORS) threads.set(id, color); } catch { /* 损坏的记录重新分配。 */ }
     function registerDevices(ids) {
         const fresh = [...new Set(ids)].filter(id => id && !threads.has(id)).sort();
+        if (!fresh.length) return;
+        const used = Array(COLORS + 1).fill(0);
+        for (const color of threads.values()) used[color]++;
         for (const id of fresh) {
-            const used = Array(COLORS + 1).fill(0);
-            for (const color of threads.values()) used[color]++;
             let best = 1;
             for (let color = 2; color <= COLORS; color++) if (used[color] < used[best]) best = color;
             threads.set(id, best);
+            used[best]++;
         }
-        if (fresh.length) write(threadKey, JSON.stringify([...threads]));
+        WeviarPrefs.save(threadKey, [...threads]);
     }
     const color = id => threads.has(id) ? 'var(--thread-' + threads.get(id) + ')' : 'var(--line-strong)';
     function thread(id) {
@@ -164,6 +216,27 @@ if (typeof document !== 'undefined') (() => {
         toastTimers.set(item, {remaining: tone === 'danger' ? 8000 : 4500, started: 0, timer: null});
         syncToastTimers();
     }
+    // 每次打开只结算一次。上次关闭排队的 close 事件不能取消新一轮选择。
+    function choose(dialog, readValue) {
+        return new Promise(resolve => {
+            const listeners = new AbortController();
+            function finish(action) {
+                listeners.abort();
+                resolve(readValue(action));
+            }
+            const on = (type, callback) => dialog.addEventListener(type, callback, {signal: listeners.signal});
+            function submit(event) {
+                event.preventDefault();
+                finish(event.type === 'submit' ? event.submitter?.value : null);
+                dialog.close();
+            }
+            on('submit', submit);
+            on('cancel', submit);
+            on('beforetoggle', event => { if (event.newState === 'closed') finish(null); });
+            on('close', () => { if (!dialog.open) finish(null); });
+            dialog.showModal();
+        });
+    }
     // soft 用于能恢复的操作，确认按钮不标红。
     function confirm({title, description, impact, confirmLabel = '继续', soft = false}) {
         const dialog = byId('confirm-dialog');
@@ -176,17 +249,9 @@ if (typeof document !== 'undefined') (() => {
         byId('confirm-accept').textContent = confirmLabel;
         byId('confirm-accept').className = 'btn ' + (soft ? 'primary' : 'danger');
         dialog.returnValue = 'cancel';
-        return new Promise(resolve => {
-            const listeners = new AbortController();
-            function settle(accepted) {
-                listeners.abort();
-                if (dialog.open) dialog.close(accepted ? 'confirm' : 'cancel');
-                resolve(accepted);
-            }
-            dialog.addEventListener('submit', event => { event.preventDefault(); settle(event.submitter?.value === 'confirm'); }, {signal: listeners.signal});
-            dialog.addEventListener('cancel', event => { event.preventDefault(); settle(false); }, {signal: listeners.signal});
-            dialog.addEventListener('close', () => { if (!dialog.open) settle(false); }, {signal: listeners.signal});
-            dialog.showModal();
+        return choose(dialog, action => {
+            if (action === 'confirm') dialog.returnValue = 'confirm';
+            return action === 'confirm';
         });
     }
 
@@ -203,19 +268,9 @@ if (typeof document !== 'undefined') (() => {
         input.placeholder = placeholder;
         input.required = true;
         dialog.returnValue = 'cancel';
-        return new Promise(resolve => {
-            const listeners = new AbortController();
-            function settle(accepted) {
-                listeners.abort();
-                if (dialog.open) dialog.close();
-                resolve(accepted ? input.value.trim() || null : null);
-            }
-            dialog.addEventListener('submit', event => { event.preventDefault(); settle(event.submitter?.value === 'confirm'); }, {signal: listeners.signal});
-            dialog.addEventListener('cancel', event => { event.preventDefault(); settle(false); }, {signal: listeners.signal});
-            dialog.addEventListener('close', () => { if (!dialog.open) settle(false); }, {signal: listeners.signal});
-            dialog.showModal();
-            input.select();
-        });
+        const answer = choose(dialog, action => action === 'confirm' ? input.value.trim() || null : null);
+        input.select();
+        return answer;
     }
 
     /* 右侧栏：中控、后台活动和会话工作区共用，同一时间只开一个。 */
@@ -229,7 +284,6 @@ if (typeof document !== 'undefined') (() => {
             leaveSide = left;
             side.key = key;
             const heading = make('h2', 'grow', title), close = make('button', 'btn plain icon', icon('x'));
-            close.type = 'button';
             close.id = 'side-close';
             close.setAttribute('aria-label', '关闭' + title);
             close.addEventListener('click', side.close);
@@ -262,7 +316,6 @@ if (typeof document !== 'undefined') (() => {
     function hand(goal, label = '交给中控') {
         if (!assistant.ready()) return null;
         const node = make('button', 'btn hand', icon('weave'), label);
-        node.type = 'button';
         node.addEventListener('click', () => assistant.draft(goal));
         return node;
     }
@@ -272,7 +325,7 @@ if (typeof document !== 'undefined') (() => {
         if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.repeat) return false;
         return event.ctrlKey || event.metaKey || (enterSends() && !event.shiftKey);
     }
-    window.WeviarUI = {...WeviarFormat, make, icon, state, meter, thread, dev, color, registerDevices, toast, confirm, ask, hand, side, sends, enterSends, setTheme, themes,
+    window.WeviarUI = {...WeviarFormat, ...elements, ...WeviarIndex, prefs: WeviarPrefs, choose, icon, state, meter, thread, dev, color, registerDevices, toast, confirm, ask, hand, side, sends, enterSends, setTheme, themes,
         setEnter(value) { write(enterKey, value); },
         setCommands(provider) { commandProvider = provider; },
         assistantReady: () => assistant.ready(),
@@ -333,7 +386,6 @@ if (typeof document !== 'undefined') (() => {
             }
             list.replaceChildren(...matches.map(({label, hint, ai}, i) => {
                 const item = make('button', '', icon(ai ? 'weave' : 'search'), make('span', 'grow cut', label), make('span', 'meta cut', hint));
-                item.type = 'button';
                 item.tabIndex = -1;
                 item.id = 'quick-command-' + i;
                 item.title = label;

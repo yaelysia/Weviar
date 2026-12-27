@@ -4,14 +4,14 @@
 //! bound to the peer's current member enrollment generation; a new enrollment
 //! never inherits an older preference or observation. The default fast path
 //! (no settings file) does not touch the membership roster.
+use weviar_core::clock::seconds as now_unix;
 use super::{mesh, write_json};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const SETTINGS_FILE: &str = "route-settings.json";
 const LOCK_FILE: &str = "route-settings.lock";
@@ -45,13 +45,6 @@ fn settings_path(state: &Path) -> PathBuf {
     state.join(SETTINGS_FILE)
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 fn load(state: &Path) -> Result<Settings> {
     let path = settings_path(state);
     let bytes = match fs::read(&path) {
@@ -63,17 +56,6 @@ fn load(state: &Path) -> Result<Settings> {
     };
     ensure!(bytes.len() <= MAX_SETTINGS_BYTES, "线路设置文件过大。");
     serde_json::from_slice(&bytes).context("线路设置文件无效。")
-}
-
-fn lock(state: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(state.join(LOCK_FILE))?;
-    file.lock()?;
-    Ok(file)
 }
 
 fn save(state: &Path, settings: &Settings) -> Result<()> {
@@ -117,9 +99,9 @@ fn valid_host(host: &str) -> bool {
 /// Strictly accept `http(s)://host:port` without credentials, path, query or
 /// fragment. An empty string clears the local proxy. Error messages never echo
 /// the supplied URL because it may contain credentials.
-fn validate_proxy(raw: &str) -> Result<String> {
+fn validate_proxy(raw: &str) -> Result<&str> {
     if raw.is_empty() {
-        return Ok(String::new());
+        return Ok(raw);
     }
     ensure!(raw.len() <= MAX_PROXY_LEN, "代理地址过长，最多 512 个字符。");
     ensure!(
@@ -148,7 +130,7 @@ fn validate_proxy(raw: &str) -> Result<String> {
         "代理端口无效。"
     );
     ensure!(valid_host(host), "代理主机无效。");
-    Ok(raw.to_owned())
+    Ok(raw)
 }
 
 // Keep last-path diagnostics separate. SSH helpers never rewrite the policy
@@ -181,7 +163,7 @@ pub(super) fn policy(state:&Path, endpoint:&str) -> Result<(String,String)> {
     }
     let proxy=validate_proxy(&settings.proxy)?;
     ensure!(route.mode!="only" || !proxy.is_empty(),"仅代理模式需要有效的本机代理设置。");
-    Ok((route.mode.clone(),proxy))
+    Ok((route.mode.clone(),settings.proxy))
 }
 
 pub(super) fn operate(state:&Path, v:&Value,
@@ -191,14 +173,14 @@ pub(super) fn operate(state:&Path, v:&Value,
     let writing=match v.get("save") {
         None=>false,Some(Value::Bool(b)) if !probe=>*b,_=>anyhow::bail!("保存标记无效。")
     };
-    let guard=writing.then(||lock(state)).transpose()?;
+    let guard=writing.then(||super::exclusive_lock(state.join(LOCK_FILE))).transpose()?;
     let mut settings=load(state)?;
     if endpoint=="local" {
         ensure!(!probe && v.get("mode").is_none(),"请选择远端设备。");
         if writing {
             let proxy=validate_proxy(v["proxy"].as_str().context("本机代理地址无效。")?)?;
             if proxy!=settings.proxy {
-                settings.proxy=proxy;
+                settings.proxy=proxy.to_owned();
                 save(state,&settings)?;
                 drop(guard);
                 for (id,r) in &settings.routes {
@@ -243,28 +225,7 @@ pub(super) fn operate(state:&Path, v:&Value,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD,Engine};
-
-    fn mesh_member(state: &Path, seed: u8) -> mesh::Profile {
-        let mut bytes = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-        bytes.extend([seed; 32]);
-        let key = format!("ssh-ed25519 {}", STANDARD.encode(bytes));
-        let profile = mesh::Profile {
-            endpoint: format!("{seed:02x}").repeat(32),
-            member: mesh::local_member(state).unwrap(),
-            incarnation: format!("{seed:02x}").repeat(16),
-            ssh_access: Some(mesh::SshAccess {
-                user: "fixture".into(),
-                control_port: 18769,
-                public_key: key.clone(),
-                host_keys: vec![key],
-            }),
-            native_access: None,
-            name: "fixture".into(),
-        };
-        crate::node::write_json(&state.join("mesh/profile.json"), &json!(profile)).unwrap();
-        profile
-    }
+    use mesh::fixture::member;
 
     #[test]
     fn proxy_urls_are_strict_and_do_not_echo_secrets(){
@@ -282,8 +243,8 @@ mod tests {
         let tmp=tempfile::tempdir()?;
         let remote=tempfile::tempdir()?;
         let state=tmp.path();
-        let local=mesh_member(state,1);
-        let peer=mesh_member(remote.path(),2);
+        let local=member(state,1);
+        let peer=member(remote.path(),2);
         let mut old=local.clone();
         old.incarnation="03".repeat(16);
         let config=|binding:&str|state.join("mesh").join(format!("peer-{}-{}-{binding}.conf", peer.endpoint,peer.incarnation));
@@ -308,9 +269,9 @@ mod tests {
         let tmp=tempfile::tempdir()?;
         let remote=tempfile::tempdir()?;
         let state=tmp.path();
-        let local=mesh_member(state,1);
+        let local=member(state,1);
         mesh::create(state,&local)?;
-        let peer=mesh_member(remote.path(),2);
+        let peer=member(remote.path(),2);
         mesh::admit(state,&peer)?;
         let changed=std::cell::RefCell::new(Vec::new());
         let action=|v:Value|operate(state,&v,|_,_|Ok(("gen".into(),json!({

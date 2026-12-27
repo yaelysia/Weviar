@@ -1,13 +1,14 @@
 //! Python adapters use the same authenticated connection as the terminal CLI.
 use super::MAX_FRAME;
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::ptr;
 use std::time::{Duration, Instant};
 
 fn process(directory: &str, op: &str, key: &str, payload: &[u8]) -> Result<Value> {
+    let with_payload = matches!(op, "process-start" | "cc-open" | "cc-write" | "cc-size" | "cc-screen");
     match op {
         "ping" | "list" => ensure!(key.is_empty() && payload.is_empty(), "Unexpected terminal request parameters"),
         "process-status" | "process-stop" | "process-start"
@@ -17,7 +18,7 @@ fn process(directory: &str, op: &str, key: &str, payload: &[u8]) -> Result<Value
                 "Invalid process identity"
             );
             ensure!(
-                matches!(op, "process-start" | "cc-open" | "cc-write" | "cc-size" | "cc-screen") || payload.is_empty(),
+                with_payload || payload.is_empty(),
                 "Unexpected process payload"
             );
         }
@@ -27,7 +28,7 @@ fn process(directory: &str, op: &str, key: &str, payload: &[u8]) -> Result<Value
         Path::new(directory),
         op,
         key,
-        matches!(op, "process-start" | "cc-open" | "cc-write" | "cc-size" | "cc-screen").then_some(payload),
+        with_payload.then_some(payload),
         Some(Instant::now() + Duration::from_secs(8)),
     )?;
     if op == "ping" {
@@ -47,7 +48,7 @@ pub unsafe extern "C" fn wevia_managed_process(
     if directory.is_null() || op.is_null() || key.is_null() {
         return ptr::null_mut();
     }
-    crate::system::export_json(|| {
+    crate::ffi::export_json(|| {
         let call = (|| -> Result<Value> {
             ensure!(len <= MAX_FRAME, "Process request is too large");
             let payload = if len == 0 {
@@ -66,9 +67,6 @@ pub unsafe extern "C" fn wevia_managed_process(
                 payload,
             )
         })();
-        Some(match call {
-            Ok(v) => json!({"value":v}),
-            Err(e) => json!({"error":e.to_string()}),
-        })
+        Some(crate::ffi::reply(call))
     })
 }

@@ -15,16 +15,7 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class SyncPermissionsCheck(unittest.TestCase):
-    def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
-        self.project=self.fixture.project_id;self.local=self.fixture.workspace;self.cloud=self.fixture.cloud
-        self.rpc=patch.object(wb,'rpc',side_effect=self.fixture.capture);self.rpc.start()
-        self.transfer=patch.object(bridge,'transfer',side_effect=self.fixture.transfer);self.transfer.start()
-
-    def tearDown(self):
-        self.transfer.stop();self.rpc.stop();self.fixture.tearDown()
-
+class SyncPermissionsCheck(fixtures.SyncCase):
     def windows(self):
         def filesystem(root):return (True,False) if Path(root).resolve().is_relative_to(self.local) else (False,True)
         def permissions(root,files):

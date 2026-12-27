@@ -197,12 +197,6 @@ pub(crate) struct Table {
     _lock: File,
 }
 
-fn lock(path: &Path) -> Result<File> {
-    let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-    f.lock()?;
-    Ok(f)
-}
-
 fn read(path: &Path) -> Result<Grant> {
     Ok(serde_json::from_value(node::json_file(path)?)?)
 }
@@ -249,7 +243,7 @@ fn live_sessions(folder: &Path, cancel: bool) -> Result<bool> {
             continue;
         }
         if cancel { File::create(folder.join("cancel"))?; }
-        let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(folder.join("worker.lock"))?;
+        let f = crate::node::open_lock(folder.join("worker.lock"))?;
         match f.try_lock() {
             Ok(()) => {
                 let mut status = json!({"phase":"running","lifetime_version":1});
@@ -267,7 +261,7 @@ impl Table {
     pub(crate) fn open(state: &Path) -> Result<Self> {
         let root = state.join("storage-reservations");
         node::private_directory(&root)?;
-        let guard = lock(&root.join("admission.lock"))?;
+        let guard = node::exclusive_lock(root.join("admission.lock"))?;
         Ok(Self {root,_lock:guard})
     }
     fn dir(&self, id: &str) -> Result<PathBuf> {
@@ -356,7 +350,7 @@ impl Table {
             }
             for a in &occupied {
                 for b in claims {
-                    ensure!(!a.conflict(b)?, "路径与其他织域传输占用重叠，请稍后重试。");
+                    ensure!(!a.conflict(b)?, copy::CopyConflict::Occupied("路径与其他织域传输占用重叠，请稍后重试。".into()));
                 }
             }
         }
@@ -533,7 +527,7 @@ impl Table {
         let parent=self.dir(id)?;
         let folder=parent.join("sessions").join(rclone::token()?);
         node::private_directory(&folder)?;
-        let guard=lock(&folder.join("worker.lock"))?;
+        let guard=node::exclusive_lock(folder.join("worker.lock"))?;
         grant.phase="active".into();
         grant.used=true;
         grant.idle_since=None;
@@ -613,7 +607,7 @@ pub(crate) fn ssh_override(ssh:&[String],ticket:&str,stream_port:Option<u16>,sta
     let data=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"stream_port":stream_port,"executor_state":state,"owner_member":owner}))?);
     let exe=std::env::current_exe()?;
     let args=[exe.to_string_lossy().into_owned(),"__storage-ssh".into(),data];
-    Ok(args.iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" "))
+    Ok(rclone::ssh_setting(&args))
 }
 
 pub(crate) fn archive_stream_config(ssh:&[String],ticket:&str,port:u16,state:&Path,owner:&str)->Result<String>{

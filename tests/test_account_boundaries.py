@@ -65,6 +65,14 @@ class AccountBoundariesTest(unittest.TestCase):
                     self.assertEqual(child.stdout.readline().strip(),b'0')
                     self.assertEqual(child.wait(timeout=3),0)
 
+    def test_component_post_rejects_foreign_server_before_sending_headers_or_body(self):
+        from wevia_capabilities import owner_post
+        with self.listener() as (child, port):
+            with self.assertRaises(PermissionError):
+                owner_post(f'http://127.0.0.1:{port}', '/mcp', {'X-Test': 'synthetic'}, {'test': 1}, 3)
+            self.assertEqual(child.stdout.readline().strip(), b'0')
+            self.assertEqual(child.wait(timeout=3), 0)
+
     def test_console_rejects_a_real_foreign_uid_before_contacting_backend(self):
         from tests import test_console_proxy as fixtures
         fixture=fixtures.ConsoleProxyTest('test_wrong_origin_host_and_owner_routes_never_contact_backend')

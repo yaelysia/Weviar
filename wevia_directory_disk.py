@@ -1,5 +1,7 @@
-"""Bounded disposable SQLite directory indexes for the Python compatibility node."""
-from functools import cmp_to_key
+"""Directory ordering, paging and bounded SQLite snapshots for the source node."""
+from bisect import bisect_left, bisect_right
+import heapq
+from operator import itemgetter
 import os
 from pathlib import Path
 import sqlite3
@@ -8,7 +10,8 @@ import shutil
 import tempfile
 import threading
 import weakref
-from wevia_update import fcntl
+from typing import NamedTuple
+from wevia_platform import fcntl
 
 MEMORY = 8 * 1024 * 1024
 SNAPSHOT_BYTES = 128 * 1024 * 1024
@@ -16,8 +19,83 @@ GLOBAL_BYTES = 256 * 1024 * 1024
 _lock = threading.Lock()
 _reserved = 0
 _reaped = set()
-_FIELDS = 'name,folded,directory,extension,size,modified,object_id,ambiguous'
-_NAMES = _FIELDS.split(',')
+
+
+class BrowseEntry(NamedTuple):
+    name: str
+    folded: str
+    directory: bool
+    extension: str
+    size: int
+    modified: str | None
+    object_id: str
+    ambiguous: bool
+
+
+_FIELDS = ','.join(BrowseEntry._fields)
+
+
+def order_key(sort, descending, modified=None):
+    # A disk row has the same field order as BrowseEntry plus the stored time key.
+    column = {'name': 1, 'type': 3, 'size': 4, 'modified': 8}[sort]
+
+    def key(row):
+        value = modified(row[5]) if column == 8 and modified else row[column]
+        directory = row[2]
+        return (directory if descending else not directory, value, row[1], row[0], row[6])
+    return key
+
+
+def boundary_key(boundary, descending):
+    if boundary is None:
+        return None
+    flag = boundary['directory']
+    key = (flag if descending else not flag, boundary['value'], boundary['folded'], boundary['name'])
+    return key if boundary.get('id') is None else (*key, boundary['id'])
+
+
+def page_start(rows, key, descending, after, consumed):
+    if after is None:
+        return 0
+
+    def compare(row):
+        # Older cursors identify the whole name, newer ones can include a provider ID.
+        position = key(row)[:len(after)]
+        if position == after:
+            return 0
+        return -1 if (position < after) != descending else 1
+
+    if not consumed:
+        return bisect_right(rows, 0, key=compare)
+    start = bisect_left(rows, 0, key=compare)
+    return bisect_right(rows, 0, start, min(len(rows), start + consumed), key=compare)
+
+
+def stream_page(rows, query, key, descending, after, consumed, limit):
+    total = matched = 0
+
+    def candidates():
+        nonlocal total, matched
+        equal = 0
+        for row in rows:
+            total += 1
+            if query not in row[1]:
+                continue
+            matched += 1
+            order = key(row)
+            if after is not None:
+                position = order[:len(after)]
+                if position == after:
+                    equal += 1
+                    if not consumed or equal <= consumed:
+                        continue
+                elif (position < after) != descending:
+                    continue
+            yield order, row
+
+    select = heapq.nlargest if descending else heapq.nsmallest
+    page = [row for _, row in select(limit, candidates(), key=itemgetter(0))]
+    return total, matched, page
 
 
 def _configure(db, budget, cache=2048):
@@ -50,7 +128,7 @@ def _drop_view(db, path):
 
 
 def _entry(row):
-    result = dict(zip(_NAMES, row[:8]))
+    result = dict(zip(BrowseEntry._fields, row))
     result['directory'] = bool(result['directory'])
     result['ambiguous'] = bool(result['ambiguous'])
     return result
@@ -170,6 +248,8 @@ def _reap_stale(root):
 
 
 class DiskIndex:
+    disk_backend = True
+
     @classmethod
     def read(cls, entries, modification_key):
         global _reserved
@@ -241,6 +321,7 @@ class DiskIndex:
 class DiskView:
     def __init__(self, index, query, sort, descending):
         self.index, self.query, self.sort, self.descending = index, query, sort, descending
+        self.key = order_key(sort, descending)
         self.count = 0
         self.db = None
 
@@ -286,68 +367,20 @@ class DiskView:
             path.unlink(missing_ok=True)
             raise
 
-    def _value(self, row):
-        return row[4] if self.sort == 'size' else row[3] if self.sort == 'type' else row[8] if self.sort == 'modified' else row[1]
-
-    def _compare(self, row, boundary):
-        rank = int(not row[2])
-        other_rank = int(not boundary['directory'])
-        if rank != other_rank:
-            return (rank > other_rank) - (rank < other_rank)
-        left = (self._value(row), row[1], row[0])
-        right = (boundary['value'], boundary['folded'], boundary['name'])
-        if boundary.get('id') is not None:
-            left, right = (*left, row[6]), (*right, boundary['id'])
-        value = (left > right) - (left < right)
-        return -value if self.descending else value
-
     def _rows(self, start, end):
         return self.db.execute(f'''SELECT {_FIELDS},modified_key FROM positions JOIN snapshot.entries USING(seq)
                                    WHERE pos BETWEEN ? AND ? ORDER BY pos''', (start + 1, end))
 
     def page(self, boundary, consumed, limit):
+        after = boundary_key(boundary, self.descending)
         with self.index.lock:
             if self.db is None:
-                return self._stream(boundary, consumed, limit)
-            def bound(upper):
-                low, high = 0, self.count
-                while low < high:
-                    middle = low + (high - low) // 2
-                    comparison = self._compare(self._rows(middle, middle + 1).fetchone(), boundary)
-                    if comparison < 0 or (upper and comparison == 0):
-                        low = middle + 1
-                    else:
-                        high = middle
-                return low
-            start = 0
-            if boundary is not None:
-                end = bound(True)
-                start = end if not consumed else min(bound(False) + consumed, end)
-            return [_entry(row) for row in self._rows(start, min(self.count, start + limit))]
+                rows = self.index.db.execute(f'SELECT {_FIELDS},modified_key FROM entries ORDER BY seq')
+                _, _, page = stream_page(rows, self.query, self.key, self.descending, after, consumed, limit)
+                return [_entry(row) for row in page]
 
-    def _stream(self, boundary, consumed, limit):
-        def compare(a, b):
-            row, other = a[1], b[1]
-            result = self._compare(row, dict(directory=bool(other[2]), value=self._value(other),
-                                             folded=other[1], name=other[0], id=other[6]))
-            return result or ((a[0] > b[0]) - (a[0] < b[0]))
-        key = cmp_to_key(compare)
-        candidates, equal = [], 0
-        for seq, row in enumerate(self.index.db.execute(f'SELECT {_FIELDS},modified_key FROM entries ORDER BY seq')):
-            if self.query not in row[1]:
-                continue
-            if boundary is not None:
-                comparison = self._compare(row, boundary)
-                if comparison < 0:
-                    continue
-                if comparison == 0:
-                    equal += 1
-                    if not consumed or equal <= consumed:
-                        continue
-            if limit:
-                candidates.append((seq, row))
-                if len(candidates) >= 2 * limit:
-                    candidates.sort(key=key)
-                    del candidates[limit:]
-        candidates.sort(key=key)
-        return [_entry(row) for _, row in candidates[:limit]]
+            def key_at(pos):
+                return self.key(self._rows(pos, pos + 1).fetchone())
+
+            start = page_start(range(self.count), key_at, self.descending, after, consumed)
+            return [_entry(row) for row in self._rows(start, min(self.count, start + limit))]

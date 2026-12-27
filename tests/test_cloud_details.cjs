@@ -1,24 +1,9 @@
 'use strict';
 // 云盘用量明细：两个云盘互不影响；刷新只改数字，不重建图表，不收起明细，也不动滚动位置。
-const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
-const nodes = fs.readFileSync('nodes.js', 'utf8');
-function element(tag = 'div', text = '', className = '') {
-    return {tag, textContent: text || '', className: className || '', style: {}, children: [], hidden: false, scrollTop: 0,
-        append(...items) { this.children.push(...items); },
-        replaceChildren(...items) { this.children = items; },
-        querySelectorAll(selector) {
-            return this.children.filter(child => typeof child === 'object').flatMap(child =>
-                [...(child.className.split(' ').includes(selector.slice(1)) ? [child] : []), ...child.querySelectorAll(selector)]);
-        },
-        querySelector(selector) { return this.querySelectorAll(selector)[0]; }};
-}
-const content = node => typeof node !== 'object' ? String(node) : node.textContent + node.children.map(content).join('');
-const scope = {create: element, el(tag, cls, ...children) { const node = element(tag, '', cls); node.append(...children.filter(Boolean)); return node; },
-    txt: (value, cls) => element('span', String(value), cls), rowCell: value => scope.el('td', '', value),
-    makeTable: (heads, rows, cls) => scope.el('table', cls, ...rows), resourceBytes: value => value + ' B', speedText: value => value + ' B/s', time: String};
-vm.createContext(scope);
-vm.runInContext(nodes.slice(nodes.indexOf('const cloudPartStamps'), nodes.indexOf('const cloudLabel')) + '\n'
-    + nodes.slice(nodes.indexOf('function cloudDetail('), nodes.indexOf('function drawCloudDialog(')), scope);
+const assert = require('node:assert/strict');
+const {panel, content} = require('./panel.cjs');
+const {context: scope} = panel();
+
 function cloud(name, history) {
     return {name, policy: {zone: 'UTC', reset: '00:00', upload_day_limit: 1048576},
         usage: {upload: {today: 1048000, bytes: 8192, day_remaining: 576, speed: 12}, download: {today: 1024, bytes: 2048, speed: 8}}, history};

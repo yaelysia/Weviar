@@ -180,8 +180,7 @@ pub(super) fn answer_prompt(host: &dyn Host, messages: &[Value]) -> Vec<Value> {
         }
         if let Some(calls) = m["tool_calls"].as_array() {
             for c in calls {
-                let (name, params) = actions::canonical(host, c)
-                    .unwrap_or_else(|_| (actions::label(host, c), json!({})));
+                let (name, params) = actions::describe(host, c);
                 let brief = params.to_string().chars().take(480).collect::<String>();
                 names.insert(text(&c["id"]), format!("{name} {brief}"));
             }

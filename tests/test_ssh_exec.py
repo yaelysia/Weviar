@@ -1,9 +1,6 @@
 """SSH execution transport checks; no models or actual network connections."""
-import os
-from pathlib import Path
 import signal
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch,MagicMock
 
 import bridge
@@ -12,14 +9,12 @@ from tests import test_dashboard as fixtures
 import workbench as wb
 
 
-class SSHExecutionCheck(unittest.TestCase):
+class SSHExecutionCheck(fixtures.ProjectCase):
     def setUp(self):
-        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
-        self.process_patch=patch.object(ssh_exec,'PROCESS',None);self.process_patch.start()
+        super().setUp()
+        self.fixture.override(ssh_exec, 'PROCESS', None)
         self.config={'enabled':True,'host':'fixture-host','local_port':22222,'remote_port':18867,'alias':'workbench-local'}
         bridge.save(wb.STATE/'ssh-exec.json',self.config)
-
-    def tearDown(self):self.process_patch.stop();self.fixture.tearDown()
 
     def test_tunnel_binds_only_vps_loopback_and_keeps_existing_ssh_route(self):
         with patch.object(ssh_exec,'alive',return_value=False),patch.object(ssh_exec,'server_ready',return_value=True),patch.object(ssh_exec.subprocess,'Popen',return_value=SimpleNamespace(pid=12345)) as start:

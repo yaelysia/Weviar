@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 mod ffi;
 mod local_http;
 mod catalog;
-pub(crate) use catalog::{ai_catalog,ai_discover,ai_discovery_schema,ai_schema,ai_validate};
+pub(crate) use catalog::{
+    ai_discover, ai_discovery_schema, assistant_call, direct as ai_direct, find as ai_find,
+    operations as ai_catalog, Operation,
+};
 mod media;
 pub(crate) use media::{validate_delegated_image,validate_image_url};
 pub(crate) use catalog::component_action;
-pub(crate) use catalog::{panel_claude_action, panel_codex};
+pub(crate) use catalog::{android_write, panel_claude_action, panel_codex, panel_mutates};
 pub const CLAUDE: &str = "agent.claude-code.console";
 pub(crate) const PROJECT_AGENT_MCP: &str = "project.agent.mcp.v1";
 const PROTOCOL: &str = "2025-11-25";
@@ -450,7 +453,7 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
             if native {
                 catalog::result(name, args, value, structured)
             } else {
-                media::result(value, false, structured)
+                media::Format::Json.mcp(value, structured)
             }
         }
         _ => return failure(-32601, "Method not found"),

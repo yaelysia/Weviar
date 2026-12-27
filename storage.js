@@ -18,6 +18,7 @@ const storageView = (() => {
     let primary, secondary, active, paneCount = 0;
     let sources = [], jobs = new Map(), clipboard = null;
     let runningCount = 0, localRunningCount = 0;
+    const occupiedClouds = new Set();
     const submittedJobs = new Map(); // 本页提交的任务 → 目标文件夹和所属的这批复制
     const queue = []; // 还没提交的复制，只在这个页面里有效
     const seenDirectoryChanges = new Set();
@@ -46,12 +47,13 @@ const storageView = (() => {
 
     const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && JSON.stringify(a.object || null) === JSON.stringify(b.object || null) && !!a.native_path === !!b.native_path;
     const same = (a, b) => samePath(a, b) && a.connection === b.connection;
-    const findSource = pane => sources.find(item => item.id === pane?.location?.source);
+    const sourceOf = (location, project = false) => rowsById(project ? deviceSnapshot : sources).get(location?.source);
+    const findSource = pane => sourceOf(pane?.location);
     const boundSource = source => source?.kind === 'peer' || source?.kind === 'native' || source?.id.startsWith('cloud/');
     const defaultLocation = source => ({source: source.id, path: source.object_storage ? '' : source.path,
         ...(boundSource(source) ? {connection: source.connection} : {})});
     const validLocation = (location, project = false) => {
-        const source = (project ? deviceSnapshot : sources)?.find(item => item.id === location?.source);
+        const source = sourceOf(location, project);
         return !!source && (!boundSource(source) || (!!source.connection && source.connection === location.connection));
     };
     const visible = pane => pane === primary || pane === secondary;
@@ -79,24 +81,24 @@ const storageView = (() => {
         ...(ownerOf(job)?{owner:ownerOf(job)}:{}),
         ...(job.mode === 'native' && !isDispatch(job) ? {attempt: job.attempt ?? 0} : {})});
     const awaitingStatus = () => [...submittedJobs.keys()].some(key => !jobs.has(key));
-    const busy = (source,destination,executor) => {
-        const ids=[source?.source||'',destination?.source||''];
-        const remoteCloud=ids.some(id=>id.startsWith('cloud/'));
-        const localOnly=ids.some(id=>id.startsWith('remote/'))||(!remoteCloud&&ids[1]==='local')||ids.some(id=>!id);
-        // 同一个云盘同时只能进行一项复制。别的设备执行的任务里，remote/ 指的是那台设备自己的云盘。
-        const clouds=ids.filter(id=>/^(remote|cloud)\//.test(id));
-        if (clouds.length && [...jobs.values()].some(job=>job.phase==='running' && [job.source?.source,job.destination?.source]
-            .some(id=>clouds.includes(id) && (!isDispatch(job) || id.startsWith('cloud/'))))) return true;
-        return (executor ? executor==='local' : localOnly) && localRunningCount >= 2;
-    };
+    function canSubmit({held, error, item, destination, execution}) {
+        if (held || error) return false;
+        const from = item.source?.source || '', to = destination?.source || '';
+        if (occupiedClouds.has(from) || occupiedClouds.has(to)) return false;
+        if (localRunningCount < 2) return true;
+        if (execution.executor_device) return execution.executor_device !== 'local';
+        return from && to && !from.startsWith('remote/') && !to.startsWith('remote/') &&
+            (to !== 'local' || from.startsWith('cloud/'));
+    }
     const entryLocation = (pane, entry) => entry.object
         ? {source:pane.location.source, connection:pane.location.connection, object:entry.object}
         : {...pane.location, path:entry.path, ...(entry.object_id ? {object_id:entry.object_id} : {})};
     const canonicalLocation = (location, result) => result.object_storage ? {...result.location} : {...location, path:result.path};
+    const nativeFolder = pane => pane.location.object && pane.nativeFolders.get(JSON.stringify(pane.location.object));
     const parentLocation = pane => pane.result?.object_storage
-        ? (pane.location.object ? pane.nativeParents.get(JSON.stringify(pane.location.object)) || defaultLocation(findSource(pane)) : null)
+        ? (pane.location.object ? nativeFolder(pane)?.parent || defaultLocation(findSource(pane)) : null)
         : (pane.result && pane.result.parent !== pane.location.path ? {...pane.location, path:pane.result.parent} : null);
-    const title = pane => (pane.location.object && pane.nativeNames?.get(JSON.stringify(pane.location.object))) || pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path?.split(/[\\/]/).filter(Boolean).at(-1) || findSource(pane)?.name || '文件夹';
+    const title = pane => nativeFolder(pane)?.name || pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path?.split(/[\\/]/).filter(Boolean).at(-1) || findSource(pane)?.name || '文件夹';
 
     function listingPayload(location, query = '', sort = 'name', order = 'asc', after = null) {
         return {action: 'storage-browse', location: {...location}, after, query, sort, order};
@@ -257,7 +259,7 @@ const storageView = (() => {
     }
 
     function warmAvailable(location, project) {
-        const source = (project ? deviceSnapshot : sources)?.find(s => s.id === location.source);
+        const source = sourceOf(location, project);
         return (project ? $('project-picker')?.open : available) &&
             validLocation(location, project) && source?.status !== 'offline';
     }
@@ -353,7 +355,7 @@ const storageView = (() => {
         return {id: ++paneCount, location, history: [location], index: 0, view: active?.view || 'list', sort: 'name', order: 'asc',
             query: '', selected: new Set(), mark: 0, anchor: 0, result: null, shown: '', last: null, pick: null, reveal: false, editing: false,
             loading: false, error: '', request: 0, timer: null, cursors: [null], dom: null, invalid: false, inflight: 0, requested: 0,
-            disposed: false, refreshLocation: null, nativeParents: new Map(), nativeNames: new Map()};
+            disposed: false, refreshLocation: null, nativeFolders: new Map()};
     }
 
     function clearSelection(pane) {
@@ -560,10 +562,19 @@ const storageView = (() => {
     }
 
     function withDeviceSnapshot(list, devices) {
-        const local = list.find(source => source.id === 'local');
+        const local = rowsById(list).get('local');
         return [...devices.map(source => source.id === 'local' ? {...local, ...source, baseRoots: local?.baseRoots || source.baseRoots, roots: [...new Set([...(local?.baseRoots || []), ...(source.roots || [])])]} : source),
             ...list.filter(source => source.kind === 'remote' && (!source.owner_device ||
                 devices.some(device => device.id === 'peer/' + source.owner_device && device.connection === source.connection)))];
+    }
+
+    function invalidateChanged(previous, next, devicesOnly = false) {
+        const current = rowsById(next);
+        const changed = new Set(previous.filter(old => {
+            const item = current.get(old.id);
+            return !item || ((devicesOnly || boundSource(old)) && old.connection !== item.connection);
+        }).map(old => old.id));
+        if (changed.size) invalidatePages(location => changed.has(location.source));
     }
 
     function reconcileSources(next, usable, reload = false) {
@@ -572,13 +583,7 @@ const storageView = (() => {
         sources = next;
         available = usable;
         if (reload || (previous.length && availabilityChanged)) invalidatePages();
-        else {
-            const changedSources = new Set(previous.filter(old => {
-                const current = next.find(s => s.id === old.id);
-                return !current || (boundSource(old) && old.connection !== current.connection);
-            }).map(old => old.id));
-            if (changedSources.size) invalidatePages(location => changedSources.has(location.source));
-        }
+        else invalidateChanged(previous, next);
         if (clipboard && (!available || !validLocation(clipboard.from))) clipboard = null;
         let rebuild = false;
         if (!primary && sources.length) {
@@ -589,12 +594,13 @@ const storageView = (() => {
         }
         for (const pane of [...tabs, secondary].filter(Boolean)) {
             const source = findSource(pane);
-            const old = previous.find(item => item.id === pane.location.source);
+            const old = rowsById(previous).get(pane.location.source);
             const changed = !!source && boundSource(source) && source.connection !== pane.location.connection;
             if (changed) {
                 // Paths (including history) are scoped to the pairing they came from.
                 pane.location = defaultLocation(source);
                 pane.history = [pane.location];
+                pane.nativeFolders.clear();
                 pane.index = 0;
                 pane.query = '';
                 pane.editing = false;
@@ -604,6 +610,8 @@ const storageView = (() => {
             clearTimeout(pane.timer);
             pane.timer = null;
             resetPage(pane);
+            // 来源消失或换了连接后，同名位置也必须先重新读取。
+            if (changed || !source) pane.last = pane.pick = null;
             pane.loading = false;
             pane.invalid = available && validLocation(pane.location);
             if (!pane.invalid) pane.error = GONE;
@@ -630,7 +638,7 @@ const storageView = (() => {
             // Android capacity rows describe a partition, never an authorized root.
             if (source.object_storage) return {...source, path:'', volumes:[], baseRoots:[], roots:[], shortcuts:[]};
             if (source.kind === 'remote') return source;
-            const peer = source.id.startsWith('peer/') ? panel?.peers?.find(p => 'peer/' + p.endpoint === source.id) : null;
+            const peer = source.id.startsWith('peer/') ? byEndpoint(panel?.peers).get(source.id.slice(5)) : null;
             const sample = source.kind === 'local' ? panel?.local_resources : peer?.result?.resources || peer?.last_resources;
             const windows = (source.platform || (source.kind === 'local' ? panel?.local?.platform : peer?.result?.node?.platform)) === 'windows';
             const stale = !sample || !Number.isFinite(sample.sampled_at) ||
@@ -647,14 +655,11 @@ const storageView = (() => {
     }
 
     function syncDevices(panel) {
-        if (!Array.isArray(panel.storage_devices)) return;
-        const next = annotateDevices(panel.storage_devices, panel);
+        const list = panel.storage_devices === null && deviceSnapshot ? [] : panel.storage_devices;
+        if (!Array.isArray(list)) return;
+        const next = annotateDevices(list, panel);
         if (JSON.stringify(deviceSnapshot) === JSON.stringify(next)) return;
-        const changed = new Set((deviceSnapshot || []).filter(old => {
-            const current = next.find(s => s.id === old.id);
-            return !current || old.connection !== current.connection;
-        }).map(old => old.id));
-        if (changed.size) invalidatePages(location => changed.has(location.source));
+        if (deviceSnapshot) invalidateChanged(deviceSnapshot, next, true);
         deviceSnapshot = next;
         deviceEpoch++;
         if (started && loadedSources) reconcileSources(withDeviceSnapshot(sources, deviceSnapshot), available);
@@ -744,7 +749,6 @@ const storageView = (() => {
     }
 
     /* 位置的名称和路径 */
-    const sourceOf = location => sources.find(source => source.id === location?.source);
     const isCloud = source => source?.kind === 'remote';
     const ownerId = source => !source || source.id === 'local' ? LOCAL : isCloud(source) ? source.owner_device || LOCAL : source.id.slice(5);
     const tint = source => WeviarUI.thread(colorKey(ownerId(source)));
@@ -780,7 +784,6 @@ const storageView = (() => {
     const notify = (message, tone = 'good') => WeviarUI.toast(message, tone);
     const plain = (name, label, run, className) => {
         const node = make('button', className, icon(name));
-        node.type = 'button';
         node.title = label;
         node.setAttribute('aria-label', label);
         node.addEventListener('click', run);
@@ -827,7 +830,7 @@ const storageView = (() => {
     }
     const spaceText = info => Number.isFinite(info?.available) ? (info.freeEstimated ? '约剩 ' : '剩 ') + size(info.available) : '';
     function railRows() {
-        const rows = [], byName = (a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id);
+        const rows = [];
         const place = (source, path, label, more = {}) => rows.push({source: source.id, connection: source.connection || '', path, label,
             off: source.status === 'offline', owner: ownerId(source), ...more});
         const space = info => info && {used: info.used, total: info.total, text: spaceText(info), stale: !!info.stale, near: !!(info.cloud && quotaPressure(info.cloud))};
@@ -862,7 +865,6 @@ const storageView = (() => {
         if (row.icon === 'folder') image.classList.add('dir');
         const node = make('button', 'fx-loc', row.thread && WeviarUI.thread(colorKey(row.owner)), image, space && Number.isFinite(space.total) && space.total > 0
             ? make('span', 'fx-cap', make('span', '', label, note), WeviarUI.meter(space.used, space.total, row.label + ' 占用')) : label, !(space?.total > 0) && note.textContent && note);
-        node.type = 'button';
         node.disabled = row.off;
         Object.assign(node.dataset, {source: row.source, path: row.path, key: row.key});
         node.toggleAttribute('data-drive', !!row.drive);
@@ -934,10 +936,9 @@ const storageView = (() => {
         if (!entry.directory) return showInfo(pane, entry);
         if (!derivedNavigation(pane)) return;
         if (entry.object) {
-            if (pane.nativeParents.size > 128) pane.nativeParents.delete(pane.nativeParents.keys().next().value);
-            pane.nativeParents.set(JSON.stringify(entry.object), {...pane.location});
-            if (pane.nativeNames.size > 128) pane.nativeNames.delete(pane.nativeNames.keys().next().value);
-            pane.nativeNames.set(JSON.stringify(entry.object), entry.name);
+            const folders = pane.nativeFolders;
+            if (folders.size > 128) folders.delete(folders.keys().next().value);
+            folders.set(JSON.stringify(entry.object), {parent: {...pane.location}, name: entry.name});
         }
         navigate(pane, entryLocation(pane, entry));
     }
@@ -1327,7 +1328,6 @@ const storageView = (() => {
         popup.replaceChildren(...items.filter((item, i) => item !== false && (item || items[i + 1])).map(item => {
             if (!item) return make('hr');
             const control = make('button', '', item.ai && icon('weave'), make('span', 'grow', item.text), item.checked && icon('check'));
-            control.type = 'button';
             control.setAttribute('role', item.checked === undefined ? 'menuitem' : 'menuitemradio');
             if (item.checked !== undefined) control.setAttribute('aria-checked', String(!!item.checked));
             control.disabled = !!item.off;
@@ -1497,33 +1497,37 @@ const storageView = (() => {
     async function pumpCopies() {
         for (const row of [...queue]) if (!row.submitting && !row.error && !(validLocation(row.item.source) && validLocation(row.destination))) refuse(row, '连接已经变化，这一项没有复制');
         if (copying || awaitingStatus()) return;
-        const row = queue.find(row => !row.error && !row.held && !busy(row.item.source, row.destination, row.execution.executor_device));
+        const row = queue.find(canSubmit);
         if (!row) return;
         const {item, destination, execution, batch} = row;
         copying = row.submitting = true;
         drawJobs();
         ++statusRequest;
+        let observed;
         try {
             const result = await api({action: 'storage-copy', source: item.source, destination, directory: item.directory, ...execution});
             unqueue(row);
-            invalidateDestination(destination, {});
             const key = jobKey(result), phase = result.dispatch_phase;
-            submittedJobs.set(key, {destination, batch, name: item.name});
+            const mine = {destination, batch, name: item.name};
+            submittedJobs.set(key, mine);
             if (phase === 'unknown' || phase === 'pending') notify('还不确定执行设备有没有收到「' + item.name + '」，会自动再查', 'warn');
             else if (phase === 'rejected') notify(result.dispatch_error || '执行设备没有接收这次复制', 'danger');
             // 宽屏上把进度摆出来。窄屏的侧栏会盖住文件，只给提示。
             if (!batch.told && !WeviarUI.side.key && window.matchMedia('(min-width: 1201px)').matches) openActivity();
             if (!batch.told && !phase && !activity) notify('已开始复制 ' + (batch.total > 1 ? batch.total + ' 项' : item.name) + '，进度在「后台活动」里');
             batch.told = true;
-            if (jobs.has(key) && jobs.get(key).phase !== 'running') receiveStatus({jobs: [...jobs.values()]});
+            // 进度可能先于提交回执到达。只结算这一项，不能把旧快照重新当成推送。
+            observed = jobs.get(key);
+            if (observed && observed.phase !== 'running') finishCopy(key, observed, mine);
+            else invalidateDestination(destination, {});
         } catch (error) {
-            // 有别的复制在进行时被拒绝，多半是占用同一个云盘或文件夹，等它结束再交一次。
-            if (error.status && runningCount) {
+            // 只有节点确认在受理前因占用被拒绝，才能等任务结束后再交一次。
+            if (error.copyConflict && runningCount) {
                 row.held = true;
                 row.note = error.message;
                 if (!batch.told) notify(error.message + '已经排队，轮到时自动开始。', 'warn');
                 batch.told = true;
-            } else if (error.status) refuse(row, error.message);
+            } else if (error.status < 500 && error.status !== 408) refuse(row, error.message);
             else {
                 unqueue(row);
                 settle(batch, 'other', '不确定「' + item.name + '」有没有开始复制，先看「后台活动」里有没有它', 'warn');
@@ -1532,6 +1536,7 @@ const storageView = (() => {
             copying = row.submitting = false;
             toolbar();
             drawJobs();
+            if (observed && queue.length) pumpCopies();
             refreshStatus();
         }
     }
@@ -1568,7 +1573,7 @@ const storageView = (() => {
     function dropPlace(target) {
         const node = target.closest?.('.fx-loc');
         if (node) {
-            const source = sources.find(item => item.id === node.dataset.source);
+            const source = rowsById(sources).get(node.dataset.source);
             return node.disabled || !source || source.object_storage ? null : {node, location: {...defaultLocation(source), path: node.dataset.path}};
         }
         const list = target.closest?.('.fx-list'), pane = [primary, secondary].find(item => item?.dom?.list === list && list);
@@ -1618,7 +1623,7 @@ const storageView = (() => {
     // 两端各是哪台设备。云盘写云盘名，颜色用连接它的设备。
     function jobEnd(location, id) {
         const source = String(location?.source || ''), cloud = /^(remote|cloud)\//.test(source);
-        return [colorKey(id), cloud ? sources.find(item => item.id === source)?.name || location.name || source.replace(/^[^/]+\//, '') : deviceName(id)];
+        return [colorKey(id), cloud ? rowsById(sources).get(source)?.name || location.name || source.replace(/^[^/]+\//, '') : deviceName(id)];
     }
     const jobPath = location => pathText(location) || location?.name || '根目录';
     function jobRow(key) {
@@ -1706,10 +1711,6 @@ const storageView = (() => {
         return pages.length ? [...lines, make('div', 'line', ...pages)] : lines;
     }
 
-    function place(host, nodes) {
-        nodes.forEach((node, i) => { if (host.children[i] !== node) host.insertBefore(node, host.children[i] || null); });
-        while (host.childElementCount > nodes.length) host.lastElementChild.remove();
-    }
     function drawJobs() {
         drawActivity();
         if (!activity) return;
@@ -1724,9 +1725,9 @@ const storageView = (() => {
             if (held === row.stop && row.stop.hidden) row.expand.focus({preventScroll: true});
         }
         for (const [key, row] of rows) if (!live.has(key)) { rows.delete(key); row.root.remove(); }
-        place(going, now);
+        WeviarUI.placeChildren(going, now);
         const shown = activity.all ? done : done.slice(0, PAST);
-        place(past, shown);
+        WeviarUI.placeChildren(past, shown);
         activity.more.hidden = shown.length === done.length;
         put(activity.more, '显示更早的 ' + (done.length - shown.length) + ' 项');
         const phase = snapshot?.update?.phase, updating = ['downloading', 'switching'].includes(phase), waits = layout.active === HOME ? 0 : homePage()?.waiting?.() || 0;
@@ -1750,7 +1751,7 @@ const storageView = (() => {
     function chooseExecutor(group, target, at) {
         const targets = [{id: 'local', name: deviceName(LOCAL)}];
         for (const peer of snapshot.peers || []) {
-            const info = peer.result?.node || peer.last_node, source = sources.find(item => item.id === 'peer/' + peer.endpoint);
+            const info = peer.result?.node || peer.last_node, source = rowsById(sources).get('peer/' + peer.endpoint);
             if (source?.connection && source.status !== 'offline' && info?.capabilities?.includes('storage.explicit-dispatch.v1'))
                 targets.push({id: peer.endpoint, name: source.name, connection: source.connection});
         }
@@ -1806,8 +1807,7 @@ const storageView = (() => {
 
     function invalidateDestination(destination, job) {
         if (!destination || destination.unavailable) return;
-        const source = sources.find(item => item.id === destination.source)
-            || deviceSnapshot?.find(item => item.id === destination.source);
+        const source = sourceOf(destination) || sourceOf(destination, true);
         const normalize = path => normalizeDiskPath(source, path);
         const folder = normalize(destination.path);
         const target = job.directory && job.target != null ? normalize(job.target) : null;
@@ -1880,27 +1880,26 @@ const storageView = (() => {
         receivedStatus = true;
         const previous = jobs;
         jobs = next;
-        const changed = activity && (statusError !== warning || JSON.stringify([...previous.values()]) !== JSON.stringify([...jobs.values()]));
+        const stamp = activity && JSON.stringify([...jobs.values()]);
+        const changed = activity && (statusError !== warning || activity.stamp !== stamp);
         needsStatusRead = false;
         statusError = warning;
         runningCount = localRunningCount = 0;
+        occupiedClouds.clear();
         for (const [key, job] of jobs) {
             if (job.phase === 'running') {
                 runningCount++;
-                if (!isDispatch(job)) localRunningCount++;
+                const remote = isDispatch(job);
+                if (!remote) localRunningCount++;
+                // 远端执行时 remote/ 指的是另一台设备的云盘。
+                for (const id of [job.source?.source, job.destination?.source]) {
+                    if (typeof id === 'string' && (id.startsWith('cloud/') || !remote && id.startsWith('remote/'))) occupiedClouds.add(id);
+                }
                 continue;
             }
             const old = previous.get(key), mine = submittedJobs.get(key);
             if (!mine && old?.phase !== 'running' && !(isDispatch(job) && !old)) continue;
-            invalidateDestination(job.destination || mine?.destination, job);
-            if (detail?.key === key) loadDetails(job, detail.offset);
-            if (mine) {
-                submittedJobs.delete(key);
-                if (job.phase === 'complete') settle(mine.batch, 'done', job.name + ' 已复制到 ' + mine.batch.place, 'good');
-                else if (job.phase === 'unknown') settle(mine.batch, 'other', job.lifecycle_error, 'warn');
-                else if (job.phase === 'cancelled') settle(mine.batch, 'other', '已停止复制 ' + job.name, 'warn');
-                else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
-            }
+            finishCopy(key, job, mine);
         }
         if (readback) {
             // A fresh read after submission can also find that history was pruned
@@ -1920,10 +1919,26 @@ const storageView = (() => {
         }
         if (detail && !jobs.has(detail.key)) detail = null;
         // 有任务结束，之前被它挡住的可以再交一次。
-        if ([...previous].some(([key, job]) => job.phase === 'running' && jobs.get(key)?.phase !== 'running')) for (const row of queue) row.held = false;
-        if (changed) drawJobs();
+        if (queue.some(row => row.held) && [...previous].some(([key, job]) => job.phase === 'running' && jobs.get(key)?.phase !== 'running')) {
+            for (const row of queue) row.held = false;
+        }
+        if (changed) {
+            activity.stamp = stamp;
+            drawJobs();
+        }
         toolbar();
         if (queue.length) pumpCopies();
+    }
+    function finishCopy(key, job, mine) {
+        invalidateDestination(job.destination || mine?.destination, job);
+        if (detail?.key === key) loadDetails(job, detail.offset);
+        if (mine) {
+            submittedJobs.delete(key);
+            if (job.phase === 'complete') settle(mine.batch, 'done', job.name + ' 已复制到 ' + mine.batch.place, 'good');
+            else if (job.phase === 'unknown') settle(mine.batch, 'other', job.lifecycle_error, 'warn');
+            else if (job.phase === 'cancelled') settle(mine.batch, 'other', '已停止复制 ' + job.name, 'warn');
+            else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
+        }
     }
     function forget(key) {
         const mine = submittedJobs.get(key);
@@ -1989,7 +2004,7 @@ const storageView = (() => {
     }
 
     function openStorageLocation(id,path,connection,nativePath=false){
-        const source = sources.find(s=>s.id===id);
+        const source = rowsById(sources).get(id);
         if (!loadedSources || !active || (!source && loadingSources)) {
             pendingLocation = {source:id,path,connection,nativePath};
             return;
@@ -2048,7 +2063,7 @@ const storageView = (() => {
         // 地址变化时调用。浏览器的后退和前进对应这一栏自己的历史，不另加一条。
         visit([id = '', path = ''] = []) {
             if (!id) return;
-            const key = id === 'local' || id.includes('/') ? id : 'peer/' + id, source = loadedSources && active && sources.find(item => item.id === key);
+            const key = id === 'local' || id.includes('/') ? id : 'peer/' + id, source = loadedSources && active && rowsById(sources).get(key);
             const target = source && {...defaultLocation(source), ...(source.object_storage || !path ? {} : {path: wirePath(source, path)})};
             if (target && same(target, active.location)) return;
             const offset = target && [-1, 1].find(n => same(active.history[active.index + n], target));

@@ -1,10 +1,10 @@
 //! Caller-side access to the same durable tasks and answer locks as the worker.
 //! Project selection and the authenticated caller session come from the adapter.
+use weviar_core::identity::hex_id;
 use super::store;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
+use crate::python_json::ascii;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,16 +14,10 @@ const BAD_TASK: &str = "无效的 Codex 任务 ID";
 const QUESTION_GONE: &str = "该问题已回答、取消或结束，请查看最新状态";
 const ANSWER_CHANGED: &str = "该提问已过期或已有其他回答，请查看最新状态";
 
-fn hex(id: &str, n: usize) -> bool {
-    id.len() == n
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
 
 fn question_id(id: &Value) -> Result<&str> {
     id.as_str()
-        .filter(|s| hex(s, 32))
+        .filter(|s| hex_id(s, 32))
         .context("无效的 Codex 提问 ID")
 }
 
@@ -43,7 +37,7 @@ struct Task {
 impl Task {
     fn open(base: &Path, id: &str, session: &Value) -> Result<Self> {
         ensure!(
-            id.strip_prefix("codex_").is_some_and(|s| hex(s, 24)),
+            id.strip_prefix("codex_").is_some_and(|s| hex_id(s, 24)),
             BAD_TASK
         );
         let dir = base.join(id);
@@ -195,43 +189,25 @@ fn dashboard_only(q: &Value) -> bool {
             .is_some_and(|qs| qs.iter().any(|q| q["isSecret"] == true))
 }
 
-fn python_string(s: &str) -> String {
-    let text = serde_json::to_string(s).expect("serializable string");
-    let mut encoded = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c < '\u{7f}' {
-            encoded.push(c);
-        } else {
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                let _ = write!(encoded, "\\u{unit:04x}");
-            }
-        }
-    }
-    encoded
-}
-
 fn answer_key(answers: &Value) -> Result<String> {
-    // Retain the exact Python json.dumps(sort_keys=True, ensure_ascii=True)
-    // byte form used by already-issued receipts, including spaces after commas.
-    let text = if answers.is_null() {
-        "null".into()
-    } else {
-        let values = answers.as_object().context("请回答 Codex 提出的每个问题")?;
-        let mut ordered = values.iter().collect::<Vec<_>>();
-        ordered.sort_unstable_by_key(|(k, _)| *k);
-        let fields = ordered
-            .into_iter()
-            .map(|(k, v)| {
-                Ok(format!(
-                    "{}: {}",
-                    python_string(k),
-                    python_string(v.as_str().context("回答内容无效")?)
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        format!("{{{}}}", fields.join(", "))
-    };
-    Ok(format!("{:x}", Sha256::digest(text)))
+    // Existing receipts use json.dumps(sort_keys=True), including the spaces.
+    if answers.is_null() {
+        return Ok(weviar_core::identity::hash(b"null"));
+    }
+    let values = answers.as_object().context("请回答 Codex 提出的每个问题")?;
+    let mut ordered: Vec<_> = values.iter().collect();
+    ordered.sort_unstable_by_key(|(k, _)| *k);
+    let mut text = String::from("{");
+    for (k, v) in ordered {
+        if text.len() > 1 {
+            text.push_str(", ");
+        }
+        text.push_str(&ascii(k)?);
+        text.push_str(": ");
+        text.push_str(&ascii(v.as_str().context("回答内容无效")?)?);
+    }
+    text.push('}');
+    Ok(weviar_core::identity::hash(text.as_bytes()))
 }
 
 fn answer_payload(item: &Value, answers: &Value) -> Result<Value> {
@@ -325,7 +301,7 @@ pub fn invoke(req: &Value, running: impl Fn(&Path) -> Result<bool>) -> Result<Va
         .unwrap_or((ticket, None));
     if let Some(stage) = suffix {
         ensure!(
-            matches!(op, "ticket" | "ticket_path" | "cancel") && hex(stage, 32),
+            matches!(op, "ticket" | "ticket_path" | "cancel") && hex_id(stage, 32),
             BAD_TASK
         );
     }

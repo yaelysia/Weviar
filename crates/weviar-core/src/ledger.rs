@@ -10,7 +10,22 @@ use std::collections::{BTreeMap, BTreeSet};
 // reconnected node with a full pre-upgrade history.
 pub const CHANGE_LIMIT: usize = 2048;
 pub const LIMIT: usize = CHANGE_LIMIT * 2;
+pub const NORMAL_PROOF_BYTES: usize = 4 << 20;
+pub const STORED_PROOF_BYTES: usize = 7 << 20;
 pub const CONTEXT: &[u8] = crate::identity::CHECKPOINT_CONTEXT;
+
+/// Desktop previews enforce the withdrawal reserve even before pruning.
+/// Native nodes apply it to the final ledger inside the commit lock.
+pub enum ReserveCheck { OnMerge, OnCommit }
+
+impl ReserveCheck {
+    pub(crate) fn verify(&self, proof: &Proof) -> Result<View> {
+        match self {
+            Self::OnMerge => proof.verify_with_reserve(),
+            Self::OnCommit => proof.verify(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,8 +117,17 @@ impl View {
         self.conflicts.iter().filter_map(|key|self.members.get(key).cloned()).collect()
     }
 
+    pub fn iter_active(&self) -> impl Iterator<Item = &Profile> {
+        self.members.iter().filter(|(i, _)| !self.removed.contains(*i) && !self.conflicts.contains(*i))
+            .map(|(_, p)| p)
+    }
+
     pub fn active(&self) -> Vec<Profile> {
-        self.members.iter().filter(|(i, _)| self.permits(i)).map(|(_, p)| p.clone()).collect()
+        self.iter_active().cloned().collect()
+    }
+
+    pub fn active_member(&self, member: &MemberRef) -> Option<&Profile> {
+        self.iter_active().find(|p| member.matches(p))
     }
 }
 
@@ -150,7 +174,7 @@ impl Proof {
     pub fn changed(&self, actor: &MemberRef, change: Change, signer: &SigningIdentity) -> Result<Self> {
         actor.validate()?;
         let view=self.verify()?;
-        ensure!(actor.member == signer.member() && view.active().iter().any(|p| MemberRef::from(p)==*actor),
+        ensure!(actor.member == signer.member() && view.active_member(actor).is_some(),
             "本机已退出或不属于该织域。");
         let checkpoint=Checkpoint {domain:self.domain.clone(),parents:self.heads(),
             actor:Instance {member:actor.member.clone(),incarnation:actor.incarnation.clone()},change};
@@ -174,6 +198,53 @@ impl Proof {
         }
         self.domain = self.canonical()?;
         Ok(before != self.entries.len())
+    }
+
+    /// Anchor a remote proof to the current, verified local view. Only
+    /// witnessed unions may import a new root. Independent removals survive
+    /// pruning even if a retired signer proposed an unrelated migration.
+    pub fn merge_anchored(&self, current: &View, remote: &Self, reserve: ReserveCheck)
+        -> Result<(Self, View, bool)> {
+        ensure!(remote.canonical()? == remote.domain, "远端织域标识无效。");
+        let mut next = self.clone();
+        let mut changed = next.union(remote)?;
+        let mut view = reserve.verify(&next)?;
+        let mut allowed = self.roots();
+        let roots = next.roots();
+        while allowed.len() < roots.len() {
+            let before = allowed.len();
+            for (left, right) in &view.witnessed_unions {
+                if allowed.contains(left) || allowed.contains(right) {
+                    allowed.insert(left.clone());
+                    allowed.insert(right.clone());
+                }
+            }
+            if allowed.len() == before { break; }
+        }
+        if allowed.len() != roots.len() {
+            next.retain_roots(&allowed)?;
+            changed = next.entries.len() != self.entries.len();
+            view = reserve.verify(&next)?;
+        }
+        ensure!(current.removed.is_subset(&view.removed), "名册更新试图恢复已退役身份。");
+        Ok((next, view, changed))
+    }
+
+    pub fn verify_with_reserve(&self) -> Result<View> {
+        let view = self.verify()?;
+        self.check_reserve(&view, serde_json::to_vec(self)?.len())?;
+        Ok(view)
+    }
+
+    pub(crate) fn check_reserve(&self, view: &View, bytes: usize) -> Result<()> {
+        if bytes > NORMAL_PROOF_BYTES || self.entries.len() > CHANGE_LIMIT {
+            // The first withdrawal may need every head as a parent.
+            let remaining = view.members.keys().filter(|k| !view.removed.contains(*k)).count();
+            let reserve = if remaining == 0 { 0 } else { 768 * remaining + 67 * self.heads().len() };
+            ensure!(self.entries.len() + remaining <= LIMIT && bytes + reserve <= STORED_PROOF_BYTES,
+                "织域没有足够空间保存所有现有身份的撤权记录。");
+        }
+        Ok(())
     }
 
     pub fn canonical(&self) -> Result<String> {
@@ -370,7 +441,7 @@ impl Proof {
                     v.members.insert(key,p.clone());
                 }
                 Change::Confirm{members} => {
-                    let observed:BTreeSet<_> = v.active().iter().map(Instance::from).collect();
+                    let observed:BTreeSet<_> = v.iter_active().map(Instance::from).collect();
                     ensure!(*members==observed, "成员检查点与核验时的织域名册不一致。");
                 }
                 Change::ControlPort(port) => {

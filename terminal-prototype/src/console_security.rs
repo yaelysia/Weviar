@@ -133,7 +133,7 @@ fn ffi_json(action:impl FnOnce()->Result<Value>)->*mut c_char {
         }
         value
     });
-    crate::system::export_json(|| Some(value))
+    crate::ffi::export_json(|| Some(value))
 }
 #[no_mangle]
 pub extern "C" fn wevia_console_certificate()->*mut c_char {ffi_json(certificate)}
@@ -169,11 +169,7 @@ pub unsafe extern "C" fn wevia_console_publish_descriptor(path:*const c_char,val
 }
 #[no_mangle]
 pub unsafe extern "C" fn wevia_console_proxy_start(config:*const c_char)->*mut Proxy {
-    if config.is_null(){return std::ptr::null_mut();}
-    catch_unwind(AssertUnwindSafe(|| -> Result<*mut Proxy> {
-        let config=serde_json::from_slice(CStr::from_ptr(config).to_bytes())?;
-        Ok(Box::into_raw(Box::new(Proxy::start(config)?)))
-    })).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+    crate::ffi::owned(|| Proxy::start(crate::ffi::decode(config)?).ok())
 }
 #[no_mangle]
 pub unsafe extern "C" fn wevia_console_proxy_url(proxy:*const Proxy)->*mut c_char {
@@ -181,7 +177,7 @@ pub unsafe extern "C" fn wevia_console_proxy_url(proxy:*const Proxy)->*mut c_cha
 }
 #[no_mangle]
 pub unsafe extern "C" fn wevia_console_proxy_drop(proxy:*mut Proxy) {
-    if !proxy.is_null(){drop(Box::from_raw(proxy));}
+    crate::ffi::release(proxy);
 }
 
 pub fn proxy_stdio()->Result<()> {

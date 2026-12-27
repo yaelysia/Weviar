@@ -1,45 +1,21 @@
 'use strict';
 // 成员列表：同步状态变化时要更新，但不能影响授权状态，也不能把本机或旧设备写成同步失败。
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
-
-const source = fs.readFileSync('nodes.js', 'utf8');
-const elements = new Map(), stamps = new Map();
-function element(tag = 'div', textContent = '', className = '') {
-    return {tag, textContent, className, dataset: {}, children: [], value: '', hidden: false,
-        append(...children) { this.children.push(...children); }};
-}
-const get = id => {
-    if (!elements.has(id)) elements.set(id, element());
-    return elements.get(id);
-};
-const text = node => typeof node === 'string' ? node : node.textContent + node.children.map(text).join('');
-const scope = {
-    snapshot: {local: {name: '本机'}, mesh: {domain: 'fixture', members: [
+const {panel, content: text} = require('./panel.cjs');
+const {get, run, context} = panel();
+const mesh = {
+    domain: 'fixture', members: [
         {endpoint: 'local', name: '本机', local: true},
         {endpoint: 'peer-a', name: '设备甲', applied: true},
         {endpoint: 'peer-b', name: '设备乙', applied: false, platform: 'android'}],
-        project_sync: {'peer-a': {phase: 'error', error: '<未连接>', retry_seconds: 15},
-            'peer-b': {phase: 'in_flight'}, local: {phase: 'error', error: '不能出现在本机'}}}},
-    operation: null, devices: new Map(), $: get, create: element, findPeer: () => null, LOCAL: 'local', colorKey: id => id,
-    previewApplication: () => false, btn: name => element('button', name),
-    el(tag, cls, ...children) { const node = element(tag, '', cls); node.append(...children.filter(Boolean)); return node; },
-    link(href, cls, ...children) { return Object.assign(scope.el('a', cls, ...children), {href}); },
-    WeviarUI: {state: label => element('state', label), dev: (id, name) => element('dev', name)},
-    show: (id, value) => { get(id).textContent = value; },
-    updateList(id, value, render) {
-        const stamp = JSON.stringify(value);
-        if (stamps.get(id) !== stamp) { stamps.set(id, stamp); get(id).children = render(); }
-    }
+    project_sync: {'peer-a': {phase: 'error', error: '<未连接>', retry_seconds: 15},
+        'peer-b': {phase: 'in_flight'}, local: {phase: 'error', error: '不能出现在本机'}}
 };
-vm.createContext(scope);
-vm.runInContext(source.slice(source.indexOf('function isPhone('), source.indexOf('function peerState(')), scope);
-vm.runInContext(source.slice(source.indexOf('function memberProjectSync('),
-    source.indexOf('function previewApplication(')), scope);
+context.fixture = {local: {name: '本机'}, mesh, peers: []};
+run('snapshot = fixture');
 const rows = () => get('members').children;
-const sync = value => { scope.snapshot.mesh.project_sync['peer-a'] = value; scope.renderMembers(); return text(rows()[1]); };
-scope.renderMembers();
+const sync = value => { mesh.project_sync['peer-a'] = value; context.renderMembers(); return text(rows()[1]); };
+context.renderMembers();
 assert(!text(rows()[0]).includes('不能出现在本机'));
 assert(text(rows()[1]).includes('项目同步失败：<未连接>，15 秒后重试'));
 assert(!text(rows()[1]).includes('等待本机授权'), '同步失败不能撤销已有授权');

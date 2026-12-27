@@ -1,16 +1,13 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-async function check(){
- const elements=new Map(),calls=[],a='11111111-1111-4111-8111-111111111111',b='22222222-2222-4222-8222-222222222222',c='33333333-3333-4333-8333-333333333333';
- function element(tag='div',cls='',text=''){return {tagName:tag,className:cls,textContent:text,dataset:{},style:{},value:'',checked:false,hidden:false,children:[],listeners:{},scrollTop:0,
-  classList:{contains(name){return cls.split(/\s+/).includes(name)},add(){},toggle(){}},append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=nodes},
-  addEventListener(name,fn){this.listeners[name]=fn},focus(){this.focused=true},setAttribute(name,value){this[name]=value},showModal(){this.open=true},close(){this.open=false},querySelector(selector){return this.children.find(c=>selector==='.'+c.className)}}}
- const $=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id)};
- const state={$,document:{body:element('body')},node:element,projectId:'project',current:{id:'project',route_id:'project',state:{session_id:a,cli_alive:true},messages:[],jobs:[],activity:{tools:[],tasks:[]}},
+const assert=require('node:assert/strict'),fs=require('node:fs'),{controls,loadScripts,checkAsync}=require('./frontend.cjs');
+checkAsync('Session routing keeps drafts, history, native actions and context isolated', async () => {
+ const calls=[],a='11111111-1111-4111-8111-111111111111',b='22222222-2222-4222-8222-222222222222',c='33333333-3333-4333-8333-333333333333';
+ const {$,node:element,document}=controls();
+ const state={$,document,node:element,projectId:'project',current:{id:'project',route_id:'project',state:{session_id:a,cli_alive:true},messages:[],jobs:[],activity:{tools:[],tasks:[]}},
    URL,URLSearchParams,location:{href:'http://127.0.0.1:18765/?project=project',origin:'http://127.0.0.1:18765',search:'?project=project'},window:{history:{replaceState(){}}},
    sessionViewVersion:0,busy:false,chatStamp:'',stopRealtime(){},messageModes:new Map(),messageSending:new Set(),setTimeout,labels:{working:'正在处理'},time:x=>x,compact:x=>String(x),
    paintProject:async()=>{},toast:()=>{},request:async(path,payload)=>{calls.push({path,payload});return {}},operation:async(path,payload)=>{calls.push({path,payload});return {}},
-   poll:async()=>{const sid=vm.runInContext('selectedSessionId',state);state.current={id:'project',route_id:'runtime',draft:sid===c,state:{session_id:sid,cli_alive:sid!==c},messages:[],jobs:[],activity:{tools:[],tasks:[]}}}};
- vm.createContext(state);vm.runInContext(fs.readFileSync('session-ui.js','utf8'),state);const run=x=>vm.runInContext(x,state);
+   poll:async()=>{const sid=run('selectedSessionId');state.current={id:'project',route_id:'runtime',draft:sid===c,state:{session_id:sid,cli_alive:sid!==c},messages:[],jobs:[],activity:{tools:[],tasks:[]}}}};
+ const run=loadScripts(state,'session-ui.js');
  run('selectedSessionId='+JSON.stringify(a));
  assert.ok(state.sessionRequest('/api/project?id=project').path.includes('session='+a));
  assert.equal(state.sessionRequest('/api/sync-prepare',{id:'project'}).payload.session,undefined,'Project sync stays project-scoped');
@@ -53,12 +50,12 @@ async function check(){
  state.messageSending.add(state.sessionKey());state.renderSessionUI();assert.equal($('send-button').disabled,true);state.messageSending.clear();
  state.clearSentSessionDraft(state.sessionKey(),'A 会话草稿');assert.equal(run('sessionDrafts.has(sessionKey())'),false,'A sent draft cannot reappear after switching back');
  $('compact-instructions').value='保留接口约定';
- await $('compact-form').listeners.submit({preventDefault(){}});
+ await $('compact-form').dispatchEvent({type:'submit',preventDefault(){}});
  assert.equal(calls.at(-1).payload.text,'/compact 保留接口约定');
  const row=element(),author=element('div','author');row.append(author);
  state.decorateNativeMessage(row,{kind:'assistant',native_uuid:a,session_id:b});state.decorateNativeMessage(row,{kind:'assistant',native_uuid:a,session_id:b});
  assert.equal(author.children.length,1,'Output pushes do not duplicate message actions');
- author.children[0].listeners.click();assert.equal(run('sessionForm.messageId'),a);assert.equal(run('sessionForm.identifier'),b);
+ author.children[0].click();assert.equal(run('sessionForm.messageId'),a);assert.equal(run('sessionForm.identifier'),b);
  // New is a composer action, not a naming dialog or a CLI start.
  $('session-command-dialog').close();let resolveNew;
  state.request=async(path,payload)=>{calls.push({path,payload});return new Promise(resolve=>resolveNew=resolve)};
@@ -81,7 +78,7 @@ async function check(){
  assert.notEqual(run('selectedSessionId'),a,'Old resume response must not select a session in another project');
  state.projectId='project';state.request=originalRequest;
  const desktop=fs.readFileSync('desktop-ui.js','utf8');
- state.desktopSessionStamp='';vm.runInContext(desktop.slice(desktop.indexOf('function renderDesktopSessions()'),desktop.indexOf('async function loadDesktopSessions(')),state);
+ state.desktopSessionStamp='';run(desktop.slice(desktop.indexOf('function renderDesktopSessions()'),desktop.indexOf('async function loadDesktopSessions(')));
  run('sessionRowsProject="project";sessionRows=[{session_id:'+JSON.stringify(a)+',title:"已有会话"}]');
  state.renderDesktopSessions();assert.equal($('desktop-sessions').children.length,1,'An empty current composer is never inserted into history');
  state.current.draft=false;state.current.session_title='首条消息标题';state.renderDesktopSessions();
@@ -92,8 +89,8 @@ async function check(){
   if(rename!==undefined)body.dataset.nativeRename=rename?'available':'unavailable';
   if(fork!==undefined)body.dataset.nativeFork=fork?'available':'unavailable';
   const partial={...state,document:{body},current:{...state.current,draft:false,state:{session_id:a,cli_alive:true}}};
-  vm.createContext(partial);vm.runInContext(fs.readFileSync('session-ui.js','utf8'),partial);
-  vm.runInContext('sessionRows=[{session_id:'+JSON.stringify(a)+',title:"已有会话"}]',partial);
+  const runPartial=loadScripts(partial,'session-ui.js');
+  runPartial('sessionRows=[{session_id:'+JSON.stringify(a)+',title:"已有会话"}]');
   partial.renderSessionList();partial.renderSessionUI();
   const labels=$('session-list').children[0].children[2].children.map(button=>button.textContent);
   assert.deepEqual(labels,['查看','继续',...(rename?['改名']:[]),...(fork?['分叉']:[])]);
@@ -102,6 +99,5 @@ async function check(){
   partial.decorateNativeMessage(message,{kind:'assistant',native_uuid:a,session_id:b});
   assert.equal(author.children.length,Number(Boolean(fork)));
  }
- console.log('SESSION_UI_ROUTING_DRAFT_HISTORY_CONTEXT_ACTIONS_CHECK_OK');
-}
-check().catch(e=>{console.error(e);process.exitCode=1});
+
+});

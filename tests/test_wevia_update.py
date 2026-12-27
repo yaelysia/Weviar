@@ -1,6 +1,5 @@
 """Use local release fixtures and temporary listeners to exercise node upgrades."""
 import hashlib
-from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -21,7 +20,7 @@ import zipfile
 import wevia_update as update
 from wevia_platform import ARCH
 import workbench_node
-from tests.ports import free_port
+from tests.ports import free_port, http_server, loopback_request, serving
 
 
 # The Python and PowerShell compatibility updaters belong to stable-only
@@ -74,19 +73,21 @@ try {
     }
 } finally { $listener.Close() }
 '''
-WINDOWS_DRIVER = r'''
+WINDOWS_RELEASE = r'''
 $ErrorActionPreference='Stop'
 $root=$env:WEVIA_TEST_ROOT
-$state=Join-Path $root 'state'
 $oldRoot=Join-Path $root 'old'
 . (Join-Path $oldRoot 'wevia-update.ps1')
-$nativeHealth = ${function:Get-WeviaUpdateHealth}
-function Get-WeviaUpdateHealth { & $nativeHealth $env:WEVIA_TEST_ORIGIN }
+$script:originalHealth=${function:Get-WeviaUpdateHealth}
+function Get-WeviaUpdateHealth { & $script:originalHealth $env:WEVIA_TEST_ORIGIN }
 function Get-WeviaUpdateGitHubCli { 'fixture' }
 function Invoke-WeviaUpdateGitHub($program,$arguments,$timeout) {
     if ($arguments.StartsWith('api ')) { return Get-Content -LiteralPath (Join-Path $root 'release.json') -Raw }
     if ($arguments -match '--output "([^"]+)"$') { Copy-Item -LiteralPath (Join-Path $root 'fixture.zip') -Destination $Matches[1] }
 }
+'''
+WINDOWS_DRIVER = WINDOWS_RELEASE + r'''
+$state=Join-Path $root 'state'
 $old = Start-WeviaUpdatedNode $oldRoot $state $false
 try {
     for ($i=0; $i -lt 40 -and !(Get-WeviaUpdateHealth); $i++) { Start-Sleep -Milliseconds 100 }
@@ -127,6 +128,26 @@ try {
     }
 }
 '''
+
+
+def legacy_windows_slot(root):
+    old = root / 'old'
+    old.mkdir(parents=True)
+    (old / 'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
+    shutil.copyfile(update.ROOT / 'wevia-update.ps1', old / 'wevia-update.ps1')
+    manifest = {**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}
+    (old / 'wevia-release.json').write_text(json.dumps(manifest))
+    return old
+
+
+def check_powershell(test, source, environment=None, timeout=30):
+    with tempfile.TemporaryDirectory(prefix='wevia-compat-') as folder:
+        script = Path(folder) / 'verify.ps1'
+        script.write_text(source, encoding='utf-8-sig')
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-File', str(script)],
+                                env={**os.environ, 'WEVIA_TEST_ROOT': str(update.ROOT), **(environment or {})},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        test.assertEqual(result.returncode, 0, result.stdout.decode(errors='replace'))
 
 
 def release_fixture(root, arch, fail=False):
@@ -194,6 +215,25 @@ class WeviaUpdateTest(unittest.TestCase):
             finally:
                 node.executor.shutdown()
 
+    def test_invalid_status_does_not_replace_the_last_receipt_or_leave_a_partial_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'status.json'
+            update.write_json(path, {'phase': 'ready'})
+            with self.assertRaises(TypeError):
+                update.write_json(path, {'phase': 'switching', 'error': object()})
+            self.assertEqual(update.read_json(path), {'phase': 'ready'})
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_published_status_does_not_remove_a_new_file_at_the_old_temporary_name(self):
+        def publish(source, target):
+            os.replace(source, target)
+            Path(source).write_bytes(b'next writer')
+
+        with tempfile.TemporaryDirectory() as temp, patch('wevia_platform.replace_file', publish):
+            target = Path(temp) / 'status.json'
+            update.write_json(target, {'phase': 'ready'})
+            self.assertEqual([p.read_bytes() for p in target.parent.iterdir() if p != target], [b'next writer'])
+
     def test_denied_temporary_write_does_not_retry_or_remove_an_existing_file(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / 'SKILL.md'
@@ -237,15 +277,12 @@ class WeviaUpdateTest(unittest.TestCase):
                     patch.object(node, 'probe_agents', side_effect=AssertionError('Agent discovery must not run')), \
                     patch.object(workbench_node, 'PORT', service.server_port):
                 receiver.poll.return_value = None
-                thread = threading.Thread(target=service.serve_forever)
-                thread.start()
                 try:
-                    self.assertEqual(update.health(f'http://127.0.0.1:{service.server_port}'),
-                                     {'protocol': 1, 'version': update.VERSION, 'endpoint': ENDPOINT,
-                                      'state_id': workbench_node.state_id(node.state)})
+                    with serving(service):
+                        self.assertEqual(update.health(f'http://127.0.0.1:{service.server_port}'),
+                                         {'protocol': 1, 'version': update.VERSION, 'endpoint': ENDPOINT,
+                                          'state_id': workbench_node.state_id(node.state)})
                 finally:
-                    service.shutdown()
-                    thread.join()
                     node.executor.shutdown()
 
     def test_slow_legacy_node_info_is_accepted(self):
@@ -264,14 +301,8 @@ class WeviaUpdateTest(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-        with ThreadingHTTPServer(('127.0.0.1', 0), LegacyHandler) as service:
-            thread = threading.Thread(target=service.serve_forever)
-            thread.start()
-            try:
-                self.assertEqual(update.health(f'http://127.0.0.1:{service.server_port}'), info)
-            finally:
-                service.shutdown()
-                thread.join()
+        with http_server(LegacyHandler) as base:
+            self.assertEqual(update.health(base), info)
 
     def test_update_uses_same_platform_id_as_node(self):
         self.assertEqual(update.target(), ARCH)
@@ -364,27 +395,17 @@ class WeviaUpdateTest(unittest.TestCase):
             server.node = Mock(state=Path(directory), csrf='test-token', exit_requested=False)
             server.node.receiver_status.return_value = (True, ENDPOINT)
             with patch.object(workbench_node, 'PORT', server.server_port):
-                thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02})
-                thread.start()
-                try:
+                with serving(server, poll_interval=.02):
                     for method, path, status in [('GET', '/api/node-info', 200), ('GET', '/api/node-health', 200),
                                                  ('GET', '/api/nodes', 503), ('POST', '/api/nodes', 503)]:
                         with self.subTest(method=method, path=path):
-                            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=2)
-                            try:
-                                connection.request(method, path)
-                                response = connection.getresponse()
-                                self.assertEqual(response.status, status)
-                                if status == 200:
-                                    health = json.load(response)
-                                    self.assertEqual((health['version'], health['endpoint']), (update.VERSION, ENDPOINT))
-                            finally:
-                                connection.close()
+                            code, body, _ = loopback_request(server.server_port, method, path, timeout=2)
+                            self.assertEqual(code, status)
+                            if status == 200:
+                                health = json.loads(body)
+                                self.assertEqual((health['version'], health['endpoint']), (update.VERSION, ENDPOINT))
                     server.node.local.assert_not_called()
                     server.node.directory_tick.assert_not_called()
-                finally:
-                    server.shutdown()
-                    thread.join()
 
     def test_prune_keeps_current_previous_and_unrelated_folders(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -571,18 +592,13 @@ class WeviaUpdateTest(unittest.TestCase):
             root = Path(directory)
             output = root / 'emit.py'
             output.write_text('import sys\nsys.stdout.buffer.write(bytes.fromhex("e7bb87e59f9f"))\n')
-            runner = root / 'verify.ps1'
-            runner.write_text(r'''
+            check_powershell(self, r'''
 $ErrorActionPreference='Stop'
 . $env:WEVIA_UPDATE_SCRIPT
 $result=Invoke-WeviaUpdateGitHub $env:WEVIA_TEST_PYTHON ('"' + $env:WEVIA_TEST_EMIT + '"') 10
 if ($result -cne '织域') { throw 'Unexpected UTF-8 decoding' }
-''', encoding='utf-8-sig')
-            env = {**os.environ, 'WEVIA_UPDATE_SCRIPT':str(update.ROOT / 'wevia-update.ps1'),
-                   'WEVIA_TEST_PYTHON':sys.executable, 'WEVIA_TEST_EMIT':str(output)}
-            result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',str(runner)],
-                                    env=env, capture_output=True, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+''', {'WEVIA_UPDATE_SCRIPT': str(update.ROOT / 'wevia-update.ps1'),
+      'WEVIA_TEST_PYTHON': sys.executable, 'WEVIA_TEST_EMIT': str(output)}, timeout=20)
 
     @unittest.skipUnless(os.name == 'nt', '验证 Windows HttpListener 连接中断')
     def test_windows_disconnected_response_does_not_abort_node(self):
@@ -601,31 +617,20 @@ $response | Add-Member ScriptMethod Close { $this.closed=$true }
 Send $response 200 'application/json' '{}'
 if (!$response.closed) { throw 'Disconnected response was not closed' }
 '''
-        env = {**os.environ, 'WEVIA_TEST_NODE': str(update.ROOT / 'workbench-node.ps1')}
-        result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',code],
-                                env=env, capture_output=True, timeout=20)
-        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        check_powershell(self, code, {'WEVIA_TEST_NODE': str(update.ROOT / 'workbench-node.ps1')}, timeout=20)
 
     @unittest.skipUnless(os.name == 'nt', '原生 Windows 进程切换')
     def test_windows_switch_and_rollback(self):
         for fail in (False, True):
             with self.subTest(fail=fail), tempfile.TemporaryDirectory(prefix='wevia-update-check-') as directory:
                 root = Path(directory).resolve()
-                old = root / 'old'
-                old.mkdir()
+                legacy_windows_slot(root)
                 (root / 'state').mkdir()
-                (old / 'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
-                shutil.copyfile(update.ROOT / 'wevia-update.ps1', old / 'wevia-update.ps1')
-                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
                 _, release = release_fixture(root, 'windows-x86_64', fail)
                 (root / 'release.json').write_text(json.dumps(release))
-                driver = root / 'verify.ps1'
-                driver.write_text(WINDOWS_DRIVER, encoding='utf-8-sig')
-                env = {**os.environ, 'WEVIA_TEST_ROOT':str(root), 'WEVIA_TEST_ORIGIN':f'http://127.0.0.1:{free_port()}',
-                       'WEVIA_TEST_PHASE':'error' if fail else 'complete'}
-                result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',str(driver)],
-                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stdout.decode(errors='replace'))
+                check_powershell(self, WINDOWS_DRIVER, {
+                    'WEVIA_TEST_ROOT': str(root), 'WEVIA_TEST_ORIGIN': f'http://127.0.0.1:{free_port()}',
+                    'WEVIA_TEST_PHASE': 'error' if fail else 'complete'}, timeout=60)
 
 
 class NativeSlotTest(unittest.TestCase):

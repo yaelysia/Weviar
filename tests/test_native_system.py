@@ -22,6 +22,7 @@ import wevia_resources as resources
 import wevia_native_storage as native_storage
 import wevia_cloud
 import wevia_native_panel
+from tests.native_fixture import NativeLibraryTest
 from wevia_panel_events import HEARTBEAT, PanelEvents
 
 
@@ -39,18 +40,7 @@ class NativeResultTest(unittest.TestCase):
         lib.wevia_system_free.assert_called_once_with(ptr)
 
 
-class NativeSystemTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        root = Path(__file__).resolve().parents[1]
-        path = root / 'terminal-prototype/target/release' / native.LIBRARY_NAME
-        cls.lib = native.bind(path)
-
-    def setUp(self):
-        patcher = patch.object(native, 'library', return_value=self.lib)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
+class NativeSystemTest(NativeLibraryTest):
     def test_native_storage_indexes_and_streams_the_same_rclone_listing(self):
         rows = [{'Name': 'Straße', 'IsDir': False, 'Size': n, 'ID': str(n)} for n in (3, 1, 2)]
         with tempfile.TemporaryFile('w+b') as listing:
@@ -67,6 +57,20 @@ class NativeSystemTest(unittest.TestCase):
             self.assertEqual(streamed, {'total': 3, 'matched': 3, 'entries': indexed})
             self.assertEqual([e['size'] for e in indexed], [2, 1])
             self.assertTrue(all(e['ambiguous'] for e in indexed))
+
+    def test_directory_budget_refusal_is_distinct_from_a_callback_or_parse_failure(self):
+        read = native_storage.DirectoryIndex.read
+        with tempfile.TemporaryFile('w+b') as listing:
+            listing.write(b'[]')
+            listing.flush()
+            self.assertIsNone(read(self.lib, listing, 10240, lambda _: False))
+            with self.assertRaisesRegex(MemoryError, 'cache busy'):
+                read(self.lib, listing, 10240, Mock(side_effect=MemoryError('cache busy')))
+            listing.seek(0)
+            listing.write(b'[{')
+            listing.flush()
+            with self.assertRaisesRegex(ValueError, '目录清单'):
+                read(self.lib, listing, 10240, lambda _: True)
 
     def test_native_cloud_accounting_keeps_partial_appended_records(self):
         with tempfile.TemporaryDirectory() as temp:

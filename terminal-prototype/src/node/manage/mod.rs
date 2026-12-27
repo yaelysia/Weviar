@@ -1,5 +1,6 @@
 //! The receiving node validates its own identity before dispatch. Requests
 //! forwarded through the controller are bound to the current pairing.
+use weviar_core::identity::hex_id as valid_id;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs::File;
@@ -58,90 +59,105 @@ fn fields(v: &Value, keys: &[&str]) -> bool {
     v.as_object()
         .is_some_and(|m| m.len() == keys.len() && keys.iter().all(|k| m.contains_key(*k)))
 }
-fn arguments(action: &str, params: &Value) -> Result<()> {
-    let keys: &[&str] = match action {
-        "update-provider-catalog" if params.get("version").is_some() => &["version"],
-        "status"
-        | "update-check"
-        | "update-provider-catalog"
-        | "restart"
-        | "resources"
-        | "cloud-summary"
-        | "transfer-list"
-        | "task-management-list"
-        | "agent-info"
-        | "agent-refresh"
-        | "environment"
-        | "environment-refresh"
-        | "power-info"
-        | "codex-limits"
-        | "network"
-        | "config"
-        | "terminal-list"
-        | "terminal-new" => &[],
-        "external-tools-list" => &["query", "cursor", "limit"],
-        "external-tools-put" if params.get("reconfirm").is_some() => &["revision","tool","reconfirm"],
-        "external-tools-put" => &["revision", "tool"],
-        "external-tools-remove" => &["revision", "id"],
-        "storage-mkdir" => &["parent", "name"],
-        "cloud-catalog" => &["refresh"],
-        "cloud-route" => &["owner","remote","revision","request"],
-        "wsl-read" => &["owner","request"],
-        "transfer-prepare" | "transfer-submit" => &["submission"],
-        "transfer-receipt" => &["request_id","origin","executor"],
-        "resource-reserve" if params.get("proof_only").is_some() => &["executor","owner","request_id","scopes","proof_only"],
-        "resource-reserve" => &["executor","owner","request_id","scopes"],
-        "resource-confirm" => &["executor","owner","grant"],
-        "resource-release" => &["executor","owner","grant","cancel"],
-        "rename" => &["name"],
-        "update-install" => &["version"],
-        "update-provider-submit" => &["recipient","version","request_id"],
-        "update-provider-status" => &["request_id"],
-        "update-stage-prepare" | "update-stage-install" | "update-stage-status" => &["request"],
-        "cloud-capacity" => &["remote", "refresh"],
-        "cloud-policy" => &["remote", "policy"],
-        "logs" => &["kind"],
+// Both ends enforce the same exact field set. Publication is a separate
+// decision from authorization: a read such as a refresh can change the panel.
+enum Publication { Quiet, Refresh }
+
+fn contract(action: &str, params: &Value) -> Result<(&'static [&'static str], Publication)> {
+    use Publication::*;
+    let rule: (&'static [&'static str], Publication) = match action {
+        "update-provider-catalog" if params.get("version").is_some() => (&["version"], Quiet),
+        "cloud-summary" | "update-check" | "restart" | "resources" | "agent-refresh"
+        | "environment-refresh" | "power-info" | "network" | "config" | "terminal-list"
+        | "terminal-new" | "legacy-mesh-status" => (&[], Refresh),
+        "status" | "update-provider-catalog" | "transfer-list" | "task-management-list" | "agent-info" | "environment"
+        | "codex-limits" => (&[], Quiet),
+        "external-tools-list" => (&["query", "cursor", "limit"], Quiet),
+        "external-tools-put" if params.get("reconfirm").is_some() => (&["revision", "tool", "reconfirm"], Refresh),
+        "external-tools-put" => (&["revision", "tool"], Refresh),
+        "external-tools-remove" => (&["revision", "id"], Refresh),
+        "storage-mkdir" => (&["parent", "name"], Refresh),
+        "cloud-catalog" => (&["refresh"], Quiet),
+        "cloud-route" => (&["owner", "remote", "revision", "request"], match params["request"]["action"].as_str() {
+            Some("storage-browse" | "storage-file-info" | "storage-file-read" | "storage-cloud-capacity") => Quiet,
+            _ => Refresh,
+        }),
+        "wsl-read" => (&["owner", "request"], Quiet),
+        "transfer-prepare" | "transfer-submit" => (&["submission"], Refresh),
+        "transfer-receipt" => (&["request_id", "origin", "executor"], Refresh),
+        "resource-reserve" if params.get("proof_only").is_some() =>
+            (&["executor", "owner", "request_id", "scopes", "proof_only"], Refresh),
+        "resource-reserve" => (&["executor", "owner", "request_id", "scopes"], Refresh),
+        "resource-confirm" => (&["executor", "owner", "grant"], Refresh),
+        "resource-release" => (&["executor", "owner", "grant", "cancel"], Refresh),
+        "rename" => (&["name"], Refresh),
+        "update-install" => (&["version"], Refresh),
+        "update-provider-submit" => (&["recipient", "version", "request_id"], Refresh),
+        "update-provider-status" => (&["request_id"], Quiet),
+        "update-stage-prepare" | "update-stage-install" => (&["request"], Refresh),
+        "update-stage-status" => (&["request"], Quiet),
+        "cloud-capacity" => (&["remote", "refresh"], Quiet),
+        "cloud-policy" => (&["remote", "policy"], Refresh),
+        "logs" => (&["kind"], Quiet),
         // Task identity was added in D5 as an optional extension. Keep the
         // original exact parameter contract for callers with legacy task
         // references (including standalone nodes that have never joined).
-        "transfer-log" | "transfer-cancel" | "transfer-get" if params.get("owner").is_some() => &["job","owner"],
-        "transfer-log" | "transfer-cancel" | "transfer-get" => &["job"],
-        "transfer-results" if params.get("owner").is_some() => &["job","offset","owner"],
-        "transfer-results" => &["job","offset"],
-        "task-management-get" | "task-management-log" => &["category","job"],
-        "project-agent-sessions" => &["project_id", "agent"],
-        "project-codex-submit" => &["project", "arguments"],
-        "project-claude-open" => &["project", "session", "request_id"],
+        "transfer-log" | "transfer-cancel" | "transfer-get" if params.get("owner").is_some() =>
+            (&["job", "owner"], if action == "transfer-cancel" { Refresh } else { Quiet }),
+        "transfer-log" | "transfer-cancel" | "transfer-get" =>
+            (&["job"], if action == "transfer-cancel" { Refresh } else { Quiet }),
+        "transfer-results" if params.get("owner").is_some() => (&["job", "offset", "owner"], Quiet),
+        "transfer-results" => (&["job", "offset"], Quiet),
+        "task-management-get" | "task-management-log" => (&["category", "job"], Quiet),
+        "project-agent-sessions" => (&["project_id", "agent"], Quiet),
+        "project-codex-submit" => (&["project", "arguments"], Refresh),
+        "project-claude-open" => (&["project", "session", "request_id"], Refresh),
         "project-agent-open" if params["agent"]=="codex" && params.get("write").is_some() =>
-            &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory","write"],
+            (&["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory", "write"], Refresh),
         "project-agent-open" if params.get("working_directory").is_some() =>
-            &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"],
-        "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
-        "github-owner" => &["operation", "arguments"],
-        "ai-inference" => &["payload","signature"],
-        "codex-history" | "codex-sessions" | "codex-models" | "codex-submit" => &["arguments"],
-        "codex-task-list" => &["limit","cursor"],
-        "codex-task-progress" => &["id"],
-        "agent-workspace" if params["view"]=="files" && params.get("query").is_some() => &["workspace","view","query","offset"],
-        "agent-workspace" => &["workspace","view"],
-        "codex-task-get" | "codex-task-cancel" => &["id"],
-        "codex-task-respond" => &["id", "request_id", "answers"],
-        "agent-install" => &["agent"],
-        "agent-cli" => &["agent", "mode"],
-        "process-list" | "process-refresh" => &["query"],
-        "process-terminate" => &["pid", "identity"],
-        "power-action" => &["action"],
-        "power-wake" => &["mac", "broadcast"],
-        "network-check" => &["peer"],
-        "pair-save" => &["peer", "ssh_user", "name", "connection"],
-        "pair-forget" => &["peer", "connection"],
-        "directory-retirements" => &["retired"],
-        "legacy-mesh-status" => &[],
-        "legacy-mesh-offer" => &["domain","endpoint","key"],
-        "receiver-port" => &["port"],
-        "terminal-close" => &["session_id"],
+            (&["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"], Refresh),
+        "project-agent-open" => (&["project_id", "agent", "main_directory", "session", "task", "request_id"], Refresh),
+        "github-owner" => (&["operation", "arguments"], match params["operation"].as_str() {
+            Some("receiver_status" | "list" | "get" | "events") => Quiet,
+            _ => Refresh,
+        }),
+        "ai-inference" => (&["payload", "signature"], Refresh),
+        "codex-history" | "codex-sessions" | "codex-models" => (&["arguments"], Quiet),
+        "codex-submit" => (&["arguments"], Refresh),
+        "codex-task-list" => (&["limit", "cursor"], Quiet),
+        "codex-task-progress" => (&["id"], Quiet),
+        "agent-workspace" if params["view"]=="files" && params.get("query").is_some() =>
+            (&["workspace", "view", "query", "offset"], Quiet),
+        "agent-workspace" => (&["workspace", "view"], Quiet),
+        "codex-task-get" => (&["id"], Quiet),
+        "codex-task-cancel" => (&["id"], Refresh),
+        "codex-task-respond" => (&["id", "request_id", "answers"], Refresh),
+        "agent-install" => (&["agent"], Refresh),
+        "agent-cli" => (&["agent", "mode"], Refresh),
+        "process-list" => (&["query"], Quiet),
+        "process-refresh" => (&["query"], Refresh),
+        "process-terminate" => (&["pid", "identity"], Refresh),
+        "power-action" => (&["action"], Refresh),
+        "power-wake" => (&["mac", "broadcast"], Refresh),
+        "network-check" => (&["peer"], Refresh),
+        "pair-save" => (&["peer", "ssh_user", "name", "connection"], Refresh),
+        "pair-forget" => (&["peer", "connection"], Refresh),
+        "directory-retirements" => (&["retired"], Refresh),
+        "legacy-mesh-offer" => (&["domain", "endpoint", "key"], Refresh),
+        "receiver-port" => (&["port"], Refresh),
+        "terminal-close" => (&["session_id"], Refresh),
         _ => bail!("未知节点管理操作。"),
     };
+    Ok(rule)
+}
+
+pub(super) fn refresh_panel(req: &Value) -> bool {
+    let action = req["operation"].as_str().unwrap_or_default();
+    matches!(contract(action, &req["params"]), Ok((_, Publication::Refresh)))
+}
+
+fn arguments(action: &str, params: &Value) -> Result<()> {
+    let (keys, _) = contract(action, params)?;
     ensure!(fields(params, keys), "节点管理参数不匹配。");
     if matches!(action,"transfer-log"|"transfer-cancel"|"transfer-get"|"transfer-results"){
         if let Some(owner)=params.get("owner"){
@@ -214,10 +230,10 @@ pub fn invoke(
     params: &Value,
     pairing: &Value,
 ) -> Result<Value> {
-    arguments(action, params)?;
     if id == "local" {
         return execute(h, action, params);
     }
+    arguments(action, params)?;
     let (peer, current) = h
         .manage_peer(id)?
         .context("目标设备尚未授权访问或未公布远程管理能力，请探测或升级。")?;
@@ -309,12 +325,6 @@ pub fn invoke(
         });
     }
     bail!("目标节点缺少账户验证管理中继，请升级后重新探测。")
-}
-fn valid_id(id: &str, len: usize) -> bool {
-    id.len() == len
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn wake(params: &Value) -> Result<Value> {
     let mac = text(params, "mac")?;
@@ -716,6 +726,20 @@ mod tests {
         req["account"] = "".into();
         assert!(target_request(&host, &req).is_err());
     }
+    #[test]
+    fn only_refresh_changing_operations_after_success() {
+        let changes = |op, params| refresh_panel(&json!({"operation":op,"params":params}));
+        for (get, change) in [("transfer-get","transfer-cancel"), ("process-list","process-refresh"),
+                              ("codex-history","codex-submit"), ("update-stage-status","update-stage-install")] {
+            assert!(!changes(get, json!({})));
+            assert!(changes(change, json!({})));
+        }
+        assert!(!changes("cloud-route", json!({"request":{"action":"storage-file-read"}})));
+        assert!(changes("cloud-route", json!({"request":{"action":"storage-cloud-policy"}})));
+        assert!(!changes("github-owner", json!({"operation":"events"})));
+        assert!(changes("github-owner", json!({"operation":"watch"})));
+    }
+
     #[test]
     fn transfer_arguments_accept_legacy_and_bound_shapes_only() {
         let id="a".repeat(32);

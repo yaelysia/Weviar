@@ -33,7 +33,6 @@ def leased(path):
 
 
 def external_ssh():
-    import fcntl
     # Rclone must still see a subsystem request, rather than an arbitrary
     # command. The test substitutes the fixed server for the SSH transport.
     if sys.argv[2:] != ["-s", "sftp"]:
@@ -41,10 +40,18 @@ def external_ssh():
     base = Path(os.environ["WEVIA_D0_SESSIONS"])
     folder = base / uuid.uuid4().hex
     folder.mkdir()
+    return serve_sftp(folder)
+
+
+def serve_sftp(folder):
+    # The two transports have different handshakes but use the same native
+    # launch protocol. On Unix the server must inherit the exclusive lease.
     nonce = uuid.uuid4().hex
     record = folder / f"writer-{nonce}.json"
     ready = folder / f"writer-{nonce}.ready"
-    lease = folder / f"writer-{nonce}.lease"
+    unix = os.name == "posix"
+    log_path = folder / (f"writer-{nonce}.lease" if unix else "server.log")
+    timeout = 5 if unix else 10
 
     def persist(value):
         temp = record.with_suffix(".tmp")
@@ -52,8 +59,10 @@ def external_ssh():
         temp.replace(record)
 
     persist({"nonce": nonce, "stage": "prepared"})
-    with lease.open("a+b") as log:
-        fcntl.flock(log, fcntl.LOCK_EX)
+    with log_path.open("a+b" if unix else "ab") as log:
+        if unix:
+            import fcntl
+            fcntl.flock(log, fcntl.LOCK_EX)
         child = subprocess.Popen(
             [os.environ["WEVIA_TEST_BINARY"], "__storage-exec", str(folder),
              nonce, "pipe", os.environ["WEVIA_D0_SFTP"]],
@@ -64,24 +73,49 @@ def external_ssh():
     try:
         wait_until(ready.is_file, 5)
         identity = json.loads(ready.read_bytes())
-        assert identity["nonce"] == nonce and identity["pid"] == child.pid
+        if identity["nonce"] != nonce or identity["pid"] != child.pid:
+            raise AssertionError("Ready record does not match the native launcher")
         persist({"nonce": nonce, "stage": "armed", "identity": identity})
         child.stdin.write(nonce.encode("ascii"))
         child.stdin.flush()
-        while True:
-            data = os.read(0, 65536)
-            if not data:
-                break
+        # read1 also returns bytes buffered along with the Windows handshake.
+        while data := sys.stdin.buffer.read1(65536):
             child.stdin.write(data)
             child.stdin.flush()
         child.stdin.close()
-        return child.wait(timeout=5)
+        return child.wait(timeout=timeout)
     except BrokenPipeError:
-        return child.wait(timeout=5)
+        return child.wait(timeout=timeout)
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=timeout)
+
+
+def sftp_env(root, native, server, external):
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")},
+            "WEVIA_TEST_BINARY": str(native), "WEVIA_D0_SESSIONS": str(root / "sessions"),
+            "WEVIA_D0_SFTP": str(server), "WEVIA_D0_ROOT": str(root),
+            "RCLONE_CONFIG_D0_TYPE": "sftp", "RCLONE_CONFIG_D0_SSH": external,
+            "RCLONE_CONFIG_D0_SHELL_TYPE": "none", "RCLONE_CONFIG_D0_DISABLE_HASHCHECK": "true"}
+
+
+def check_roundtrip(test, root, rclone, env, payload, target, *, config=os.devnull, timeout=25):
+    def copy(src, dst):
+        result = subprocess.run(
+            [str(rclone), "copyto", str(src), str(dst), "--config", str(config),
+             "--transfers", "1", "--checkers", "1", "--retries", "1",
+             "--low-level-retries", "1", "--immutable"],
+            env=env, timeout=timeout, capture_output=True,
+        )
+        test.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+    source, received = root / "source.bin", root / "received.bin"
+    source.write_bytes(payload)
+    copy(source, target)
+    test.assertEqual((root / "remote/data.bin").read_bytes(), payload)
+    copy(target, received)
+    test.assertEqual(received.read_bytes(), payload)
 
 
 @unittest.skipUnless(os.name == "posix" and os.environ.get("WEVIA_TEST_PAIRED_RCLONE"),
@@ -102,32 +136,10 @@ class DispatchD0Test(unittest.TestCase):
             remote.mkdir()
             alias = root / "alias"
             alias.symlink_to(remote, target_is_directory=True)
-            source = root / "source.bin"
-            payload = bytes(range(256)) * 257
-            source.write_bytes(payload)
             adapter = [sys.executable, "-B", str(Path(__file__).resolve()), "--ssh"]
             external = " ".join('"' + a.replace('"', '""') + '"' for a in adapter)
-            env = {**{k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")},
-                   "WEVIA_TEST_BINARY": str(native), "WEVIA_D0_SESSIONS": str(sessions),
-                   "WEVIA_D0_SFTP": str(server), "WEVIA_D0_ROOT": str(root),
-                   "RCLONE_CONFIG_D0_TYPE": "sftp", "RCLONE_CONFIG_D0_SSH": external,
-                   "RCLONE_CONFIG_D0_SHELL_TYPE": "none",
-                   "RCLONE_CONFIG_D0_DISABLE_HASHCHECK": "true"}
-            def copy(src, dst):
-                result = subprocess.run(
-                    [str(rclone), "copyto", str(src), str(dst), "--config", os.devnull,
-                     "--transfers", "1", "--checkers", "1", "--retries", "1",
-                     "--low-level-retries", "1", "--immutable"],
-                    env=env, timeout=25, capture_output=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-
-            target = "d0:" + str(alias / "data.bin")
-            copy(source, target)
-            self.assertEqual((remote / "data.bin").read_bytes(), payload)
-            output = root / "received.bin"
-            copy(target, output)
-            self.assertEqual(output.read_bytes(), payload)
+            env = sftp_env(root, native, server, external)
+            check_roundtrip(self, root, rclone, env, bytes(range(256)) * 257, "d0:" + str(alias / "data.bin"))
             files = list(sessions.glob("*/writer-*.lease"))
             self.assertTrue(files, "Rclone never used the external adapter")
             wait_until(lambda: not any(leased(p) for p in files))
@@ -218,43 +230,7 @@ def windows_forward_fixture():
                     "-in",str(message),"-sigfile",str(sig)],check=True,capture_output=True)
     sys.stdout.buffer.write(b"OK")
     sys.stdout.buffer.flush()
-    nonce = uuid.uuid4().hex
-    record = folder / f"writer-{nonce}.json"
-    ready = folder / f"writer-{nonce}.ready"
-
-    def persist(value):
-        temp = record.with_suffix(".tmp")
-        temp.write_text(json.dumps(value), encoding="utf-8")
-        temp.replace(record)
-
-    persist({"nonce": nonce, "stage": "prepared"})
-    with (folder / "server.log").open("ab") as log:
-        child = subprocess.Popen(
-            [os.environ["WEVIA_TEST_BINARY"], "__storage-exec", str(folder),
-             nonce, "pipe", os.environ["WEVIA_D0_SFTP"]],
-            stdin=subprocess.PIPE, stdout=sys.stdout.buffer, stderr=log,
-            cwd=os.environ["WEVIA_D0_ROOT"],
-        )
-        try:
-            wait_until(ready.is_file, 5)
-            identity = json.loads(ready.read_bytes())
-            persist({"nonce": nonce, "stage": "armed", "identity": identity})
-            child.stdin.write(nonce.encode("ascii"))
-            child.stdin.flush()
-            while True:
-                data = sys.stdin.buffer.read1(65536)
-                if not data:
-                    break
-                child.stdin.write(data)
-                child.stdin.flush()
-            child.stdin.close()
-            return child.wait(timeout=10)
-        except BrokenPipeError:
-            return child.wait(timeout=10)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=10)
+    return serve_sftp(folder)
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("WEVIA_TEST_LIFETIME_RCLONE"),
@@ -273,23 +249,19 @@ class WindowsNativeStreamTest(unittest.TestCase):
             sessions.mkdir()
             remote = root / "remote"
             remote.mkdir()
-            source = root / "source.bin"
-            received = root / "received.bin"
             # Multiple SFTP request/response windows, including NUL and
             # non-UTF8 bytes. A one-shot stdin/EOF relay cannot pass this.
             payload = bytes(range(256)) * 8193
-            source.write_bytes(payload)
             grant = uuid.uuid4().hex
             executor_state=root/"executor"
             executor_state.mkdir()
-            git=shutil.which("git")
-            candidates=[shutil.which("openssl")]
-            roots=[Path(os.environ.get("ProgramFiles",r"C:\Program Files"))/"Git"]
+            git = shutil.which("git")
+            roots = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git"]
             if git:
                 roots.extend(Path(git).resolve().parents)
-            for root in roots:
-                candidates.extend(str(root/name) for name in ("usr/bin/openssl.exe","mingw64/bin/openssl.exe"))
-            openssl=next((str(p) for p in candidates if p and Path(p).is_file()),None)
+            openssl = shutil.which("openssl") or next(
+                (str(exe) for base in roots for exe in (base / "usr/bin/openssl.exe", base / "mingw64/bin/openssl.exe")
+                 if exe.is_file()), None)
             self.assertIsNotNone(openssl,"OpenSSL from Git for Windows is required for the synthetic signing peer")
             signer=root/"fixture-signer.der"
             signer.write_bytes(bytes.fromhex("302e020100300506032b657004220420")+bytes(range(1,33)))
@@ -308,32 +280,15 @@ class WindowsNativeStreamTest(unittest.TestCase):
             })
             external = f'"{native.as_posix()}" __storage-ssh {config}'
             env = {
-                **{k:v for k,v in os.environ.items() if not k.startswith("RCLONE_")},
-                "WEVIA_TEST_BINARY": str(native), "WEVIA_D0_GRANT": grant,
+                **sftp_env(root, native, server, external),
+                "WEVIA_D0_GRANT": grant,
                 "WEVIA_D0_OPENSSL":openssl,"WEVIA_D0_SIGNER":str(signer),
                 "WEVIA_D0_EXECUTOR_STATE":str(executor_state),
-                "WEVIA_D0_SESSIONS": str(sessions), "WEVIA_D0_ROOT": str(root),
-                "WEVIA_D0_SFTP": str(server), "RCLONE_CONFIG_D0_TYPE": "sftp",
-                "RCLONE_CONFIG_D0_SSH": external, "RCLONE_CONFIG_D0_SHELL_TYPE": "none",
-                "RCLONE_CONFIG_D0_DISABLE_HASHCHECK": "true",
             }
             target = "d0:/" + (remote / "data.bin").as_posix()
             empty_config = root / "rclone.conf"
             empty_config.touch()
-
-            def copy(src, dst):
-                result = subprocess.run(
-                    [str(rclone), "copyto", str(src), str(dst), "--config", str(empty_config),
-                     "--transfers", "1", "--checkers", "1", "--retries", "1",
-                     "--low-level-retries", "1", "--immutable"],
-                    env=env, timeout=45, capture_output=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-
-            copy(source, target)
-            self.assertEqual((remote / "data.bin").read_bytes(), payload)
-            copy(target, received)
-            self.assertEqual(received.read_bytes(), payload)
+            check_roundtrip(self, root, rclone, env, payload, target, config=empty_config, timeout=45)
             self.assertTrue(list(sessions.glob("*/writer-*.ready")), "native launch gate did not run")
 
 if __name__ == "__main__":

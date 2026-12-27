@@ -1,10 +1,6 @@
 """Versioned validation inputs with per-worker, copy-on-write mount views."""
 from contextlib import contextmanager
 from pathlib import Path
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import hashlib
 import json
 import os
@@ -13,6 +9,7 @@ import subprocess
 import tempfile
 
 import bridge
+from wevia_platform import fcntl
 
 
 def metadata(root):

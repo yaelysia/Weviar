@@ -124,7 +124,7 @@ impl PanelHost {
     pub(super) fn inspect(&self, name: &str, args: &Value) -> Result<Value> {
         let device = args["device"].as_str().context("缺少目标设备")?;
         let row = target(
-            &mcp::snapshot(&self.node)?,
+            &operations::snapshot(&self.node)?,
             device,
             self.allowed_read("device.directory.list"),
         )?;
@@ -257,9 +257,7 @@ impl PanelHost {
                 &row,
                 cap(c["provider"].as_str().context("缺少 Agent 类型")?)?,
             );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
+        let now = std::time::UNIX_EPOCH.elapsed()?.as_secs();
         if !ready && c["until"].as_u64().is_some_and(|t| t > now) {
             return Ok(None);
         }

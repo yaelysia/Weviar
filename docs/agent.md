@@ -44,7 +44,7 @@
 
 ## 设备、存储与项目
 
-- **设备选择**。`local` 指 MCP 接入节点。通过 `list_devices` 和 `get_device_status` 取得实际设备标识、成员状态和连接代次。远端写操作携带该设备当前的 `connection`。参数中的设备可填显示名称或 ID 前缀（至少 8 位），`connection` 可填精简列表给出的 12 位前缀。[统一入口](../terminal-prototype/src/node/service/mcp.rs)先换成完整标识再执行，不能唯一确定时拒绝，过期前缀按旧代次拒绝。成员创建、接纳、退出和退役由节点面板办理。
+- **设备选择**。`local` 指 MCP 接入节点。通过 `list_devices` 和 `get_device_status` 取得实际设备标识、成员状态和连接代次。远端写操作携带该设备当前的 `connection`。参数中的设备可填显示名称或 ID 前缀（至少 8 位），`connection` 可填精简列表给出的 12 位前缀。[统一入口](../terminal-prototype/src/node/service/operations/directory.rs)先换成完整标识再执行，不能唯一确定时拒绝，过期前缀按旧代次拒绝。成员创建、接纳、退出和退役由节点面板办理。
 - **存储**。通过 `list_storage_sources` 获取来源，再用 `browse_files` 浏览。复制应保留返回的位置、当前连接和对象标识。保留 `copy_files` 返回的完整 `task`，按其 `owner_device` 和账户查询、取消。远端派单时任务归实际执行节点，云盘额度与凭据归持有配置的账户。详见[存储指南](../skills/weviar/references/storage.md)。
 - **项目**。用 `list_projects` 和 `get_project_workspace` 读取有效的目录登记。目录登记绑定成员的入域代次，设备离线时仍可保留。启动项目 Agent 时使用执行设备上的主目录，其他成员目录通过该项目返回的存储位置访问。变更目录登记会更新项目定义，磁盘文件由目录所属设备保管。
 
@@ -78,6 +78,7 @@ Codex 新建、续接或分叉会执行模型轮次。普通持久派单保留�
 - **复制启动**。任务编号在第一项检查前就已确定。45 秒内没检查完时，`copy_files` 先返回 `lifecycle="preparing"` 的任务，接入节点继续检查和提交。没能启动的原因写在原任务里，复制开始后 `get_task` 改为返回实际执行节点的记录。准备期间可以取消。接入节点中途重启时，按派单回执和本机任务判断复制是否已经开始，不自动重新提交。
 - **完成通知**。`start_background_command` 和 `copy_files` 的 `notify_session` 填接入节点上的 Claude 会话 ID。任务结束后，命令的退出码、耗时和输出末尾，或复制的结果、耗时和失败原因，进入该会话的通知队列，与 GitHub 事件使用同一套排队、确认和核对流程。登记保存在接入节点，两端重启后继续等待。
 - **任务跟进**。保存受理时返回的任务引用，用 `list_tasks`、`get_task`、`get_task_output` 和 `cancel_task` 访问原所有者。终端会话、后台命令、原生 Agent 会话及任务各有生命周期。连接失效时重新确认身份和状态，未知写入结果先查询原任务。
+- **任务分页**。命令、Codex 与 GitHub 监听沿用所属账户的分页结果。复制与管理任务由接入节点在原所有者的列表上分页。按返回的 `next_cursor` 继续，值为 `null` 时结束。不要用列表序号替代任务引用。GitHub 监听输出是 `events`，不接受文本或 Base64 格式。
 - **事件监听**。GitHub 事件使用执行账户已配置的 Webhook 接收器。凭项目和原生会话 ID 即可登记，无需打开控制台。持续通知在原会话有可用的投递通道时送达，否则排队。监听返回任务引用，可查询事件与投递状态或取消后续监听。Webhook 签名密钥由接收节点账户配置。
 
 操作步骤和参数示例见 [weviar Skill](../skills/weviar/SKILL.md) 及其参考指南。安装、入域和面板操作见[节点使用说明](../NODE-README.md)。
@@ -100,6 +101,7 @@ Claude Code 检测会同时检查控制台 Python 能否读取原生历史。缺
 
 ## 开发参考
 
-- [原生能力定义](../terminal-prototype/src/capabilities/)按操作声明 ID、直接工具、读写和破坏性标记。[共享声明](../terminal-prototype/src/capabilities/shared.json)中的 `profile` 只复用范围、标签和依赖能力，不能授予访问权限。`schema.required` 按原顺序列出必填字段，`schema.optional` 引入可选的共享字段；类型从 `parameters` 取，语义不同或操作专有的字段在本条 `properties` 定义（未列为必填即为可选）。[构建入口](../terminal-prototype/build.rs)将顶层对象封闭并展开字段，不改嵌套约束。运行时只读展开结果，继续注入组件账户和连接字段。[节点执行适配](../terminal-prototype/src/node/service/mcp/)仍负责实际管理、存储和项目的验证。
+- [原生能力目录](../terminal-prototype/src/capabilities/)中，每个静态操作声明 ID 和一个 `effect`。`read` 是只读，`write` 会改变状态，`destructive` 还需提示破坏性。三者互斥。MCP 注解、中控授权和面板更新判断复用该声明。组件使用的 HTTP 方法单独指定，部分只读查询也使用 POST。范围、标签、依赖能力、共用检索词和结果类型可从 [共享声明](../terminal-prototype/src/capabilities/shared.json)的 `profiles` 取。Claude 组件操作未列 `keywords` 时，索引动作名（下划线换空格）与描述的首句。特殊别名直接列全。
+- `schema` 可直接写 `inputs` 中的组名，例如 `device`。需要额外参数时用 `base` 组合一组或多组字段。必填项按组的声明次序排列，随后是本操作的 `required`。顶层的 `required` 和 `optional` 按名称引用 `parameters`，专有字段写在 `properties`。嵌套对象、数组元素和 `anyOf` 分支也能复用定义。文件消息和文件位置引用同一个 `object_ref`。任务引用只共享原设备、任务 ID 和管理类别，执行账户与成员字段的要求按操作分别保留。[构建脚本](../terminal-prototype/build.rs)拒绝未知组、循环引用、重复的顶层参数与覆盖共享属性，展开后生成封闭对象，运行时不解析引用。调用方账户与连接字段仍由目录注入，[节点执行适配](../terminal-prototype/src/node/service/operations/)负责实际权限校验。
 - [共用 MCP 工具定义](../wevia-mcp-tools.json)提供检索、描述和通用调用的 Schema。[Claude 兼容能力定义](../wevia-capabilities.json)保留现有专项入口。
 - [项目 Agent 回归](../tests/test_project_agents_mcp.py)、[原生 HTTP 回归](../tests/test_native_http.py)和 [Skill 安装回归](../tests/test_skill_references.py)覆盖接口和兼容性。[工程指引](../AGENTS.md)记录构建与发行方式。

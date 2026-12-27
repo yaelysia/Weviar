@@ -2,11 +2,8 @@ use super::*;
 use weviar_core::identity::hash;
 use serde_json::json;
 
-fn key(seed:u8)->String {
-    let mut bytes=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-    bytes.extend([seed;32]);
-    format!("ssh-ed25519 {}",STANDARD.encode(bytes))
-}
+use super::fixture::key;
+
 fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
     let incarnation=hex(&[generation;16]);
     let member=if current_profile(state).unwrap().is_some_and(|p|p.incarnation!=incarnation) {
@@ -25,10 +22,24 @@ fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
     p
 }
 
+fn first_member(endpoint: u8) -> (tempfile::TempDir, Profile) {
+    let state = tempfile::tempdir().unwrap();
+    let profile = participant(state.path(), endpoint, 1);
+    (state, profile)
+}
+
+fn join(issuer: &tempfile::TempDir, state: &tempfile::TempDir, profile: &Profile) {
+    admit(issuer.path(), profile).unwrap();
+    adopt(state.path(), &export(issuer.path()).unwrap(), profile).unwrap();
+}
+
+fn receive(state: &tempfile::TempDir, from: &tempfile::TempDir) {
+    merge(state.path(), &export(from.path()).unwrap()).unwrap();
+}
+
 #[test]
 fn wire_snapshot_preserves_v1_digest_and_shares_the_encoded_value() {
-    let a = tempfile::tempdir().unwrap();
-    let p = participant(a.path(), 9, 1);
+    let (a, p) = first_member(9);
     create(a.path(), &p).unwrap();
     let proof = decode(&export(a.path()).unwrap()).unwrap();
     let old_value = serde_json::to_value(&proof).unwrap();
@@ -49,10 +60,7 @@ fn wire_snapshot_preserves_v1_digest_and_shares_the_encoded_value() {
 
 #[test]
 fn cached_roster_allows_atomic_replacement_and_reads_the_new_proof() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let pa = participant(a.path(), 10, 1);
-    let pb = participant(b.path(), 20, 1);
+    let [(a, pa), (b, pb)] = [10, 20].map(first_member);
     seed(a.path(), &pa).unwrap();
     seed(b.path(), &pb).unwrap();
 
@@ -73,30 +81,28 @@ fn cached_roster_allows_atomic_replacement_and_reads_the_new_proof() {
 
 #[test]
 fn offline_roster_is_portable_and_old_retirement_does_not_revoke_rejoin() {
-    let a=tempfile::tempdir().unwrap();
-    let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),10,1);
-    let pb=participant(b.path(),20,1);
-    let pc=participant(c.path(),30,1);
+    let [(a, pa), (b, pb), (c, pc)] = [10, 20, 30].map(first_member);
     create(a.path(),&pa).unwrap();
-    admit(a.path(),&pb).unwrap();
-    adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+    join(&a, &b, &pb);
     admit(a.path(),&pc).unwrap();
     let admission=export(a.path()).unwrap();
     adopt(c.path(),&admission,&pc).unwrap();
     // Only B and C are available. No direct SSH trust or original issuer
     // is needed to validate the transferable state.
     assert_eq!(preview(b.path(),&export(c.path()).unwrap()).unwrap().len(),3);
-    merge(b.path(),&export(c.path()).unwrap()).unwrap();
+    receive(&b, &c);
     retire(b.path(),&pc.endpoint,&pc.incarnation).unwrap();
     let withdrawal=removal_proof(b.path(),&pc).unwrap().unwrap();
+    assert!(verify_departure(&withdrawal, &[&pa, &pc], false).unwrap());
+    assert!(!verify_departure(&withdrawal, &[&pa, &pb], false).unwrap());
+    assert!(!verify_departure(&withdrawal, &[&pc], true).unwrap());
     assert!(self_departure_proof(b.path(),&pc).unwrap().is_none());
     merge(c.path(),&withdrawal).unwrap();
     assert!(!active(c.path()).unwrap().contains(&pc));
     merge(c.path(),&admission).unwrap();
     let old_signature=sign(c.path(),b"session").unwrap();
     let new_pc=participant(c.path(),30,2);
+    assert!(!verify_departure(&withdrawal, &[&new_pc], false).unwrap());
     assert_ne!(new_pc.member,pc.member);
     assert!(verify(&new_pc.member,b"session",&old_signature).is_err());
     let mut old_control=new_pc.clone();
@@ -105,54 +111,46 @@ fn offline_roster_is_portable_and_old_retirement_does_not_revoke_rejoin() {
     let mut old_login=new_pc.clone();
     old_login.ssh_access.as_mut().unwrap().public_key=pc.ssh().unwrap().public_key.clone();
     assert!(admission_offer(b.path(),&pb,&old_login).is_err());
-    admit(b.path(),&new_pc).unwrap();
-    adopt(c.path(),&export(b.path()).unwrap(),&new_pc).unwrap();
+    join(&b, &c, &new_pc);
     merge(c.path(),&withdrawal).unwrap();
     assert!(active(c.path()).unwrap().contains(&new_pc));
     assert!(!active(c.path()).unwrap().contains(&pc));
     assert!(retire(b.path(),&new_pc.endpoint,&pc.incarnation).is_ok());
     assert!(active(b.path()).unwrap().contains(&new_pc));
     retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
-    merge(c.path(),&export(b.path()).unwrap()).unwrap();
+    receive(&c, &b);
     assert!(active(c.path()).unwrap().contains(&new_pc));
     assert!(!active(c.path()).unwrap().contains(&pa));
 }
 
 #[test]
 fn provisional_admission_does_not_grant_access_until_committed() {
-    let a=tempfile::tempdir().unwrap();
-    let b=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),1,1);
-    let pb=participant(b.path(),2,1);
+    let [(a, pa), (b, pb)] = [1, 2].map(first_member);
     create(a.path(),&pa).unwrap();
     let before=export(a.path()).unwrap();
     let offer=admission_offer(a.path(),&pa,&pb).unwrap();
     assert_eq!(export(a.path()).unwrap(),before);
     assert!(!active(a.path()).unwrap().contains(&pb));
     adopt(b.path(),&offer,&pb).unwrap();
-    merge(a.path(),&export(b.path()).unwrap()).unwrap();
+    receive(&a, &b);
     assert!(active(a.path()).unwrap().contains(&pb));
     retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
-    merge(a.path(),&export(b.path()).unwrap()).unwrap();
+    receive(&a, &b);
     assert!(admission_offer(a.path(),&pa,&pb).is_err());
 }
 
 #[test]
 fn changed_control_port_reaches_offline_member_and_keeps_key_identity() {
-    let a=tempfile::tempdir().unwrap();
-    let b=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),1,1);
-    let pb=participant(b.path(),2,1);
+    let [(a, pa), (b, pb)] = [1, 2].map(first_member);
     create(a.path(),&pa).unwrap();
-    admit(a.path(),&pb).unwrap();
-    adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+    join(&a, &b, &pb);
     let previous=export(b.path()).unwrap();
     assert!(update_control_port(a.path(),19876).unwrap());
     assert!(!update_control_port(a.path(),19876).unwrap());
     let local=current_profile(a.path()).unwrap().unwrap();
     assert!(local.same_enrollment(&pa));
     assert_eq!(local.ssh().unwrap().control_port,19876);
-    merge(b.path(),&export(a.path()).unwrap()).unwrap();
+    receive(&b, &a);
     merge(a.path(),&previous).unwrap();
     for state in [a.path(),b.path()] {
         let changed=last_profile(state,&pa.endpoint).unwrap().unwrap();
@@ -164,12 +162,7 @@ fn changed_control_port_reaches_offline_member_and_keeps_key_identity() {
 
 #[test]
 fn independent_withdrawals_survive_offline_merge_and_remain_portable() {
-    let a=tempfile::tempdir().unwrap();
-    let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),1,1);
-    let pb=participant(b.path(),2,1);
-    let pc=participant(c.path(),3,1);
+    let [(a, pa), (b, pb), (c, pc)] = [1, 2, 3].map(first_member);
     create(a.path(),&pa).unwrap();
     admit(a.path(),&pb).unwrap();
     admit(a.path(),&pc).unwrap();
@@ -192,12 +185,7 @@ fn independent_withdrawals_survive_offline_merge_and_remain_portable() {
 
 #[test]
 fn ordinary_capacity_preserves_retirement_and_offline_delivery() {
-    let a=tempfile::tempdir().unwrap();
-    let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),1,1);
-    let pb=participant(b.path(),2,1);
-    let pc=participant(c.path(),3,1);
+    let [(a, pa), (b, pb), (_c, pc)] = [1, 2, 3].map(first_member);
     create(a.path(),&pa).unwrap();
     admit(a.path(),&pb).unwrap();
     let mut full=decode(&export(a.path()).unwrap()).unwrap();
@@ -234,22 +222,16 @@ fn ordinary_capacity_preserves_retirement_and_offline_delivery() {
 
 #[test]
 fn conflicting_enrollments_are_visible_for_recovery_without_granting_access() {
-    let a=tempfile::tempdir().unwrap();
-    let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap();
-    let d=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),1,1);
-    let pb=participant(b.path(),2,1);
-    let pc=participant(c.path(),3,1);
+    let [(a, pa), (b, pb), (_c, pc)] = [1, 2, 3].map(first_member);
+    let d = tempfile::tempdir().unwrap();
     let mut pd=participant(d.path(),4,2);
     pd.endpoint=pc.endpoint.clone();
     pd.incarnation=pc.incarnation.clone();
     create(a.path(),&pa).unwrap();
-    admit(a.path(),&pb).unwrap();
-    adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+    join(&a, &b, &pb);
     admit(a.path(),&pc).unwrap();
     admit(b.path(),&pd).unwrap();
-    merge(a.path(),&export(b.path()).unwrap()).unwrap();
+    receive(&a, &b);
     let (_,live,_,conflicts)=roster(a.path()).unwrap().unwrap();
     assert!(conflicts.contains(&pc) && conflicts.contains(&pd));
     assert!(!live.contains(&pc) && !live.contains(&pd));
@@ -274,8 +256,7 @@ fn full_host_key_wire_structure_is_checked_before_pinning() {
 
 #[test]
 fn ended_receipt_only_authenticates_the_withdrawn_generation() {
-    let a=tempfile::tempdir().unwrap();
-    let p=participant(a.path(),1,1);
+    let (a, p) = first_member(1);
     create(a.path(),&p).unwrap();
     assert!(ended_receipt(a.path(),&p.endpoint,&p.member,&p.incarnation).unwrap().is_none());
     retire(a.path(),&p.endpoint,&p.incarnation).unwrap();
@@ -293,8 +274,7 @@ fn ended_receipt_only_authenticates_the_withdrawn_generation() {
 
 #[test]
 fn a_missing_committed_ledger_cannot_reenable_legacy_connections() {
-    let state=tempfile::tempdir().unwrap();
-    let p=participant(state.path(),1,1);
+    let (state, p) = first_member(1);
     assert_eq!(domain(state.path()).unwrap(),None);
     create(state.path(),&p).unwrap();
     fs::remove_file(directory(state.path()).join("ledger.json")).unwrap();
@@ -305,8 +285,7 @@ fn a_missing_committed_ledger_cannot_reenable_legacy_connections() {
 
 #[test]
 fn missing_signing_key_does_not_silently_replace_an_enrolled_identity() {
-    let node=tempfile::tempdir().unwrap();
-    let local=participant(node.path(),1,1);
+    let (node, local) = first_member(1);
     create(node.path(),&local).unwrap();
     fs::remove_file(directory(node.path()).join("member.pk8")).unwrap();
     assert!(local_member(node.path()).is_err());
@@ -317,19 +296,16 @@ fn missing_signing_key_does_not_silently_replace_an_enrolled_identity() {
 
 #[test]
 fn independent_additions_merge_and_unauthorized_state_is_rejected(){
-    let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap();let d=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),1,1);let pb=participant(b.path(),2,1);
-    let pc=participant(c.path(),3,1);let pd=participant(d.path(),4,1);
-    create(a.path(),&pa).unwrap();admit(a.path(),&pb).unwrap();
-    adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+    let [(a, pa), (b, pb), (c, pc), (_d, pd)] = [1, 2, 3, 4].map(first_member);
+    create(a.path(),&pa).unwrap();
+    join(&a, &b, &pb);
     admit(a.path(),&pc).unwrap();admit(b.path(),&pd).unwrap();
     let a_branch=export(a.path()).unwrap();let b_branch=export(b.path()).unwrap();
     merge(a.path(),&b_branch).unwrap();merge(b.path(),&a_branch).unwrap();
     // Different nodes may attest the same roster independently. A final
     // anti-entropy exchange carries those receipts without creating more.
-    merge(a.path(),&export(b.path()).unwrap()).unwrap();
-    merge(b.path(),&export(a.path()).unwrap()).unwrap();
+    receive(&a, &b);
+    receive(&b, &a);
     assert_eq!(export(a.path()).unwrap(),export(b.path()).unwrap());
     assert_eq!(active(b.path()).unwrap().len(),4);
     let mut bad=a_branch;
@@ -347,12 +323,7 @@ fn independent_additions_merge_and_unauthorized_state_is_rejected(){
 
 #[test]
 fn independent_roster_confirmation_survives_retirement_of_the_original_terminal() {
-    let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
-    let e=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
-    let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
-    let pe=participant(e.path(),50,1);
+    let [(a, pa), (b, pb), (c, pc), (d, pd), (_e, pe)] = [10, 20, 30, 40, 50].map(first_member);
     create(a.path(),&pa).unwrap();
     admit(a.path(),&pb).unwrap(); admit(a.path(),&pd).unwrap();
     let old_roster=export(a.path()).unwrap();
@@ -364,7 +335,7 @@ fn independent_roster_confirmation_survives_retirement_of_the_original_terminal(
     admit(c.path(),&pe).unwrap();
     // D independently verified the complete roster with C and E. A can
     // now disappear permanently. B has not yet seen either enrollment.
-    merge(d.path(),&export(c.path()).unwrap()).unwrap();
+    receive(&d, &c);
     let seen_by_d=export(d.path()).unwrap();
     retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
     let withdrawal=export(b.path()).unwrap();
@@ -380,13 +351,10 @@ fn independent_roster_confirmation_survives_retirement_of_the_original_terminal(
 
 #[test]
 fn disconnected_migration_cohorts_converge_through_one_legacy_owner_channel() {
-    let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
-    let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
+    let [(a, pa), (b, pb), (c, pc), (d, pd)] = [10, 20, 30, 40].map(first_member);
     seed(a.path(),&pa).unwrap(); seed(b.path(),&pb).unwrap();
-    admit(a.path(),&pc).unwrap(); adopt(c.path(),&export(a.path()).unwrap(),&pc).unwrap();
-    admit(b.path(),&pd).unwrap(); adopt(d.path(),&export(b.path()).unwrap(),&pd).unwrap();
+    join(&a, &c, &pc);
+    join(&b, &d, &pd);
     // A alone can SSH to B. B returns consent; no SSH from B to A.
     let offer=migration_consent(b.path(),&domain(a.path()).unwrap().unwrap()).unwrap();
     assert!(unify_migration(a.path(),&offer,&pc.endpoint).is_err());
@@ -394,8 +362,8 @@ fn disconnected_migration_cohorts_converge_through_one_legacy_owner_channel() {
     let merged=export(a.path()).unwrap();
     // The bridge endpoints need not be online when C and D meet later.
     merge(b.path(),&merged).unwrap();
-    merge(d.path(),&export(b.path()).unwrap()).unwrap();
-    merge(c.path(),&export(d.path()).unwrap()).unwrap();
+    receive(&d, &b);
+    receive(&c, &d);
     assert_eq!(active(c.path()).unwrap().len(),4);
     assert_eq!(domain(c.path()).unwrap(),domain(d.path()).unwrap());
     retire(d.path(),&pb.endpoint,&pb.incarnation).unwrap();
@@ -410,15 +378,9 @@ fn disconnected_migration_cohorts_converge_through_one_legacy_owner_channel() {
 
 #[test]
 fn late_legacy_union_does_not_block_receiving_a_concurrent_withdrawal() {
-    let a=tempfile::tempdir().unwrap();
-    let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),1,1);
-    let pb=participant(b.path(),2,1);
-    let pc=participant(c.path(),3,1);
+    let [(a, pa), (b, pb), (c, pc)] = [1, 2, 3].map(first_member);
     seed(a.path(),&pa).unwrap();
-    admit(a.path(),&pb).unwrap();
-    adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+    join(&a, &b, &pb);
     seed(c.path(),&pc).unwrap();
     let offer=migration_consent(c.path(),&domain(a.path()).unwrap().unwrap()).unwrap();
     unify_migration(a.path(),&offer,&pc.endpoint).unwrap();
@@ -438,8 +400,7 @@ fn late_legacy_union_does_not_block_receiving_a_concurrent_withdrawal() {
 
 #[test]
 fn unrelated_roots_are_not_authority_and_explicit_domains_do_not_coalesce() {
-    let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
+    let [(a, pa), (b, pb)] = [10, 20].map(first_member);
     create(a.path(),&pa).unwrap(); seed(b.path(),&pb).unwrap();
     assert!(merge(a.path(),&export(b.path()).unwrap()).is_err());
     assert!(merge(b.path(),&export(a.path()).unwrap()).is_err());
@@ -447,7 +408,7 @@ fn unrelated_roots_are_not_authority_and_explicit_domains_do_not_coalesce() {
     let offer=migration_consent(a.path(),&domain(b.path()).unwrap().unwrap()).unwrap();
     unify_migration(b.path(),&offer,&pa.endpoint).unwrap();
     assert_eq!(domain(b.path()).unwrap().unwrap(),original);
-    let c=tempfile::tempdir().unwrap(); let pc=participant(c.path(),30,1);
+    let (c, pc) = first_member(30);
     create(c.path(),&pc).unwrap();
     let offer=migration_consent(c.path(),&original).unwrap();
     assert!(unify_migration(b.path(),&offer,&pc.endpoint).is_err());
@@ -455,19 +416,16 @@ fn unrelated_roots_are_not_authority_and_explicit_domains_do_not_coalesce() {
 
 #[test]
 fn stale_signer_cannot_authorize_after_withdrawal_and_departure_proof_is_scoped(){
-    let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-    let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
-    let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
-    let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
-    create(a.path(),&pa).unwrap();admit(a.path(),&pb).unwrap();
-    adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+    let [(a, pa), (b, pb), (_c, pc), (_d, pd)] = [10, 20, 30, 40].map(first_member);
+    create(a.path(),&pa).unwrap();
+    join(&a, &b, &pb);
     retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
     assert!(export_for(a.path(),&pa,&pb.endpoint,&pb.member,&pb.incarnation).is_err());
     admit(b.path(),&pd).unwrap();
     let before=export(a.path()).unwrap();
     assert!(merge_from_active(a.path(),&export(b.path()).unwrap(),&pb.endpoint,&pb.member,&pb.incarnation).is_err());
     assert_eq!(export(a.path()).unwrap(),before);
-    merge(a.path(),&export(b.path()).unwrap()).unwrap();
+    receive(&a, &b);
     assert!(!active(a.path()).unwrap().contains(&pd));
     admit(a.path(),&pc).unwrap();
     let proof=removal_proof(a.path(),&pb).unwrap().unwrap();
@@ -478,12 +436,9 @@ fn stale_signer_cannot_authorize_after_withdrawal_and_departure_proof_is_scoped(
 #[test]
 fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
     use super::super::projects;
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let (pa, pb) = (participant(a.path(), 1, 1), participant(b.path(), 2, 1));
+    let [(a, pa), (b, pb)] = [1, 2].map(first_member);
     create(a.path(), &pa).unwrap();
-    admit(a.path(), &pb).unwrap();
-    adopt(b.path(), &export(a.path()).unwrap(), &pb).unwrap();
+    join(&a, &b, &pb);
 
     let first = projects::edit(a.path(), "project-create", &json!({
         "name":"工具集","device_id":pa.endpoint,"path":a.path()
@@ -528,10 +483,9 @@ fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
 
     retire(a.path(), &pb.endpoint, &pb.incarnation).unwrap();
     assert!(projects::incorporate(a.path(), &pa, &pb, start.clone()).is_err());
-    merge(b.path(), &export(a.path()).unwrap()).unwrap();
+    receive(&b, &a);
     let replacement = participant(b.path(), 2, 2);
-    admit(a.path(), &replacement).unwrap();
-    adopt(b.path(), &export(a.path()).unwrap(), &replacement).unwrap();
+    join(&a, &b, &replacement);
     let registered = projects::list(a.path(), &[], "本机", None).unwrap();
     let old = registered["projects"][0]["directories"].as_array().unwrap().iter()
         .find(|d| d["device_id"] == replacement.endpoint.as_str()).unwrap();
@@ -546,9 +500,7 @@ fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
 #[test]
 fn project_retries_preserve_identity_and_the_accepted_enrollment() {
     use super::super::projects;
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let (local, remote) = (participant(a.path(), 1, 1), participant(b.path(), 2, 1));
+    let [(a, local), (_b, remote)] = [1, 2].map(first_member);
     create(a.path(), &local).unwrap();
     admit(a.path(), &remote).unwrap();
 
@@ -604,8 +556,7 @@ fn project_retries_preserve_identity_and_the_accepted_enrollment() {
 #[test]
 fn a_project_with_all_concurrently_removed_directories_can_be_repaired_without_revival() {
     use super::super::projects;
-    let (a, b, c) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (pa, pb, pc) = (participant(a.path(), 1, 1), participant(b.path(), 2, 1), participant(c.path(), 3, 1));
+    let [(a, pa), (b, pb), (c, pc)] = [1, 2, 3].map(first_member);
     create(a.path(), &pa).unwrap();
     admit(a.path(), &pb).unwrap();
     admit(a.path(), &pc).unwrap();

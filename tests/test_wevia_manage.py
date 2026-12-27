@@ -160,35 +160,21 @@ class ManagementTest(unittest.TestCase):
 
 
     def test_receiver_http_boundary_and_real_local_routing(self):
-        from http.client import HTTPConnection
-        from threading import Thread
+        from tests.ports import loopback_request, source_node_port
         from contextlib import ExitStack
         with ExitStack() as stack:
-            server = stack.enter_context(wb.NodeServer(('127.0.0.1', 0), wb.Handler))
-            server.node = self.node
-            server.trial_slot = None
-            server.service_actions = lambda: None
-            stack.enter_context(patch.object(wb, 'PORT', server.server_port))
-            worker = Thread(target=server.serve_forever, daemon=True)
-            worker.start()
-            stack.callback(worker.join)
-            stack.callback(server.shutdown)
+            port = stack.enter_context(source_node_port(self.node))
             payload = {'recipient': self.endpoint, 'account': wb.wevia_loopback.account_name(),
                        'operation': 'logs', 'params': {'kind': 'node'}}
             (self.node.state/'nodes.log').write_text('receiver log', encoding='utf-8')
             def request(body=None, path='/api/node-manage', **extra):
-                conn = HTTPConnection('127.0.0.1', server.server_port, timeout=8)
-                try:
-                    if body is None:
-                        conn.request('GET', path, headers=extra)
-                    else:
-                        conn.request('POST', path, json.dumps(body), {
-                            'Content-Type': 'application/json', 'X-Wevia-Management': '1', **extra})
-                    result = conn.getresponse()
-                    self.assertNotIn(self.node.csrf, str(result.headers))
-                    return result.status, json.load(result)
-                finally:
-                    conn.close()
+                if body is None:
+                    status, data, received = loopback_request(port, 'GET', path, headers=extra, timeout=8)
+                else:
+                    headers = {'Content-Type': 'application/json', 'X-Wevia-Management': '1', **extra}
+                    status, data, received = loopback_request(port, 'POST', path, json.dumps(body), headers, timeout=8)
+                self.assertNotIn(self.node.csrf, str(received))
+                return status, json.loads(data)
 
             self.assertEqual(request(payload), (200, {'endpoint': self.endpoint,
                              'result': {'text': 'receiver log', 'truncated': False}}))

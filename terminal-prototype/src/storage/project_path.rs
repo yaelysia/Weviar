@@ -4,7 +4,6 @@ use super::{locations::Location, native, path_names, rclone, runtime::Runtime};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 fn peer_encoding(loc: &Location) -> String {
     let alias = loc
@@ -40,20 +39,16 @@ fn translate_name(exe: &Path, loc: &Location, name: &str, to_display: bool) -> R
         return Ok(name.into());
     }
     ensure!(
-        matches!(path.components().collect::<Vec<_>>().as_slice(), [Component::Normal(n)] if *n == path.as_os_str()),
+        path_names::single_name(path.as_os_str()),
         "此名称不能映射为单个系统路径分量。"
     );
-    if !to_display {
-        let physical = path_names::local_with_encoding(exe, path, encoding)
-            .context("无法解析存储显示名称。")?;
-        let text = physical
-            .to_str()
-            .context("此目录的系统名称无法用文本表示。")?;
-        return Ok(text.into());
-    }
-    let mapped = path_names::cached_mapping(exe, path, &encoding, true, || {
-        encode_name(exe, name, encoding.as_deref())
-    })?;
+    let mapped = if to_display {
+        path_names::cached_mapping(exe, path, &encoding, true, || {
+            encode_name(exe, name, encoding.as_deref())
+        })?
+    } else {
+        path_names::local_with_encoding(exe, path, encoding).context("无法解析存储显示名称。")?
+    };
     mapped.into_os_string().into_string()
         .map_err(|_| anyhow::anyhow!("此目录的系统名称无法用文本表示。"))
 }
@@ -72,20 +67,8 @@ fn encode_name(exe: &Path, name: &str, encoding: Option<&str>) -> Result<PathBuf
             .is_some_and(|e| e.file_name() == name),
         "系统改变了文件夹名称。"
     );
-    let mut cmd = Command::new(exe);
-    cmd.current_dir(temp.path())
-        .env_remove("RCLONE_LOCAL_ENCODING")
-        .env_remove("RCLONE_CONFIG_LOCAL_ENCODING")
-        .args([
-            "lsjson",
-            "--dirs-only",
-            "--config",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        ]);
-    if let Some(enc) = encoding {
-        cmd.args(["--local-encoding", enc]);
-    }
-    let output = crate::node::update::output(cmd.args(["--", "probe"]), 5, 65536)?;
+    let mut cmd = path_names::probe_command(exe, temp.path(), &["lsjson", "--dirs-only"], encoding);
+    let output = crate::node::update::output(cmd.arg("probe"), 5, 65536)?;
     let rows: Vec<Value> = serde_json::from_slice(&output)?;
     let mapped = rows
         .first()

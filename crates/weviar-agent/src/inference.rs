@@ -9,7 +9,7 @@ impl Runtime {
         tools: &[Value],
         cancel: &AtomicBool,
         host: &dyn Host,
-        mut checkpoint: Option<(i64, Value, Value)>,
+        mut checkpoint: Option<(i64, Value, context::Usage)>,
         emit: &mut dyn FnMut(&str),
     ) -> Result<Option<Value>> {
         let mut candidates = host.candidates();
@@ -36,12 +36,12 @@ impl Runtime {
                         return Ok(None);
                     }
                     s["state"] = json!("WaitingModel");
-                    if prepared["compacted"] == true && s["compact_at"] != json!(messages.len()) {
+                    if prepared.compacted && s["compact_at"] != json!(messages.len()) {
                         event(&mut s, "status", "上下文已精简，原始记录保留");
                         s["compact_at"] = json!(messages.len());
                     }
                     s["checkpoint"] = json!({"through":s["messages"].as_array().unwrap().len(),
-                        "estimate":prepared["estimate"],"compacted":prepared["compacted"],"model":config["model"]});
+                        "estimate":prepared.estimate,"compacted":prepared.compacted,"model":config["model"]});
                     inner.jobs.get_mut(id).unwrap().draft.clear();
                     s
                 } else {

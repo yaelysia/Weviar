@@ -18,7 +18,7 @@ import dashboard
 import local_rpc
 import wevia_console as console
 import wevia_loopback
-from tests.ports import free_port
+from tests.ports import console_identity, free_port
 
 
 CREDENTIAL = 'a' * 64
@@ -140,6 +140,24 @@ class ConsoleAuthorizationTest(unittest.TestCase):
         self.assertEqual(len(replies), 1)
         self.assertEqual(replies[0][0], 400)
         self.assertEqual(replies[0][1]['Connection'], 'close')
+
+    def test_node_replies_before_discarding_a_bounded_part_of_a_rejected_post(self):
+        import workbench_node as wb
+        server = SimpleNamespace(node=Mock(csrf='test'))
+        headers = {'Origin': wb.ORIGIN, 'Content-Type': 'application/json'}
+        wire = Wire(request('/api/nodes', method='POST', headers=headers, body=b'x' * 100000))
+        pending = wire.input.read1
+
+        def read_after_response(limit):
+            self.assertIn(b' 403 ', wire.output)
+            self.assertEqual(wire.timeout, 1)
+            return pending(limit)
+
+        wire.input.read1 = Mock(side_effect=read_after_response)
+        with patch.object(wb, 'PORT', PORT), patch.object(wb.Handler, 'log_message'):
+            wb.Handler(wire, ('127.0.0.1', 30000), server)
+        wire.input.read1.assert_called_once_with(65536)
+        server.node.operate.assert_not_called()
 
     def test_origin_and_framing_are_checked_before_mutation(self):
         auth = {'X-Wevia-Console': CREDENTIAL, 'X-Workspace-Token': dashboard.CSRF}
@@ -291,6 +309,19 @@ class ConsoleClientTest(unittest.TestCase):
                     if owned:self.assertEqual(run.call_args.args[0][-1], 'stop')
                     else:run.assert_not_called()
 
+    def test_component_and_codex_send_nothing_to_another_account(self):
+        import codex_owned
+        import wevia_capabilities as caps
+        base = 'http://127.0.0.1:18769'
+        for send, args in [(caps.owner_get, (base, '/health')), (caps.owner_post, (base, '/mcp', {}, {}, 2)),
+                           (codex_owned.mcp, ('list_devices', {}))]:
+            with self.subTest(send=send), patch.object(wevia_loopback, 'HTTPConnection') as connection, \
+                    patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid')):
+                with self.assertRaises(PermissionError):
+                    send(*args)
+                connection.return_value.request.assert_not_called()
+                connection.return_value.close.assert_called_once()
+
     def test_socket_owner_and_leaf_pin_precede_every_http_byte(self):
         with tempfile.TemporaryDirectory() as temporary:
             descriptor = fixture_descriptor(Path(temporary).resolve())
@@ -298,7 +329,7 @@ class ConsoleClientTest(unittest.TestCase):
                 connection = Mock()
                 tls = Mock()
                 tls.wrap_socket.return_value.getpeercert.return_value = b'wrong leaf'
-                with patch.object(console, 'HTTPConnection', return_value=connection), \
+                with patch.object(wevia_loopback, 'HTTPConnection', return_value=connection), \
                         patch.object(console.ssl, 'SSLContext', return_value=tls), \
                         patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid') if failed == 'owner' else None):
                     with self.assertRaises(PermissionError):
@@ -343,7 +374,7 @@ class ConsoleClientTest(unittest.TestCase):
             descriptor = fixture_descriptor(Path(temporary).resolve())
             with patch.object(console, 'is_wsl', return_value=True), \
                     patch.object(local_rpc, 'console_descriptor', return_value=descriptor), \
-                    patch.object(console, 'HTTPConnection') as connection, \
+                    patch.object(wevia_loopback, 'HTTPConnection') as connection, \
                     patch.object(console.sys, 'stdin') as stdin, \
                     patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid')):
                 with self.assertRaises(PermissionError):console.stdio(Path(temporary), legacy_wsl=True)
@@ -392,19 +423,13 @@ class NativeCertificateTest(unittest.TestCase):
         function = self.lib.wevia_console_publish_descriptor
         function.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
         function.restype = ctypes.c_void_p
-        with tempfile.TemporaryDirectory() as temporary, \
-                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
-            state = Path(temporary).resolve()/'state';state.mkdir()
-            identity = console.Identity(state)
-            try:
-                identity.value['port'] = PORT
-                self.assertEqual(console._native_json(self.lib, 'wevia_console_publish_descriptor',
-                    str(identity.path).encode(), json.dumps(identity.value).encode()), {'published': True})
-                found = console._native_json(self.lib, 'wevia_console_read_descriptor', str(state).encode())
-                self.assertEqual(found['instance'], identity.value['instance'])
-                self.assertNotIn('private_key_pem', found)
-            finally:
-                identity.close()
+        with console_identity() as (state, identity):
+            identity.value['port'] = PORT
+            self.assertEqual(console._native_json(self.lib, 'wevia_console_publish_descriptor',
+                str(identity.path).encode(), json.dumps(identity.value).encode()), {'published': True})
+            found = console._native_json(self.lib, 'wevia_console_read_descriptor', str(state).encode())
+            self.assertEqual(found['instance'], identity.value['instance'])
+            self.assertNotIn('private_key_pem', found)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows private file DACL')
     def test_windows_reader_rejects_public_acl_until_republished(self):
@@ -415,10 +440,7 @@ class NativeCertificateTest(unittest.TestCase):
         security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.POINTER(ct.c_void_p), ct.c_void_p)
         security.SetFileSecurityW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.c_void_p)
         kernel.LocalFree.argtypes = (ct.c_void_p,)
-        with tempfile.TemporaryDirectory() as temporary, \
-                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
-            state = Path(temporary).resolve()/'state';state.mkdir()
-            identity = console.Identity(state)
+        with console_identity() as (state, identity):
             descriptor = ct.c_void_p()
             try:
                 identity.publish(PORT)
@@ -431,7 +453,6 @@ class NativeCertificateTest(unittest.TestCase):
                 identity.publish(PORT)
                 self.assertEqual(console.read_descriptor(state)['instance'], identity.value['instance'])
             finally:
-                identity.close()
                 if descriptor:kernel.LocalFree(descriptor)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows private file owner and DACL')
@@ -454,10 +475,7 @@ class NativeCertificateTest(unittest.TestCase):
         security.GetNamedSecurityInfoW.restype = wt.DWORD
         security.ConvertSidToStringSidW.argtypes = (ct.c_void_p, ct.POINTER(wt.LPWSTR))
         security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.POINTER(ct.c_void_p), ct.c_void_p)
-        with tempfile.TemporaryDirectory() as temporary, \
-                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
-            state = Path(temporary).resolve()/'state';state.mkdir()
-            identity = console.Identity(state)
+        with console_identity() as (state, identity):
             owner, original, text, descriptor = ct.c_void_p(), ct.c_void_p(), wt.LPWSTR(), ct.c_void_p()
             try:
                 result = security.GetNamedSecurityInfoW(str(identity.path.parent), 1, 1, ct.byref(owner),
@@ -490,7 +508,6 @@ class NativeCertificateTest(unittest.TestCase):
                 self.assertEqual(console.read_descriptor(state)['instance'], identity.value['instance'])
                 self.assertFalse(list(identity.path.parent.glob('*.tmp')))
             finally:
-                identity.close()
                 for value in (descriptor, text, original):
                     if value:kernel.LocalFree(value)
 

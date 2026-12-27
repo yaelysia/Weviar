@@ -35,15 +35,16 @@ class AgentConsoleTest(unittest.TestCase):
             self.assertEqual(rows[1],{'url':proxy.return_value.url})
             self.assertEqual(rows[1],rows[2])
 
-    def test_powershell_panel_serves_every_page_asset_with_its_mime_type(self):
+    def test_panel_allowlist_matches_every_page_asset_and_mime_type(self):
+        import workbench_node
         root=Path(wevia_claude.__file__).parent
-        ps=(root/'workbench-node.ps1').read_text()
         assets=re.findall(r'(?:src|href)="/([^"]+\.(?:css|js))"',(root/'nodes.html').read_text())
         self.assertIn('vendor/markdown-it.min.js',assets)
         self.assertIn('android-control.js',assets)
+        self.assertCountEqual(workbench_node.ASSETS, ['/', *('/'+name for name in assets)])
         for asset in assets:
             mime='application/javascript' if asset.endswith('.js') else 'text/css'
-            self.assertIn("'GET /%s' { $asset = '%s'; $type = '%s' }"%(asset,asset,mime),ps)
+            self.assertEqual(workbench_node.ASSETS['/'+asset],(asset,mime))
             self.assertTrue((root/asset).is_file())
 
     def test_sdk_probe_does_not_download_and_failed_install_is_not_published(self):
@@ -119,9 +120,7 @@ class AgentConsoleTest(unittest.TestCase):
                 ready.assert_not_called()
 
     def test_node_runtime_uses_its_mcp_port_and_keeps_sessions_without_the_sdk(self):
-        fixture = fixtures.WorkbenchCheck()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
+        fixture = fixtures.workbench(self)
         project = fixture.project_id
         with patch.object(wb, 'NODE_STATE', str(wb.STATE)), patch.object(wevia_update, 'PORT', 12345), \
                 patch.object(wb, 'ensure_tunnel'), patch.object(wb, 'prepare'), \
@@ -192,9 +191,7 @@ class AgentConsoleTest(unittest.TestCase):
                                 native_features.session_operation(project, {**request, 'action': action})
 
     def test_inherited_route_remains_readable_without_sdk(self):
-        fixture = fixtures.WorkbenchCheck()
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
+        fixture = fixtures.workbench(self)
         route = sessions.create(fixture.project_id, fresh=False)
         session = wb.state(route)['session_id']
         with patch.object(wb, 'NODE_STATE', str(wb.STATE)), \

@@ -1,9 +1,5 @@
 """Durable, independent sync workers; they never start a model or a CLI session."""
 from contextlib import contextmanager
-try:
-    import fcntl
-except ModuleNotFoundError:
-    import wevia_windows_lock as fcntl
 import json
 import os
 from pathlib import Path
@@ -15,6 +11,7 @@ import time
 import uuid
 
 import bridge
+from wevia_platform import fcntl
 
 ACTIVE=('queued','working','cancelling','retry_wait')
 READ_ONLY=('prepare','refresh','git-prepare')

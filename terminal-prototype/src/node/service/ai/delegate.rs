@@ -120,7 +120,7 @@ pub(super) fn choices(node: &Node) -> Value {
     let Ok((local, members)) = participants(node) else {
         return json!([]);
     };
-    let rows = mcp::snapshot(node).unwrap_or_default();
+    let rows = operations::snapshot(node).unwrap_or_default();
     json!(members.iter().filter(|p|p.endpoint!=local.endpoint && p.ssh_access.is_some()).map(|p|{
         let supported=rows.iter().find(|r|r["id"]==p.endpoint && r["reachable"]==true)
             .map(|r|r["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|c|c==sharing::CAP)));
@@ -132,7 +132,7 @@ pub(super) fn candidates(node: &Node, allowed: &[String]) -> Vec<String> {
         return vec![];
     }
     let mut ranked = Vec::new();
-    for row in mcp::snapshot(node).unwrap_or_default() {
+    for row in operations::snapshot(node).unwrap_or_default() {
         if row["local"] == true
             || row["reachable"] != true
             || !row["connection"].is_string()

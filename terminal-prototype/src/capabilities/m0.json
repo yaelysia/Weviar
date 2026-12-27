@@ -20,7 +20,7 @@
     "scope": "access_node",
     "direct_tool": "list_devices",
     "summary": "列设备和连接代次。选设备用 detail=brief，资源按需 include。",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "properties": {
         "detail": {
@@ -86,12 +86,8 @@
     "scope": "access_node",
     "direct_tool": "get_device_status",
     "summary": "读取单台设备缓存的身份、能力、连接和资源。",
-    "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "effect": "read",
+    "schema": "device"
   },
   {
     "id": "system.resources.get",
@@ -120,12 +116,8 @@
     ],
     "direct_tool": "get_system_resources",
     "summary": "请求异步刷新，返回当前资源采样。",
-    "read_only": true,
-    "schema": {
-      "required": [
-        "device"
-      ]
-    }
+    "effect": "read",
+    "schema": "device"
   },
   {
     "id": "storage.source.list",
@@ -146,7 +138,7 @@
     "scope": "access_node",
     "direct_tool": "list_storage_sources",
     "summary": "列本地、成员及云盘来源，保留 id 和 connection。",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "properties": {
         "refresh": {
@@ -179,7 +171,7 @@
     "scope": "access_node",
     "direct_tool": "browse_files",
     "summary": "检索、排序和分页浏览目录。仅定位文件用 detail=brief。",
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "properties": {
         "detail": {
@@ -188,103 +180,14 @@
           "description": "brief 省略大小、类型和时间，默认 full"
         },
         "location": {
-          "type": "object",
+          "base": "selected_location",
           "properties": {
-            "source": {
-              "type": "string",
-              "description": "list_storage_sources 的原始 id，勿拼接"
-            },
-            "path": {
-              "type": "string",
-              "description": "文件路径。原生根用空串，子项用 object"
-            },
-            "connection": {
-              "type": "string",
-              "description": "远端来源的原连接代次"
-            },
             "native_path": {
               "type": "boolean",
               "description": "项目上下文中的系统原生路径带此标记。翻页与打开子目录时使用浏览响应中的存储路径。"
-            },
-            "path_error": {
-              "type": [
-                "string",
-                "boolean",
-                "null"
-              ],
-              "description": "原样保留路径歧义标记"
-            },
-            "object_id": {
-              "type": "string",
-              "description": "原样保留对象 ID"
-            },
-            "object": {
-              "type": "object",
-              "properties": {
-                "owner": {
-                  "type": "object",
-                  "properties": {
-                    "endpoint": {
-                      "type": "string"
-                    },
-                    "member": {
-                      "type": "string"
-                    },
-                    "incarnation": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "endpoint",
-                    "member",
-                    "incarnation"
-                  ],
-                  "additionalProperties": false
-                },
-                "root": {
-                  "type": "string"
-                },
-                "grant_version": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "object_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "owner",
-                "root",
-                "grant_version",
-                "object_id"
-              ],
-              "additionalProperties": false,
-              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
-          "required": [
-            "source"
-          ],
-          "additionalProperties": false,
-          "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。",
-          "anyOf": [
-            {
-              "required": [
-                "path"
-              ]
-            },
-            {
-              "required": [
-                "object"
-              ]
-            }
-          ]
+          "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。"
         },
         "project_directory": {
           "type": "boolean",
@@ -343,7 +246,7 @@
       "development"
     ],
     "scope": "access_node",
-    "read_only": true,
+    "effect": "read",
     "direct_tool": "get_file_info",
     "summary": "按原位置读取大小和修改时间。",
     "schema": {
@@ -366,7 +269,7 @@
       "development"
     ],
     "scope": "access_node",
-    "read_only": true,
+    "effect": "read",
     "direct_tool": "read_file",
     "summary": "分页读取 ≤1 MiB 文本快照，续页携带 revision，过期从头读。",
     "schema": {
@@ -415,7 +318,7 @@
       "node.management.v1"
     ],
     "requires_rclone": true,
-    "read_only": true,
+    "effect": "read",
     "schema": {
       "properties": {
         "connection": {
@@ -448,7 +351,7 @@
       "project directories"
     ],
     "profile": "local_project",
-    "read_only": true,
+    "effect": "read",
     "direct_tool": "get_project_workspace",
     "summary": "查询项目目录、设备身份和访问位置。",
     "schema": {
@@ -488,12 +391,10 @@
       "list projects"
     ],
     "profile": "local_project",
-    "read_only": true,
+    "effect": "read",
     "direct_tool": "list_projects",
     "summary": "列项目、离线目录和登记所需的设备身份。",
-    "schema": {
-      "required": []
-    }
+    "schema": "empty"
   },
   {
     "id": "device.mesh.status",
@@ -510,9 +411,7 @@
       "device"
     ],
     "scope": "access_node",
-    "read_only": true,
-    "schema": {
-      "required": []
-    }
+    "effect": "read",
+    "schema": "empty"
   }
 ]

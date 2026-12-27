@@ -1,17 +1,15 @@
 //! Execution-account-owned Codex tasks. Reuses the existing native Worker,
 //! question/answer records and persistent terminal process service. The
 //! controlling node holds only a reference; there is no streaming SSH owner.
+use weviar_core::identity::hex_id;
 use super::{store,tasks,worker,transport::ChildGroup};
 use crate::{codex_provider as provider,node,terminal_agent,terminal_client as terminal};
 use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
 use std::{fs,fs::{File,OpenOptions},io::{self,Read,Seek,SeekFrom},path::{Path,PathBuf},
-    collections::{BTreeSet, HashMap, HashSet}, process::Stdio, sync::{Mutex, OnceLock}, time::{Duration,SystemTime}};
+    collections::{BTreeSet, HashMap, HashSet}, process::Stdio, sync::{Arc, Mutex, OnceLock}, time::{Duration,SystemTime}};
 
-fn hex(s:&str,n:usize)->bool {
-    s.len()==n && s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
-}
-fn id(s:&str)->bool {s.strip_prefix("codex_").is_some_and(|v|hex(v,24))}
+fn id(s:&str)->bool {s.strip_prefix("codex_").is_some_and(|v|hex_id(v,24))}
 fn text<'a>(v:&'a Value,k:&str)->Result<&'a str> {
     v[k].as_str().filter(|s|!s.trim().is_empty()&&!s.contains('\0')).with_context(||format!("参数 {k} 无效"))
 }
@@ -21,13 +19,7 @@ fn integer(v:&Value,k:&str,default:u64,min:u64,max:u64)->Result<u64> {
     Ok(n)
 }
 fn root()->Result<PathBuf> {
-    let home=terminal::home()?;
-    node::private_directory(&home)?;
-    #[cfg(unix)] terminal::check_directory(&home)?;
-    let root=home.join("codex-tasks");
-    node::private_directory(&root)?;
-    #[cfg(unix)] terminal::check_directory(&root)?;
-    Ok(dunce::canonicalize(root)?)
+    terminal_agent::store("codex-tasks")
 }
 fn folder(base:&Path,key:&str)->Result<PathBuf> {
     ensure!(id(key),"Codex 任务 ID 无效");
@@ -80,10 +72,6 @@ fn recover_record(dir:&Path, v:Value, query:impl Fn(&str)->Result<bool>)->Result
         }
     }
     Ok(v)
-}
-fn now()->String {
-    let t:chrono::DateTime<chrono::Utc>=SystemTime::now().into();
-    t.to_rfc3339()
 }
 fn running(key:&str)->Result<bool> {
     let (_,bytes)=terminal::client(&terminal::home()?,"process-status",key)?;
@@ -158,7 +146,7 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
     }
     if !pending.is_empty() {phase="waiting_input";}
     v["phase"]=phase.into();
-    v["pending"]=json!(pending);
+    v["pending"]=Value::Array(pending);
     v["cancel_requested"]=dir.join("cancel").is_file().into();
     v.as_object_mut().unwrap().remove("worker_key");
     if phase=="unknown" {v["message"]="当前无法确认执行状态；查询原任务，不要重新派单".into();}
@@ -344,7 +332,7 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
         None => v.clone(),
     };
     let key=text(v,"request_id")?;
-    ensure!(hex(key,24),"request_id 必须为 24 位小写十六进制；重试同一提交时复用");
+    ensure!(hex_id(key,24),"request_id 必须为 24 位小写十六进制；重试同一提交时复用");
     let task=format!("codex_{key}");
     let dir=base.join(&task);
     // Avoid leaving a directory and two lock files for every invalid request.
@@ -393,14 +381,12 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
     let program=dunce::canonicalize(program.context("执行账户缺少 Workbench Worker")?)?;
     provider::codex()?;
     terminal::client(&terminal::home()?,"ping","").context("执行账户的持久进程服务不可用")?;
-    let mut bytes=[0u8;8];
-    getrandom::getrandom(&mut bytes).map_err(|e|anyhow::anyhow!("{e}"))?;
-    let worker_key:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
+    let worker_key = weviar_core::identity::random_hex::<8>()?;
     let payload=terminal_agent::managed_payload(&dir,&program,&["codex-task",dir.to_str().context("任务路径编码无效")?,"managed"])?;
     store::save(&receipt,&receipt_value)?;
     store::save(&dir.join("request.json"),&spec)?;
     let mut initial=json!({"id":task,"name":"Codex","status":"working","stage":"已排队",
-        "created_at":now(),"updated_at":now(),"manager":"wevia","owner_managed":true,"worker_key":worker_key,
+        "created_at":worker::timestamp(),"manager":"wevia","owner_managed":true,"worker_key":worker_key,
         "workspace":spec["workspace"],"worktree":spec["workspace"],"cwd":spec["cwd"],"project_binding":binding});
     worker::store_status(&dir, &mut initial)?;
     let sent=terminal::request(&terminal::home()?,"process-start",&worker_key,Some(payload.as_bytes()));
@@ -417,7 +403,7 @@ pub(crate) fn project_receipt(project:&Value, arguments:&Value)->Result<Option<V
 
 fn project_receipt_at(base:&Path, project:&Value, arguments:&Value)->Result<Option<Value>> {
     let key = text(arguments,"request_id")?;
-    ensure!(hex(key,24), "项目启动编号无效");
+    ensure!(hex_id(key,24), "项目启动编号无效");
     let task = format!("codex_{key}");
     let dir = base.join(&task);
     if !dir.join("status.json").try_exists()? { return Ok(None); }
@@ -450,38 +436,6 @@ pub(crate) fn project_submit(arguments:&Value, context:&Value, port:u16, worker:
     submit(&root()?, &args, Some(worker), Some((context,port)))
 }
 
-// The authoritative status files are atomically replaced by independent
-// workers. Enumerate task names for immediate discovery, then reuse compact
-// terminal project records without parsing unchanged status files.
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct TaskStamp {
-    directory: node::MetadataStamp,
-    status: node::MetadataStamp,
-    #[cfg(windows)]
-    identity: node::FileStamp,
-}
-fn task_stamp(dir: &Path) -> Option<TaskStamp> {
-    let directory = fs::symlink_metadata(dir).ok()?;
-    let status = fs::symlink_metadata(dir.join("status.json")).ok()?;
-    if !directory.is_dir() || !status.is_file() { return None; }
-    #[cfg(windows)]
-    let identity = {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
-        if directory.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || status.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
-        // Windows path metadata alone does not reliably distinguish an
-        // atomic replacement with the same size and timestamps.
-        let file = OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(dir.join("status.json")).ok()?;
-        let stamp = node::snapshot_stamp(&file)?;
-        if stamp.1 != node::metadata_stamp(&status)? { return None; }
-        stamp
-    };
-    Some(TaskStamp {directory:node::metadata_stamp(&directory)?, status:node::metadata_stamp(&status)?,
-        #[cfg(windows)] identity})
-}
-
 // Persistent summaries also serve one-shot SSH terminal-rpc processes. Only
 // status.json participates in this stamp: publishing the summary changes its
 // directory metadata. Directory ownership is checked on every enumeration.
@@ -491,10 +445,27 @@ struct StatusStamp {
     #[cfg(windows)]
     identity: (u64, String, i64),
 }
-fn status_stamp(dir:&Path)->Option<StatusStamp> {
-    let stamp=task_stamp(dir)?;
-    Some(StatusStamp {status:stamp.status,
-        #[cfg(windows)] identity:(stamp.identity.0.0, format!("{:032x}",stamp.identity.0.1),stamp.identity.2)})
+fn status_stamp(dir: &Path) -> Option<StatusStamp> {
+    let directory = fs::symlink_metadata(dir).ok()?;
+    let file_meta = fs::symlink_metadata(dir.join("status.json")).ok()?;
+    if !directory.is_dir() || !file_meta.is_file() { return None; }
+    directory.modified().ok()?;
+    let status = node::metadata_stamp(&file_meta)?;
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        if directory.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
+        // Windows path metadata alone does not reliably distinguish an
+        // atomic replacement with the same size and timestamps.
+        let file = OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(dir.join("status.json")).ok()?;
+        let stamp = node::snapshot_stamp(&file)?;
+        if stamp.1 != status { return None; }
+        (stamp.0.0, format!("{:032x}",stamp.0.1),stamp.2)
+    };
+    Some(StatusStamp { status, #[cfg(windows)] identity })
 }
 fn compact_record(mut value:Value)->Value {
     value["phase"]=record_phase(&value).into();
@@ -520,15 +491,15 @@ pub(super) fn refresh_list_summary(dir:&Path)->io::Result<()> {
 }
 fn list_record(dir:&Path)->Result<Value> {
     let before=status_stamp(dir);
-    if let (Some(stamp),Ok(cached))=(&before,store::read(&dir.join("list-summary.json"))) {
-        let same=serde_json::from_value::<StatusStamp>(cached["status_stamp"].clone()).ok().as_ref()==Some(stamp);
+    if let (Some(stamp),Ok(mut cached))=(&before,store::read(&dir.join("list-summary.json"))) {
+        let saved=cached.get_mut("status_stamp").and_then(|s|serde_json::from_value::<StatusStamp>(s.take()).ok());
         let row=&cached["record"];
         let terminal=matches!(row["status"].as_str(),Some("completed"|"cancelled"|"failed"));
         let phase=matches!(row["phase"].as_str(),Some("complete"|"cancelled"|"error"));
-        if cached["version"]==1 && same && terminal && phase && owned_record(dir,row).is_ok()
+        if cached["version"]==1 && saved.as_ref()==Some(stamp) && terminal && phase && owned_record(dir,row).is_ok()
             && row.get("result").is_none() && row.get("worker_key").is_none()
             && status_stamp(dir).as_ref()==Some(stamp) {
-            return Ok(row.clone());
+            return Ok(cached["record"].take());
         }
     }
     let row=compact_record(record(dir)?);
@@ -542,7 +513,7 @@ fn list_record(dir:&Path)->Result<Value> {
 
 struct IndexedSession {
     stamp: StatusStamp,
-    summary: Value,
+    summary: Arc<Value>,
 }
 struct SessionIndex {
     base: PathBuf,
@@ -599,7 +570,7 @@ impl SessionIndex {
 
     // One bounded index serves both views. Enumerate every time so new jobs,
     // replacement files and removed directories take effect immediately.
-    fn visit(&mut self, base: &Path, mut visit: impl FnMut(&Value)) -> Result<()> {
+    fn visit(&mut self, base: &Path, mut visit: impl FnMut(&Arc<Value>)) -> Result<()> {
         if self.base != base {
             let limit = self.limit;
             *self = Self {base:base.to_owned(),limit,..Self::default()};
@@ -613,7 +584,7 @@ impl SessionIndex {
             }
             self.remove(&key);
             #[cfg(test)] { self.reads += 1; }
-            let Ok(summary) = list_record(&dir) else { continue };
+            let Ok(summary) = list_record(&dir).map(Arc::new) else { continue };
             visit(&summary);
             // Never cache a live task or publish a replacement under the old stamp.
             if matches!(summary["status"].as_str(),Some("completed"|"cancelled"|"failed")) {
@@ -660,10 +631,10 @@ fn list(base:&Path,v:&Value)->Result<Value> {
     summary_index().lock().unwrap_or_else(|e|e.into_inner()).visit(base,|row|rows.push(row.clone()))?;
     let active=|v:&Value| matches!(v["phase"].as_str(),Some("queued"|"running"|"waiting_input"|"unknown"));
     rows.sort_by(|a,b|active(b).cmp(&active(a)).then_with(||b["created_at"].as_str().cmp(&a["created_at"].as_str())).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
-    let total=rows.len();
-    let cursor=cursor.min(total as u64) as usize;
-    let mut page:Vec<_>=rows.into_iter().skip(cursor).take(limit).collect();
-    for row in &mut page {
+    let (mut result, page) = node::offset_page(rows, cursor, limit);
+    // Sort shared summaries. Only the selected rows need owned, mutable JSON.
+    let mut jobs: Vec<_> = page.map(Arc::unwrap_or_clone).collect();
+    for row in &mut jobs {
         if row["status"]=="working" {
             // Resolve live workers and questions only for the requested page.
             *row=snapshot(base,text(row,"id")?)?;
@@ -673,7 +644,8 @@ fn list(base:&Path,v:&Value)->Result<Value> {
             row["cancel_requested"]=base.join(text(row,"id")?).join("cancel").is_file().into();
         }
     }
-    Ok(json!({"jobs":page,"total":total,"next_cursor":(cursor+limit<total).then_some(cursor+limit)}))
+    result["jobs"] = Value::Array(jobs);
+    Ok(result)
 }
 fn output(base:&Path,v:&Value)->Result<Value> {
     let key=text(v,"id")?;

@@ -1,5 +1,6 @@
 //! State and integration boundary for the node's storage API.
-use super::{cloud, locations, rclone};
+pub(super) use weviar_core::clock::fractional_seconds as now;
+use super::{cloud, dispatch_receipt::valid_id, locations, rclone};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -11,7 +12,6 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct Peer {
@@ -79,20 +79,6 @@ pub struct Runtime {
     resource_stream: Mutex<Option<super::resource_stream::Server>>,
 }
 
-pub(super) fn now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 // The worker holds its lock until it has published the terminal receipt.
 // A missing or unreadable receipt must not release a live transfer's reservation.
 pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
@@ -103,9 +89,9 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
         })
     };
     let row = read();
-    if row.as_ref().is_some_and(|value| value["phase"] != "running" && value["lifetime_version"] != 1
-        && value["failure"]["code"] != "interrupted"
-        && value["error"] != "复制进程已中断。已写入的文件保留，可查看文件明细。") { return Ok(row); }
+    if row.as_ref().is_some_and(|v| v["lifetime_version"] != 1 && !super::lifetime::legacy_candidate(v)) {
+        return Ok(row);
+    }
     let lock = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -136,7 +122,7 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
                 && (row["started"].as_bool() == Some(true)
                     || row["attempt_started"].as_f64().or_else(||row["created"].as_f64()).is_some_and(|t| now() - t > 15.0))
             {
-                let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
+                let message = super::lifetime::INTERRUPTED;
                 row["phase"] = json!(if folder.join("cancel").exists() { "cancelled" } else { "error" });
                 row["error"] = json!(message);
                 row["failure"] = json!({"code":"interrupted","message":message});
@@ -157,12 +143,13 @@ fn record_at(folder:&Path,id:&str)->Result<Option<Value>>{
     let Some(mut row) = receipt(&folder.join(id))? else { return Ok(None); };
     if row["phase"] == "error" && row.get("failure").is_none() {
         let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
+        use super::transfer::{CONFLICT, HOST_KEY, UNSUPPORTED};
         let code = match message {
-            "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
+            CONFLICT => "conflict",
             "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。"
-            | "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。" => "host_key",
-            "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
-            "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
+            | HOST_KEY => "host_key",
+            UNSUPPORTED => "unsupported_version",
+            super::lifetime::INTERRUPTED => "interrupted",
             _ => "transfer_failed",
         };
         row["failure"] = json!({"code":code,"message":message});
@@ -261,15 +248,20 @@ impl Runtime {
         }
         Ok(self.prefix.get().unwrap())
     }
+    // Callers that admit a writer retain this lock until its receipt is visible.
+    pub(super) fn reservations(&self) -> Result<Option<super::reservation::Table>> {
+        if !self.state.join("storage-reservations").is_dir() { return Ok(None); }
+        let table = super::reservation::Table::open(&self.state)?;
+        table.reap(&self.state, &|grant| self.resource_released(grant))?;
+        Ok(Some(table))
+    }
+
     pub(crate) fn copy_slots_full(&self) -> Result<bool> {
         Ok(records(&self.folder())?.iter().filter(|j| j["phase"]=="running").nth(1).is_some())
     }
     pub fn copying(&self) -> Result<bool> {
-        if records(&self.folder())?.iter().any(|j|j["phase"]=="running"){return Ok(true);}
-        if !self.state.join("storage-reservations").is_dir(){return Ok(false);}
-        let table=super::reservation::Table::open(&self.state)?;
-        table.reap(&self.state,&|g|self.resource_released(g))?;
-        table.busy()
+        if records(&self.folder())?.iter().any(|job| job["phase"] == "running") { return Ok(true); }
+        self.reservations()?.map_or(Ok(false), |table| table.busy())
     }
     pub fn reap(&self) {
         // Recover workers and settle expired reads in one scan. Progress logs
@@ -286,7 +278,8 @@ impl Runtime {
         self.pool.reap();
         self.sftp_paths.reap();
         self.read_cache.reap();
-        if self.state.join("storage-reservations").is_dir() {if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.reap(&self.state,&|g|self.resource_released(g));}}
+        self.browse_cache.reap();
+        let _ = self.reservations();
     }
     pub fn recover_helpers(&self, host: &impl Host) {
         if self.closed.load(Ordering::Acquire) || self.helper_recovery.load(Ordering::Acquire) { return; }
@@ -312,10 +305,7 @@ impl Runtime {
             let (Some(endpoint),Some(connection)) = (receipt["endpoint"].as_str(),receipt["connection"].as_str()) else { continue };
             // Host::ssh checks current pairing/member authorization, so a
             // retained receipt can never revive a revoked device connection.
-            let Ok(mut ssh) = host.ssh(endpoint, connection) else { continue };
-            let Some(destination) = ssh.pop() else { continue };
-            if ssh.pop().as_deref() != Some("-tt") { continue; }
-            ssh.extend(["-T".into(),"-o".into(),"StrictHostKeyChecking=yes".into(),destination]);
+            let Ok(ssh) = host.ssh(endpoint, connection).and_then(rclone::transfer_ssh) else { continue };
             requests.push((folder,ssh,receipt));
             if requests.len() == 2 { break; }
         }
@@ -886,6 +876,8 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["bytes"], 27);
         assert!(jobs[0].get("source_identity").is_none());
+        // A concurrent fork can retain the descriptor until exec.
+        worker.unlock()?;
         drop(worker);
         rt.reap();
         assert_eq!(crate::node::json_file(&copy.join("job.json"))?["failure"]["code"], "interrupted");

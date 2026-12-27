@@ -7,7 +7,7 @@ use std::{
     process::Command,
     sync::{Arc, Condvar, Mutex, OnceLock, atomic::{AtomicBool, Ordering}},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 type Probe = Box<dyn FnOnce() -> Result<Value> + Send>;
@@ -261,7 +261,7 @@ pub(super) fn machine() -> &'static str {
 }
 
 fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+    UNIX_EPOCH.elapsed().unwrap_or_default().as_secs_f64()
 }
 
 pub(super) struct ResourceCache {

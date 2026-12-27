@@ -180,15 +180,7 @@ impl Ledger {
     fn open(&self) -> Result<Connection> {
         let db = Connection::open(&self.path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS policy (remote TEXT PRIMARY KEY,value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS traffic(job TEXT NOT NULL,remote TEXT NOT NULL,direction TEXT NOT NULL,
-            month TEXT NOT NULL,bytes INTEGER NOT NULL,uncertain INTEGER NOT NULL,timed INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(job,remote,direction));
-            CREATE INDEX IF NOT EXISTS traffic_period ON traffic(month,remote,direction);
-            CREATE TABLE IF NOT EXISTS traffic_minutes(job TEXT NOT NULL,remote TEXT NOT NULL,direction TEXT NOT NULL,
-            minute INTEGER NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(job,remote,direction,minute));
-            CREATE INDEX IF NOT EXISTS traffic_minutes_remote ON traffic_minutes(remote,minute,direction);
-            CREATE TABLE IF NOT EXISTS traffic_settlements(job TEXT PRIMARY KEY, log_stamp TEXT NOT NULL);")?;
+        db.execute_batch(include_str!("cloud/schema.sql"))?;
         if !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('traffic') WHERE name='timed')",
             [],
@@ -206,7 +198,7 @@ impl Ledger {
         &mut self,
         run: impl FnOnce(&mut Self, &mut Connection) -> Result<T>,
     ) -> Result<T> {
-        let mut db = match self.db.take().filter(|db| !database_moved(db)) {
+        let mut db = match self.db.take().filter(|db| !super::database_moved(db)) {
             Some(db) => db,
             None => self.open()?,
         };
@@ -259,12 +251,13 @@ impl Ledger {
     }
 
     fn scan(&mut self, job: &Value, folder: &Path, now: f64) -> Option<&Scan> {
-        let created = job["created"]
-            .as_f64()
-            .filter(|v| (0.0..=now).contains(v))?;
+        // A wall clock correction within the same billing minute cannot change the day.
+        let created = job["created"].as_f64()?;
+        if created < 0.0 || (created / 60.0).floor() > (now / 60.0).floor() { return None; }
         let id = job["id"].as_str()?;
         let s = self.scans.entry(id.to_owned()).or_default();
-        s.update(&folder.join(id).join("transfer.log"), created, now);
+        s.update(&folder.join(id).join("transfer.log"), created.min(now), now);
+        s.uncertain |= created > now;
         Some(s)
     }
 
@@ -281,46 +274,27 @@ impl Ledger {
             if remotes.is_empty() {
                 continue;
             }
-            let stored: Option<(u64, bool, bool)> = db
-                .query_row(
-                    "SELECT bytes,timed,uncertain FROM traffic WHERE job=? LIMIT 1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
             let stamp = std::fs::metadata(folder.join(id).join("transfer.log")).ok().and_then(|m| {
                 Some(format!("{}:{}", m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()))
             });
-            let previous: Option<String> = db.query_row("SELECT log_stamp FROM traffic_settlements WHERE job=?", [id], |r|r.get(0)).optional()?;
-            let repair = stamp.is_some() && stamp != previous && (job["lifetime_version"] == 1 || job["failure"]["code"] == "interrupted");
-            if let Some((count, true, uncertain)) = stored.filter(|_| !repair) {
-                if count != 0
-                    || !uncertain
-                    || db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM traffic_minutes WHERE job=?)",
-                        [id],
-                        |r| r.get::<_, bool>(0),
-                    )?
-                {
-                    self.scans.remove(id);
-                    continue;
-                }
+            let resumable = job["lifetime_version"] == 1 || job["failure"]["code"] == "interrupted";
+            let check = if resumable { stamp.as_deref() } else { None };
+            let stored: Option<(u64, bool, bool)> = db.prepare_cached(include_str!("cloud/settlement.sql"))?
+                .query_row(params![id, check], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if stored.is_some_and(|(_, _, settled)| settled) {
+                self.scans.remove(id);
+                continue;
             }
             let scan = self.scan(job, folder, now);
-            let count = [
-                stored.map(|r| r.0),
-                job["cloud_bytes"].as_u64(),
-                scan.and_then(|s| s.count),
-            ]
-            .into_iter()
-            .flatten()
-            .max();
+            let count = job["cloud_bytes"].as_u64()
+                .max(stored.map(|r| r.0))
+                .max(scan.and_then(|s| s.count));
             let timed = scan.is_some();
             let mut uncertain = count.is_none()
                 || !timed
                 || scan.is_some_and(|s| s.uncertain)
                 || job["phase"] != "complete"
-                || stored.is_some_and(|r| r.2);
+                || stored.is_some_and(|(_, uncertain, _)| uncertain);
             let mut buckets = scan.map(|s| s.buckets.clone()).unwrap_or_default();
             let minute = (job["created"].as_f64().unwrap_or(0.0) / 60.0).floor() as i64;
             if timed {
@@ -479,40 +453,9 @@ impl Ledger {
     }
 }
 
-// SQLite's Unix VFS compares the open inode with the path. This also catches a
-// replacement before a read-only summary could return data from the old file.
-// Windows normally prevents deleting an open database and returns NOTFOUND.
-fn database_moved(db: &Connection) -> bool {
-    let mut moved = 0i32;
-    // SQLite writes one C int to the supplied pointer during this call.
-    let rc = unsafe {
-        ffi::sqlite3_file_control(
-            db.handle(),
-            c"main".as_ptr(),
-            ffi::SQLITE_FCNTL_HAS_MOVED,
-            (&mut moved as *mut i32).cast(),
-        )
-    };
-    moved != 0 || !matches!(rc, ffi::SQLITE_OK | ffi::SQLITE_NOTFOUND)
-}
-
 fn timed_uncertain(db: &Connection, remote: &str, dir: &str, first: i64, last: i64, period: &str) -> Result<u64> {
-    // Select current jobs before joining their receipts; history can outlive
-    // the small transfer list by years. DISTINCT counts a multi-minute job once.
-    let timed = db.prepare_cached("SELECT COALESCE(SUM(t.uncertain),0)
-        FROM (SELECT DISTINCT job FROM traffic_minutes
-              WHERE remote=?1 AND direction=?2 AND minute BETWEEN ?3 AND ?4) AS b
-        CROSS JOIN traffic AS t
-        WHERE t.job=b.job AND t.remote=?1 AND t.direction=?2 AND t.timed=1")?
-        .query_row(params![remote, dir, first, last], |r| r.get::<_, u64>(0))?;
-    // This disjoint compatibility branch means no minutes at all, not merely
-    // no samples in the requested period. It uses the existing month index.
-    let empty = db.prepare_cached("SELECT COALESCE(SUM(t.uncertain),0) FROM traffic AS t
-        WHERE t.month=?3 AND t.remote=?1 AND t.direction=?2 AND t.timed=1 AND t.bytes=0
-        AND NOT EXISTS(SELECT 1 FROM traffic_minutes AS b
-                       WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction)")?
-        .query_row(params![remote, dir, period], |r| r.get::<_, u64>(0))?;
-    Ok(timed + empty)
+    Ok(db.prepare_cached(include_str!("cloud/timed_uncertain.sql"))?
+        .query_row(params![remote, dir, first, last, period], |row| row.get(0))?)
 }
 
 fn usage<'a>(
@@ -539,26 +482,23 @@ fn usage<'a>(
         })
         .collect();
     let (mut out, mut legacy) = (json!({}), 0u64);
-    for dir in DIRECTIONS {
-        let (mut today, mut monthly): (u64, u64) = db.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN minute>=? THEN bytes ELSE 0 END),0),
-            COALESCE(SUM(CASE WHEN minute>=? THEN bytes ELSE 0 END),0) FROM traffic_minutes
-            WHERE remote=? AND direction=? AND minute BETWEEN ? AND ?",
-            params![day, month, remote, dir, day.min(month), last],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let mut q = db.prepare_cached(
-            "SELECT (minute-?)/1440 AS d,SUM(bytes) FROM traffic_minutes
-            WHERE remote=? AND direction=? AND minute BETWEEN ? AND ? GROUP BY d",
-        )?;
-        for pair in q.query_map(params![first, remote, dir, first, last], |r| {
-            Ok((r.get::<_, usize>(0)?, r.get::<_, u64>(1)?))
-        })? {
-            let (i, bytes) = pair?;
-            if i < 7 {
-                history[i][dir] = json!(bytes);
+    let mut totals = [0u64; 2];
+    let mut q = db.prepare_cached(include_str!("cloud/window.sql"))?;
+    for row in q.query_map(params![remote, month, first, last], |r| {
+        Ok((r.get::<_, i64>(0)?, [r.get::<_, u64>(1)?, r.get::<_, u64>(2)?]))
+    })? {
+        let (slot, amounts) = row?;
+        if slot >= 0 {
+            history[slot as usize]["upload"] = json!(amounts[0]);
+            history[slot as usize]["download"] = json!(amounts[1]);
+        }
+        if slot < 0 || first + slot * 1440 >= month {
+            for (total, n) in totals.iter_mut().zip(amounts) {
+                *total = total.checked_add(n).context("云盘流量统计溢出。")?;
             }
         }
+    }
+    for (dir, mut monthly) in DIRECTIONS.into_iter().zip(totals) {
         let (old, mut uncertain): (u64, u64) = db.query_row(
             "SELECT COALESCE(SUM(bytes),0),COALESCE(SUM(uncertain),0)
             FROM traffic WHERE remote=? AND direction=? AND month=? AND timed=0",
@@ -567,12 +507,15 @@ fn usage<'a>(
         )?;
         monthly += old;
         legacy += old;
-        uncertain += timed_uncertain(db, remote, dir, day.min(month), last, &period)?;
+        uncertain += timed_uncertain(db, remote, dir, month, last, &period)?;
         let run_with_id = active(dir);
         let run = run_with_id.map(|(_,scan)|scan);
         let mut active_count = run.and_then(|scan|scan.count).unwrap_or(0);
         if let Some((id,s)) = run_with_id {
-            let mut buckets = s.buckets.clone();
+            // Totals include persisted minutes. Add only the excess of each live
+            // sample over the receipt already charged for that minute.
+            let mut extra = s.buckets.clone();
+            let mut settled = 0u64;
             let stored: Option<(u64,bool,bool,String)> = db.query_row(
                 "SELECT bytes,timed,uncertain,month FROM traffic WHERE job=? AND remote=? AND direction=?",
                 params![id,remote,dir],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
@@ -582,14 +525,11 @@ fn usage<'a>(
             for row in q.query_map(params![id,remote,dir],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,u64>(1)?)))? {
                 let (minute,bytes) = row?;
                 present = true;
-                in_window |= (day.min(month)..=last).contains(&minute);
-                if (day..=last).contains(&minute) { today = today.saturating_sub(bytes); }
-                if (month..=last).contains(&minute) { monthly = monthly.saturating_sub(bytes); }
-                if (first..=last).contains(&minute) {
-                    let i=((minute-first)/1440) as usize;
-                    history[i][dir]=json!(history[i][dir].as_u64().unwrap_or(0).saturating_sub(bytes));
+                in_window |= (month..=last).contains(&minute);
+                settled = settled.saturating_add(bytes);
+                if let Some(live) = extra.get_mut(&minute) {
+                    *live = live.saturating_sub(bytes);
                 }
-                buckets.entry(minute).and_modify(|n|*n=(*n).max(bytes)).or_insert(bytes);
             }
             let mut estimated=s.uncertain;
             if let Some((count,timed,failure,stored_month))=stored {
@@ -600,11 +540,10 @@ fn usage<'a>(
                     uncertain=uncertain.saturating_sub(1);
                 }
                 estimated|=failure;
-                let missing=count.saturating_sub(buckets.values().sum());
-                if missing>0 && in_month { *buckets.entry(month).or_default()+=missing; estimated=true; }
+                let missing = count.saturating_sub(settled).saturating_sub(extra.values().sum());
+                if missing>0 && in_month { *extra.entry(month).or_default()+=missing; estimated=true; }
             }
-            for (&minute,&bytes) in &buckets {
-                if (day..=last).contains(&minute) { today += bytes; }
+            for (minute, bytes) in extra {
                 if (month..=last).contains(&minute) { monthly += bytes; }
                 if (first..=last).contains(&minute) {
                     let i=((minute-first)/1440) as usize;
@@ -613,6 +552,7 @@ fn usage<'a>(
             }
             uncertain += u64::from(estimated);
         }
+        let today = history[6][dir].as_u64().unwrap_or(0);
         out[dir] = json!({"today":today,"bytes":monthly,"active":active_count,
             "running":run.is_some(),"speed":run.map_or(Some(0),|s|s.speed),"uncertain":uncertain,
             "remaining":p[format!("{dir}_limit")].as_u64().map(|n|n.saturating_sub(monthly)),
@@ -625,6 +565,20 @@ fn usage<'a>(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn same_minute_clock_rollback_keeps_daily_usage_after_pruning() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let now = 1_798_276_632.0;
+        let row = json!({"id":"read","phase":"complete","created":now+1.6,
+            "cloud_month":"2026-12","source":{"source":"remote/a"},"cloud_bytes":7});
+        Ledger::new(temp.path()).retain(&[row], temp.path(), now)?;
+        let saved = Ledger::new(temp.path()).summary(&["a".into()], &[], temp.path(), now)?;
+        let usage = &saved["remotes"][0]["usage"]["download"];
+        assert_eq!(usage["today"], 7);
+        assert_eq!(usage["uncertain"], 1);
+        Ok(())
+    }
 
     #[test]
     fn native_retry_keeps_the_previous_attempt_once_across_midnight() -> Result<()> {

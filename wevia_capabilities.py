@@ -3,13 +3,11 @@ import hashlib
 import io
 import json
 import re
-from http.client import HTTPConnection
 from pathlib import Path
 import wevia_native_capabilities
 import wevia_native_system
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 ROOT = Path(__file__).resolve().parent
@@ -19,14 +17,6 @@ CLAUDE = 'agent.claude-code.console'
 VERSION = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))['version']
 PROTOCOL = '2025-11-25'
 STATELESS_PROTOCOL = '2026-07-28'
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-NO_PROXY = build_opener(ProxyHandler({}), NoRedirect())
 
 
 def component_json(base, path, payload=None, csrf=None, timeout=15):
@@ -51,9 +41,10 @@ def component_json(base, path, payload=None, csrf=None, timeout=15):
         raise
 
 
-def component_ready(base, capability, account=None):
+def component_ready(base, capability, account=None, *, opening_remote=False):
+    # The first probe also starts the SSH forward and negotiates TLS.
     try:
-        health = component_json(base, '/health', timeout=.5)
+        health = component_json(base, '/health', timeout=3 if opening_remote else .5)
         definition = CAPABILITIES[capability]
         if not isinstance(health, dict) or health.get('app') != definition['application']:
             return False
@@ -105,42 +96,34 @@ PUBLIC_REVISION = hashlib.sha256(json.dumps(
 TASKS_EXTENSION = 'io.modelcontextprotocol/tasks'
 
 
-def owner_post(base, path, headers, message, timeout):
+def _owner_request(method, base, path, timeout, *, message=None, headers=None, binary=False):
     import wevia_loopback
     match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})', base)
     if not match or not 0 < int(match[1]) <= 65535:
         raise ValueError('本机组件地址无效')
-    conn = HTTPConnection('127.0.0.1', int(match[1]), timeout=timeout)
-    try:
-        wevia_loopback.connect_owned(conn)
-        conn.request('POST', path, json.dumps(message).encode(), headers)
+    with wevia_loopback.owned_http(int(match[1]), timeout) as conn:
+        body = json.dumps(message).encode() if method == 'POST' else None
+        conn.request(method, path, body, headers or {})
         response = conn.getresponse()
         if not 200 <= response.status < 300:
             raise HTTPError(base + path, response.status, response.reason, response.headers, io.BytesIO(response.read(8192)))
-        return json.load(response)
-    finally:
-        conn.close()
+        if not binary:
+            return json.load(response)
+        import base64
+        data = response.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
+            raise ValueError('图片超过 2 MiB 内联上限，请分片读取')
+        return {'data': base64.b64encode(data).decode(), 'encoding': 'base64',
+                'media_type': response.getheader('Content-Type', 'application/octet-stream'), 'size': len(data)}
 
 
+def owner_post(base, path, headers, message, timeout):
+    return _owner_request('POST', base, path, timeout, message=message, headers=headers)
 
-def owner_get(base,path,timeout=15,*,binary=False):
-    import wevia_loopback
-    match=re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})',base)
-    if not match or not 0<int(match[1])<=65535:raise ValueError('本机组件地址无效')
-    conn=HTTPConnection('127.0.0.1',int(match[1]),timeout=timeout)
-    try:
-        wevia_loopback.connect_owned(conn)
-        conn.request('GET',path)
-        response=conn.getresponse()
-        if not 200<=response.status<300:
-            raise HTTPError(base+path,response.status,response.reason,response.headers,io.BytesIO(response.read(8192)))
-        if binary:
-            import base64
-            data=response.read(2*1024*1024+1)
-            if len(data)>2*1024*1024:raise ValueError('图片超过 2 MiB 内联上限，请分片读取')
-            return {'data':base64.b64encode(data).decode(),'encoding':'base64','media_type':response.getheader('Content-Type','application/octet-stream'),'size':len(data)}
-        return json.load(response)
-    finally:conn.close()
+
+def owner_get(base, path, timeout=15, *, binary=False):
+    return _owner_request('GET', base, path, timeout, binary=binary)
+
 
 def session_rpc(node, route, bearer, request):
     """Expose session-owned tasks only through the credential originally issued by its dashboard."""

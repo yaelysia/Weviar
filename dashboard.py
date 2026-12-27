@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Project workbench UI and a private MCP Tasks endpoint. Standard library only."""
 import argparse
+import base64
 import errno
 from datetime import datetime, timezone
 import hmac
@@ -13,16 +14,14 @@ import re
 from pathlib import Path
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
-from urllib.parse import quote
-from socketserver import TCPServer
+from urllib.parse import parse_qsl, quote, urlparse
 
 import wevia_capabilities as capabilities
 
@@ -45,6 +44,7 @@ import usage_ledger
 import local_rpc
 import ssh_exec
 import wevia_console
+from wevia_http import BoundedServer, JsonHandler, LoopbackServer, json_text
 
 ROOT = Path(__file__).resolve().parent
 if not wb.NODE_STATE and (ROOT/'sync_tasks.py').is_file():
@@ -214,7 +214,7 @@ def session_route(project, session):
         if (not wb.NODE_STATE or sessions.project_id(project)!=project
                 or not native_features.project_transcript(Path(wb.config(project)['workspace']),session)):
             raise ValueError('当前项目找不到该原生会话，请核对项目和会话 ID')
-        route = sessions.create(project,session,fresh=False)
+        route = sessions.create(project, session,fresh=False)
     return route
 
 
@@ -381,35 +381,37 @@ def rpc_response(project_id, request):
         return answer({'resultType': 'complete', 'content': [{'type': 'text', 'text': str(exc)}], 'isError': True})
 
 
-class HTTPHandler(BaseHTTPRequestHandler):
+def response_bytes(value):
+    if value is None:
+        return b''
+    if isinstance(value, bytes):
+        return value
+    return (value if isinstance(value, str) else json_text(value)).encode()
+
+
+class HTTPHandler(JsonHandler):
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, *args):
         pass
 
-    def begin_get(self):
-        lengths = self.headers.get_all('Content-Length', [])
-        if self.headers.get('Transfer-Encoding') or (lengths and lengths != ['0']):
-            self.close_connection = True
-            self.send_value(400, {'error': 'GET 请求不能携带正文'})
-            return False
-        return True
-
     def send_value(self, code, value=None, kind='application/json; charset=utf-8', conditional=False, filename=None):
-        data = b'' if value is None else value if isinstance(value, bytes) else (json.dumps(value, ensure_ascii=False).encode() if not isinstance(value, str) else value.encode())
         tag = None
         heartbeat = {}
+        comparable = value
+        if conditional and code == 200 and isinstance(value, dict) and 'now' in value and isinstance(value.get('state'), dict):
+            state = value['state']
+            heartbeat = {'X-Workbench-Now': value['now'], 'X-Workbench-Updated-At': state.get('updated_at', ''),
+                         'X-Workbench-Poll-At': state.get('last_poll_at', '')}
+            comparable = {**value, 'now': None, 'state': {
+                k:v for k,v in state.items() if k not in ('updated_at', 'last_poll_at')}}
+        data = response_bytes(comparable)
         if conditional and code == 200:
-            comparable = data
-            if isinstance(value,dict) and isinstance(value.get('state'),dict) and 'now' in value:
-                heartbeat = {'X-Workbench-Now':value['now'],
-                             'X-Workbench-Updated-At':value['state'].get('updated_at',''),
-                             'X-Workbench-Poll-At':value['state'].get('last_poll_at','')}
-                comparable = json.dumps({**value,'now':None,'state':{
-                    k:v for k,v in value['state'].items() if k not in ('updated_at','last_poll_at')}},ensure_ascii=False).encode()
-            tag = 'W/"' + hashlib.sha256(comparable).hexdigest() + '"'
+            tag = 'W/"' + hashlib.sha256(data).hexdigest() + '"'
             if self.headers.get('If-None-Match') == tag:
                 code = 304
+            elif heartbeat:
+                data = response_bytes(value)
         self.send_response(code)
         self.send_header('Content-Type', kind)
         if filename:
@@ -431,42 +433,8 @@ class HTTPHandler(BaseHTTPRequestHandler):
         if code != 304:
             self.wfile.write(data)
 
-    def reject_post(self, code, reason):
-        # Respond before reading an unauthenticated body. Drain a small pending
-        # write so a TCP reset cannot truncate the JSON response on close.
-        self.close_connection = True
-        self.send_value(code, {'error':reason})
-        self.wfile.flush()
-        try:
-            size=int(self.headers.get('Content-Length',0))
-            if size>0:
-                self.connection.settimeout(1)
-                self.rfile.read1(min(size,65536))
-        except (OSError,ValueError):
-            pass
-
-    def body_length(self, allow_empty=False):
-        lengths = self.headers.get_all('Content-Length', [])
-        if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]+', lengths[0]):
-            self.close_connection = True
-            raise ValueError('请求长度无效')
-        try:
-            length = int(lengths[0])
-        except ValueError:
-            self.close_connection = True
-            raise ValueError('请求长度无效') from None
-        if not int(not allow_empty) <= length <= sys.maxsize:
-            self.close_connection = True
-            raise ValueError('请求长度无效')
-        return length
-
     def body(self):
-        length = self.body_length()
-        data = self.rfile.read(length)
-        if len(data) != length:
-            self.close_connection = True
-            raise ValueError('请求正文尚未完整接收')
-        value = json.loads(data)
+        value = self.read_json()
         if not isinstance(value, dict):
             raise ValueError('请求必须是 JSON 对象')
         return value
@@ -541,10 +509,10 @@ class OwnerHandler(HTTPHandler):
             self.send_value(500, {'error': str(error)})
 
 
-STANDALONE_PATHS = {
+SYNC_ASSETS = {f'/assets/{name}.{ext}' for name in ('sync-editor', 'project-sync', 'cache-ui') for ext in ('js', 'css')}
+STANDALONE_PATHS = SYNC_ASSETS | {
     '/api/context', '/api/changes', '/api/apply', '/api/project-sync', '/api/caches',
     '/api/test-output', '/api/cancel-test', '/api/pigeons',
-    *(f'/assets/{name}.{ext}' for name in ('sync-editor','project-sync','cache-ui') for ext in ('js','css')),
 }
 
 
@@ -552,8 +520,28 @@ def standalone_path(path):
     return path.startswith('/api/sync-') or path in STANDALONE_PATHS
 
 
-NODE_CC_ASSETS = frozenset(('/assets/cc.js','/assets/cc-chat.js','/assets/cc.css','/assets/desktop-ui.css','/assets/xterm.js','/assets/xterm.css','/assets/markdown-it.min.js',
-                            '/assets/usage-ui.css','/assets/usage-ui.js','/assets/reset-cards.js','/assets/native-commands.zh-CN.js'))
+SHARED_ASSETS = {'/assets/desktop-ui.css', '/assets/markdown-it.min.js', '/assets/usage-ui.css',
+                 '/assets/usage-ui.js', '/assets/reset-cards.js', '/assets/native-commands.zh-CN.js'}
+TERMINAL_ASSETS = {'/assets/cc.js', '/assets/cc-chat.js', '/assets/cc.css', '/assets/xterm.js', '/assets/xterm.css'}
+
+
+def assets(paths):
+    files = {}
+    for path in SHARED_ASSETS | paths:
+        name = path.rsplit('/', 1)[1]
+        vendor = name in ('xterm.js', 'xterm.css', 'markdown-it.min.js')
+        source = (WEB / 'vendor' if vendor else WEB) / name
+        kind = 'text/css' if name.endswith('.css') else 'application/javascript'
+        binary = path in TERMINAL_ASSETS or name == 'reset-cards.js'
+        files[path] = source, kind if binary else kind + '; charset=utf-8', binary
+    return files
+
+
+NODE_CC_ASSETS = assets(TERMINAL_ASSETS)
+WORKBENCH_ASSETS = assets(SYNC_ASSETS | {
+    '/assets/wevia-ui.css', '/assets/streaming-markdown.js', '/assets/input-files.js', '/assets/update-ui.js',
+    '/assets/desktop-ui.js', *(f'/assets/{name}.{ext}' for name in ('slash-commands', 'session-ui', 'runtime-ui')
+                              for ext in ('js', 'css'))})
 
 
 class Handler(HTTPHandler):
@@ -564,6 +552,50 @@ class Handler(HTTPHandler):
         return (self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
                 and isinstance(expected, str) and bool(expected) and supplied.isascii()
                 and hmac.compare_digest(supplied, expected))
+
+    def attachment(self, path, project, session, query):
+        meta, file = attachments.find(project, session, query.get('attachment', ''))
+        if path == '/api/attachment-chunk':
+            size = file.stat().st_size
+            offset, limit = int(query.get('offset', 0)), int(query.get('limit', 65536))
+            if not 0 <= offset <= size or not 1 <= limit <= 65536:
+                raise ValueError('附件读取位置或长度无效')
+            with file.open('rb') as stream:
+                stream.seek(offset)
+                raw = stream.read(limit)
+            end = offset + len(raw)
+            self.send_value(200, {'attachment': meta, 'data': base64.b64encode(raw).decode('ascii'),
+                'encoding': 'base64', 'offset': offset, 'next_offset': end, 'size': size, 'more': end < size})
+        elif path == '/api/attachment-image':
+            if file.stat().st_size > 2 << 20:
+                raise ValueError('图片超过 2 MiB 内联上限，请使用 agent.claude.attachment_read 分片读取')
+            with file.open('rb') as stream:
+                raw = stream.read((2 << 20) + 1)
+            kind = attachments.image_type(raw)
+            if len(raw) > 2 << 20 or not kind or kind != meta['media_type']:
+                raise ValueError('附件不是可内联的完整图片')
+            self.send_value(200, raw, kind)
+        elif path == '/api/attachment-preview':
+            with file.open('rb') as stream:
+                raw = stream.read(65536)
+            try:
+                text = raw.decode('utf-8')
+            except UnicodeDecodeError as error:
+                text = raw[:error.start].decode('utf-8') if error.reason == 'unexpected end of data' else None
+            if text is not None and '\0' in text:
+                text = None
+            self.send_value(200, {'text': text, 'truncated': file.stat().st_size > len(raw)})
+        else:
+            with file.open('rb') as stream:
+                self.send_response(200)
+                self.send_header('Content-Type', meta['media_type'])
+                if meta['kind'] != 'image':
+                    self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(meta['name']))
+                self.send_header('Content-Length', str(os.fstat(stream.fileno()).st_size))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                shutil.copyfileobj(stream, self.wfile, length=256 * 1024)
 
     def events(self, project_id, session_id=None, message_deltas=False):
         route = sessions.resolve(project_id, session_id)
@@ -589,16 +621,14 @@ class Handler(HTTPHandler):
                 else:
                     kind,value = None,None
                 initial = False
+                if kind == 'snapshot':
+                    value = {**value, 'id': project_id, 'route_id': route, 'historical': route is None, 'csrf': CSRF}
+                elif not kind and time.monotonic() >= heartbeat:
+                    kind, value = 'heartbeat', {'now': wb.now()}
                 if kind:
-                    if kind == 'snapshot':
-                        value = {**value,'id':project_id,'route_id':route,'historical':route is None,'csrf':CSRF}
-                    self.wfile.write(('event: '+kind+'\ndata: '+json.dumps(value,ensure_ascii=False)+'\n\n').encode())
+                    self.wfile.write(('event: ' + kind + '\ndata: ' + json_text(value) + '\n\n').encode())
                     self.wfile.flush()
-                    heartbeat = time.monotonic()+5
-                elif time.monotonic() >= heartbeat:
-                    self.wfile.write(('event: heartbeat\ndata: '+json.dumps({'now':wb.now()})+'\n\n').encode())
-                    self.wfile.flush()
-                    heartbeat = time.monotonic()+5
+                    heartbeat = time.monotonic() + 5
                 version = live.wait(route or project_id,version,timeout=1)
                 # Coalesce adjacent token and state writes into one view update.
                 time.sleep(.05)
@@ -610,14 +640,22 @@ class Handler(HTTPHandler):
         url = urlparse(self.path)
         if not self.authorized():
             self.send_value(403, {'error': '请从织域面板打开当前账户的控制台。'}); return
-        query = parse_qs(url.query)
-        if wb.NODE_STATE and (standalone_path(url.path)
-                or url.path.startswith('/assets/') and url.path not in NODE_CC_ASSETS
-                or url.path == '/api/artifact' and ('job' in query or query.get('kind',[''])[0] not in ('stderr','stream'))):
+        path = url.path
+        query = {}
+        if url.query:
+            for key, value in parse_qsl(url.query):
+                # Ordinary fields take the first value. Ambiguous opt-ins stay off.
+                if key in query and key in ('diff', 'message_deltas'):
+                    query[key] = None
+                else:
+                    query.setdefault(key, value)
+        project, session = query.get('id', ''), query.get('session', '')
+        if wb.NODE_STATE and (standalone_path(path) or path == '/api/artifact' and
+                              ('job' in query or query.get('kind') not in ('stderr', 'stream'))):
             self.send_value(404, {'error':'页面不存在'})
             return
         try:
-            if url.path == '/':
+            if path == '/':
                 template = 'cc.html' if wb.NODE_STATE and WEB == ROOT else 'dashboard.html'
                 page = (WEB / template).read_text(encoding='utf-8')
                 page = page.replace('nonce="__CSRF__"', 'nonce="'+CSP_NONCE+'"').replace('__CSRF__', CSRF)
@@ -636,18 +674,10 @@ class Handler(HTTPHandler):
                     page = page.replace('Claude 项目协作台</title>',
                                         'Claude Code · ' + device + '</title>', 1)
                 self.send_value(200, page, 'text/html; charset=utf-8')
-            elif url.path == '/assets/reset-cards.js':
-                self.send_value(200,(WEB/'reset-cards.js').read_bytes(),'application/javascript')
-            elif wb.NODE_STATE and url.path in ('/assets/cc.js','/assets/cc-chat.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css'):
-                name = url.path.rsplit('/',1)[1]
-                source = (WEB / 'vendor' if name.startswith('xterm.') else WEB) / name
-                self.send_value(200, source.read_bytes(), 'text/css' if name.endswith('.css') else 'application/javascript')
-            elif url.path == '/assets/markdown-it.min.js':
-                self.send_value(200, (WEB / 'vendor/markdown-it.min.js').read_text(), 'application/javascript; charset=utf-8')
-            elif url.path in ('/assets/wevia-ui.css', '/assets/project-sync.js', '/assets/project-sync.css', '/assets/streaming-markdown.js', '/assets/sync-editor.js', '/assets/sync-editor.css', '/assets/slash-commands.js', '/assets/slash-commands.css', '/assets/native-commands.zh-CN.js', '/assets/session-ui.js', '/assets/session-ui.css', '/assets/runtime-ui.js', '/assets/runtime-ui.css', '/assets/input-files.js', '/assets/update-ui.js', '/assets/desktop-ui.js', '/assets/desktop-ui.css', '/assets/usage-ui.js', '/assets/usage-ui.css', '/assets/cache-ui.js', '/assets/cache-ui.css'):
-                filename = url.path.rsplit('/', 1)[1]
-                self.send_value(200, (WEB / filename).read_text(), 'application/javascript; charset=utf-8' if filename.endswith('.js') else 'text/css; charset=utf-8')
-            elif url.path == '/health':
+            elif asset := (NODE_CC_ASSETS if wb.NODE_STATE else WORKBENCH_ASSETS).get(path):
+                source, kind, binary = asset
+                self.send_value(200, source.read_bytes() if binary else source.read_text(encoding='utf-8'), kind)
+            elif path == '/health':
                 self.send_value(200, {'app': 'wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
                                       'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
                                          'version': __import__('wevia_update').VERSION, 'extended_operations': True, 'github_watch_operations':True,
@@ -655,174 +685,122 @@ class Handler(HTTPHandler):
                                          'codex_owner_port': codex_tasks.codex_owned.owner_port(),
                                          **native_features.session_capabilities(),
                                          'interactive_terminal':True} if wb.NODE_STATE else {})})
-            elif url.path == '/api/pigeons':
+            elif path == '/api/pigeons':
                 self.send_value(200, pigeons_devices.status())
-            elif url.path == '/api/projects':
+            elif path == '/api/projects':
                 rows = wb.projects()
                 self.send_value(200, {'projects': rows, 'selected': wb.read(STATE / 'projects.json', {}).get('selected'),
                                      'quota': wb.read(subscription.cache_path(STATE)),
                                      **({'csrf': CSRF} if wb.NODE_STATE else {})},conditional=True)
-            elif wb.NODE_STATE and url.path == '/api/project-folders':
-                self.send_value(200, project_folders(query.get('path', [None])[0]))
-            elif url.path == '/api/project':
-                self.send_value(200, session_service.view(query.get('id', [''])[0],query.get('session',[''])[0]),conditional=True)
-            elif url.path == '/api/events':
-                self.events(query.get('id',[''])[0],query.get('session',[''])[0], query.get('message_deltas') == ['1'])
-            elif url.path == '/api/sessions':
-                project = query.get('id',[''])[0]
+            elif wb.NODE_STATE and path == '/api/project-folders':
+                self.send_value(200, project_folders(query.get('path')))
+            elif path == '/api/project':
+                self.send_value(200, session_service.view(project, session), conditional=True)
+            elif path == '/api/events':
+                self.events(project, session, query.get('message_deltas') == '1')
+            elif path == '/api/sessions':
+                catalog = sessions.catalog
                 if wb.NODE_STATE:
                     import cc_terminal
-                    refresh = query.get('refresh', ['1'])[0].lower() in ('1','true')
-                    self.send_value(200,cc_terminal.catalog(project, refresh=refresh))
-                else:
-                    self.send_value(200, sessions.catalog(project,refresh=query.get('refresh',['0'])[0].lower() in ('1','true')))
-            elif wb.NODE_STATE and url.path == '/api/cc-running':
+                    catalog = cc_terminal.catalog
+                refresh = query.get('refresh', '1' if wb.NODE_STATE else '0').lower() in ('1', 'true')
+                self.send_value(200, catalog(project, refresh=refresh))
+            elif wb.NODE_STATE and path == '/api/cc-running':
                 import cc_terminal
                 self.send_value(200,{'sessions':cc_terminal.running_sessions()})
-            elif wb.NODE_STATE and url.path == '/api/cc-notifications':
+            elif wb.NODE_STATE and path == '/api/cc-notifications':
                 import cc_terminal
-                sid = sessions.validate_id(query.get('session',[''])[0])
-                route = sessions.resolve(query.get('id',[''])[0],sid,require=True)
+                sid = sessions.validate_id(session)
+                route = sessions.resolve(project,sid,require=True)
                 self.send_value(200,cc_terminal.notification_status(route,sid))
-            elif wb.NODE_STATE and url.path == '/api/agent-live':
+            elif wb.NODE_STATE and path == '/api/agent-live':
                 import agent_panel
-                offsets = {key:int(query[key][0]) for key in ('after','revision') if key in query}
-                self.send_value(200,agent_panel.live(query['id'][0],query['session'][0],
-                                                     source=query.get('source',[None])[0],**offsets))
-            elif wb.NODE_STATE and url.path == '/api/agent-tool':
+                offsets = {key:int(query[key]) for key in ('after','revision') if key in query}
+                self.send_value(200,agent_panel.live(query['id'],query['session'],
+                                                     source=query.get('source'),**offsets))
+            elif wb.NODE_STATE and path == '/api/agent-tool':
                 import agent_panel
-                self.send_value(200,agent_panel.tool(query['id'][0],query['session'][0],query['tool'][0]))
-            elif wb.NODE_STATE and url.path == '/api/cc-messages':
+                self.send_value(200,agent_panel.tool(query['id'],query['session'],query['tool']))
+            elif wb.NODE_STATE and path == '/api/cc-messages':
                 import cc_terminal
-                offsets = {key:int(query[key][0]) for key in ('before','after') if key in query}
-                self.send_value(200,cc_terminal.chat_page(query.get('id',[''])[0],query.get('session',[''])[0],
-                                                          source=query.get('source',[None])[0],**offsets))
-            elif wb.NODE_STATE and url.path == '/api/cc-files':
+                offsets = {key:int(query[key]) for key in ('before','after') if key in query}
+                self.send_value(200,cc_terminal.chat_page(project, session,
+                                                          source=query.get('source'),**offsets))
+            elif wb.NODE_STATE and path == '/api/cc-files':
                 import cc_terminal
-                self.send_value(200,cc_terminal.session_files(query.get('id',[''])[0],query.get('session',[''])[0]))
-            elif url.path == '/api/session-history':
-                self.send_value(200, sessions.history(query.get('id',[''])[0],query.get('session',[''])[0],int(query.get('offset',['0'])[0])))
-            elif url.path == '/api/models':
-                self.send_value(200, {'model_catalog': model_catalog.status(query.get('id',[''])[0])})
-            elif url.path == '/api/tool-detail':
-                self.send_value(200, session_service.tool(query.get('id',[''])[0],query.get('session',[''])[0],query.get('tool',[''])[0],int(query.get('offset',['0'])[0])))
-            elif url.path == '/api/tool-image':
-                data,kind = session_service.tool_image(query.get('id',[''])[0],query.get('session',[''])[0],
-                    query.get('tool',[''])[0],int(query.get('index',['0'])[0]),
-                    (2 << 20) if query.get('inline',['0'])[0].lower() in ('1','true') else None)
-                self.send_value(200,data,kind)
-            elif url.path == '/api/tool-image-chunk':
-                self.send_value(200, session_service.tool_image_chunk(query.get('id',[''])[0],query.get('session',[''])[0],
-                    query.get('tool',[''])[0],int(query.get('index',['0'])[0]),int(query.get('offset',['0'])[0]),
-                    int(query.get('limit',['65536'])[0]),query.get('revision',[None])[0]))
-            elif url.path == '/api/native-task-output':
-                project=query.get('id',[''])[0]
-                route=sessions.resolve(project,query.get('session',[''])[0]) or project
-                self.send_value(200, wb.rpc(route,'task_output',session_id=query.get('session',[''])[0],task_id=query.get('task',[''])[0],offset=int(query.get('offset',['0'])[0])))
-            elif url.path == '/api/attachment-chunk':
-                import base64
-                meta, file = attachments.find(query.get('id',[''])[0], query.get('session',[''])[0],
-                                              query.get('attachment',[''])[0])
-                size = file.stat().st_size
-                offset = int(query.get('offset',['0'])[0])
-                limit = int(query.get('limit',['65536'])[0])
-                if not 0 <= offset <= size or not 1 <= limit <= 65536:
-                    raise ValueError('附件读取位置或长度无效')
-                with file.open('rb') as stream:
-                    stream.seek(offset)
-                    raw = stream.read(limit)
-                next_offset = offset + len(raw)
-                self.send_value(200, {'attachment': meta, 'data': base64.b64encode(raw).decode('ascii'),
-                    'encoding': 'base64', 'offset': offset, 'next_offset': next_offset, 'size': size, 'more': next_offset < size})
-            elif url.path == '/api/attachment-image':
-                meta, file = attachments.find(query.get('id',[''])[0],query.get('session',[None])[0],query.get('attachment',[''])[0])
-                if file.stat().st_size > 2 << 20:
-                    raise ValueError('图片超过 2 MiB 内联上限，请使用 agent.claude.attachment_read 分片读取')
-                with file.open('rb') as stream:
-                    raw = stream.read((2 << 20) + 1)
-                kind = attachments.image_type(raw)
-                if len(raw) > 2 << 20 or not kind or kind != meta['media_type']:
-                    raise ValueError('附件不是可内联的完整图片')
-                self.send_value(200,raw,kind)
-            elif url.path in ('/api/attachment', '/api/attachment-preview'):
-                meta, file = attachments.find(query.get('id', [''])[0], query.get('session', [None])[0], query.get('attachment', [''])[0])
-                if url.path == '/api/attachment-preview':
-                    with file.open('rb') as stream:
-                        raw = stream.read(65536)
-                    try:
-                        text = raw.decode('utf-8')
-                    except UnicodeDecodeError as error:
-                        text = raw[:error.start].decode('utf-8') if error.reason == 'unexpected end of data' else None
-                    if text is not None and '\0' in text:
-                        text = None
-                    self.send_value(200, {'text': text, 'truncated': file.stat().st_size > len(raw)})
+                self.send_value(200,cc_terminal.session_files(project, session))
+            elif path == '/api/session-history':
+                self.send_value(200, sessions.history(project, session, int(query.get('offset', 0))))
+            elif path == '/api/models':
+                self.send_value(200, {'model_catalog': model_catalog.status(project)})
+            elif path == '/api/tool-detail':
+                self.send_value(200, session_service.tool(project, session, query.get('tool', ''), int(query.get('offset', 0))))
+            elif path in ('/api/tool-image', '/api/tool-image-chunk'):
+                tool, index = query.get('tool', ''), int(query.get('index', 0))
+                if path == '/api/tool-image':
+                    inline = query.get('inline', '').lower() in ('1', 'true')
+                    self.send_value(200, *session_service.tool_image(project, session, tool, index, (2 << 20) if inline else None))
                 else:
-                    with file.open('rb') as stream:
-                        self.send_response(200)
-                        self.send_header('Content-Type',meta['media_type'])
-                        if meta['kind'] != 'image':
-                            self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(meta['name']))
-                        self.send_header('Content-Length',str(os.fstat(stream.fileno()).st_size))
-                        self.send_header('Cache-Control','no-store')
-                        self.send_header('X-Content-Type-Options','nosniff')
-                        self.end_headers()
-                        while block := stream.read(256*1024):
-                            self.wfile.write(block)
-            elif url.path == '/api/file-suggestions':
-                route = sessions.resolve(query.get('id', [''])[0], query.get('session', [None])[0], require=True)
-                self.send_value(200, native_runtime.file_suggestions(route, query.get('query', [''])[0]))
-            elif url.path == '/api/settings':
-                identifier = query.get('id', [''])[0]
-                self.send_value(200, wb.settings_snapshot(identifier))
-            elif url.path == '/api/sync-plan':
-                self.send_value(200, {'plan': wb.sync_merge.current(query.get('id', [''])[0])})
-            elif url.path == '/api/project-sync':
+                    self.send_value(200, session_service.tool_image_chunk(project, session, tool, index,
+                        int(query.get('offset', 0)), int(query.get('limit', 65536)), query.get('revision')))
+            elif path == '/api/native-task-output':
+                route = sessions.resolve(project, session) or project
+                self.send_value(200, wb.rpc(route, 'task_output', session_id=session,
+                    task_id=query.get('task', ''), offset=int(query.get('offset', 0))))
+            elif path in ('/api/attachment', '/api/attachment-preview', '/api/attachment-image', '/api/attachment-chunk'):
+                self.attachment(path, project, session if path == '/api/attachment-chunk' else query.get('session'), query)
+            elif path == '/api/file-suggestions':
+                route = sessions.resolve(project, query.get('session'), require=True)
+                self.send_value(200, native_runtime.file_suggestions(route, query.get('query', '')))
+            elif path == '/api/settings':
+                self.send_value(200, wb.settings_snapshot(project))
+            elif path == '/api/sync-plan':
+                self.send_value(200, {'plan': wb.sync_merge.current(project)})
+            elif path == '/api/project-sync':
                 import project_sync
-                self.send_value(200,project_sync.status(query.get('id',[''])[0]))
-            elif url.path == '/api/sync-tasks':
-                project=query.get('id',[''])[0];identifier=query.get('task',[''])[0]
+                self.send_value(200,project_sync.status(project))
+            elif path == '/api/sync-tasks':
+                identifier = query.get('task', '')
                 self.send_value(200,{'task':sync_tasks.status(project,identifier) if identifier else sync_tasks.latest(project)})
-            elif url.path == '/api/token-usage':
+            elif path == '/api/token-usage':
                 self.send_value(200, usage_ledger.cached(), conditional=True)
-            elif url.path == '/api/caches':
-                self.send_value(200,cache_manager.status(query.get('id',[''])[0]),conditional=True)
-            elif url.path == '/api/sync-file':
-                self.send_value(200, wb.sync_merge.detail(query.get('id', [''])[0], query.get('plan', [''])[0], query.get('path', [''])[0], include_diffs=query.get('diff') == ['1']))
-            elif url.path == '/api/test-output':
-                route=session_service.job_route(query.get('id',[''])[0],query.get('session',[''])[0],query.get('job',[''])[0])
-                self.send_value(200,wb.test_output(route,query.get('job',[''])[0],
-                    int(query.get('offset',['0'])[0]),int(query.get('max_bytes',['16000'])[0]),query.get('stream',['test'])[0]))
-            elif url.path == '/api/artifact':
-                identifier = query.get('id', [''])[0]
-                if query.get('job'):
-                    identifier = session_service.job_route(identifier,query.get('session',[''])[0],query['job'][0])
-                elif query.get('kind',[''])[0]!='patch':
-                    route = sessions.resolve(identifier,query.get('session',[''])[0])
+            elif path == '/api/caches':
+                self.send_value(200,cache_manager.status(project),conditional=True)
+            elif path == '/api/sync-file':
+                self.send_value(200, wb.sync_merge.detail(project, query.get('plan', ''), query.get('path', ''), include_diffs=query.get('diff') == '1'))
+            elif path == '/api/test-output':
+                job = query.get('job', '')
+                route = session_service.job_route(project, session, job)
+                self.send_value(200, wb.test_output(route, job, int(query.get('offset', 0)),
+                                                   int(query.get('max_bytes', 16000)), query.get('stream', 'test')))
+            elif path == '/api/artifact':
+                kind, job = query.get('kind', ''), query.get('job', '')
+                if job:
+                    route = session_service.job_route(project, session, job)
+                elif kind == 'patch':
+                    route = project
+                else:
+                    route = sessions.resolve(project, session)
                     if route is None:
-                        self.send_value(200,{'text':'历史会话请在项目对话中查看原生记录。'}); return
-                    identifier = route
-                base = wb.folder(identifier)
-                kind = query.get('kind', [''])[0]
-                if kind == 'patch':
-                    target = base / 'changes.patch'
-                elif kind == 'stderr':
-                    target = base / 'cli.stderr'
-                elif kind == 'stream':
-                    target = base / 'stream.jsonl'
+                        self.send_value(200, {'text': '历史会话请在项目对话中查看原生记录。'})
+                        return
+                base = wb.folder(route)
+                logs = {'patch': 'changes.patch', 'stderr': 'cli.stderr', 'stream': 'stream.jsonl'}
+                if kind in logs:
+                    target = base / logs[kind]
                 elif kind == 'request':
-                    detail=wb.test_details(identifier,query.get('job',[''])[0])
-                    self.send_value(200,{'text':json.dumps(detail,ensure_ascii=False,indent=2)});return
+                    detail = wb.test_details(route, job)
+                    self.send_value(200, {'text': json.dumps(detail, ensure_ascii=False, indent=2)})
+                    return
                 elif kind in ('test', 'worker'):
-                    job = wb.job_path(identifier, query.get('job', [''])[0])
-                    target = job / ('round-1-check-1.log' if kind == 'test' else 'worker.log')
+                    target = wb.job_path(route, job) / ('round-1-check-1.log' if kind == 'test' else 'worker.log')
                 else:
                     raise ValueError('无效的日志类型')
-                self.send_value(200, {'text': tail(target)},conditional=True)
-            elif url.path == '/api/rules':
-                identifier = query.get('id', [''])[0]
-                route = sessions.resolve(identifier, query.get('session', [None])[0])
-                files=wb.rpc(identifier,'rules')['files'] if wb.state(identifier).get('prepared') else []
-                self.send_value(200, {'project_prompt': wb.config(identifier)['system_prompt'],
+                self.send_value(200, {'text': tail(target)}, conditional=True)
+            elif path == '/api/rules':
+                route = sessions.resolve(project, query.get('session'))
+                files = wb.rpc(project, 'rules')['files'] if wb.state(project).get('prepared') else []
+                self.send_value(200, {'project_prompt': wb.config(project)['system_prompt'],
                     'active_prompt': wb.state(route).get('active_prompt') if route else None,
                     'rules': '\n\n'.join(item['path']+'\n\n'+item['text'] for item in files) or '项目尚未提供指令文件；加载方式由 Claude Code 原生设置决定。'})
             else:
@@ -834,30 +812,31 @@ class Handler(HTTPHandler):
 
     def do_POST(self):
         url = urlparse(self.path)
+        path = url.path
         if not self.authorized():
             self.reject_post(403, '需要当前控制台实例凭据'); return
-        if (url.path.startswith('/mcp/') or url.path in ('/api/github-owner', '/api/project-owner')
-                or wb.NODE_STATE and (standalone_path(url.path) or url.path in ('/api/codex-answer','/api/github-watch-cancel'))):
+        if (path.startswith('/mcp/') or path in ('/api/github-owner', '/api/project-owner')
+                or wb.NODE_STATE and (standalone_path(path) or path in ('/api/codex-answer','/api/github-watch-cancel'))):
             self.reject_post(404, '页面不存在'); return
         if (self.headers.get('X-Workspace-Token') != CSRF
                 or self.headers.get('Origin') != 'https://' + self.headers.get('Host', '')):
             self.reject_post(403,'请求来源校验失败'); return
         try:
-            if wb.NODE_STATE and url.path == '/api/cc-attachment' and self.headers.get_content_type() == 'application/octet-stream':
+            if wb.NODE_STATE and path == '/api/cc-attachment' and self.headers.get_content_type() == 'application/octet-stream':
                 import cc_terminal
                 self.close_connection = True
-                params = {k:v[0] for k,v in parse_qs(url.query).items()}
+                params = dict(reversed(parse_qsl(url.query)))
                 result = cc_terminal.operate(params.get('id'),{**params,'action':'attachment'},
                     upload=(self.rfile,self.body_length(allow_empty=True)))
                 self.send_value(200,result)
                 return
             value = self.body()
-            identifier = value.get('id', '')
-            project = identifier
-            if url.path in ('/api/message','/api/connect','/api/stop','/api/native-control','/api/native-response','/api/quota-cancel','/api/context-usage','/api/native-task','/api/github-watch-cancel',
-                    '/api/runtime-settings','/api/runtime-apply','/api/extensions','/api/extension-action','/api/attachment','/api/attachment-discard','/api/codex-answer'):
-                identifier=sessions.resolve(project,value.get('session'),require=True)
-            if wb.NODE_STATE and url.path == '/api/cc-open':
+            project = value.get('id', '')
+
+            def request_session():
+                return sessions.resolve(project, value.get('session'), require=True)
+
+            if wb.NODE_STATE and path == '/api/cc-open':
                 import cc_terminal
                 result = cc_terminal.open_session(project,value['session'],value.get('new') is True,
                                                   value.get('rows',32),value.get('cols',100),terminal=value.get('terminal'),
@@ -865,7 +844,7 @@ class Handler(HTTPHandler):
                 if 'input_review' not in result and 'more_inputs' not in result:
                     result = {k:result[k] for k in ('terminal','session','route')}
                     result['project'] = sessions.project_id(result['route'])
-            elif wb.NODE_STATE and url.path == '/api/cc-stream':
+            elif wb.NODE_STATE and path == '/api/cc-stream':
                 import cc_terminal
                 if self.headers.get('Upgrade') != 'weviar-cc-v1':
                     self.reject_post(400, '需要终端连接升级')
@@ -883,13 +862,12 @@ class Handler(HTTPHandler):
                     # Close without acknowledging or retrying an uncertain write.
                     pass
                 return
-            elif wb.NODE_STATE and url.path == '/api/cc-terminal':
+            elif wb.NODE_STATE and path in ('/api/cc-terminal', '/api/cc-attachment'):
                 import cc_terminal
-                result = cc_terminal.operate(project,value)
-            elif wb.NODE_STATE and url.path == '/api/cc-attachment':
-                import cc_terminal
-                result = cc_terminal.operate(project,{**value,'action':'attachment'})
-            elif wb.NODE_STATE and url.path == '/api/cc-quota-settings':
+                if path == '/api/cc-attachment':
+                    value = {**value, 'action': 'attachment'}
+                result = cc_terminal.operate(project, value)
+            elif wb.NODE_STATE and path == '/api/cc-quota-settings':
                 with wb.LOCK:
                     snapshot = wb.settings_snapshot(project)
                     if value.get('revision') != snapshot['revision']:
@@ -899,104 +877,105 @@ class Handler(HTTPHandler):
                         settings[key] = value[key]
                     wb.save_config(project,settings)
                     result = {'auto_resume_on_limit':settings['auto_resume_on_limit']}
-            elif url.path == '/api/projects':
+            elif path == '/api/projects':
                 result = wb.register(value.get('workspace', ''), select=not wb.NODE_STATE or value.get('select') is not False)
-            elif url.path == '/api/settings':
+            elif path == '/api/settings':
                 with wb.LOCK:
-                    if value.get('revision') != wb.settings_snapshot(identifier)['revision']:
+                    if value.get('revision') != wb.settings_snapshot(project)['revision']:
                         self.send_value(409, {'error': '配置已变化，请重新载入后保存'}); return
-                    wb.save_config(identifier, value['config'])
-                    result = {**wb.settings_snapshot(identifier), 'message': '已保存，会话参数在下次启动生效'}
-            elif url.path == '/api/message':
+                    wb.save_config(project, value['config'])
+                    result = {**wb.settings_snapshot(project), 'message': '已保存，会话参数在下次启动生效'}
+            elif path == '/api/message':
+                identifier = request_session()
                 if wb.NODE_STATE and value.get('sync_before'):
                     raise ValueError('节点会话直接使用执行设备上的目录')
                 if type(value.get('sync_before',False)) is not bool:raise ValueError('同步后发送必须为开关值')
                 result = wb.send(identifier, value.get('text', ''), value.get('message_mode'), value.get('attachments'),value.get('sync_before',False))
-            elif url.path == '/api/github-watch-cancel':
+            elif path == '/api/github-watch-cancel':
+                identifier = request_session()
                 store = github_events.Store(wb.STATE)
                 session = wb.state(identifier).get('session_id')
                 store.cancel(identifier, session, value.get('task_id'))
                 result = {'github_watches': store.list(identifier, session)}
-            elif url.path == '/api/attachment':
-                result = {'attachment': attachments.upload(identifier, value.get('name'), value.get('data'))}
-            elif url.path == '/api/attachment-discard':
-                attachments.discard(identifier, value.get('attachment'))
+            elif path == '/api/attachment':
+                result = {'attachment': attachments.upload(request_session(), value.get('name'), value.get('data'))}
+            elif path == '/api/attachment-discard':
+                attachments.discard(request_session(), value.get('attachment'))
                 result = {'ok': True}
-            elif url.path == '/api/codex-answer':
+            elif path == '/api/codex-answer':
+                identifier = request_session()
                 if 'answers' not in value:
                     raise ValueError('请提交回答或明确跳过')
                 codex_tasks.answer(identifier, value.get('task_id'), value.get('request_id'), value['answers'])
                 result = {'ok': True}
-            elif url.path == '/api/cli-update-check':
-                result = {'updates':updater.queue(identifier)}
-            elif url.path == '/api/models-refresh':
-                result = {'model_catalog':model_catalog.refresh(identifier,force=value.get('force') is True)}
-            elif url.path == '/api/cli-update-install':
-                result = {'updates':updater.queue(identifier,'install')}
-            elif url.path == '/api/cli-update-settings':
-                result = {'updates':updater.save_settings(identifier,value.get('settings'))}
-            elif wb.NODE_STATE and url.path == '/api/agent-options':
+            elif path == '/api/cli-update-check':
+                result = {'updates':updater.queue(project)}
+            elif path == '/api/models-refresh':
+                result = {'model_catalog':model_catalog.refresh(project,force=value.get('force') is True)}
+            elif path == '/api/cli-update-install':
+                result = {'updates':updater.queue(project,'install')}
+            elif path == '/api/cli-update-settings':
+                result = {'updates':updater.save_settings(project,value.get('settings'))}
+            elif wb.NODE_STATE and path == '/api/agent-options':
                 import agent_panel
                 result=agent_panel.options(value)
-            elif wb.NODE_STATE and url.path == '/api/agent-attach':
+            elif wb.NODE_STATE and path in ('/api/agent-attach', '/api/agent-configure'):
                 import agent_panel
-                result=agent_panel.attach(sessions.resolve(project,value['session'],require=True),value)
-            elif wb.NODE_STATE and url.path == '/api/agent-configure':
-                import agent_panel
-                result=agent_panel.configure(sessions.resolve(project,value['session'],require=True),value)
-            elif url.path == '/api/runtime-settings':
-                result = {'runtime': native_runtime.settings(identifier)}
-            elif url.path == '/api/runtime-apply':
-                result = native_runtime.apply(identifier, value.get('settings'))
-            elif url.path == '/api/extensions':
-                result = {'runtime': native_runtime.extensions(identifier)}
-            elif url.path == '/api/extension-action':
-                result = native_runtime.extension_action(identifier, value.get('action'), value.get('server'))
-            elif url.path == '/api/session-new':
+                action = agent_panel.attach if path == '/api/agent-attach' else agent_panel.configure
+                result = action(sessions.resolve(project, value['session'], require=True), value)
+            elif path == '/api/runtime-settings':
+                result = {'runtime': native_runtime.settings(request_session())}
+            elif path == '/api/runtime-apply':
+                result = native_runtime.apply(request_session(), value.get('settings'))
+            elif path == '/api/extensions':
+                result = {'runtime': native_runtime.extensions(request_session())}
+            elif path == '/api/extension-action':
+                result = native_runtime.extension_action(request_session(), value.get('action'), value.get('server'))
+            elif path == '/api/session-new':
                 route=sessions.new_draft(project)
                 result={'session_id':wb.state(route)['session_id'],'route_id':route,'message':'已打开新会话草稿；发送首条消息后保存'}
-            elif url.path == '/api/session-resume':
+            elif path == '/api/session-resume':
                 result=sessions.activate(project,value.get('session'))
-            elif url.path == '/api/session-rename':
+            elif path == '/api/session-rename':
                 result=sessions.rename(project,value.get('session'),value.get('title'))
-            elif url.path == '/api/session-fork':
+            elif path == '/api/session-fork':
                 result=sessions.fork(project,value.get('session'),value.get('message_id'),value.get('title'))
-            elif url.path == '/api/context-usage':
-                result={'context':session_service.context_usage(identifier)}
-            elif url.path == '/api/native-task':
-                result=session_service.task_action(identifier,value.get('action'),value.get('task_id'),value.get('tool_id'))
-            elif url.path == '/api/connect':
-                wb.ensure_watch(identifier)
+            elif path == '/api/context-usage':
+                result={'context':session_service.context_usage(request_session())}
+            elif path == '/api/native-task':
+                result=session_service.task_action(request_session(),value.get('action'),value.get('task_id'),value.get('tool_id'))
+            elif path == '/api/connect':
+                wb.ensure_watch(request_session())
                 result = {'message': '正在连接已有会话；不会发送新指令'}
-            elif url.path == '/api/stop':
-                wb.stop(identifier)
+            elif path == '/api/stop':
+                wb.stop(request_session())
                 result = {'message': '已请求停止会话'}
-            elif url.path == '/api/native-control':
-                result = wb.native_control(identifier,value.get('request'))
-            elif url.path == '/api/native-response':
-                result = wb.native_response(identifier,value.get('request_id'),value.get('response'))
-            elif url.path == '/api/context':
-                result = {'context':wb.sync_context(identifier),'message':'项目上下文已更新，现有云端文件保留'}
-            elif url.path == '/api/quota-cancel':
-                wb.cancel_quota_resume(identifier)
+            elif path == '/api/native-control':
+                result = wb.native_control(request_session(),value.get('request'))
+            elif path == '/api/native-response':
+                result = wb.native_response(request_session(),value.get('request_id'),value.get('response'))
+            elif path == '/api/context':
+                result = {'context':wb.sync_context(project),'message':'项目上下文已更新，现有云端文件保留'}
+            elif path == '/api/quota-cancel':
+                wb.cancel_quota_resume(request_session())
                 result = {'message': '已取消本次自动续接，任务保留'}
-            elif url.path == '/api/changes':
-                result = {'files': wb.refresh_changes(identifier)}
-            elif url.path == '/api/apply':
-                result = {'plan': wb.sync_merge.apply(identifier, value.get('plan'), value.get('revision'),value.get('include_git')),
+            elif path == '/api/changes':
+                result = {'files': wb.refresh_changes(project)}
+            elif path == '/api/apply':
+                result = {'plan': wb.sync_merge.apply(project, value.get('plan'), value.get('revision'),value.get('include_git')),
                           'message': '合并结果已同步到项目目录，双端同步基线已更新'}
-            elif url.path == '/api/sync-prepare':
-                result = {'plan': wb.sync_merge.prepare(identifier)}
-            elif url.path == '/api/sync-tasks':
-                self.send_value(202,{'task':sync_tasks.start(identifier,value.get('kind'),value.get('values'))});return
-            elif url.path == '/api/sync-task-cancel':
-                result={'task':sync_tasks.cancel(identifier,value.get('task'))}
-            elif url.path == '/api/sync-git':
-                result = wb.sync_merge.git_action(identifier,value.get('plan'),value.get('revision'),value.get('side'),value.get('action'),value.get('allow_unrelated',False))
-            elif url.path == '/api/sync-resolve':
-                result = {'plan': wb.sync_merge.resolve(identifier, value.get('plan'), value.get('revision'),
+            elif path == '/api/sync-prepare':
+                result = {'plan': wb.sync_merge.prepare(project)}
+            elif path == '/api/sync-tasks':
+                self.send_value(202,{'task':sync_tasks.start(project,value.get('kind'),value.get('values'))});return
+            elif path == '/api/sync-task-cancel':
+                result={'task':sync_tasks.cancel(project,value.get('task'))}
+            elif path == '/api/sync-git':
+                result = wb.sync_merge.git_action(project,value.get('plan'),value.get('revision'),value.get('side'),value.get('action'),value.get('allow_unrelated',False))
+            elif path == '/api/sync-resolve':
+                result = {'plan': wb.sync_merge.resolve(project, value.get('plan'), value.get('revision'),
                     value.get('path'), value.get('choice'), value.get('text'), value.get('executable', False))}
-            elif url.path == '/api/project-sync':
+            elif path == '/api/project-sync':
                 import project_sync
                 if value.get('action')=='confirm':
                     result={'plan':project_sync.confirm(project,value.get('plan'),value.get('revision'),value.get('path'),
@@ -1013,24 +992,24 @@ class Handler(HTTPHandler):
                         result={'ok':True,'previous_revision':snapshot['revision'],**wb.settings_snapshot(project)}
                     project_sync.wake(project)
                 else:project_sync.wake(project);result={'ok':True}
-            elif url.path == '/api/cancel-test':
+            elif path == '/api/cancel-test':
                 identifier = session_service.job_route(project,value.get('session'),value.get('job'))
                 (wb.job_path(identifier, value.get('job')) / 'cancel').touch()
                 result = {'message': '已请求取消验证'}
-            elif url.path == '/api/quota':
+            elif path == '/api/quota':
                 result = quota()
-            elif url.path == '/api/token-usage':
+            elif path == '/api/token-usage':
                 self.send_value(202, usage_ledger.refresh());return
-            elif url.path == '/api/caches':
-                self.send_value(202,cache_manager.start(identifier,value.get('action','scan'),value.get('revision'),value.get('items')));return
-            elif url.path == '/api/reset-cards-browser':
+            elif path == '/api/caches':
+                self.send_value(202,cache_manager.start(project,value.get('action','scan'),value.get('revision'),value.get('items')));return
+            elif path == '/api/reset-cards-browser':
                 route = value.get('route','direct')
                 if route not in remote_browser.PORTS:
                     raise ValueError('远程浏览器连接方式无效')
                 result = remote_browser.node_browser(STATE, route) if wb.NODE_STATE else remote_browser.open_browser(route)
-            elif url.path == '/api/reset-cards-browser-close':
+            elif path == '/api/reset-cards-browser-close':
                 result = remote_browser.node_browser(STATE) if wb.NODE_STATE else remote_browser.close_browser()
-            elif url.path == '/api/pigeons':
+            elif path == '/api/pigeons':
                 result = pigeons_devices.control(value)
             else:
                 self.send_value(404, {'error': '操作不存在'}); return
@@ -1039,12 +1018,6 @@ class Handler(HTTPHandler):
             self.send_value(400, {'error': str(exc)})
         except Exception as exc:
             self.send_value(500, {'error': str(exc)})
-
-
-class LoopbackServer(ThreadingHTTPServer):
-    def server_bind(self):
-        TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
 
 
 class OwnerServer(LoopbackServer):
@@ -1068,25 +1041,14 @@ def bind_owner(port):
     return OwnerServer(('127.0.0.1', 0), OwnerHandler)
 
 
-class TLSConsoleServer(LoopbackServer):
+class TLSConsoleServer(BoundedServer):
     """Bound TLS handshakes to workers; one stalled peer cannot block accept()."""
     def __init__(self, address, identity):
         self.context = identity.context
         self.console_credential = identity.value['credential']
-        self.slots = threading.BoundedSemaphore(32)
         super().__init__(address, Handler)
 
-    def process_request(self, request, client_address):
-        if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self.slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
+    def serve_client(self, request, client_address):
         stream = request
         try:
             request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1101,7 +1063,6 @@ class TLSConsoleServer(LoopbackServer):
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(stream)
-            self.slots.release()
 
 
 def dashboard_health(timeout):

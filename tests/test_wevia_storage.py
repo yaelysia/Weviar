@@ -129,7 +129,7 @@ class StorageTest(unittest.TestCase):
     def test_peer_browse_reuses_real_sftp_subsystem_across_uncached_directories(self):
         """The fixture is a real Rclone SFTP subsystem over the SSH pipe contract."""
         import wevia_browse_pool as pool
-        from http.client import HTTPConnection
+        from tests.ports import loopback_request
 
         executable = shutil.which('rclone')
         with tempfile.TemporaryDirectory() as folder:
@@ -172,13 +172,9 @@ class StorageTest(unittest.TestCase):
                         self.assertEqual(result['entries'][0]['path'], '/' + name + '/' + name + '.txt')
                     self.assertEqual(calls.read_text().splitlines(), ['sftp'])
                     reader = api.browse_pool.workers[source][1]
-                    connection = HTTPConnection('127.0.0.1', reader.port, timeout=5)
-                    try:
-                        connection.request('POST', '/operations/list', b'{}',
-                                           {'Content-Type': 'application/json'})
-                        self.assertEqual(connection.getresponse().status, 401)
-                    finally:
-                        connection.close()
+                    status, _, _ = loopback_request(reader.port, 'POST', '/operations/list', b'{}',
+                                                    {'Content-Type': 'application/json'}, timeout=5)
+                    self.assertEqual(status, 401)
 
                     # Oversized replies must still use the existing CLI listing
                     # and preserve its metadata rather than dropping entries.
@@ -395,6 +391,10 @@ class StorageTest(unittest.TestCase):
                 while time.monotonic() < deadline and not restarted.results(identifier)['entries']:
                     time.sleep(.05)
                 self.assertTrue(restarted.copying())
+                with self.assertRaises(storage.CopyConflict):
+                    restarted.start_copy([], {}, 'second', '/out/second', None)
+                with patch.object(storage, 'log_tail', side_effect=AssertionError('回收不需要进度日志')):
+                    restarted.reap()
                 self.assertEqual(restarted.results(identifier)['entries'][0]['name'], 'done.txt')
                 restarted.cancel(identifier)
                 worker.wait(timeout=5)
@@ -486,6 +486,9 @@ class CloudManagementTest(unittest.TestCase):
         ]
         self.assertEqual(cloud.measure(data), 30)
         self.assertEqual(cloud.active_stats(data), (30, 12))
+        retry = [b'{"stats":{"bytes":16,"pendingAssistanceBytes":4}}',
+                 b'{"stats":{"bytes":16,"retryBytes":4}}']
+        self.assertEqual(cloud.measure(retry), 20)
         self.assertEqual(cloud.quota_fields({'total': None, 'used': 0, 'free': -1}), {'used': 0})
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

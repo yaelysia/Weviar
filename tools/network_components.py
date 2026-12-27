@@ -57,6 +57,16 @@ def digest(*parts):
     return total.hexdigest()
 
 
+def sha256_file(path):
+    with path.open('rb') as stream:
+        if hasattr(hashlib, 'file_digest'):
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+        digest = hashlib.sha256()
+        while block := stream.read(256 * 1024):
+            digest.update(block)
+        return digest.hexdigest()
+
+
 def toolchain(arch):
     # A Linux build also inherits the C library of the host that linked it.
     return arch, subprocess.check_output(['rustc', '-vV'], text=True), *platform.libc_ver()
@@ -76,7 +86,7 @@ def inputs(arch):
 def finished(folder, arch, identity):
     try:
         record = json.loads((folder / 'record.json').read_text(encoding='utf-8'))
-        actual = {name: hashlib.sha256((folder / name).read_bytes()).hexdigest() for name in component_names(arch)}
+        actual = {name: sha256_file(folder / name) for name in component_names(arch)}
     except (OSError, ValueError):
         return False
     return record == {'inputs': identity, 'sha256': actual}
@@ -93,7 +103,7 @@ def prepare(arch):
         native_network_build(folder, arch)
         build_pigeons(folder, arch)
         record = {'inputs': identity,
-                  'sha256': {name: hashlib.sha256((folder / name).read_bytes()).hexdigest() for name in component_names(arch)}}
+                  'sha256': {name: sha256_file(folder / name) for name in component_names(arch)}}
         (folder / 'record.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
     return [folder / name for name in component_names(arch)]
 

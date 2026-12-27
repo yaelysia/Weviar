@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,7 +17,7 @@ const HANDSHAKE: Duration = Duration::from_secs(super::RELAY_HANDSHAKE_SECS);
 pub(super) const SPARE_HANDSHAKE: Duration = Duration::from_secs(3);
 
 fn marker(state: &Path, name: &str) -> io::Result<File> {
-    OpenOptions::new().create(true).truncate(false).read(true).write(true).open(state.join("mesh").join(name))
+    crate::node::open_lock(state.join("mesh").join(name))
 }
 
 pub(crate) fn foreground_activity(state: &Path) -> Option<File> {
