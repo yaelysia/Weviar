@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use weviar_agent::{Access, Host, Runtime as Assistant};
 mod delegate;
 mod diagnostics;
+mod notify;
 mod remote;
 mod sessions;
 mod settings;
@@ -663,6 +664,11 @@ impl Host for PanelHost {
             .map(|rows| device_label(&rows, device))
             .unwrap_or_else(|_| device.to_owned())
     }
+    fn notice_summary(&self, operation: &str) -> String {
+        lookup(operation)
+            .map(|row| row.summary().to_owned())
+            .unwrap_or_else(|| operation.to_owned())
+    }
     fn resolve_device_id(&self, device: &str) -> Result<String> {
         let rows = operations::snapshot(&self.node)?;
         resolve_device_ref(&rows, device)
@@ -677,6 +683,7 @@ impl Host for PanelHost {
                 | "watch_session"
                 | "remember"
                 | "recall"
+                | "notify_user"
                 | "find_sessions"
                 | "inspect_device"
                 | "inspect_agent"
@@ -956,6 +963,9 @@ impl Node {
                     config = settings.selected().unwrap().config(
                         !op.starts_with("memory-") && !matches!(op, "append" | "tool-detail"),
                     )?;
+                    if has_authorized_phone(self, &settings) {
+                        config["phone_notify"] = json!(true);
+                    }
                     config["revision"] = json!(settings.runtime_revision());
                 }
             }
@@ -993,6 +1003,7 @@ impl Node {
         };
         thread::spawn(move || {
             let _ = node.wake_waiters();
+            let _ = node.dispatch_notices();
             node.ai_worker.scanning.store(false, Ordering::Release);
         });
     }
@@ -1006,6 +1017,9 @@ impl Node {
         let settings = settings::Settings::load(&path.join("settings.json"))?;
         let host = Arc::new(PanelHost::create(self, &settings)?);
         let mut cfg = settings.selected().unwrap().config(true)?;
+        if has_authorized_phone(self, &settings) {
+            cfg["phone_notify"] = json!(true);
+        }
         cfg["revision"] = json!(settings.runtime_revision());
         for (id, wait) in waiting {
             let Some(ticket) = wait["ticket"].as_str().map(str::to_owned) else {
@@ -1035,6 +1049,22 @@ pub(super) fn assistant_provider(
     node: std::sync::Weak<Node>,
 ) -> Arc<dyn weviar_core::assistant::AssistantProvider> {
     remote::provider(node)
+}
+
+fn has_authorized_phone(node: &Node, settings: &settings::Settings) -> bool {
+    if settings.phones.is_empty() {
+        return false;
+    }
+    let Ok(members) = mesh::active(&node.state) else {
+        return false;
+    };
+    settings.phones.iter().any(|key| {
+        members.iter().any(|profile| {
+            delegate::identity(profile) == *key
+                && profile.native_access.is_some()
+                && profile.ssh_access.is_none()
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1407,9 +1437,46 @@ mod tests {
         assert_eq!(worker.checking_len(), 15);
         let again = worker.claim_check("boom").unwrap();
         assert!(worker.claim_check("boom").is_none());
+        let send = worker.claim_send("phone").unwrap();
+        assert!(worker.claim_send("phone").is_none());
+        assert!(worker.claim_send("other").is_some());
+        drop(send);
+        assert!(worker.claim_send("phone").is_some());
         drop(again);
         drop(guards);
         assert_eq!(worker.checking_len(), 0);
+    }
+
+    #[test]
+    fn phone_authorization_only_adds_notify_user_tool_to_desktop_tools() {
+        let mut profile = settings::Profile::default();
+        profile.id = "p".into();
+        profile.name = "Fixture".into();
+        profile.url = "https://example.com/v1".into();
+        profile.model = "model".into();
+        profile.window = 32768;
+        profile.max_tokens = 4096;
+        profile.devices = true;
+        profile.projects = true;
+        profile.events = true;
+        profile.grants = BTreeMap::from([
+            ("terminal.command.run".into(), "allow".into()),
+            ("device.directory.list".into(), "allow".into()),
+        ]);
+        let tools = Policy::from_profile(&profile).tools();
+        let without_phone = weviar_agent::inference_tools(
+            &json!({"events":true,"window":32768,"max_tokens":4096}),
+            tools.clone(),
+        );
+        let with_phone = weviar_agent::inference_tools(
+            &json!({"events":true,"window":32768,"max_tokens":4096,"phone_notify":true}),
+            tools,
+        );
+        assert!(without_phone
+            .iter()
+            .all(|tool| tool["function"]["name"] != "notify_user"));
+        assert_eq!(with_phone.last().unwrap()["function"]["name"], "notify_user");
+        assert_eq!(&with_phone[..with_phone.len() - 1], &without_phone[..]);
     }
 
     #[test]

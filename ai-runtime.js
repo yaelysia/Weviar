@@ -1255,6 +1255,7 @@ const weviarAiSettings = (() => {
                 member.notify === true ? WeviarUI.state('支持通知', 'good')
                     : member.notify === false ? WeviarUI.state('手机应用需要更新', 'warn')
                         : member.online ? WeviarUI.state('状态未知', 'none') : null,
+                member.notice_reason ? WeviarUI.state(member.notice_reason, 'warn') : null,
             ].filter(Boolean);
             return make('div', 'row', make('div', 'grow', WeviarUI.dev(member.device, label)), ...states, control);
         }) : [create('p', '没有可授权的手机。先在「织域成员」里加入启用原生接入的手机。', 'sub')]));

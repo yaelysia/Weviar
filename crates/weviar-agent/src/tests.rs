@@ -4163,3 +4163,565 @@ fn phone_approval_conflicts_on_ticket_or_revision_and_rejects_large_parameters()
     wait_state(&rt, &id, "Completed");
     assert_eq!(large.calls.load(Ordering::SeqCst), 1);
 }
+
+fn notice_rows(rt: &Runtime) -> Vec<Value> {
+    let g = rt.lock().unwrap();
+    let mut stmt = g
+        .db
+        .prepare(
+            "SELECT id,session,turn,kind,ticket,title,summary,created_ms,due_ms,expires_ms,state
+             FROM notices ORDER BY created_ms,id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "session": r.get::<_, String>(1)?,
+            "turn": r.get::<_, i64>(2)?,
+            "kind": r.get::<_, String>(3)?,
+            "ticket": r.get::<_, String>(4)?,
+            "title": r.get::<_, String>(5)?,
+            "summary": r.get::<_, String>(6)?,
+            "created_ms": r.get::<_, i64>(7)?,
+            "due_ms": r.get::<_, i64>(8)?,
+            "expires_ms": r.get::<_, i64>(9)?,
+            "state": r.get::<_, String>(10)?,
+        }))
+    })
+    .unwrap()
+    .map(|row| row.unwrap())
+    .collect()
+}
+
+fn delivery_rows(rt: &Runtime) -> Vec<Value> {
+    let g = rt.lock().unwrap();
+    let mut stmt = g
+        .db
+        .prepare(
+            "SELECT notice_id,phone,status,attempts,last_attempt_ms,reason,withdrawn
+             FROM notice_deliveries ORDER BY notice_id,phone",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok(json!({
+            "notice_id": r.get::<_, String>(0)?,
+            "phone": r.get::<_, String>(1)?,
+            "status": r.get::<_, String>(2)?,
+            "attempts": r.get::<_, i64>(3)?,
+            "last_attempt_ms": r.get::<_, i64>(4)?,
+            "reason": r.get::<_, Option<String>>(5)?,
+            "withdrawn": r.get::<_, i64>(6)?,
+        }))
+    })
+    .unwrap()
+    .map(|row| row.unwrap())
+    .collect()
+}
+
+fn save_message_notice(rt: &Runtime, id: &str, call: &str, text: &str, now: u64) -> String {
+    let mut s = fixture_in("Completed");
+    s["id"] = json!(id);
+    s["title"] = json!("通知标题");
+    s["turn"] = json!(1);
+    s["turn_source"] = json!("phone");
+    crate::notices::message(&mut s, call, text, now);
+    rt.lock().unwrap().save_notices(&mut s).unwrap();
+    notice_rows(rt)
+        .into_iter()
+        .find(|row| row["session"] == id)
+        .and_then(|row| row["id"].as_str().map(str::to_owned))
+        .unwrap()
+}
+
+#[test]
+fn approval_notices_timing_follows_turn_source_and_does_not_duplicate() {
+    let cfg = wake_cfg("r");
+    let rt = memory_runtime();
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"手机任务","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "WaitingUser");
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "approval");
+    assert_eq!(rows[0]["turn"], 1);
+    assert_eq!(rows[0]["title"], "手机任务");
+    assert_eq!(rows[0]["summary"], "等待确认：effect");
+    assert_eq!(rows[0]["due_ms"], rows[0]["created_ms"]);
+    {
+        let g = rt.lock().unwrap();
+        let mut s = g.load(&id).unwrap();
+        g.save(&s).unwrap();
+        s["approval"]["ticket"] = s["approval"]["ticket"].clone();
+        g.save(&s).unwrap();
+    }
+    assert_eq!(notice_rows(&rt).len(), 1);
+
+    let rt = memory_runtime();
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    // Existing sessions without a persisted source are treated as desktop.
+    let started = rt
+        .request(&json!({"op":"start","text":"电脑任务"}), host.clone(), cfg)
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "WaitingUser");
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "approval");
+    assert_eq!(
+        rows[0]["due_ms"].as_i64().unwrap() - rows[0]["created_ms"].as_i64().unwrap(),
+        60_000
+    );
+}
+
+#[test]
+fn completion_and_pause_notices_follow_phone_or_wake_source_only() {
+    let cfg = wake_cfg("r");
+    let rt = memory_runtime();
+    let host = Arc::new(ScriptHost::new());
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"手机开始","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let phone_id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &phone_id, "Completed");
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "completed");
+    assert_eq!(rows[0]["title"], "手机开始");
+    assert_eq!(rows[0]["summary"], "完成");
+    assert_eq!(rows[0]["due_ms"], rows[0]["created_ms"]);
+
+    let desktop = rt
+        .request(&json!({"op":"start","text":"电脑开始"}), host.clone(), cfg.clone())
+        .unwrap();
+    let desktop_id = desktop["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &desktop_id, "Completed");
+    assert!(notice_rows(&rt).iter().all(|row| row["session"] != desktop_id));
+
+    // Appending input keeps the turn source; a phone turn stays notifiable and
+    // a desktop turn stays silent.
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"运行中手机","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let running = started["id"].as_str().unwrap().to_owned();
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rt.request(
+        &json!({"op":"append","session":running,"text":"补充"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let done = wait_state(&rt, &running, "Completed");
+    assert_eq!(done["turn_source"], "phone");
+    assert_eq!(
+        notice_rows(&rt).iter().filter(|row| row["session"] == running).count(),
+        1
+    );
+
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let started = rt
+        .request(&json!({"op":"start","text":"运行中电脑"}), host.clone(), cfg.clone())
+        .unwrap();
+    let running = started["id"].as_str().unwrap().to_owned();
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rt.request(
+        &json!({"op":"append","session":running,"text":"手机补充","phone":"小屏","request_id":"req-append"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let done = wait_state(&rt, &running, "Completed");
+    assert_eq!(done["turn_source"], "desktop");
+    assert!(notice_rows(&rt).iter().all(|row| row["session"] != running));
+
+    // Automatic wake starts a new turn and is notifiable.
+    let mut woken = session_with_wait("Completed", json!({"kind":"delay","until":0}));
+    woken["turn"] = json!(2);
+    woken["id"] = json!("wake-notice");
+    rt.lock().unwrap().save(&woken).unwrap();
+    let waits = rt.waiting().unwrap();
+    let wait = waits.into_iter().find(|(id, _)| id == "wake-notice").unwrap();
+    let host = Arc::new(ScriptHost::new());
+    rt.wake(&wait.0, &wait.1, host.clone(), wake_cfg("r")).unwrap();
+    let done = wait_state(&rt, "wake-notice", "Completed");
+    assert_eq!(done["turn"], 3);
+    assert_eq!(done["turn_source"], "wake");
+    let rows = notice_rows(&rt);
+    let wake_notice = rows.iter().find(|row| row["session"] == "wake-notice").unwrap();
+    assert_eq!(wake_notice["kind"], "completed");
+    assert_eq!(wake_notice["turn"], 3);
+
+    // A model failure pauses and notifies phone/wake turns, but a user stop
+    // never creates a notice.
+    struct FailingHost;
+    impl Host for FailingHost {
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("no tool call") }
+        fn candidates(&self) -> Vec<String> { vec!["worker".into()] }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            bail!("推理连接中断")
+        }
+    }
+    let failed = rt
+        .request(
+            &json!({"op":"start","text":"会失败的手机","phone":"小屏"}),
+            Arc::new(FailingHost),
+            cfg.clone(),
+        )
+        .unwrap();
+    let failed_id = failed["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &failed_id, "Paused");
+    let rows = notice_rows(&rt);
+    let paused = rows.iter().find(|row| row["session"] == failed_id).unwrap();
+    assert_eq!(paused["kind"], "paused");
+    assert!(paused["summary"].as_str().unwrap().starts_with("已暂停："));
+    let failed = rt
+        .request(
+            &json!({"op":"start","text":"会失败的电脑"}),
+            Arc::new(FailingHost),
+            cfg.clone(),
+        )
+        .unwrap();
+    let failed_id = failed["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &failed_id, "Paused");
+    assert!(notice_rows(&rt).iter().all(|row| row["session"] != failed_id));
+
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"用户停止","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let stopped = started["id"].as_str().unwrap().to_owned();
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rt.request(
+        &json!({"op":"stop","session":stopped,"phone":"小屏"}),
+        host.clone(),
+        cfg,
+    )
+    .unwrap();
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let stopped_state = wait_state(&rt, &stopped, "Cancelled");
+    assert!(notice_rows(&rt).iter().all(|row| row["session"] != stopped));
+}
+
+#[test]
+fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
+    let path = temp_db("notices-restart");
+    let base = 2_000_000_000_000u64;
+    let notice_id = {
+        let rt = Runtime::open(&path).unwrap();
+        let first = save_message_notice(&rt, "a", "call-1", "提醒内容", base);
+        // Saving the same logical event again keeps one row.
+        let again = save_message_notice(&rt, "a", "call-1", "提醒内容", base);
+        assert_eq!(first, again);
+        assert_eq!(notice_rows(&rt).len(), 1);
+        assert_eq!(notice_rows(&rt)[0]["summary"], "提醒内容");
+        first
+    };
+    let rt = Runtime::open(&path).unwrap();
+    let plan = rt.notices_plan(base, &[("phone-a".into(), 0)]).unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["notice_id"], notice_id);
+    assert_eq!(plan["send"][0]["phone"], "phone-a");
+    assert_eq!(plan["send"][0]["summary"], "提醒内容");
+    assert_eq!(plan["send"][0]["kind"], "message");
+    assert!(rt.notice_claim(&notice_id, "phone-a", base).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", None, Some("超时"), base + 1_000)
+        .unwrap();
+    let deliveries = delivery_rows(&rt);
+    assert_eq!(deliveries[0]["status"], "pending");
+    assert_eq!(deliveries[0]["attempts"], 1);
+    assert_eq!(deliveries[0]["last_attempt_ms"], base);
+    // Without a newer successful connection record the pending attempt is not
+    // repeated, even at the same timestamp.
+    for success in [0, base] {
+        let plan = rt
+            .notices_plan(base + 2_000, &[("phone-a".into(), success)])
+            .unwrap();
+        assert!(plan["send"].as_array().unwrap().is_empty(), "{success} {plan}");
+    }
+    let plan = rt
+        .notices_plan(base + 2_000, &[("phone-a".into(), base + 1_500)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&notice_id, "phone-a", base + 2_000).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", None, Some("再次超时"), base + 2_000)
+        .unwrap();
+
+    // A second notice whose approval ticket is gone is never sent.
+    {
+        let g = rt.lock().unwrap();
+        g.db
+            .execute(
+                "INSERT INTO notices(id,session,turn,kind,ticket,title,summary,created_ms,due_ms,expires_ms,state)
+                 VALUES('stale-notice','a',1,'approval','missing-ticket','标题','等待确认：无',?1,?1,?2,'active')",
+                params![base as i64, (base + 10_000) as i64],
+            )
+            .unwrap();
+    }
+    let plan = rt
+        .notices_plan(base + 3_000, &[("phone-a".into(), base + 2_500)])
+        .unwrap();
+    assert!(plan["send"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["notice_id"] != "stale-notice"));
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != "stale-notice"));
+
+    // Notices older than 24 hours are discarded.
+    let plan = rt
+        .notices_plan(base + 24 * 60 * 60 * 1000 + 1, &[("phone-a".into(), base + 10_000)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(plan["withdraw"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let started = rt
+        .request(&json!({"op":"start","text":"电脑任务"}), host.clone(), cfg.clone())
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+    let row = notice_rows(&rt).into_iter().next().unwrap();
+    let notice_id = row["id"].as_str().unwrap().to_owned();
+    let base = row["due_ms"].as_u64().unwrap();
+    let plan = rt.notices_plan(base, &[("phone-a".into(), 0)]).unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&notice_id, "phone-a", base).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", Some(true), None, base).unwrap();
+    // Resolving the approval on the desktop withdraws the delivered notice once.
+    rt.request(
+        &json!({"op":"deny","session":id,"ticket":ticket}),
+        host.clone(),
+        cfg,
+    )
+    .unwrap();
+    wait_state(&rt, &id, "Completed");
+    let plan = rt.notices_plan(base + 1, &[("phone-a".into(), 0)]).unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty(), "{plan}");
+    assert_eq!(plan["withdraw"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["withdraw"][0]["notice_id"], notice_id);
+    assert_eq!(plan["withdraw"][0]["phone"], "phone-a");
+    rt.notice_withdraw_finish(&notice_id, "phone-a").unwrap();
+    let plan = rt.notices_plan(base + 2, &[("phone-a".into(), 0)]).unwrap();
+    assert!(plan["withdraw"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != notice_id));
+    assert!(delivery_rows(&rt).is_empty());
+
+    // shown:false counts as delivered, keeps its reason, and is not retried.
+    let notice = save_message_notice(&rt, "b", "call-msg", "该提醒", base + 10);
+    let plan = rt.notices_plan(base + 10, &[("phone-a".into(), 0)]).unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&notice, "phone-a", base + 10).unwrap().is_some());
+    rt.notice_finish(
+        &notice,
+        "phone-a",
+        Some(false),
+        Some("系统通知已关闭"),
+        base + 11,
+    )
+    .unwrap();
+    let plan = rt
+        .notices_plan(base + 20, &[("phone-a".into(), base + 15)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != notice));
+    assert_eq!(
+        rt.phone_notice_reasons(&["phone-a".into()]).unwrap()["phone-a"],
+        "系统通知已关闭"
+    );
+    let next = save_message_notice(&rt, "c", "call-msg-2", "恢复了", base + 30);
+    let plan = rt.notices_plan(base + 30, &[("phone-a".into(), 0)]).unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&next, "phone-a", base + 30).unwrap().is_some());
+    rt.notice_finish(&next, "phone-a", Some(true), None, base + 31)
+        .unwrap();
+    assert_eq!(rt.phone_notice_reasons(&["phone-a".into()]).unwrap(), json!({}));
+
+    // Deleting the session removes its notices too.
+    let remaining = save_message_notice(&rt, "d", "call-msg-3", "删除测试", base + 40);
+    rt.lock()
+        .unwrap()
+        .db
+        .execute("DELETE FROM sessions WHERE id='d'", [])
+        .unwrap();
+    let plan = rt
+        .notices_plan(base + 50, &[("phone-a".into(), base + 45)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != remaining));
+}
+
+#[test]
+fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secrets() {
+    let none = inference_tools(&json!({"events":true}), vec![]);
+    let with_phone = inference_tools(&json!({"events":true,"phone_notify":true}), vec![]);
+    assert!(none.iter().all(|tool| tool["function"]["name"] != "notify_user"));
+    assert_eq!(with_phone.last().unwrap()["function"]["name"], "notify_user");
+    assert_eq!(&with_phone[..with_phone.len() - 1], &none[..]);
+    let no_events = inference_tools(&json!({"events":false,"phone_notify":true}), vec![]);
+    assert!(no_events.iter().all(|tool| tool["function"]["name"] != "notify_user"));
+    let baseline = inference_tools(&json!({"events":false}), vec![]);
+    assert_eq!(no_events, baseline);
+    assert_eq!(
+        minimum_input(&json!({"window":8192,"events":false}), vec![]),
+        minimum_input(&json!({"window":8192,"events":false,"phone_notify":false}), vec![])
+    );
+
+    let mut cfg = wake_cfg("r");
+    cfg["phone_notify"] = json!(true);
+    let rt = memory_runtime();
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[
+        ("n1", "notify_user", json!({"text":"第一条提醒"})),
+        ("n2", "notify_user", json!({"text":"第二条提醒"})),
+        ("n3", "notify_user", json!({"text":"第三条提醒"})),
+        ("n4", "notify_user", json!({"text":"第四条提醒"})),
+    ]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let id = start(&rt, host.clone(), cfg.clone(), "主动通知");
+    let done = wait_state(&rt, &id, "Completed");
+    let notices = notice_rows(&rt);
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    assert!(notices.iter().all(|row| row["kind"] == "message"));
+    assert_eq!(notices[0]["summary"], "第一条提醒");
+    assert!(serde_json::to_string(&done).unwrap().contains("每轮最多通知 3 次"));
+
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[(
+        "s1",
+        "notify_user",
+        json!({"text":"password=example 不能发送"}),
+    )]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let id = start(&rt, host.clone(), cfg, "敏感通知");
+    let done = wait_state(&rt, &id, "Completed");
+    assert!(serde_json::to_string(&done).unwrap().contains("密钥或敏感内容"));
+    assert_eq!(
+        notice_rows(&rt).iter().filter(|row| row["session"] == id).count(),
+        0
+    );
+}
+
+#[test]
+fn notice_insert_failure_rolls_back_session_state_atomically() {
+    let rt = memory_runtime();
+    let g = rt.lock().unwrap();
+    let mut s = fixture_in("Running");
+    s["turn_source"] = json!("phone");
+    g.save(&s).unwrap();
+    g.db
+        .execute_batch(
+            "CREATE TRIGGER fail_notice BEFORE INSERT ON notices
+             BEGIN SELECT RAISE(ABORT,'notice insert failed'); END;",
+        )
+        .unwrap();
+    let mut changed = s.clone();
+    changed["state"] = json!("WaitingUser");
+    changed["approval"] = json!({"ticket":"t1"});
+    crate::notices::approval(&mut changed, "测试操作", 1000);
+    assert!(g.save_notices(&mut changed).is_err());
+    let stored = g.load("a").unwrap();
+    assert!(stored["approval"].is_null());
+    assert_eq!(stored["state"], "Running");
+    drop(g);
+    assert!(notice_rows(&rt).is_empty());
+}
+
+#[test]
+fn legacy_database_without_turn_source_opens_and_defaults_to_desktop() {
+    let path = temp_db("legacy-notice");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE sessions(id TEXT UNIQUE NOT NULL, body TEXT NOT NULL);")
+            .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES('legacy',?)",
+            [fixture_in("Completed").to_string()],
+        )
+        .unwrap();
+    }
+    let rt = Runtime::open(&path).unwrap();
+    let s = rt.lock().unwrap().load("legacy").unwrap();
+    assert_eq!(crate::notices::turn_source(&s), "desktop");
+    assert_eq!(notice_rows(&rt).len(), 0);
+    let tables: i64 = rt
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('notices','notice_deliveries')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 2);
+    std::fs::remove_file(path).unwrap();
+}

@@ -136,7 +136,7 @@ fn memory_fields(
     Ok((kind, device))
 }
 
-fn sensitive_memory(name: &str, detail: &str) -> bool {
+pub(super) fn sensitive_memory(name: &str, detail: &str) -> bool {
     trace::sensitive_text(name) || trace::sensitive_text(detail)
 }
 
@@ -996,6 +996,9 @@ impl Runtime {
         }
         let Some(index) = current_wait(&s, wait)? else { return Ok(()) };
         resume_wait(&mut s, index, &cfg, Some(observation));
+        s["turn"] = json!(count(&s, "turn") + 1);
+        s["turn_source"] = json!("wake");
+        s["notify_count"] = json!(0);
         self.start_job(g, id.to_owned(), s, cfg, host).map(|_| ())
     }
 }

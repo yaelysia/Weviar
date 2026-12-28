@@ -47,6 +47,24 @@ fn parse(call: &Value) -> Result<Value> {
     ensure!(args.is_object(), "工具参数必须为对象");
     Ok(args)
 }
+fn notify_user(s: &mut Value, call_id: &Value, args: &Value, config: &Value) -> Result<Value> {
+    ensure!(
+        config["events"] == true && config["phone_notify"] == true,
+        "当前不能发送主动通知"
+    );
+    let raw = args["text"].as_str().context("缺少通知内容")?;
+    ensure!(raw.chars().count() <= 300, "通知内容最多 300 字");
+    let content = raw.trim();
+    ensure!(!content.is_empty(), "通知内容不能为空");
+    ensure!(
+        !continuity::sensitive_memory("notify_user", content),
+        "通知内容包含密钥或敏感内容，未发送"
+    );
+    ensure!(count(s, "notify_count") < 3, "每轮最多通知 3 次");
+    s["notify_count"] = json!(count(s, "notify_count") + 1);
+    notices::message(s, text(call_id), content, notices::now_ms());
+    Ok(json!({"sent":true}))
+}
 fn name(call: &Value) -> &str {
     text(&call["function"]["name"])
 }
@@ -93,7 +111,7 @@ impl<'a> Invocation<'a> {
         }
         match f {
             "read_result" | "list_capabilities" | "describe_capability" | "recall" => Access::Read,
-            "wait_for_event" | "watch_session" | "remember" => Access::Write,
+            "wait_for_event" | "watch_session" | "remember" | "notify_user" => Access::Write,
             _ => match &self.params {
                 Ok(params) => host.access(&self.op, params),
                 // Report the argument error. An invalid wrapper cannot reach host.call.
@@ -346,7 +364,12 @@ impl Runtime {
                 s["approval"] = token;
                 s["state"] = json!("WaitingUser");
                 event(&mut s, "status", &format!("等待单次授权 · {}", first.op));
-                g.save(&s)?;
+                notices::approval(
+                    &mut s,
+                    &host.notice_summary(&first.op),
+                    notices::now_ms(),
+                );
+                g.save_notices(&mut s)?;
                 drop_job(g, id);
                 return Ok(false);
             }
@@ -404,6 +427,20 @@ impl Runtime {
                     }
                     record(&mut s, &call["id"], result);
                     g.save(&s)?;
+                    return Ok(true);
+                }
+                if name(call) == "notify_user" {
+                    let result = parse(call)
+                        .and_then(|args| notify_user(&mut s, &call["id"], &args, config))
+                        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    let sent = result["sent"] == true;
+                    record(&mut s, &call["id"], result);
+                    event(
+                        &mut s,
+                        "tool",
+                        &format!("notify_user · {}", if sent { "已发送" } else { "未发送" }),
+                    );
+                    g.save_notices(&mut s)?;
                     return Ok(true);
                 }
                 s["inflight"] = token.clone();

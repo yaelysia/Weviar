@@ -19,6 +19,25 @@ fn invalid(message: &str) -> RpcError {
     RpcError::before(ErrorCode::InvalidRequest, message)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantNoticeKind {
+    Approval,
+    Completed,
+    Paused,
+    Message,
+}
+
+/// Response to `assistant.notify`. `shown: false` still counts as delivered;
+/// the reason lets the phone settings page explain why it was not visible.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantNoticeResult {
+    pub shown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", deny_unknown_fields)]
 pub enum AssistantOperation {
@@ -59,6 +78,16 @@ pub enum AssistantOperation {
     Answer { session: String },
     #[serde(rename = "assistant.unwait")]
     Unwait { session: String, ticket: String },
+    #[serde(rename = "assistant.notify")]
+    Notify {
+        id: String,
+        kind: AssistantNoticeKind,
+        session: String,
+        title: String,
+        summary: String,
+    },
+    #[serde(rename = "assistant.withdraw")]
+    Withdraw { id: String },
 }
 
 impl AssistantOperation {
@@ -109,6 +138,34 @@ impl AssistantOperation {
             Self::Unwait { session, ticket } => {
                 if !id(session) || !id(ticket) {
                     return Err(invalid("会话或等待票据无效。"));
+                }
+            }
+            Self::Notify {
+                id: notice,
+                session,
+                title,
+                summary,
+                ..
+            } => {
+                if !id(notice) || !id(session) {
+                    return Err(invalid("通知或会话标识无效。"));
+                }
+                if title.trim().is_empty()
+                    || title.chars().count() > 200
+                    || title.chars().any(char::is_control)
+                {
+                    return Err(invalid("通知标题无效。"));
+                }
+                if summary.trim().is_empty()
+                    || summary.chars().count() > 120
+                    || summary.chars().any(char::is_control)
+                {
+                    return Err(invalid("通知摘要最多 120 字且不能含控制字符。"));
+                }
+            }
+            Self::Withdraw { id: notice } => {
+                if !id(notice) {
+                    return Err(invalid("通知编号无效。"));
                 }
             }
         }
@@ -193,12 +250,44 @@ mod tests {
             json!({"method":"assistant.decide","session":"s","ticket":"","allow":true}),
             json!({"method":"assistant.unwait","session":"s"}),
             json!({"method":"assistant.unknown"}),
+            json!({"method":"assistant.notify","id":"bad id","kind":"message","session":"s","title":"标题","summary":"摘要"}),
+            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"","summary":"摘要"}),
+            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标\n题","summary":"摘要"}),
+            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"题".repeat(201),"summary":"摘要"}),
+            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标题","summary":"要".repeat(121)}),
+            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标题","summary":"摘\n要"}),
+            json!({"method":"assistant.notify","id":"n1","kind":"other","session":"s","title":"标题","summary":"摘要"}),
+            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标题","summary":"摘要","extra":1}),
+            json!({"method":"assistant.withdraw","id":"bad id"}),
+            json!({"method":"assistant.withdraw"}),
         ] {
             match serde_json::from_value::<AssistantOperation>(bad.clone()) {
                 Ok(operation) => assert!(operation.validate().is_err(), "{bad}"),
                 Err(_) => {}
             }
         }
+        let notice: AssistantOperation = serde_json::from_value(json!({
+            "method":"assistant.notify","id":"notice-1","kind":"approval",
+            "session":"0123456789abcdef0123456789abcdef","title":"会话标题","summary":"等待确认：运行命令"
+        }))
+        .unwrap();
+        notice.validate().unwrap();
+        assert!(matches!(notice, AssistantOperation::Notify { kind: AssistantNoticeKind::Approval, .. }));
+        assert_eq!(
+            serde_json::to_value(&notice).unwrap()["method"],
+            "assistant.notify"
+        );
+        let withdraw: AssistantOperation =
+            serde_json::from_value(json!({"method":"assistant.withdraw","id":"notice-1"})).unwrap();
+        withdraw.validate().unwrap();
+        let result: AssistantNoticeResult =
+            serde_json::from_value(json!({"shown":false,"reason":"系统通知已关闭"})).unwrap();
+        assert!(!result.shown);
+        assert_eq!(result.reason.as_deref(), Some("系统通知已关闭"));
+        assert!(serde_json::from_value::<AssistantNoticeResult>(
+            json!({"shown":true,"extra":1})
+        )
+        .is_err());
         let send: AssistantOperation = serde_json::from_value(
             json!({"method":"assistant.send","text":"你好"}),
         )

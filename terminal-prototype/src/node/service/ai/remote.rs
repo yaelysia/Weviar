@@ -695,10 +695,13 @@ fn handle(
         AssistantOperation::Unwait { session, ticket } => {
             session_op(node, &phone, "unwait", session, Some(ticket))
         }
+        AssistantOperation::Notify { .. } | AssistantOperation::Withdraw { .. } => Err(
+            RpcError::before(ErrorCode::InvalidRequest, "通知只能由电脑发送给手机。"),
+        ),
     }
 }
 
-fn notify_support(row: Option<&Value>) -> Option<bool> {
+pub(super) fn notify_support(row: Option<&Value>) -> Option<bool> {
     let row = row?;
     let known = matches!(
         row["capability_source"].as_str(),
@@ -718,6 +721,13 @@ pub(super) fn phone_choices(node: &Node) -> Value {
     };
     let local = crate::node::mesh::current_profile(&node.state).ok().flatten();
     let settings = settings::Settings::load(&node.state.join("ai/settings.json")).unwrap_or_default();
+    let reasons = if settings.phones.is_empty() {
+        json!({})
+    } else {
+        node.assistant()
+            .and_then(|runtime| runtime.phone_notice_reasons(&settings.phones))
+            .unwrap_or_else(|_| json!({}))
+    };
     let rows = operations::snapshot(node).unwrap_or_default();
     let rows = rows
         .iter()
@@ -750,6 +760,7 @@ pub(super) fn phone_choices(node: &Node) -> Value {
                     "online": online,
                     "known": notify.is_some(),
                     "notify": notify,
+                    "notice_reason": reasons.get(&key).cloned().unwrap_or(Value::Null),
                     "allowed": settings.phones.iter().any(|allowed| allowed == &key),
                 })
             })
@@ -963,6 +974,19 @@ mod tests {
         assert_eq!(status["available"], false);
         assert_eq!(status["missing"], "还没有选择模型");
         assert!(status.get("profile").is_none() && status.get("url").is_none());
+        let wrong_direction = handle(
+            &fixture.node,
+            context(&phone, "notify"),
+            AssistantOperation::Notify {
+                id: "notice-1".into(),
+                kind: weviar_core::assistant::AssistantNoticeKind::Message,
+                session: "s".repeat(32),
+                title: "标题".into(),
+                summary: "摘要".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(wrong_direction.code, ErrorCode::InvalidRequest);
 
         let choices = phone_choices(&fixture.node);
         let rows = choices.as_array().unwrap();
@@ -974,6 +998,9 @@ mod tests {
         assert_eq!(rows[0]["online"], false);
         assert_eq!(rows[0]["known"], false);
         assert_eq!(rows[0]["notify"], Value::Null);
+        let settings =
+            settings::Settings::load(&fixture.node.state.join("ai/settings.json")).unwrap();
+        assert!(super::super::has_authorized_phone(&fixture.node, &settings));
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&local));
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&both));
     }

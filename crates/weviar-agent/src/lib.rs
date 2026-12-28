@@ -5,6 +5,7 @@ pub use budget::{default_turn_budget, turn_budget};
 mod continuity;
 mod evidence;
 mod inference;
+mod notices;
 mod pictures;
 mod progress;
 mod trace;
@@ -79,12 +80,15 @@ fn valid_request_id(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn inference_tools(config: &Value, mut tools: Vec<Value>) -> Vec<Value> {
+pub fn inference_tools(config: &Value, mut tools: Vec<Value>) -> Vec<Value> {
     if config["events"] != true {
         tools.retain(|t| t["function"]["name"] != "refresh_agent");
     }
     tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取被省略的长结果或查找关键字。offset 从 0 开始；limit 为字符数，默认按单条上限换算；query 不区分大小写，最多返回 20 处命中的字符位置和前后各 200 字。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"query":{"type":"string"}},"required":["ref"]}}}));
     continuity::add_tools(config, &mut tools);
+    if config["events"] == true && config["phone_notify"] == true {
+        tools.push(json!({"type":"function","function":{"name":"notify_user","description":"只有在用户要求完成后告诉他，或者发现需要他马上知道的事情时才用，日常答复和一般进度不要用。给获准的手机发一条通知，每轮最多 3 次，text 不超过 300 字，不要包含密钥或敏感内容。","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":300}},"required":["text"],"additionalProperties":false}}}));
+    }
     tools
 }
 
@@ -160,6 +164,10 @@ pub trait Host: Send + Sync + 'static {
     // Human-facing device label for wait descriptions. Fall back to the ID.
     fn device_name(&self, device: &str) -> String {
         device.to_owned()
+    }
+    // Human-facing operation description used in phone notifications.
+    fn notice_summary(&self, operation: &str) -> String {
+        operation.to_owned()
     }
     // Resolve a device name or "local" to the stored device ID for memories.
     fn resolve_device_id(&self, device: &str) -> Result<String> {
@@ -307,7 +315,8 @@ impl Inner {
     fn pause(&mut self, s: &mut Value, reason: String) -> Result<()> {
         s["state"] = json!("Paused");
         s["error"] = json!(reason);
-        self.save(s)?;
+        notices::paused(s, &reason, notices::now_ms());
+        self.save_notices(s)?;
         self.jobs.remove(text(&s["id"]));
         Ok(())
     }
@@ -379,6 +388,7 @@ impl Inner {
         )?.execute(
             params![db.last_insert_rowid(),id,text(&s["title"]),state,s["inflight"].is_object(),head_bytes,count,wait,continuity::idle(s)],
         )?;
+        notices::reconcile(db, s)?;
         Ok(())
     }
 
@@ -497,6 +507,7 @@ impl Runtime {
         continuity::init(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE NOT NULL,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS results(session TEXT, ref TEXT, body TEXT, PRIMARY KEY(session,ref));")?;
+        notices::init(&tx)?;
         // A panel connected before a restart still has the old rowid. Recovery
         // must change the version too, otherwise polling reports "same" forever.
         tx.execute_batch("INSERT OR REPLACE INTO sessions(id,body)
@@ -756,6 +767,8 @@ impl Runtime {
                     "请先恢复或停止当前轮次"
                 );
                 s["turn"] = json!(count(&s, "turn") + 1);
+                s["turn_source"] = json!(if phone.is_some() { "phone" } else { "desktop" });
+                s["notify_count"] = json!(0);
                 s["activity"] = json!({});
                 s["page"] = skills::page(&req["page"]);
                 s["targets"] = Value::Null;
@@ -874,7 +887,8 @@ impl Runtime {
                         if let Ok(mut s) = g.load(&key) {
                             s["state"] = json!("Paused");
                             s["error"] = json!(e.to_string());
-                            let _ = g.save(&s);
+                            notices::paused(&mut s, &e.to_string(), notices::now_ms());
+                            let _ = g.save_notices(&mut s);
                         }
                     }
                 }
@@ -1164,6 +1178,7 @@ impl Runtime {
             if !text(&msg["content"]).is_empty() {
                 event(&mut s, "assistant", text(&msg["content"]))
             }
+            let answer = text(&msg["content"]).to_owned();
             push(&mut s, msg);
             let done = !has_tools && !s["pending"].is_array();
             s["state"] = json!(if done {
@@ -1173,7 +1188,10 @@ impl Runtime {
             } else {
                 "Running"
             });
-            g.save(&s)?;
+            if done {
+                notices::completed(&mut s, &answer, notices::now_ms());
+            }
+            g.save_notices(&mut s)?;
             if done {
                 g.jobs.remove(id);
                 return Ok(());

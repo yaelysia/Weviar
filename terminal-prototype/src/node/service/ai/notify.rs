@@ -1,0 +1,243 @@
+//! Phone notification delivery driven by the node tick. Session writes record
+//! notices durably; this module only selects due deliveries and hands each
+//! phone's send to its own task, with at most one in flight per phone.
+use super::*;
+use weviar_core::assistant::AssistantNoticeResult;
+use weviar_core::identity::MemberRef;
+
+#[derive(Clone)]
+struct Target {
+    key: String,
+    member: MemberRef,
+    connection: String,
+    success_ms: u64,
+}
+
+fn parse_ms(value: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .and_then(|time| u64::try_from(time.timestamp_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub(super) fn success_ms(row: &Value) -> u64 {
+    let mut newest = 0u64;
+    for key in ["last_seen", "confirmed_at"] {
+        if let Some(value) = row[key].as_str() {
+            newest = newest.max(parse_ms(value));
+        }
+    }
+    if let Some(channels) = row["channels"].as_object() {
+        for channel in channels.values() {
+            if let Some(value) = channel["last_success"].as_str() {
+                newest = newest.max(parse_ms(value));
+            }
+        }
+    }
+    newest
+}
+
+fn build_target(
+    profile: &mesh::Profile,
+    key: &str,
+    settings: &settings::Settings,
+    rows: &[Value],
+) -> Option<Target> {
+    if !settings.phones.iter().any(|allowed| allowed == key) {
+        return None;
+    }
+    if profile.native_access.is_none() || profile.ssh_access.is_some() {
+        return None;
+    }
+    let row = rows.iter().find(|row| {
+        row["id"] == profile.endpoint
+            && row["member"] == profile.member
+            && row["incarnation"] == profile.incarnation
+    })?;
+    if super::remote::notify_support(Some(row)) != Some(true) {
+        return None;
+    }
+    Some(Target {
+        key: key.to_owned(),
+        member: MemberRef::from(profile),
+        connection: String::new(),
+        success_ms: success_ms(row),
+    })
+}
+
+fn targets(node: &Node) -> Vec<Target> {
+    let Ok(members) = mesh::active(&node.state) else {
+        return Vec::new();
+    };
+    let settings = settings::Settings::load(&node.state.join("ai/settings.json")).unwrap_or_default();
+    if settings.phones.is_empty() {
+        return Vec::new();
+    }
+    let rows = operations::snapshot(node).unwrap_or_default();
+    members
+        .iter()
+        .filter_map(|profile| {
+            let key = delegate::identity(profile);
+            let mut target = build_target(profile, &key, &settings, &rows)?;
+            let (connection, entry) = node.peers.pairing(&profile.endpoint).ok()?;
+            if entry["mesh_member"].as_str() != Some(profile.member.as_str())
+                || entry["mesh_incarnation"].as_str() != Some(profile.incarnation.as_str())
+            {
+                return None;
+            }
+            target.connection = connection;
+            Some(target)
+        })
+        .collect()
+}
+
+fn target_for(node: &Node, key: &str) -> Option<Target> {
+    let members = mesh::active(&node.state).ok()?;
+    let profile = members.iter().find(|profile| {
+        delegate::identity(profile) == key
+            && profile.native_access.is_some()
+            && profile.ssh_access.is_none()
+    })?;
+    let settings = settings::Settings::load(&node.state.join("ai/settings.json")).ok()?;
+    let rows = operations::snapshot(node).ok()?;
+    let mut target = build_target(profile, key, &settings, &rows)?;
+    let (connection, entry) = node.peers.pairing(&profile.endpoint).ok()?;
+    if entry["mesh_member"].as_str() != Some(profile.member.as_str())
+        || entry["mesh_incarnation"].as_str() != Some(profile.incarnation.as_str())
+    {
+        return None;
+    }
+    target.connection = connection;
+    Some(target)
+}
+
+fn send_notify(node: &Arc<Node>, rt: &Arc<Assistant>, key: &str, notice_id: &str) {
+    let Some(fresh) = target_for(node, key) else {
+        let _ = rt.notice_discard(notice_id, key);
+        return;
+    };
+    let claimed = match rt.notice_claim(notice_id, key, weviar_core::clock::unix_ms()) {
+        Ok(Some(value)) => value,
+        _ => return,
+    };
+    let operation = json!({
+        "method": "assistant.notify",
+        "id": notice_id,
+        "kind": claimed["kind"],
+        "session": claimed["session"],
+        "title": claimed["title"],
+        "summary": claimed["summary"],
+    });
+    let request = json!({"method":"assistant","operation":operation});
+    let result = node.peers.native_request(
+        &fresh.member,
+        &fresh.connection,
+        &format!("notify-{notice_id}"),
+        request,
+    );
+    let (shown, reason) = match result {
+        Ok(value) => match serde_json::from_value::<AssistantNoticeResult>(value) {
+            Ok(parsed) => (Some(parsed.shown), parsed.reason),
+            Err(_) => (None, Some("手机返回的通知结果无效".to_owned())),
+        },
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let _ = rt.notice_finish(
+        notice_id,
+        key,
+        shown,
+        reason.as_deref(),
+        weviar_core::clock::unix_ms(),
+    );
+}
+
+fn send_withdraw(node: &Arc<Node>, rt: &Arc<Assistant>, key: &str, notice_id: &str) {
+    if let Some(fresh) = target_for(node, key) {
+        let request = json!({
+            "method": "assistant",
+            "operation": {"method":"assistant.withdraw","id":notice_id},
+        });
+        let _ = node.peers.native_request(
+            &fresh.member,
+            &fresh.connection,
+            &format!("withdraw-{notice_id}"),
+            request,
+        );
+    }
+    let _ = rt.notice_withdraw_finish(notice_id, key);
+}
+
+impl Node {
+    pub(super) fn dispatch_notices(self: &Arc<Self>) -> Result<()> {
+        let rt = self.assistant()?;
+        let targets = targets(self);
+        let phones: Vec<(String, u64)> = targets
+            .iter()
+            .map(|target| (target.key.clone(), target.success_ms))
+            .collect();
+        let plan = rt.notices_plan(weviar_core::clock::unix_ms(), &phones)?;
+        if let Some(withdraws) = plan["withdraw"].as_array() {
+            for item in withdraws {
+                let key = item["phone"].as_str().unwrap_or_default().to_owned();
+                let notice_id = item["notice_id"].as_str().unwrap_or_default().to_owned();
+                if key.is_empty() || notice_id.is_empty() {
+                    continue;
+                }
+                let Some(guard) = self.ai_worker.claim_send(&key) else {
+                    continue;
+                };
+                let node = self.clone();
+                let rt = rt.clone();
+                thread::spawn(move || {
+                    let _guard = guard;
+                    send_withdraw(&node, &rt, &key, &notice_id);
+                });
+            }
+        }
+        if let Some(sends) = plan["send"].as_array() {
+            for item in sends {
+                let key = item["phone"].as_str().unwrap_or_default().to_owned();
+                let notice_id = item["notice_id"].as_str().unwrap_or_default().to_owned();
+                if key.is_empty() || notice_id.is_empty() {
+                    continue;
+                }
+                if !targets.iter().any(|target| target.key == key) {
+                    let _ = rt.notice_discard(&notice_id, &key);
+                    continue;
+                }
+                let Some(guard) = self.ai_worker.claim_send(&key) else {
+                    continue;
+                };
+                let node = self.clone();
+                let rt = rt.clone();
+                thread::spawn(move || {
+                    let _guard = guard;
+                    send_notify(&node, &rt, &key, &notice_id);
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_successful_connection_record_is_used_for_retry() {
+        let row = json!({
+            "last_seen": "2026-01-01T00:00:05Z",
+            "confirmed_at": "2026-01-01T00:00:03Z",
+            "channels": {
+                "management": {"last_success": "2026-01-01T00:00:04Z"},
+                "assistant": {"last_success": "2026-01-01T00:00:07.250Z"}
+            }
+        });
+        let newest = success_ms(&row);
+        assert_eq!(newest, parse_ms("2026-01-01T00:00:07.250Z"));
+        assert!(newest > parse_ms("2026-01-01T00:00:05Z"));
+        assert_eq!(success_ms(&json!({"last_seen": null})), 0);
+        assert_eq!(success_ms(&json!({"last_seen": "invalid"})), 0);
+    }
+}
