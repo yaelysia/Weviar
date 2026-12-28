@@ -167,9 +167,20 @@ impl Channel {
             args["expectedTurnId"] = json!(self.turn);
             "turn/steer"
         } else {
+            // The native turn can start before the RPC reply arrives.
+            client.session.queued_turns.insert(id.into(), None);
             "thread/queue/add"
         };
         let reply = client.rpc(method, args);
+        let accepted = !steer
+            && reply.as_ref().is_ok_and(|v| {
+                v.get("error").is_none()
+                    && v["result"]["queuedSubmission"]["clientUserMessageId"] == id
+                    && v["result"]["queuedSubmission"]["id"].is_string()
+            });
+        if !steer && !accepted {
+            client.session.queued_turns.remove(id);
+        }
         let _lock = store::lock(&self.dir.join(LOCK), true)?;
         match reply {
             Ok(v) if v.get("error").is_some() => self.finish(
@@ -186,11 +197,7 @@ impl Channel {
             Ok(v) if steer && v["result"]["turnId"] == self.turn => {
                 self.finish(&request, "steered", "")
             }
-            Ok(v)
-                if !steer
-                    && v["result"]["queuedSubmission"]["clientUserMessageId"] == id
-                    && v["result"]["queuedSubmission"]["id"].is_string() =>
-            {
+            Ok(_) if accepted => {
                 self.queued.push(id.into());
                 self.finish(&request, "queued", "")?;
                 self.publish()
@@ -203,12 +210,38 @@ impl Channel {
         !self.queued.is_empty()
     }
 
-    pub fn next_turn(&mut self, client: &Transport) -> Option<String> {
-        let index = self
-            .queued
-            .iter()
-            .position(|id| client.session.submitted.contains_key(id))?;
+    pub fn next_turn(&mut self, session: &mut super::Session) -> Option<String> {
+        let index = self.queued.iter().position(|id| {
+            matches!(session.queued_turns.get(id), Some(Some(turn)) if !turn.is_empty() && turn != &self.turn)
+        })?;
         let id = self.queued.remove(index);
-        client.session.submitted.get(&id).cloned()
+        session.queued_turns.remove(&id)?
     }
+}
+
+#[test]
+fn only_a_new_turn_for_a_pending_native_submission_advances_the_queue() {
+    let mut session = super::Session::default();
+    session.bind("thread", true);
+    let mut channel = Channel::new(Path::new("."), "thread");
+    channel.turn = "first".into();
+    channel.queued.push("queued".into());
+    session.queued_turns.insert("queued".into(), None);
+    for (thread, turn, id) in [
+        ("thread", "first", "steer"),
+        ("thread", "first", "queued"),
+        ("elsewhere", "second", "queued"),
+        ("thread", "second", "queued"),
+    ] {
+        let event = json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,
+            "item":{"type":"userMessage","clientId":id}}});
+        session
+            .ingest(&serde_json::to_vec(&event).unwrap())
+            .unwrap();
+        assert_eq!(
+            channel.next_turn(&mut session).as_deref(),
+            (thread == "thread" && turn == "second").then_some("second")
+        );
+    }
+    assert!(session.queued_turns.is_empty());
 }

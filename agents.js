@@ -1727,13 +1727,16 @@ function createAgentPage(request){
     }
     async function submit(delivery='queue'){
         const p=page, input=ui('prompt'), draft=input.value;
-        if(!p || p.sending || (!p.thread && p.projectId && !p.binding) || ui('send').disabled || (!draft.trim() && !p.files.length))return;
+        if(!p || p.sending || ui('send').disabled || (!draft.trim() && !p.files.length))return;
         const target=codexInput(p);
+        if(!target && !p.thread && p.projectId && !p.binding)return;
         if(delivery==='steer' && (!p.active || p.pending || (!p.cc && !target)))return;
         if(p.unconfirmed && !await WeviarUI.confirm({title:'再次发送',description:'上一条消息不确定有没有送到。仍要再次发送吗？',
             impact:p.cc?'同样的要求可能被执行两次。可以先在协作台核对会话 '+p.unconfirmed.session+'。':'同样的要求可能被执行两次。可以先点「核对结果」。',confirmLabel:'再次发送'}))return;
         if(!current(p) || p.sending || p.invalidated || input.value!==draft)return;
-        if(target && target.turn_id!==codexInput(p)?.turn_id)return note('当前轮次已变化，请核对后再发送。',true);
+        if(target && (target.id!==codexInput(p)?.id || target.thread_id!==p.inputTarget?.thread_id ||
+            target.turn_id!==p.inputTarget?.turn_id || (delivery==='steer' && p.pending)))
+            return note('当前轮次已变化，请核对后再发送。',true);
         if(!p.cc)p.unconfirmed=null;
         p.readSeq++;
         p.reading=false;

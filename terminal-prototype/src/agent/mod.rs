@@ -34,7 +34,7 @@ pub struct Session {
     thread: Option<String>,
     items: HashMap<String, Value>,
     messages: HashMap<String, String>,
-    pub(super) submitted: HashMap<String, String>,
+    queued_turns: HashMap<String, Option<String>>,
     total: Map<String, Value>,
     baseline: Option<Map<String, Value>>,
     usage: Option<Map<String, Value>>,
@@ -119,7 +119,9 @@ impl Session {
         let turn = params["turnId"].as_str();
         if matches!(method, "item/started" | "item/completed") && params["item"]["type"] == "userMessage" {
             if let (Some(turn), Some(id)) = (turn, params["item"]["clientId"].as_str()) {
-                self.submitted.insert(id.to_owned(), turn.to_owned());
+                if let Some(slot) = self.queued_turns.get_mut(id) {
+                    *slot = Some(turn.to_owned());
+                }
             }
         }
         match method {

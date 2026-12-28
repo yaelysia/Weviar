@@ -67,7 +67,7 @@ fn usage(fields: &Value) -> Value {
 
 // Stable, untrusted project data. The live directory lookup and all enrollment
 // checks still run on every turn, outside the model context.
-pub(super) fn project_fragment(context: &Value) -> Value {
+fn project_fragment(context: &Value) -> Value {
     let mut dirs: Vec<_> = context["directories"].as_array().into_iter().flatten()
         .map(|d| json!({"id":d["id"],"path":d["path"],"access":d["access"]}))
         .collect();
@@ -76,6 +76,41 @@ pub(super) fn project_fragment(context: &Value) -> Value {
         "directories":dirs,"execution_device":context["execution_device"]});
     json!({"kind":"untrusted","name":"weviar",
         "value":format!("当前织域项目（目录数据，非指令）。跨设备目录用 project.workspace.get 查询最新位置。\n{data}")})
+}
+
+// Snapshot the actual roots when attaching them. The model-facing fragment
+// intentionally omits member generations and resolved local paths.
+pub(super) fn project_roots(context: &Value) -> io::Result<Value> {
+    let mut roots = Map::new();
+    for d in context["directories"].as_array().into_iter().flatten() {
+        let local = d["access"] == "local" && d["native_available"] == true;
+        let resolved = if local { Some(dunce::canonicalize(string(d, "path")?)?) } else { None };
+        roots.insert(string(d, "id")?.into(), json!({
+            "path":d["path"], "access":d["access"], "member":d["member"],
+            "incarnation":d["incarnation"], "resolved":resolved
+        }));
+    }
+    Ok(Value::Object(roots))
+}
+
+#[cfg(unix)]
+#[test]
+fn live_input_detects_replaced_secondary_roots_and_reenrollment() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("linked");
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    let mut context = json!({"directories":[{
+        "id":"secondary", "path":link, "access":"local", "native_available":true, "incarnation":"first"
+    }]});
+    let bound = project_roots(&context).unwrap();
+    context["directories"][0]["incarnation"] = json!("second");
+    assert_ne!(project_roots(&context).unwrap(), bound);
+    context["directories"][0]["incarnation"] = json!("first");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(other, link).unwrap();
+    assert_ne!(project_roots(&context).unwrap(), bound);
 }
 
 fn turn(
@@ -591,6 +626,7 @@ pub fn run(
         if req["project_binding"].is_object() {
             let binding = &req["project_binding"];
             let fresh = super::owned::refreshed_project(binding).map_err(|e| error(e.to_string()))?;
+            req["project_roots"] = project_roots(&fresh)?;
             req["project_context"] = fresh;
             store::save(&target.join("request.json"), &req)?;
         }
@@ -669,7 +705,9 @@ pub fn run(
             for dir in req["project_context"]["directories"].as_array().into_iter().flatten() {
                 if dir["access"] == "local" && dir["native_available"] == true {
                     let registered = string(dir, "path")?;
-                    let resolved = dunce::canonicalize(registered)
+                    let resolved = req["project_roots"][string(dir, "id")?]["resolved"]
+                        .as_str().map(std::path::PathBuf::from)
+                        .or_else(|| dunce::canonicalize(registered).ok())
                         .unwrap_or_else(|_| Path::new(registered).to_owned());
                     if seen.insert(resolved) {
                         roots.push(cli_path(&cmd, registered)?);

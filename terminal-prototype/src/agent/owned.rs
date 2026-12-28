@@ -206,7 +206,7 @@ pub(crate) fn panel_input(v:&Value)->Result<Value> {
     if row["project_binding"].is_object() {
         let fresh = refreshed_project(&row["project_binding"])?;
         let original = store::read(&dir.join("request.json"))?;
-        ensure!(worker::project_fragment(&fresh) == worker::project_fragment(&original["project_context"]),
+        ensure!(worker::project_roots(&fresh)? == original["project_roots"],
             "项目目录已变化，请在当前任务结束后继续");
     }
     super::live::submit(&dir, v, &digest)

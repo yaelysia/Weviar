@@ -323,7 +323,7 @@ impl Transport {
             // turn/start or consume input belonging to another client.
             let until = Instant::now() + Duration::from_secs(45);
             turn = loop {
-                if let Some(next) = channel.next_turn(self) { break next; }
+                if let Some(next) = channel.next_turn(&mut self.session) { break next; }
                 if Instant::now() >= until {
                     return Err(error("未确认 Codex 已开始排队消息，请核对原会话，勿重复发送"));
                 }
@@ -338,14 +338,16 @@ impl Transport {
 
     fn wait_active(&mut self,turn:&str,idle:Duration,mut channel:Option<&mut super::live::Channel>) -> io::Result<Value> {
         let mut deadline = Instant::now() + idle;
+        let mut next_input = Instant::now();
         loop {
             if let Some(result) = self.completed.remove(turn) {
                 return Ok(result);
             }
             if let Some(live) = channel.as_deref_mut() {
-                if Instant::now() >= self.check_at {
+                if Instant::now() >= next_input {
                     cancelled(&self.target)?;
                     live.poll(self)?;
+                    next_input = Instant::now() + Duration::from_millis(100);
                     if self.completed.contains_key(turn) { continue; }
                 }
             }
