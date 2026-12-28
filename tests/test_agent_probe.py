@@ -63,13 +63,19 @@ class ProbeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             node = workbench_node.Node(Path(temp), restore=False)
             try:
+                terminal = Path(temp) / 'terminal-bin' / workbench_node.ARCH / workbench_node.TERMINAL_PROGRAM.name
+                terminal.parent.mkdir(parents=True)
+                terminal.touch()
                 console = {'app': workbench_node.capabilities.CAPABILITIES[workbench_node.capabilities.CLAUDE]['application'],
-                           'owner': getpass.getuser(), 'version': workbench_node.VERSION, 'root': str(workbench_node.ROOT)}
+                           'owner': getpass.getuser(), 'version': workbench_node.VERSION, 'root': temp}
                 with patch.object(probe, 'ready', side_effect=PermissionError('Codex process group')), \
-                        patch.object(workbench_node, 'TERMINAL_PROGRAM', Path(sys.executable)), \
-                        patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
+                        patch.object(workbench_node, 'ROOT', Path(temp)), \
+                        patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run, \
                         patch.object(wevia_console, 'health', side_effect=lambda state, **_: {**console, 'state': str(state)}):
                     self.assertEqual(node.detect_agents(), (False, True, True))
+                    self.assertEqual(run.call_args.args[0], [str(terminal), 'service-info'])
+                    terminal.unlink()
+                    self.assertEqual(node.detect_agents(), (False, False, True))
             finally:
                 node.executor.shutdown()
 
