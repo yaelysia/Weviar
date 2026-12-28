@@ -71,7 +71,7 @@ Windows 管理员账户使用 OpenSSH 的共享授权文件时，织域通过授
 
 Android 原生节点使用独立 APK。先将参与同步的桌面节点及已安装的 Windows SSH 授权助手更新到支持原生成员的版本。在现有桌面的「设置 → 织域成员」点击「启用手机接入」，核对兼容说明后确认；状态显示本机已启用后，再接纳手机「设备」页生成的申请码。其他需要直接访问手机的桌面，也在各自本机执行这一启用操作。手机不需要安装 SSH Server、Root、ADB 或端侧 Agent。
 
-手机提供设备、存储、任务、设置四页。存储通过系统目录选择器授权，再由手机决定是否向织域开放；文件任务仍归实际执行设备。手机控制另外要求用户授予系统无障碍权限、开启应用内开放，并保持手机解锁；可随时在手机本地停止。
+手机提供设备、中控、存储、消息、设置五页。中控需要先在电脑的「设置 → 中控 AI → 手机」里允许这台手机。存储通过系统目录选择器授权，再由手机决定是否向织域开放；文件任务仍归实际执行设备。手机控制另外要求用户授予系统无障碍权限、开启应用内开放，并保持手机解锁；可随时在手机本地停止。
 
 从 [1.2.1 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.2.1) 下载 ARM64 APK，安装与升级方式见 [Android 使用说明](https://github.com/yaelysia/Weviar/blob/master/android/README.md)。已测设备及限制见 [Android 验证范围](https://github.com/yaelysia/Weviar/blob/master/docs/ANDROID_NATIVE_A6.md)。普通桌面 ZIP 的更新入口不会安装手机 APK。
 

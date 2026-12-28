@@ -96,7 +96,7 @@ internal class AssistantNotifier(context: Context) {
         prefs.edit().putString("active", records.toString()).commit()
     }
 
-    /** Drop expired completed/message records and cap the rest; pending approvals stay. */
+    /** Drop expired completed/message records and cap the rest; approvals still in the shade stay. */
     private fun cleanup(records: JSONObject, now: Long): Boolean {
         var changed = false
         val expired = mutableListOf<String>()
@@ -104,7 +104,7 @@ internal class AssistantNotifier(context: Context) {
         while (names.hasNext()) {
             val name = names.next()
             val row = records.optJSONObject(name) ?: continue
-            if (row.optString("kind") == "approval") continue
+            if (row.optString("kind") == "approval" && !row.optBoolean("cleared", false)) continue
             val shownAt = row.optLong("shown_at", 0L)
             if (shownAt <= 0L || now - shownAt > RECORD_TTL_MS) expired.add(name)
         }
@@ -119,7 +119,7 @@ internal class AssistantNotifier(context: Context) {
             while (rest.hasNext()) {
                 val name = rest.next()
                 val row = records.optJSONObject(name) ?: continue
-                if (row.optString("kind") == "approval") continue
+                if (row.optString("kind") == "approval" && !row.optBoolean("cleared", false)) continue
                 candidates.add(name to row.optLong("shown_at", Long.MAX_VALUE))
             }
             candidates.sortBy { it.second }
@@ -287,8 +287,13 @@ internal class AssistantNotifier(context: Context) {
         manager.cancel(key, NOTIFICATION_ID)
     }
 
-    /** Content was read in the visible session: clear its other notices from the shade once, keeping dedup records. */
-    fun cancelSessionRead(endpoint: String, member: String, incarnation: String, session: String) {
+    /**
+     * Content was read in the visible session: clear its notices from the shade once, keeping dedup records.
+     * An approval notice stays until the session no longer has an approval, which also covers a lost withdrawal.
+     */
+    fun cancelSessionRead(
+        endpoint: String, member: String, incarnation: String, session: String, approvalGone: Boolean,
+    ) {
         val computerKey = "$endpoint/$member/$incarnation"
         synchronized(AssistantPresence.lock) {
             val records = stored()
@@ -298,7 +303,7 @@ internal class AssistantNotifier(context: Context) {
                 val name = names.next()
                 val row = records.optJSONObject(name) ?: continue
                 if (row.optString("computer") == computerKey && row.optString("session") == session &&
-                    row.optString("kind") != "approval" && !row.optBoolean("cleared", false)) {
+                    (approvalGone || row.optString("kind") != "approval") && !row.optBoolean("cleared", false)) {
                     manager.cancel(name, NOTIFICATION_ID)
                     row.put("cleared", true)
                     changed = true

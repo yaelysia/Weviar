@@ -1427,11 +1427,13 @@ class AssistantActivity : Activity() {
                 return@call
             }
             if (reply.ok) {
-                if (visible) {
-                    notifier.cancelSessionRead(computer.endpoint, computer.member, computer.incarnation, session)
-                }
                 val wasAtBottom = isScrollAtBottom()
                 val result = reply.result ?: JSONObject()
+                if (visible) {
+                    val current = if (result.optBoolean("same")) view else result
+                    notifier.cancelSessionRead(computer.endpoint, computer.member, computer.incarnation, session,
+                        approvalGone = current != null && current.optJSONObject("approval") == null)
+                }
                 viewError = null
                 if (result.optBoolean("same")) {
                     serverDraft = optionalText(result, "draft")
