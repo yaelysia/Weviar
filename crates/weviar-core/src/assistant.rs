@@ -11,6 +11,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 /// Capability announced by a phone that can receive assistant notifications.
 pub const NOTIFY_CAPABILITY: &str = "assistant.notify";
+pub const WITHDRAW_CAPABILITY: &str = "assistant.withdraw";
 
 fn id(value: &str) -> bool {
     crate::storage::identifier(value)
@@ -178,7 +179,7 @@ impl AssistantOperation {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AssistantContext {
     pub member: MemberRef,
     pub owner_account: String,
@@ -223,6 +224,19 @@ pub fn capability_entries() -> Vec<Value> {
         ("assistant.resume", false, "恢复中控会话"),
         ("assistant.answer", false, "根据已有结果回答"),
         ("assistant.unwait", false, "取消中控等待"),
+    ]
+    .into_iter()
+    .map(|(id, read_only, description)| {
+        json!({"id": id, "read_only": read_only, "description": description})
+    })
+    .collect()
+}
+
+/// Capabilities registered only when a phone installs its notification receiver.
+pub fn phone_capability_entries() -> Vec<Value> {
+    [
+        (NOTIFY_CAPABILITY, false, "接收电脑中控通知"),
+        (WITHDRAW_CAPABILITY, false, "撤下电脑中控通知"),
     ]
     .into_iter()
     .map(|(id, read_only, description)| {
@@ -334,6 +348,13 @@ mod tests {
             assert!(ids.iter().any(|entry| entry == id), "{id}");
         }
         assert!(!ids.iter().any(|entry| entry == NOTIFY_CAPABILITY));
+
+        let phone: Vec<String> = phone_capability_entries()
+            .iter()
+            .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(phone, vec![NOTIFY_CAPABILITY, WITHDRAW_CAPABILITY]);
+        assert!(!phone.iter().any(|id| id == "assistant.send" || id == "assistant.status"));
         assert!(!ids.iter().any(|entry| entry.contains("phones")));
     }
 }

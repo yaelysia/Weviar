@@ -194,7 +194,7 @@ class SettingsActivity : Activity() {
         notifications.value.text = if (!granted) "未授权" else if (enabled) "已开启" else "已关闭"
         notifications.value.setTextColor(if (granted && enabled) ui.colors.good else ui.colors.warning)
         notifications.subtitle.text = if (!granted || !enabled) "点按允许新消息、附件和传输结果提醒" else
-            listOf("连接" to "connection", "消息" to "message", "传输" to "transfer").joinToString(" · ") { (label, key) ->
+            listOf("连接" to "connection", "消息" to "message", "传输" to "transfer", "中控" to "assistant").joinToString(" · ") { (label, key) ->
                 label + if (p.optBoolean("${key}_channel_enabled")) "开" else "关"
             }
         battery.subtitle.text = if (p.optBoolean("battery_optimization_exempt")) "已获系统豁免" else "遵循系统电池优化"

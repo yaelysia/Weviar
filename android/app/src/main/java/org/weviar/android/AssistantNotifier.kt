@@ -1,0 +1,202 @@
+package org.weviar.android
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import org.json.JSONObject
+import org.weviar.core.PlatformAssistant
+
+/** The page currently showing a session suppresses its system notification. */
+internal object AssistantPresence {
+    private data class State(val visible: Boolean, val computer: String, val session: String)
+    @Volatile private var state = State(false, "", "")
+
+    fun update(visible: Boolean, computer: String, session: String) {
+        state = State(visible, computer, session)
+    }
+
+    fun matches(computer: String, session: String): Boolean {
+        val current = state
+        return current.visible && current.computer == computer && current.session == session
+    }
+}
+
+/** Android 中控 channel, lock-screen public version, and desktop notification calls. */
+internal class AssistantNotifier(context: Context) {
+    companion object {
+        const val CHANNEL = "assistant"
+        const val EXTRA_ENDPOINT = "assistant_endpoint"
+        const val EXTRA_MEMBER = "assistant_member"
+        const val EXTRA_INCARNATION = "assistant_incarnation"
+        const val EXTRA_SESSION = "assistant_session"
+        private const val NOTIFICATION_ID = 2101
+        private const val PREFERENCES = "weviar_assistant_notices"
+
+        fun register(context: Context) {
+            context.getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL, "中控", NotificationManager.IMPORTANCE_DEFAULT)
+                    .apply { description = "中控需要确认、完成或主动提醒。" },
+            )
+        }
+    }
+
+    private val app = context.applicationContext
+    private val manager = app.getSystemService(NotificationManager::class.java)
+    private val prefs = app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+
+    init { register(app) }
+
+    private fun stored(): JSONObject = try {
+        JSONObject(prefs.getString("active", "{}") ?: "{}")
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    private fun save(records: JSONObject) {
+        prefs.edit().putString("active", records.toString()).commit()
+    }
+
+    private fun memberKey(request: JSONObject): String {
+        val member = request.optJSONObject("member") ?: JSONObject()
+        return "${member.optString("endpoint")}/${member.optString("member")}/${member.optString("incarnation")}"
+    }
+
+    private fun disabledReason(): String {
+        val granted = Build.VERSION.SDK_INT < 33 ||
+            app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!granted || !manager.areNotificationsEnabled()) return "系统通知已关闭"
+        register(app)
+        val channel = manager.getNotificationChannel(CHANNEL)
+        if (channel?.importance == NotificationManager.IMPORTANCE_NONE) return "中控通知已关闭"
+        return ""
+    }
+
+    fun show(request: JSONObject, operation: JSONObject): Pair<Boolean, String?> {
+        val member = request.optJSONObject("member") ?: JSONObject()
+        val endpoint = member.optString("endpoint")
+        val memberId = member.optString("member")
+        val incarnation = member.optString("incarnation")
+        val computerKey = "$endpoint/$memberId/$incarnation"
+        val session = operation.optString("session")
+        val noticeId = operation.optString("id")
+        val noticeKey = assistantNoticeKey(computerKey, noticeId)
+        if (AssistantPresence.matches(computerKey, session)) {
+            synchronized(AssistantNotifier::class.java) {
+                val records = stored()
+                if (records.has(noticeKey)) {
+                    records.remove(noticeKey)
+                    save(records)
+                }
+            }
+            manager.cancel(noticeKey, NOTIFICATION_ID)
+            return true to null
+        }
+        val reason = disabledReason()
+        if (reason.isNotEmpty()) return false to reason
+        synchronized(AssistantNotifier::class.java) {
+            val records = stored()
+            val activeKeys = records.keys().asSequence().associateWith { "shown" }
+            if (!assistantNoticeIsNew(activeKeys, noticeKey)) return true to null
+            val title = operation.optString("title").ifBlank { "中控" }
+            val summary = operation.optString("summary")
+            val intent = Intent(app, AssistantActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_ENDPOINT, endpoint)
+                .putExtra(EXTRA_MEMBER, memberId)
+                .putExtra(EXTRA_INCARNATION, incarnation)
+                .putExtra(EXTRA_SESSION, session)
+            val pending = PendingIntent.getActivity(app, noticeKey.hashCode(), intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val publicVersion = Notification.Builder(app, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentTitle("中控有新消息")
+                .build()
+            val notice = Notification.Builder(app, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentTitle(title)
+                .setContentText(summary)
+                .setStyle(Notification.BigTextStyle().bigText(summary))
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
+                .setGroup(CHANNEL)
+                .build()
+            records.put(noticeKey, JSONObject().put("computer", computerKey)
+                .put("endpoint", endpoint).put("member", memberId)
+                .put("incarnation", incarnation).put("session", session)
+                .put("kind", operation.optString("kind")))
+            save(records)
+            manager.notify(noticeKey, NOTIFICATION_ID, notice)
+        }
+        return true to null
+    }
+
+    fun withdraw(request: JSONObject, operation: JSONObject) {
+        val key = assistantNoticeKey(memberKey(request), operation.optString("id"))
+        synchronized(AssistantNotifier::class.java) {
+            val records = stored()
+            records.remove(key)
+            save(records)
+        }
+        manager.cancel(key, NOTIFICATION_ID)
+    }
+
+    /** The user already handled this session's confirmation in the app. */
+    fun cancelSession(endpoint: String, member: String, incarnation: String, session: String) {
+        val computerKey = "$endpoint/$member/$incarnation"
+        synchronized(AssistantNotifier::class.java) {
+            val records = stored()
+            val remove = mutableListOf<String>()
+            val names = records.keys()
+            while (names.hasNext()) {
+                val name = names.next()
+                val row = records.optJSONObject(name) ?: continue
+                if (row.optString("computer") == computerKey && row.optString("session") == session &&
+                    row.optString("kind") == "approval") remove.add(name)
+            }
+            for (name in remove) {
+                records.remove(name)
+                manager.cancel(name, NOTIFICATION_ID)
+            }
+            if (remove.isNotEmpty()) save(records)
+        }
+    }
+}
+
+/** PlatformAssistant callback registered on the phone's one service-owned core. */
+internal class NativeAssistantBridge(context: Context) : PlatformAssistant {
+    private val notifier = AssistantNotifier(context)
+
+    override fun control(requestJson: String): String = try {
+        val request = JSONObject(requestJson)
+        val operation = request.getJSONObject("operation")
+        when (operation.getString("method")) {
+            "assistant.notify" -> {
+                val (shown, reason) = notifier.show(request, operation)
+                val result = JSONObject().put("shown", shown)
+                if (!shown && reason != null) result.put("reason", reason)
+                success(result)
+            }
+            "assistant.withdraw" -> {
+                notifier.withdraw(request, operation)
+                success(JSONObject())
+            }
+            else -> failure("unsupported_capability", "只支持中控通知。")
+        }
+    } catch (error: Exception) {
+        failure("internal", error.message ?: "通知处理失败。")
+    }
+
+    private fun success(result: JSONObject) = JSONObject().put("ok", true).put("result", result).toString()
+    private fun failure(code: String, message: String) = JSONObject().put("ok", false)
+        .put("error", JSONObject().put("code", code).put("message", message).put("execution", "not_started"))
+        .toString()
+}
