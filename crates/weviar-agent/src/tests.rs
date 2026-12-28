@@ -4574,6 +4574,31 @@ fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
 }
 
 #[test]
+fn approval_with_a_lost_delivery_reply_is_withdrawn_even_if_resolved_in_flight() {
+    let rt = memory_runtime();
+    let mut s = fixture_in("WaitingUser");
+    s["turn_source"] = json!("phone");
+    s["approval"] = json!({"ticket":"confirm"});
+    let phones = ["before", "during", "never"];
+    crate::notices::approval(&mut s, "测试操作", &notify_cfg("r", &phones), 1000);
+    rt.lock().unwrap().save_notices(&mut s).unwrap();
+    let id = notice_rows(&rt)[0]["id"].as_str().unwrap().to_owned();
+    for phone in ["before", "during"] {
+        assert!(rt.notice_claim(&id, phone, 1000).unwrap().is_some());
+    }
+    rt.notice_finish(&id, "before", None, Some("断线"), 1001).unwrap();
+    s["approval"] = Value::Null;
+    s["state"] = json!("Completed");
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.notice_finish(&id, "during", None, Some("断线"), 1002).unwrap();
+    let plan = rt.notices_plan(1003, &phones.map(str::to_owned), &phones.map(|p| (p.to_owned(), 1003))).unwrap();
+    assert_eq!(plan["send"], json!([]));
+    assert_eq!(plan["withdraw"], json!([
+        {"notice_id":id,"phone":"before"}, {"notice_id":id,"phone":"during"}
+    ]));
+}
+
+#[test]
 fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
     let rt = memory_runtime();
     let cfg = notify_cfg("r", &["phone-a"]);
@@ -4694,7 +4719,7 @@ fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secre
     let mut cfg = notify_cfg("r", &["phone-a"]);
     cfg["phone_notify"] = json!(true);
     let rt = memory_runtime();
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     host.reply(calls_reply(&[
         ("n1", "notify_user", json!({"text":"第一条提醒"})),
         ("n2", "notify_user", json!({"text":"第二条提醒"})),
@@ -4718,7 +4743,7 @@ fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secre
         .iter()
         .any(|event| event["text"] == "notify_user · 已提交通知：第一条提醒"));
 
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     host.reply(calls_reply(&[(
         "s1",
         "notify_user",
@@ -4736,7 +4761,7 @@ fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secre
 
     // A message keeps all 300 allowed characters in its summary.
     let long = "长".repeat(300);
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     host.reply(calls_reply(&[("l1", "notify_user", json!({"text":long}))]));
     host.reply(stop_reply("完成"));
     let host = Arc::new(host);
@@ -5048,7 +5073,7 @@ fn failed_wait_problem_notifies_once_with_stopped_summary() {
 fn notify_user_or_remaining_waits_suppress_completed_notice() {
     let cfg = notify_cfg("r", &["phone-a"]);
     let rt = memory_runtime();
-    let mut host = ScriptHost::new();
+    let host = ScriptHost::new();
     host.reply(calls_reply(&[("n1", "notify_user", json!({"text":"先提醒"}))]));
     host.reply(stop_reply("完成"));
     let host = Arc::new(host);
