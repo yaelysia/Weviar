@@ -60,7 +60,7 @@ fn error_tail(mut file: File) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn link_failure(message: &str) -> bool {
+pub(crate) fn link_failure(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     if ["host key verification failed", "remote host identification has changed", "permission denied",
         "authentication failed", "no such file", "object not found"]

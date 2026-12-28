@@ -26,6 +26,8 @@ async function exerciseExplorer({section, nav: visit, check, tick, wait, ready, 
     let panelDevices = [source];
     let managementPeers = [], localCapabilities = [];
     const distributionJobs = new Map();
+    const realNow=Date.now;
+    let transferDelay=0;
     const installed = new Map([['local', '0.8.14'], ['update-peer', '0.8.14'], ['current-peer', '0.8.15']]);
     const installing = new Set();
     const updateTrace = [];
@@ -60,9 +62,16 @@ async function exerciseExplorer({section, nav: visit, check, tick, wait, ready, 
             else if (action === 'update-distribution-status') {
                 const job=distributionJobs.get(payload.request_id);
                 check(job,'Status did not refer to the original provider task');
-                if(++job.reads===1)data={phase:'transferring',message:'安装包传输中'};
+                if(++job.reads<=2){
+                    // Two advancing samples span more than the former 12 minute deadline.
+                    transferDelay+=7*60000;
+                    Date.now=()=>realNow()+transferDelay;
+                    data={phase:'transferring',attempt:1,transferred:job.reads*1024,message:'安装包传输中'};
+                }
                 else {
-                    if(job.reads===2){installed.set(job.target,job.version);updateTrace.push('delivered '+job.target);}
+                    Date.now=realNow;
+                    transferDelay=0;
+                    if(job.reads===3){installed.set(job.target,job.version);updateTrace.push('delivered '+job.target);}
                     data={phase:'complete'};
                 }
             }
@@ -613,6 +622,7 @@ async function exerciseExplorer({section, nav: visit, check, tick, wait, ready, 
     document.getElementById('management-close').click();
     installed.set('update-peer','0.8.14');
     localCapabilities=['node.management.v1','node.update-provider.v1','node.update-staged.v1'];
+    installed.set('current-peer','0.8.14');
     const candidate=managementPeers.find(p=>p.endpoint==='update-peer');
     candidate.result.node.version='0.8.14';
     candidate.result.node.capabilities.push('node.update-staged.v1');
@@ -625,6 +635,8 @@ async function exerciseExplorer({section, nav: visit, check, tick, wait, ready, 
     textButton(batch,'检查更新').click();
     await waitFor(()=>!textButton(batch,installLabel).disabled,'Staged-capable target has no available update');
     check(!batch.textContent.includes('由它自己下载'),'Staged update method was not displayed');
+    check(batch.textContent.includes('不支持代下载'),'An unsupported receiver silently switched to GitHub');
+    batch.querySelector('[aria-label="选择 current-peer"]').click();
     textButton(batch,installLabel).click();
     document.getElementById('confirm-accept').click();
     await waitFor(()=>updateTrace.length===2,'Member update did not reach the provider terminal receipt');
@@ -632,6 +644,8 @@ async function exerciseExplorer({section, nav: visit, check, tick, wait, ready, 
         'Member update attempted target-side GitHub downloading');
 
     await waitFor(()=>!document.getElementById('management-refresh').disabled,'Stable batch did not finish');
+    check(installed.get('current-peer')==='0.8.14','A member-only batch contacted GitHub from the old receiver');
+    installed.set('current-peer','0.8.15');
     document.getElementById('management-close').click();
     localCapabilities.push('node.update-alpha.v1');
     candidate.result.node.capabilities.push('node.update-alpha.v1');

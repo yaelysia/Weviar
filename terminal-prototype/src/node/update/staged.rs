@@ -42,7 +42,7 @@ pub(crate) fn acquire(app:&Path,state:&Path,version:&str,target:&str)->Result<Ca
     version_key(version)?;
     let config=json_file(&app.join("wevia-release.json"))?;
     ensure!(config["repository"]==REPOSITORY,"发行配置不属于 Weviar。");
-    let (release,authenticated)=release(&format!("tags/v{version}"))?.context("所选发行不存在或尚未公开。")?;
+    let (release,authenticated)=provider_release(Some(version))?.context("所选发行不存在或尚未公开。")?;
     release_version(&release,Some(version))?;
     let asset=release_asset(&release,&config,target,version)?;
     let package=Package{repository:REPOSITORY.into(),version:version.into(),target:target.into(),
@@ -150,6 +150,22 @@ fn wire_dir(folder:&Path)->Result<String>{
     ensure!(raw.as_bytes().get(2..4)==Some(b":/"),"安装包暂存区必须位于可访问的本机驱动器。");
     Ok(raw)
 }
+// Rclone may leave a randomly suffixed partial file when a tunnel dies.
+// Only remove scratch files belonging to this fixed, closed stage.
+fn clear_upload(folder: &Path) {
+    for file in ["witness","upload.zip"] { let _=fs::remove_file(folder.join(file)); }
+    if let Ok(entries)=fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let name=entry.file_name();
+            if let Some(tag)=name.to_str().and_then(|s|s.strip_prefix("upload.zip.")).and_then(|s|s.strip_suffix(".partial")) {
+                if tag.len()==8 && tag.bytes().all(|b|b.is_ascii_hexdigit()) {
+                    let _=fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
 fn expire_prepared(root:&Path)->Result<usize>{
     let mut count=0;
     for entry in fs::read_dir(root)?{
@@ -164,14 +180,14 @@ fn expire_prepared(root:&Path)->Result<usize>{
         }
         let Ok(mut row)=read(&folder)else{continue;};
         if matches!(row["phase"].as_str(),Some("error"|"expired"|"complete")){
-            for file in ["witness","upload.zip","sealed.zip"]{let _=fs::remove_file(folder.join(file));}
+            clear_upload(&folder);
+            let _=fs::remove_file(folder.join("sealed.zip"));
             continue;
         }
         if row["phase"]=="prepared"{
             if now().saturating_sub(row["created"].as_u64().unwrap_or(0))>86400{
                 update(&folder,&mut row,"expired",None)?;
-                let _=fs::remove_file(folder.join("upload.zip"));
-                let _=fs::remove_file(folder.join("witness"));
+                clear_upload(&folder);
                 let _=fs::remove_file(folder.join("sealed.zip"));
             }else{count+=1;}
         }
@@ -196,6 +212,16 @@ pub(crate) fn reap(state:&Path)->Result<()>{
     Ok(())
 }
 
+#[cfg(windows)]
+fn allow_staged_upload(folder: &Path) -> Result<()> {
+    let powershell = PathBuf::from(std::env::var_os("WINDIR").context("找不到系统目录")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(powershell);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("stage-access.ps1")])
+        .env("WEVIAR_UPDATE_STAGE", folder);
+    output(&mut cmd, 12, 4096).map(|_| ()).context("无法核对当前节点账户对暂存安装包的读取权限。")
+}
+
 pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
     request.identity(state)?;
     let folder=incoming(state,&request.id)?;
@@ -212,6 +238,8 @@ pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
     }else{
         request.validate(app,state)?;
         ensure!(count<4,"目标节点的安装包暂存任务已满。");
+        #[cfg(windows)]
+        allow_staged_upload(&folder)?;
         let witness=rclone::token()?;
         let row=json!({"request":request,"created":now(),"phase":"prepared","witness":witness});
         record(&folder.join("receipt.json"),&row)?;
@@ -233,8 +261,22 @@ pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
         }
         result["directory"]=json!(wire_dir(&folder)?);
         result["witness"]=row["witness"].clone();
+        result["can_discard"]=json!(true);
     }
     Ok(result)
+}
+
+pub(crate) fn discard_upload(state:&Path,request:&Request)->Result<Value>{
+    let folder=incoming(state,&request.id)?;
+    let _guard=exclusive_lock(folder.join("stage.lock"))?;
+    let mut row=read(&folder)?;
+    check_request(&row,request)?;
+    ensure!(row["phase"]=="prepared" && row["sealed"]!=true && row["admitted_at"].is_null(),
+        "原安装任务已进入校验或已结束，请查询原回执。");
+    row["not_admitted"]=json!(true);
+    update(&folder,&mut row,"error",Some("安装包传输失败，未提交安装。".into()))?;
+    clear_upload(&folder);
+    Ok(json!({"request_id":request.id,"not_admitted":true}))
 }
 
 // The uploaded file is scratch, not the installation input. Copy into an
@@ -246,7 +288,7 @@ fn seal(folder:&Path,package:&Package)->Result<()>{
     if sealed.is_file(){return verify_archive(&package.asset(),&sealed);}
     let meta=fs::symlink_metadata(&upload)?;
     ensure!(meta.is_file()&&meta.len()==package.size,"安装包传输不完整或大小不符。");
-    let mut input=File::open(&upload)?;
+    let mut input=File::open(&upload).context("目标节点无法读取上传的安装包，请核对暂存文件的所属账户和读取权限。")?;
     ensure!(input.metadata()?.is_file()&&same_file::Handle::from_file(input.try_clone()?)?==same_file::Handle::from_path(&upload)?,"安装包暂存文件已变化。");
     let mut temp=tempfile::NamedTempFile::new_in(folder)?;
     // Hash the exact bytes written into the independent snapshot, instead
@@ -290,7 +332,7 @@ pub(crate) fn seal_request(app:&Path,state:&Path,request:&Request)->Result<()>{
     }
     // The scratch copy is no longer needed. The installer will hash the
     // sealed snapshot again under the operation lock.
-    for file in ["witness","upload.zip"]{let _=fs::remove_file(folder.join(file));}
+    clear_upload(&folder);
     row["sealed"]=json!(true);
     record(&folder.join("receipt.json"),&row)?;
     Ok(())
@@ -424,6 +466,56 @@ pub(super) fn run_install(app:&Path,state:&Path,pid:u32,id:&str,workbench:bool)-
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn elevated_upload_inherits_node_read_only_on_legacy_slots() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("updates/incoming");
+        fs::create_dir_all(&root)?;
+        let shell = |script: &str| -> Result<()> {
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("TEST_INCOMING",&root);
+            let result = cmd.output()?;
+            ensure!(result.status.success(), "{}",String::from_utf8_lossy(&result.stderr));
+            Ok(())
+        };
+        // Reproduce the inherited SYSTEM / Administrators / OWNER RIGHTS ACL.
+        shell(r#"
+$ErrorActionPreference='Stop'
+$user=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl=Get-Acl -LiteralPath $env:TEST_INCOMING
+$acl.SetOwner($user)
+$acl.SetAccessRuleProtection($true,$false)
+foreach ($id in 'S-1-3-4','S-1-5-18','S-1-5-32-544') {
+    $sid=[Security.Principal.SecurityIdentifier]::new($id)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+}
+Set-Acl -LiteralPath $env:TEST_INCOMING -AclObject $acl
+foreach ($name in ('a'*32),('b'*32)) {
+    $slot=New-Item -ItemType Directory -Path (Join-Path $env:TEST_INCOMING $name)
+    $acl=Get-Acl -LiteralPath $slot.FullName
+    $acl.SetOwner($user)
+    if ($name -eq 'b'*32) { $acl.SetAccessRuleProtection($true,$true) }
+    Set-Acl -LiteralPath $slot.FullName -AclObject $acl
+}
+"#)?;
+        for letter in ["a","b"] {
+            let slot = root.join(letter.repeat(32));
+            allow_staged_upload(&slot)?;
+            fs::write(slot.join("upload.zip"), b"fixture")?;
+        }
+        shell(r#"
+$ErrorActionPreference='Stop'
+$user=[Security.Principal.WindowsIdentity]::GetCurrent().User
+foreach ($name in ('a'*32),('b'*32)) {
+    $acl=Get-Acl -LiteralPath (Join-Path $env:TEST_INCOMING "$name\upload.zip")
+    $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -eq $user })
+    if ($name -eq 'a'*32) {
+        if ($rules.Count -ne 1 -or !$rules[0].IsInherited -or $rules[0].FileSystemRights -ne 'Read, Synchronize') { throw "Incorrect inherited permission: $($acl.AccessToString)" }
+    } elseif ($rules.Count) { throw 'Custom ACL was changed' }
+}
+"#)
+    }
     #[test]
     fn refusal_after_sealing_releases_only_a_never_admitted_slot()->Result<()>{
         let tmp=tempfile::tempdir()?;
@@ -439,6 +531,8 @@ mod tests{
         record(&folder.join("receipt.json"),&row)?;
         fs::write(folder.join("sealed.zip"),b"test")?;
         assert_eq!(expire_prepared(root)?,1);
+        assert!(discard_upload(state,&request).is_err());
+        assert!(folder.join("sealed.zip").is_file());
         reject_unadmitted(state,&request,"正在复制。")?;
         assert_eq!(expire_prepared(root)?,0);
         assert_eq!(read(&folder)?["not_admitted"],true);
@@ -450,6 +544,7 @@ mod tests{
         fs::write(folder.join("sealed.zip"),b"test")?;
         reject_unadmitted(state,&request,"正在复制。")?;
         assert_eq!(read(&folder)?["phase"],"installing");
+        assert!(discard_upload(state,&request).is_err());
         assert!(folder.join("sealed.zip").exists());
         Ok(())
     }

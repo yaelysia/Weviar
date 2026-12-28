@@ -135,8 +135,7 @@ const nodeManagement = (() => {
     const jobText = job => job?.phase === 'idle' ? '' : jobNames[job?.phase] || job?.phase || '';
     const jobTone = phase => ({running:'busy',checking:'busy',downloading:'busy',transferring:'busy',verifying:'busy',installing:'busy',switching:'busy',waiting_input:'warn',unknown:'warn',error:'error'})[phase] || 'none';
     const sentence = (...parts) => parts.filter(Boolean).map(part => String(part).replace(/[。.]$/, '')).join('。') + (parts.some(Boolean) ? '。' : '');
-    // 换安装包来源不改变目标设备。旧版设备继续自己下载；交给成员分发失败后，
-    // 不会换来源或换安装方式重试。
+    // 选择代下载后只让来源访问发行站点。目标需要自己下载时由用户明确选择。
     function supportsUpdate(id, cap) {
         const remote=findPeer(id);
         const peer=id==='local'?snapshot?.local:(remote?.result?.node||remote?.last_node);
@@ -207,13 +206,20 @@ const nodeManagement = (() => {
                 provider,provider_connection:source.connection,request_id:id});
         }catch(e){uncertain=e.message;}
         progress(sentence('等待来源设备确认',uncertain));
-        const deadline=Date.now()+720000;
+        // A slow relay can take longer than the observation window. Extend
+        // it on real progress only, not on repeated or missing receipts.
+        let deadline=Date.now()+720000, lastProgress='';
         let missing=0;
         while(current()&&Date.now()<deadline){
             try{
                 const job=provider==='local'?await api({action:'update-distribution-status',request_id:id}):
                     await callTarget(source,'update-provider-status',{request_id:id});
                 missing=0;
+                const observed=JSON.stringify([job.phase,job.attempt,job.transferred]);
+                if(observed!==lastProgress){
+                    lastProgress=observed;
+                    deadline=Date.now()+720000;
+                }
                 progress(sentence(jobText(job),job.message));
                 if(job.phase==='complete')return {complete:true};
                 if(job.phase==='error')return {error:job.message||'没有把安装包发送过去'};
@@ -765,7 +771,9 @@ const nodeManagement = (() => {
             const sampled=s.resources?.sampled_at;
             const rows=[
                 row('设备名称','其他设备也会看到这个名称。',name,control('保存名称',()=>action('rename',{name:name.querySelector('input').value}))),
-                row('织域 '+s.version,sentence(jobText(update),update.message),sourcePicker,check,next&&!alpha?install:null),
+                row('织域 '+s.version,member&&!s.updating?
+                    (singleCatalog?.latest?'下载设备查到的版本是 '+singleCatalog.latest:'由选中的设备检查并下载安装包'):
+                    sentence(jobText(update),update.message),sourcePicker,check,next&&!alpha?install:null),
                 row('织域服务',blocked?blocked+'。':s.running?'正在运行，其他设备可以连接。':'正在运行，但没有启用接入，其他设备连不上它。',restart),
                 row('资源数据',sampled?WeviarUI.updated(sampled*1000)+'。':'还没有数据。',control('重新读取',()=>action('resources',{},false)))
             ];
@@ -971,8 +979,13 @@ const nodeManagement = (() => {
             ...snapshot.peers.filter(p=>(p.result?.node||p.last_node)?.capabilities?.includes('node.management.v1'))
                 .map(p=>({...bindTarget(p.endpoint),name:peerName(p),version:(p.result?.node||p.last_node).version}))];
     }
+    function needsDirectChoice(status) {
+        return batchProvider!=='direct' && status?.id!==batchProvider && status?.version &&
+            !status.capabilities?.includes('node.update-staged.v1') && selectedVersion(batchCatalog,status);
+    }
     function batchVersion(status) {
         if (!batchCatalog?.latest || !status?.version || status.error || status.updating || status.copying || status.busy) return null;
+        if (needsDirectChoice(status))return null;
         if (batchCatalog.latest.includes('-alpha.')&&!status.capabilities?.includes('node.update-alpha.v1')) return null;
         return selectedVersion(batchCatalog,status);
     }
@@ -983,6 +996,7 @@ const nodeManagement = (() => {
         if (batchVersion(status)) return '有新版本';
         if (status.copying || status.busy) return '正在复制文件或更新接入，稍后再更新';
         if (batchCatalog?.latest?.includes('-alpha.')&&!status.capabilities?.includes('node.update-alpha.v1')) return '要先更新到支持实验版的版本';
+        if (needsDirectChoice(status))return '不支持代下载，请选择由设备自己下载';
         if (batchCatalog?.latest && compareVersions(status.version,batchCatalog.latest) >= 0) return '已是最新版本';
         if (batchCatalog?.latest) return '没有适合这个系统的安装包';
         if (batchCatalog) return '还没有正式版本';
@@ -1039,7 +1053,7 @@ const nodeManagement = (() => {
         message(op==='update-install'?'正在更新选中的设备。可以离开这一页，请不要关闭或刷新页面。':op==='update-check'?'正在检查更新…':'正在读取各设备的版本…');
         function save(target,status) {
             if(!current())return;
-            batchStatus.set(target.id,status);
+            batchStatus.set(target.id,{...status,id:target.id});
             drawBatch();
         }
         async function install(target) {

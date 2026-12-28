@@ -1044,6 +1044,8 @@ from pathlib import Path
 root=Path(__file__).parent/'release-fixture'
 args=sys.argv[1:]
 if args[0]=='api' and args[1].startswith('repos/yaelysia/Weviar/releases/'):
+    with (root/'queries.log').open('a') as log:
+        log.write(args[1]+'\n')
     print((root/'release.json').read_text())
 elif args[:2]==['release','download']:
     with (root/'downloads.log').open('a') as log:
@@ -1077,15 +1079,28 @@ sys.exit(2)
                             NO_PROXY='localhost,127.0.0.1',
                             no_proxy='localhost,127.0.0.1')
         startup_failure = fixture / 'sftp-startup-failure'
+        lost_reply = fixture / 'sftp-lost-reply'
+        denied = fixture / 'sftp-denied'
         wrapper = '\n'.join([
-            'import os, sys',
+            'import os, subprocess, sys',
             'args = sys.argv[1:]',
             'if args and args[0] == "copyto" and any(arg.startswith("wevia_stage:") for arg in args):',
+            '    if "/"+("8"*32)+"/upload.zip" in args[-1]:',
+            f'        with open({str(denied)!r}, "a") as marker: marker.write("denied")',
+            '        print("Permission denied", file=sys.stderr)',
+            '        sys.exit(1)',
             '    try:',
             f'        with open({str(startup_failure)!r}, "x") as marker: marker.write("once")',
             '    except FileExistsError: pass',
             '    else:',
             '        print("CRITICAL: Failed to create file system for destination: error receiving version packet from server: unexpected EOF", file=sys.stderr)',
+            '        sys.exit(1)',
+            '    try:',
+            f'        with open({str(lost_reply)!r}, "x") as marker: marker.write(args[-1])',
+            '    except FileExistsError: pass',
+            '    else:',
+            f'        subprocess.run([{str(rclone)!r}, *args], check=True)',
+            '        print("ERROR : error listing: connection lost", file=sys.stderr)',
             '        sys.exit(1)',
             f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])',
         ]) + '\n'
@@ -1211,6 +1226,9 @@ sys.exit(2)
             receipt=json.loads((node.state/'updates/incoming'/id/'receipt.json').read_text())
             self.assertEqual(receipt['phase'],'complete')
         self.assertTrue(startup_failure.is_file(), 'the first upload must exercise an SFTP startup disconnect')
+        self.assertTrue(lost_reply.is_file(), 'a lost acknowledgement after publishing the ZIP must be recoverable')
+        self.assertEqual((fixture/'queries.log').read_text().splitlines(),
+                         ['repos/yaelysia/Weviar/releases/tags/v'+alpha])
         self.assertEqual(downloads.read_text().splitlines(),['v'+alpha])
         # Model the provider's persisted crash window after the receiver
         # finished but before its terminal confirmation was saved.
@@ -1227,6 +1245,15 @@ sys.exit(2)
         # very same rollback path. Neither receiver may download it.
         release('1.2.5',broken=True)
         conn_b=bound(a,b,'node.update-staged.v1')
+        # A definitive refusal must not be retried or hold a staging slot.
+        a.op('update-distribute',endpoint=b.endpoint,connection=conn_b,
+             provider='local',version='1.2.5',request_id='8'*32)
+        refused = wait_job('8'*32)
+        self.assertEqual(refused['phase'],'error',refused)
+        self.assertEqual(denied.read_text(),'denied')
+        failed_slot=b.state/'updates/incoming'/('8'*32)
+        self.assertTrue(json.loads((failed_slot/'receipt.json').read_text())['not_admitted'])
+        self.assertFalse((failed_slot/'witness').exists())
         a.op('update-distribute',endpoint=b.endpoint,connection=conn_b,
              provider='local',version='1.2.5',request_id='7'*32)
         result=wait_job('7'*32)

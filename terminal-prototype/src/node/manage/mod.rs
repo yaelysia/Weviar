@@ -94,7 +94,7 @@ fn contract(action: &str, params: &Value) -> Result<(&'static [&'static str], Pu
         "update-install" => (&["version"], Refresh),
         "update-provider-submit" => (&["recipient", "version", "request_id"], Refresh),
         "update-provider-status" => (&["request_id"], Quiet),
-        "update-stage-prepare" | "update-stage-install" => (&["request"], Refresh),
+        "update-stage-prepare" | "update-stage-install" | "update-stage-discard" => (&["request"], Refresh),
         "update-stage-status" => (&["request"], Quiet),
         "cloud-capacity" => (&["remote", "refresh"], Quiet),
         "cloud-policy" => (&["remote", "policy"], Refresh),
@@ -380,7 +380,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
         "update-provider-catalog" => h.operate(&json!({"action":"update-catalog","version":p["version"]})),
         "update-provider-submit" | "update-provider-status" |
-        "update-stage-prepare" | "update-stage-install" | "update-stage-status" =>
+        "update-stage-prepare" | "update-stage-install" | "update-stage-status" | "update-stage-discard" =>
             h.operate(&json!({"action":action,"params":p})),
         "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
             "location":{"source":"local","path":p["parent"],"native_path":true}, "name":p["name"]})),

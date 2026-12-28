@@ -113,6 +113,10 @@ fn release(reference: &str) -> Result<Option<(Value, bool)>> {
     {
         Ok(reply) => reply,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(ureq::Error::Status(code, response)) if code == 429 || (code == 403 &&
+            (response.header("X-RateLimit-Remaining") == Some("0") || response.header("Retry-After").is_some())) =>
+            bail!("这台下载设备查询 GitHub 发行信息时遇到限流，请稍后重试或选择其他下载设备。"),
+        Err(ureq::Error::Status(code, _)) => bail!("下载设备查询 GitHub 发行信息失败（HTTP {code}）。"),
         Err(error) => return Err(error).context("无法取得 Weviar 的 GitHub 发行信息。"),
     };
     let mut data = Vec::new();
@@ -166,16 +170,34 @@ fn selected<'a>(release: &'a Value, config: &Value, target: &str, expected: Opti
     Ok((new, Some(release_asset(release, config, target, new)?)))
 }
 
-pub fn catalog(app: &Path, expected: Option<&str>) -> Result<Value> {
-    let config = json_file(&app.join("wevia-release.json"))?;
-    ensure!(config["repository"] == REPOSITORY, "发行配置不属于 Weviar。");
+// The provider checks a release once for the batch, even if several targets
+// start together. Never use an older tag to answer a fresh "latest" query.
+fn provider_release(expected: Option<&str>) -> Result<Option<(Value, bool)>> {
+    static RECENT: std::sync::Mutex<Option<(Instant, Value, bool)>> = std::sync::Mutex::new(None);
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     let reference = if let Some(expected) = expected {
         version_key(expected)?;
+        if let Some((at, data, auth)) = recent.as_ref() {
+            if at.elapsed() < Duration::from_secs(600) && release_version(data, Some(expected)).is_ok() {
+                return Ok(Some((data.clone(), *auth)));
+            }
+        }
         format!("tags/v{expected}")
     } else {
         "latest".into()
     };
-    let Some((release, _)) = release(&reference)? else {
+    let result = release(&reference)?;
+    if let Some((data, auth)) = &result {
+        release_version(data, expected)?;
+        *recent = Some((Instant::now(), data.clone(), *auth));
+    }
+    Ok(result)
+}
+
+pub fn catalog(app: &Path, expected: Option<&str>) -> Result<Value> {
+    let config = json_file(&app.join("wevia-release.json"))?;
+    ensure!(config["repository"] == REPOSITORY, "发行配置不属于 Weviar。");
+    let Some((release, _)) = provider_release(expected)? else {
         ensure!(expected.is_none(), "所选发行版不存在或尚未公开。");
         return Ok(json!({"latest":null,"targets":[]}));
     };

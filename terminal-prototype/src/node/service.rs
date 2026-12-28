@@ -793,7 +793,7 @@ impl Node {
             "update-provider-submit" => self.distribute_submit(&v["params"]),
             "update-distribution-status" => self.distribution_status(str_field(v,"request_id")?),
             "update-provider-status" => self.distribution_status(str_field(&v["params"],"request_id")?),
-            "update-stage-prepare" | "update-stage-install" | "update-stage-status" => self.receive_update_stage(op,&v["params"]),
+            "update-stage-prepare" | "update-stage-install" | "update-stage-status" | "update-stage-discard" => self.receive_update_stage(op,&v["params"]),
             #[cfg(windows)]
             "set-autostart" => {
                 ensure!(v.as_object().is_some_and(|data|data.len()==2), "自动启动只适用于本机。");

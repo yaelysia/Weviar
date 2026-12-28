@@ -44,13 +44,42 @@ fn supports(row:&Value,cap:&str)->bool{
     row["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|c|c==cap))
 }
 
-fn disconnected_before_sftp_started(error: &anyhow::Error) -> bool {
-    error.to_string().lines().any(|line| {
-        line.contains("Failed to create file system for")
-            && line.contains("error receiving version packet from server")
-            && line.contains("unexpected EOF")
-    })
+// Match the lifetime of a prepared receiver slot. Shorter deadlines are
+// measured from the most recent *byte advance*, never from a log heartbeat.
+const UPLOAD_IDLE: Duration = Duration::from_secs(180);
+const MAX_ATTEMPTS: u32 = 3;
+
+struct Progress {
+    last: Instant,
+    bytes: u64,
+    offset: u64,
 }
+
+impl Progress {
+    fn new(now: Instant) -> Self { Self {last:now,bytes:0,offset:0} }
+
+    fn stalled(&self, now: Instant, idle: Duration) -> bool {
+        now.duration_since(self.last) >= idle
+    }
+
+    fn read(&mut self, log: &mut fs::File, now: Instant) -> Result<bool> {
+        let delta=crate::storage::traffic::scan(log,self.offset,Some(self.bytes),0.,0.,false)?;
+        self.offset=delta.offset;
+        if let Some(bytes)=delta.count.filter(|n| *n>self.bytes) {
+            self.bytes=bytes;
+            self.last=now;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Debug)]
+struct InterruptedUpload(String);
+impl std::fmt::Display for InterruptedUpload {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for InterruptedUpload {}
 
 impl Node{
     // Entry from the access panel/MCP. Bind the selected recipient and an
@@ -216,7 +245,20 @@ impl Node{
         ensure!(directory.starts_with('/')&&directory.ends_with(&format!("/updates/incoming/{id}"))&&!directory.bytes().any(|b|b<32)
             &&staged::valid_id(witness),"目标安装包暂存位置无效。");
         self.distribution_phase(row,"transferring","正在经成员连接传输安装包。")?;
-        self.upload_update(recipient,&cached.path,directory,witness)?;
+        let size=cached.package.size;
+        let upload=self.upload_update(recipient,&cached.path,directory,witness,|attempt,bytes|{
+            row["attempt"]=json!(attempt);
+            row["transferred"]=json!(bytes.min(size));
+            row["message"]=json!(format!("第 {attempt} 次传输，已发送 {} / {} KiB。",bytes.min(size)/1024,size.div_ceil(1024)));
+            record(&self.state,row)
+        });
+        if let Err(error)=upload {
+            // Never abandon or replay after update-stage-install has been sent.
+            if prepared["can_discard"]==true && !self.stopping.load(Ordering::Acquire) {
+                let _=self.dispatch_rpc(recipient,"update-stage-discard",&p);
+            }
+            return Err(error);
+        }
         drop(cached); // The source archive is no longer needed by the data path.
         self.distribution_phase(row,"verifying","正在等待目标复核安装包。")?;
         let admitted=self.dispatch_rpc(recipient,"update-stage-install",&p);
@@ -258,7 +300,8 @@ impl Node{
         }
     }
 
-    fn upload_update(&self,recipient:&MemberRef,archive:&Path,directory:&str,witness:&str)->Result<()>{
+    fn upload_update(&self,recipient:&MemberRef,archive:&Path,directory:&str,witness:&str,
+        mut progress:impl FnMut(u32,u64)->Result<()>)->Result<()>{
         recipient.check(&self.state)?;
         let (generation,peer)=self.peers.pairing(&recipient.device)?;
         ensure!(peer["ssh_user"]==recipient.account,"目标安装账户已变化。");
@@ -275,12 +318,16 @@ impl Node{
             ensure!(self.peers.pairing(&recipient.device).is_ok_and(|(g,p)|g==generation&&p["ssh_user"]==recipient.account),"安装包传输期间连接已变化。");
             Ok(())
         };
-        let attempt=|op:&str,paths:&[&str],flags:&[&str],seconds:u64|->Result<Vec<u8>>{
+        let started=Instant::now();
+        let mut attempt=|op:&str,paths:&[&str],flags:&[&str],number:u32|->Result<Vec<u8>>{
             ensure!(!self.stopping.load(Ordering::Acquire),"节点正在退出。");
             check_binding()?;
             let mut out=tempfile::tempfile()?;
-            let mut err=tempfile::tempfile()?;
-            let mut opts=vec!["--config",config,"--retries=1","--low-level-retries=1","--local-encoding=None","--log-level=ERROR"];
+            // try_clone shares the writer's file position. Read progress with
+            // an independent handle so seeking cannot clobber the next record.
+            let log=tempfile::NamedTempFile::new_in(temp.path())?;
+            let mut err=log.reopen()?;
+            let mut opts=vec!["--config",config,"--retries=1","--low-level-retries=1","--local-encoding=None"];
             opts.extend_from_slice(flags);
             let args=rclone::cli(&exe,op,paths,&opts);
             let mut cmd=Command::new(&exe);
@@ -294,40 +341,65 @@ impl Node{
                 .env("RCLONE_CONFIG_WEVIA_STAGE_SHELL_TYPE","none")
                 .env("RCLONE_CONFIG_WEVIA_STAGE_DISABLE_HASHCHECK","true")
                 .env("RCLONE_CONFIG_WEVIA_STAGE_ENCODING","None")
-                .stdin(Stdio::null()).stdout(out.try_clone()?).stderr(err.try_clone()?);
+                .stdin(Stdio::null()).stdout(out.try_clone()?).stderr(log.as_file().try_clone()?);
             let mut process=ChildGroup::spawn(&mut cmd)?;
-            let end=Instant::now()+Duration::from_secs(seconds);
+            let mut stats=Progress::new(Instant::now());
+            let sending=op=="copyto";
+            let idle=if sending {UPLOAD_IDLE} else {Duration::from_secs(crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS)};
             loop{
                 if let Some(status)=process.wait_for(Duration::from_millis(250))?{
                     if !status.success(){
                         let len=err.metadata()?.len();
                         err.seek(std::io::SeekFrom::Start(len.saturating_sub(4096)))?;
                         let mut bytes=Vec::new();err.take(4096).read_to_end(&mut bytes)?;
-                        bail!("安装包 SFTP 传输失败：{}",String::from_utf8_lossy(&bytes).trim());
+                        let raw=String::from_utf8_lossy(&bytes);
+                        let detail=raw.lines().rev().find_map(|line|{
+                            let Ok(event)=serde_json::from_str::<Value>(line) else {return Some(line.to_owned())};
+                            event.get("stats").is_none().then(||event["msg"].as_str().map(str::to_owned)).flatten()
+                        }).unwrap_or_else(||status.to_string());
+                        let message=format!("安装包 SFTP 传输失败：{detail}");
+                        if crate::storage::link_failure(&raw) {return Err(InterruptedUpload(message).into());}
+                        bail!(message);
                     }
                     break;
                 }
-                ensure!(Instant::now()<end&&!self.stopping.load(Ordering::Acquire),"安装包传输超时或节点正在退出。");
+                ensure!(!self.stopping.load(Ordering::Acquire),"节点正在退出。");
+                ensure!(started.elapsed()<Duration::from_secs(86400),"安装包暂存已过期。");
                 check_binding()?;
-                ensure!(out.metadata()?.len()<=4096&&err.metadata()?.len()<=1024*1024,"安装包传输响应过大。");
+                let len=err.metadata()?.len();
+                ensure!(out.metadata()?.len()<=4096&&len<=32*1024*1024,"安装包传输响应过大。");
+                if sending && len>stats.offset && stats.read(&mut err,Instant::now())? {
+                    progress(number,stats.bytes)?;
+                }
+                if stats.stalled(Instant::now(),idle) {
+                    let reason=if sending {"安装包传输连续 3 分钟没有进展。"}else{"读取安装包暂存凭据超时。"};
+                    return Err(InterruptedUpload(reason.into()).into());
+                }
             }
             check_binding()?;
             ensure!(out.metadata()?.len()<=4096,"安装包传输响应过大。");
             out.rewind()?;
             let mut bytes=Vec::new();out.read_to_end(&mut bytes)?;Ok(bytes)
         };
-        let check = |op, paths: &[&str], flags: &[&str], seconds| {
-            match attempt(op, paths, flags, seconds) {
-                // NewFs has not opened a file when the SFTP version exchange fails.
-                // A disconnect during a write has an uncertain result and is never replayed.
-                Err(error) if disconnected_before_sftp_started(&error) => attempt(op, paths, flags, seconds),
-                result => result,
+        let source=archive.to_str().context("安装包缓存路径无效。")?;
+        // Each retry must prove the same receiver and slot. Rclone publishes
+        // by rename. If its final reply was lost, never overwrite upload.zip:
+        // the receiver will validate the complete file before installing.
+        for number in 1..=MAX_ATTEMPTS {
+            let result=(||->Result<()>{
+                ensure!(attempt("cat",&[&cat],&["--count=33","--log-level=ERROR"],number)?==witness.as_bytes(),
+                    "SFTP 暂存位置与目标节点不一致。");
+                attempt("copyto",&[source,&target],&["--immutable","--ignore-existing","--inplace=false",
+                    "--transfers=1","--use-json-log","--stats=5s","--stats-log-level=NOTICE","--log-level=NOTICE"],number)?;
+                Ok(())
+            })();
+            match result {
+                Err(error) if error.is::<InterruptedUpload>() && number<MAX_ATTEMPTS =>
+                    thread::sleep(Duration::from_secs(u64::from(number))),
+                result=>return result,
             }
-        };
-        let witness_timeout = crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS;
-        ensure!(check("cat",&[&cat],&["--count=33"],witness_timeout)?==witness.as_bytes(),"SFTP 暂存位置与目标节点不一致。");
-        check("copyto",&[archive.to_str().context("安装包缓存路径无效。")?,&target],&["--immutable","--ignore-times","--transfers=1"],300)?;
-        Ok(())
+        }
+        unreachable!()
     }
 
     pub(super) fn receive_update_stage(&self,op:&str,p:&Value)->Result<Value>{
@@ -336,6 +408,7 @@ impl Node{
         request.provider.check(&self.state)?;
         match op{
             "update-stage-prepare"=>staged::prepare(&self.app,&self.state,&request),
+            "update-stage-discard"=>staged::discard_upload(&self.state,&request),
             "update-stage-status"=>staged::status(&self.state,&request),
             "update-stage-install"=>{
                 let status=staged::status(&self.state,&request)?;
@@ -357,4 +430,26 @@ impl Node{
             _=>bail!("未知安装包操作。"),
         }
     }
+}
+
+#[test]
+fn slow_update_renews_only_on_new_bytes_not_repeated_statistics() -> Result<()> {
+    use std::io::Write;
+    let mut log = tempfile::NamedTempFile::new()?;
+    let mut reader = log.reopen()?;
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let mut progress = Progress::new(start);
+    for n in 1..=10 {
+        writeln!(log, "{}", json!({"stats":{"bytes":n*1024}}))?;
+        assert!(progress.read(&mut reader, at(n*100))?);
+        assert!(!progress.stalled(at(n*100+99), UPLOAD_IDLE));
+    }
+    // 1000 seconds of valid progress, followed by heartbeats without progress.
+    for n in [10, 9, 10] {
+        writeln!(log, "{}", json!({"stats":{"bytes":n*1024}}))?;
+        assert!(!progress.read(&mut reader, at(1179))?);
+    }
+    assert!(progress.stalled(at(1180), UPLOAD_IDLE));
+    Ok(())
 }
