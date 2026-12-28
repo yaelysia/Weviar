@@ -64,6 +64,7 @@ class AssistantActivity : Activity() {
     private lateinit var inputCard: LinearLayout
     private lateinit var input: EditText
     private lateinit var sendButton: Button
+    private lateinit var sendHint: TextView
 
     private val store by lazy(LazyThreadSafetyMode.NONE) { AssistantStore(applicationContext) }
     private val notifier by lazy(LazyThreadSafetyMode.NONE) { AssistantNotifier(applicationContext) }
@@ -205,6 +206,11 @@ class AssistantActivity : Activity() {
         screen.body.addView(dynamic)
 
         inputCard = ui.card(14)
+        sendHint = ui.text("", 13f, ui.colors.secondary).apply {
+            setPadding(0, 0, 0, ui.dp(8))
+            visibility = View.GONE
+        }
+        inputCard.addView(sendHint)
         input = EditText(this).apply {
             setTextColor(ui.colors.text)
             setHintTextColor(ui.colors.muted)
@@ -387,10 +393,15 @@ class AssistantActivity : Activity() {
         inputCard.visibility = if (available) View.VISIBLE else View.GONE
         val hintText = if (currentSession != null) "继续对话" else "开始新的中控会话"
         if (input.hint?.toString() != hintText) input.hint = hintText
+        val state = optionalText(view, "state")
+        val blocked = assistantSendBlocked(state)
+        val blockedHint = assistantSendBlockedHint(state)
+        if (sendHint.text.toString() != blockedHint) sendHint.text = blockedHint
+        sendHint.visibility = if (blockedHint.isEmpty()) View.GONE else View.VISIBLE
         val editable = available && actionBusy == null && decisionPending == null
         input.isEnabled = editable
         val hasText = input.text.toString().trim().isNotEmpty()
-        sendButton.isEnabled = editable && hasText
+        sendButton.isEnabled = editable && !blocked && hasText
         sendButton.alpha = if (sendButton.isEnabled) 1f else .48f
     }
 
@@ -1304,6 +1315,9 @@ class AssistantActivity : Activity() {
                 return@call
             }
             if (reply.ok) {
+                if (visible) {
+                    notifier.cancelSessionRead(computer.endpoint, computer.member, computer.incarnation, session)
+                }
                 val wasAtBottom = isScrollAtBottom()
                 val result = reply.result ?: JSONObject()
                 viewError = null
@@ -1445,6 +1459,11 @@ class AssistantActivity : Activity() {
             return
         }
         if (actionBusy != null || decisionPending != null) return
+        val state = optionalText(view, "state")
+        if (assistantSendBlocked(state)) {
+            notice(assistantSendBlockedHint(state))
+            return
+        }
         val text = input.text.toString()
         if (text.trim().isEmpty()) {
             input.error = "请输入消息"

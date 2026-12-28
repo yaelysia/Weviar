@@ -158,32 +158,40 @@ internal class AssistantNotifier(context: Context) {
         val noticeId = operation.optString("id")
         val noticeKey = assistantNoticeKey(computerKey, noticeId)
         val now = System.currentTimeMillis()
-        val suppressedWhileVisible = synchronized(AssistantPresence.lock) {
+        var bufferedWhileVisible = false
+        val duplicateWhileVisible = synchronized(AssistantPresence.lock) {
             if (!AssistantPresence.matches(computerKey, session)) {
                 false
             } else {
                 val records = stored()
                 val cleaned = cleanup(records, now)
-                val removed = records.has(noticeKey)
-                records.remove(noticeKey)
-                if (cleaned || removed) save(records)
-                rememberSuppressedLocked(SuppressedNotice(
-                    noticeKey = noticeKey,
-                    computerKey = computerKey,
-                    endpoint = endpoint,
-                    member = memberId,
-                    incarnation = incarnation,
-                    session = session,
-                    noticeId = noticeId,
-                    kind = operation.optString("kind"),
-                    title = operation.optString("title"),
-                    summary = operation.optString("summary"),
-                    receivedAt = now,
-                ))
-                true
+                if (records.has(noticeKey)) {
+                    // Keep the dedup record and any existing notification so a
+                    // desktop retry cannot alert again or be replayed on leave.
+                    if (cleaned) save(records)
+                    true
+                } else {
+                    if (cleaned) save(records)
+                    rememberSuppressedLocked(SuppressedNotice(
+                        noticeKey = noticeKey,
+                        computerKey = computerKey,
+                        endpoint = endpoint,
+                        member = memberId,
+                        incarnation = incarnation,
+                        session = session,
+                        noticeId = noticeId,
+                        kind = operation.optString("kind"),
+                        title = operation.optString("title"),
+                        summary = operation.optString("summary"),
+                        receivedAt = now,
+                    ))
+                    bufferedWhileVisible = true
+                    false
+                }
             }
         }
-        if (suppressedWhileVisible) {
+        if (duplicateWhileVisible) return true to null
+        if (bufferedWhileVisible) {
             manager.cancel(noticeKey, NOTIFICATION_ID)
             return true to null
         }
@@ -277,6 +285,23 @@ internal class AssistantNotifier(context: Context) {
             save(records)
         }
         manager.cancel(key, NOTIFICATION_ID)
+    }
+
+    /** Content was read in the visible session: clear its other notices from the shade but keep dedup records. */
+    fun cancelSessionRead(endpoint: String, member: String, incarnation: String, session: String) {
+        val computerKey = "$endpoint/$member/$incarnation"
+        synchronized(AssistantPresence.lock) {
+            val records = stored()
+            val names = records.keys()
+            while (names.hasNext()) {
+                val name = names.next()
+                val row = records.optJSONObject(name) ?: continue
+                if (row.optString("computer") == computerKey && row.optString("session") == session &&
+                    row.optString("kind") != "approval") {
+                    manager.cancel(name, NOTIFICATION_ID)
+                }
+            }
+        }
     }
 
     /** The user already handled this session's confirmation in the app. */

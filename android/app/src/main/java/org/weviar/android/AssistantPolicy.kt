@@ -245,6 +245,18 @@ internal fun assistantStateLabel(state: String): String = when (state) {
     else -> state.ifBlank { "未知状态" }
 }
 
+// Sending a new turn would be rejected while an approval or paused turn is
+// still waiting for a decision; disable the send button instead of showing
+// the desktop's internal error text.
+internal fun assistantSendBlocked(state: String?): Boolean =
+    state == "WaitingUser" || state == "Paused"
+
+internal fun assistantSendBlockedHint(state: String?): String = when (state) {
+    "WaitingUser" -> "请先处理上面的待确认操作"
+    "Paused" -> "当前任务已暂停，请先继续或停止"
+    else -> ""
+}
+
 /**
  * Human-readable single-operation approval parameters. Top-level strings stay
  * verbatim (including newlines); nested objects and arrays use indented JSON

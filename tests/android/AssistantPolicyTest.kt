@@ -44,6 +44,13 @@ fun main() {
     check(assistantDevicesLabel(listOf("电脑", "手机")) == "电脑、手机")
     check(assistantStateLabel("Running") == "运行中")
     check(assistantStateLabel("WaitingUser") == "等待确认")
+    check(assistantSendBlocked("WaitingUser"))
+    check(assistantSendBlocked("Paused"))
+    check(!assistantSendBlocked("Running"))
+    check(!assistantSendBlocked(null))
+    check(assistantSendBlockedHint("WaitingUser") == "请先处理上面的待确认操作")
+    check(assistantSendBlockedHint("Paused") == "当前任务已暂停，请先继续或停止")
+    check(assistantSendBlockedHint("Completed") == "")
 
     check(assistantFormatParams(mapOf("path" to "/sdcard/a/b.txt")) == "path\n/sdcard/a/b.txt")
     check(assistantFormatParams(mapOf("command" to "echo one\necho two")) == "command\necho one\necho two")
