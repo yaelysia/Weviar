@@ -31,7 +31,10 @@ internal data class UiColors(
     val hero: Int = Color.rgb(29, 95, 214), val heroText: Int = Color.WHITE,
 )
 
-internal data class UiScreen(val root: LinearLayout, val body: LinearLayout, val scroll: ScrollView)
+internal data class UiScreen(
+    val root: LinearLayout, val body: LinearLayout, val scroll: ScrollView,
+    val title: TextView, val subtitle: TextView?,
+)
 internal data class UiRow(val view: LinearLayout, val title: TextView, val subtitle: TextView, val value: TextView)
 
 /** Shared native presentation only. Activities continue to use the existing node Service. */
@@ -147,9 +150,13 @@ internal class UiKit(val activity: Activity) {
         val root = column().apply { setBackgroundColor(colors.background) }
         val header = row().apply { setPadding(dp(if (onBack == null) 20 else 8), dp(12), dp(12), dp(12)) }
         onBack?.let { header.addView(iconButton("back", "返回", it)) }
+        val titleView = text(title, 24f, colors.text, true).apply { isAccessibilityHeading = true }
+        val subtitleView = subtitle?.let {
+            text(it, 13f, colors.secondary).apply { setPadding(0, dp(5), 0, 0) }
+        }
         val labels = column().apply {
-            addView(text(title, 24f, colors.text, true).apply { isAccessibilityHeading = true })
-            if (subtitle != null) addView(text(subtitle, 13f, colors.secondary).apply { setPadding(0, dp(5), 0, 0) })
+            addView(titleView)
+            if (subtitleView != null) addView(subtitleView)
         }
         header.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         onRefresh?.let { header.addView(iconButton("refresh", "刷新", it)) }
@@ -162,7 +169,7 @@ internal class UiKit(val activity: Activity) {
             addView(body)
         }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        return UiScreen(root, body, scroll)
+        return UiScreen(root, body, scroll, titleView, subtitleView)
     }
 
     fun actionRow(title: String, subtitle: String? = null, icon: String? = null, value: String? = null, action: (() -> Unit)? = null): UiRow {

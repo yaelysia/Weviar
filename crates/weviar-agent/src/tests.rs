@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Instant};
+use std::{collections::VecDeque, sync::atomic::AtomicUsize, sync::Condvar, time::Instant};
 
 struct Dummy;
 impl Host for Dummy {
@@ -1248,6 +1248,7 @@ struct ScriptHost {
     requests: Mutex<Vec<Vec<Value>>>,
     call_result: Value,
     calls: AtomicUsize,
+    gate: Option<(Mutex<bool>, Condvar)>,
 }
 
 impl ScriptHost {
@@ -1374,6 +1375,14 @@ impl Host for ScriptHost {
         _: &mut dyn FnMut(&str),
     ) -> Result<Value> {
         self.requests.lock().unwrap().push(req.messages.to_vec());
+        if let Some((lock, cv)) = &self.gate {
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let (next, waited) = cv.wait_timeout(released, Duration::from_secs(5)).unwrap();
+                released = next;
+                ensure!(!waited.timed_out(), "推理测试等待释放超时");
+            }
+        }
         let queued = self.replies.lock().unwrap().pop_front();
         let mut reply = queued.unwrap_or_else(|| stop_reply("完成"));
         if reply["usage"]["total_tokens"].is_null() {
@@ -3739,9 +3748,11 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     let request = |req: Value| rt.request(&req, Arc::new(Dummy), Value::Null);
     let first = request(json!({"op":"get","session":"a","after":9999}))?;
     assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["title"], s["title"]);
     let poll = json!({"op":"get","session":"a","after":10000,"known_version":first["version"]});
     let same = request(poll.clone())?;
     assert_eq!(same["same"], true);
+    assert_eq!(same["title"], s["title"]);
     assert!(same.to_string().len() < 200);
     s["state"] = json!("Paused");
     rt.lock()?.save(&s)?;
@@ -3888,4 +3899,1270 @@ fn rejected_responses_charge_and_pause_in_one_commit() -> Result<()> {
     assert!(s["environment"].is_null());
     assert_eq!(version, 3); // start, dispatch, rejected response
     Ok(())
+}
+
+#[test]
+fn desktop_prompt_and_default_inference_tools_are_unchanged() {
+    let fnv = |bytes: &[u8]| {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{hash:016x}")
+    };
+    let tools = inference_tools(&json!({"events":false}), vec![]);
+    let prompt = fnv(SYSTEM.as_bytes());
+    let list = fnv(&serde_json::to_vec(&tools).unwrap());
+    assert_eq!(prompt, "21ef8a29759f780b");
+    assert_eq!(list, "a63fa6a9c4b33b5d");
+}
+
+#[test]
+fn phone_send_request_id_deduplicates_new_and_existing_sessions() {
+    let rt = memory_runtime();
+    let host = Arc::new(ScriptHost::new());
+    let cfg = wake_cfg("r");
+    let user_count = |s: &Value| {
+        s["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .count()
+    };
+    // A new session gets its id from the phone side, and a resend after the
+    // first answer is already stored must return the current state only.
+    let id = "0123456789abcdef0123456789abcdef".to_owned();
+    let request = json!({"op":"start","session":id,"text":"第一次","phone":"小屏","request_id":"req-new"});
+    let started = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(started["state"], "Running");
+    let done = wait_state(&rt, &id, "Completed");
+    assert_eq!(user_count(&done), 1);
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    let duplicates = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicates["id"], id);
+    assert_eq!(duplicates["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    assert_eq!(user_count(&rt.lock().unwrap().load(&id).unwrap()), 1);
+    let events = rt.lock().unwrap().load(&id).unwrap()["events"].clone();
+    assert!(events.as_array().unwrap().iter().any(|e| e["text"] == "由手机「小屏」发来消息"));
+    let inference = host.requests.lock().unwrap()[0].clone();
+    assert!(!serde_json::to_string(&inference).unwrap().contains("由手机"));
+
+    // An existing session remembers the request id together with the appended
+    // user message, so a resend does not add a second turn or inference.
+    let existing = start(&rt, host.clone(), cfg.clone(), "第一轮");
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 1);
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    let request = json!({"op":"start","session":existing,"text":"第二轮","phone":"小屏","request_id":"req-existing"});
+    let started = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(started["id"], existing);
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 2);
+    assert_eq!(host.requests.lock().unwrap().len(), 3);
+    let duplicates = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicates["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), 3);
+    let saved = rt.lock().unwrap().load(&existing).unwrap();
+    assert_eq!(user_count(&saved), 2);
+    assert_eq!(saved["remote_request_ids"], json!(["req-existing"]));
+}
+
+#[test]
+fn phone_send_adds_one_user_message_to_running_and_idle_sessions_and_dedupes() {
+    let user_count = |s: &Value| {
+        s["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .count()
+    };
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+
+    // A running turn receives the phone message as pending input once.
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let running = start(&rt, host.clone(), cfg.clone(), "第一轮");
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let append = json!({"op":"append","session":running,"text":"运行中补充","phone":"小屏","request_id":"req-run"});
+    let accepted = rt.request(&append, host.clone(), cfg.clone()).unwrap();
+    assert!(matches!(
+        accepted["state"].as_str(),
+        Some("Running" | "WaitingModel" | "WaitingTool" | "Recovering")
+    ), "{accepted}");
+    let again = rt.request(&append, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(again["state"], accepted["state"]);
+    {
+        let s = rt.lock().unwrap().load(&running).unwrap();
+        assert_eq!(s["pending"].as_array().map(Vec::len), Some(1));
+        assert_eq!(user_count(&s), 1);
+    }
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let done = wait_state(&rt, &running, "Completed");
+    assert_eq!(user_count(&done), 2);
+    let requests = host.requests.lock().unwrap().len();
+    assert!(requests >= 1);
+    // Resending the same request id returns the current state without adding input.
+    let duplicate = rt.request(&append, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicate["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), requests);
+    assert_eq!(user_count(&rt.lock().unwrap().load(&running).unwrap()), 2);
+
+    // An idle session refuses append and then accepts start with the same request id.
+    let host = Arc::new(ScriptHost::new());
+    let existing = start(&rt, host.clone(), cfg.clone(), "空闲会话第一轮");
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 1);
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    let send = json!({"op":"append","session":existing,"text":"空闲补充","phone":"小屏","request_id":"req-idle"});
+    assert!(rt
+        .request(&send, host.clone(), cfg.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("当前没有运行中的轮次"));
+    let mut fallback = send.clone();
+    fallback["op"] = json!("start");
+    rt.request(&fallback, host.clone(), cfg.clone()).unwrap();
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 2);
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    let duplicate = rt.request(&send, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicate["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    let saved = rt.lock().unwrap().load(&existing).unwrap();
+    assert_eq!(user_count(&saved), 2);
+    assert_eq!(saved["remote_request_ids"], json!(["req-idle"]));
+}
+
+#[test]
+fn phone_approval_executes_once_and_origin_text_stays_out_of_model_messages() {
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+    let id = start(&rt, host.clone(), cfg.clone(), "开始");
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+    let result = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    assert_eq!(result["id"], id);
+    let done = wait_state(&rt, &id, "Completed");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+    let events = done["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["text"] == "由手机「小屏」确认"));
+    assert!(!serde_json::to_string(&done["messages"]).unwrap().contains("由手机"));
+    for messages in host.requests.lock().unwrap().iter() {
+        assert!(!serde_json::to_string(messages).unwrap().contains("由手机"));
+    }
+    // The consumed ticket can never execute the operation again.
+    let error = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            host.clone(),
+            cfg,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("授权已失效"), "{error}");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn phone_approval_conflicts_on_ticket_or_revision_and_rejects_large_parameters() {
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+    let id = start(&rt, host.clone(), cfg.clone(), "开始");
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+
+    let wrong = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":"wrong","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(wrong.to_string().contains("授权已失效"), "{wrong}");
+    let stale = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            host.clone(),
+            wake_cfg("r2"),
+        )
+        .unwrap_err();
+    assert!(stale.to_string().contains("授权配置已经更改"), "{stale}");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    let unchanged = rt.lock().unwrap().load(&id).unwrap();
+    assert_eq!(unchanged["state"], "WaitingUser");
+    assert_eq!(unchanged["approval"]["ticket"], ticket.as_str());
+    rt.request(
+        &json!({"op":"deny","session":id,"ticket":ticket,"phone":"小屏"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    let denied = wait_state(&rt, &id, "Completed");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    let events = denied["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["text"] == "由手机「小屏」拒绝"));
+
+    // Parameters over the phone display limit cannot be approved from a phone.
+    // The desktop panel can still confirm the same pending operation.
+    let mut large = ScriptHost::with_tool("effect");
+    large.grant = Some(("effect", Access::Ask));
+    large.reply(calls_reply(&[(
+        "a1",
+        "effect",
+        json!({"blob":"x".repeat(48 * 1024)}),
+    )]));
+    let large = Arc::new(large);
+    let large_cfg = json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":1024,
+        "window":200000,"events":true,"revision":"r",
+        "turn_budget":{"calls":8,"extra":2,"tokens":100000}});
+    let id = start(&rt, large.clone(), large_cfg.clone(), "大参数");
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+    let error = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            large.clone(),
+            large_cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("参数超过 48 KB"), "{error}");
+    assert_eq!(large.calls.load(Ordering::SeqCst), 0);
+    let still = rt.lock().unwrap().load(&id).unwrap();
+    assert_eq!(still["state"], "WaitingUser");
+    assert_eq!(still["approval"]["ticket"], ticket.as_str());
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":ticket}),
+        large.clone(),
+        large_cfg,
+    )
+    .unwrap();
+    wait_state(&rt, &id, "Completed");
+    assert_eq!(large.calls.load(Ordering::SeqCst), 1);
+}
+
+fn notice_rows(rt: &Runtime) -> Vec<Value> {
+    let g = rt.lock().unwrap();
+    let mut stmt = g
+        .db
+        .prepare(
+            "SELECT id,session,turn,kind,ticket,title,summary,created_ms,due_ms,expires_ms,state
+             FROM notices ORDER BY created_ms,id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "session": r.get::<_, String>(1)?,
+            "turn": r.get::<_, i64>(2)?,
+            "kind": r.get::<_, String>(3)?,
+            "ticket": r.get::<_, String>(4)?,
+            "title": r.get::<_, String>(5)?,
+            "summary": r.get::<_, String>(6)?,
+            "created_ms": r.get::<_, i64>(7)?,
+            "due_ms": r.get::<_, i64>(8)?,
+            "expires_ms": r.get::<_, i64>(9)?,
+            "state": r.get::<_, String>(10)?,
+        }))
+    })
+    .unwrap()
+    .map(|row| row.unwrap())
+    .collect()
+}
+
+fn delivery_rows(rt: &Runtime) -> Vec<Value> {
+    let g = rt.lock().unwrap();
+    let mut stmt = g
+        .db
+        .prepare(
+            "SELECT notice_id,phone,status,attempts,last_attempt_ms,reason,withdrawn
+             FROM notice_deliveries ORDER BY notice_id,phone",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok(json!({
+            "notice_id": r.get::<_, String>(0)?,
+            "phone": r.get::<_, String>(1)?,
+            "status": r.get::<_, String>(2)?,
+            "attempts": r.get::<_, i64>(3)?,
+            "last_attempt_ms": r.get::<_, i64>(4)?,
+            "reason": r.get::<_, Option<String>>(5)?,
+            "withdrawn": r.get::<_, i64>(6)?,
+        }))
+    })
+    .unwrap()
+    .map(|row| row.unwrap())
+    .collect()
+}
+
+fn notify_cfg(revision: &str, phones: &[&str]) -> Value {
+    let mut cfg = wake_cfg(revision);
+    cfg["phone_notify"] = json!(true);
+    cfg["phones"] = json!(phones);
+    cfg
+}
+
+fn save_message_notice(rt: &Runtime, id: &str, text: &str, now: u64) -> String {
+    let mut s = fixture_in("Completed");
+    s["id"] = json!(id);
+    s["title"] = json!("通知标题");
+    s["turn"] = json!(1);
+    s["turn_source"] = json!("phone");
+    crate::notices::message(&mut s, text, &notify_cfg("r", &["phone-a"]), now);
+    rt.lock().unwrap().save_notices(&mut s).unwrap();
+    notice_rows(rt)
+        .into_iter()
+        .find(|row| row["session"] == id)
+        .and_then(|row| row["id"].as_str().map(str::to_owned))
+        .unwrap()
+}
+
+#[test]
+fn approval_notices_timing_follows_turn_source_and_does_not_duplicate() {
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"手机任务","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "WaitingUser");
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "approval");
+    assert_eq!(rows[0]["turn"], 1);
+    assert_eq!(rows[0]["title"], "手机任务");
+    assert_eq!(rows[0]["summary"], "等待确认：effect");
+    assert_eq!(rows[0]["due_ms"], rows[0]["created_ms"]);
+    {
+        let g = rt.lock().unwrap();
+        let mut s = g.load(&id).unwrap();
+        g.save(&s).unwrap();
+        s["approval"]["ticket"] = s["approval"]["ticket"].clone();
+        g.save(&s).unwrap();
+    }
+    assert_eq!(notice_rows(&rt).len(), 1);
+
+    let rt = memory_runtime();
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    // Existing sessions without a persisted source are treated as desktop.
+    let started = rt
+        .request(&json!({"op":"start","text":"电脑任务"}), host.clone(), cfg)
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "WaitingUser");
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "approval");
+    assert_eq!(
+        rows[0]["due_ms"].as_i64().unwrap() - rows[0]["created_ms"].as_i64().unwrap(),
+        60_000
+    );
+}
+
+#[test]
+fn completion_and_pause_notices_follow_phone_or_wake_source_only() {
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let host = Arc::new(ScriptHost::new());
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"手机开始","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let phone_id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &phone_id, "Completed");
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "completed");
+    assert_eq!(rows[0]["title"], "手机开始");
+    assert_eq!(rows[0]["summary"], "完成");
+    assert_eq!(rows[0]["due_ms"], rows[0]["created_ms"]);
+
+    let desktop = rt
+        .request(&json!({"op":"start","text":"电脑开始"}), host.clone(), cfg.clone())
+        .unwrap();
+    let desktop_id = desktop["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &desktop_id, "Completed");
+    assert!(notice_rows(&rt).iter().all(|row| row["session"] != desktop_id));
+
+    // Appending input keeps the turn source; a phone turn stays notifiable and
+    // a desktop turn stays silent.
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"运行中手机","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let running = started["id"].as_str().unwrap().to_owned();
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rt.request(
+        &json!({"op":"append","session":running,"text":"补充"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let done = wait_state(&rt, &running, "Completed");
+    assert_eq!(done["turn_source"], "phone");
+    assert_eq!(
+        notice_rows(&rt).iter().filter(|row| row["session"] == running).count(),
+        1
+    );
+
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let started = rt
+        .request(&json!({"op":"start","text":"运行中电脑"}), host.clone(), cfg.clone())
+        .unwrap();
+    let running = started["id"].as_str().unwrap().to_owned();
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rt.request(
+        &json!({"op":"append","session":running,"text":"手机补充","phone":"小屏","request_id":"req-append"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let done = wait_state(&rt, &running, "Completed");
+    assert_eq!(done["turn_source"], "phone");
+    assert_eq!(
+        notice_rows(&rt).iter().filter(|row| row["session"] == running).count(),
+        1
+    );
+
+    // Automatic wake starts a new turn and is notifiable.
+    let mut woken = session_with_wait("Completed", json!({"kind":"delay","until":0}));
+    woken["turn"] = json!(2);
+    woken["id"] = json!("wake-notice");
+    rt.lock().unwrap().save(&woken).unwrap();
+    let waits = rt.waiting().unwrap();
+    let wait = waits.into_iter().find(|(id, _)| id == "wake-notice").unwrap();
+    let host = Arc::new(ScriptHost::new());
+    rt.wake(&wait.0, &wait.1, host.clone(), notify_cfg("r", &["phone-a"])).unwrap();
+    let done = wait_state(&rt, "wake-notice", "Completed");
+    assert_eq!(done["turn"], 3);
+    assert_eq!(done["turn_source"], "wake");
+    let rows = notice_rows(&rt);
+    let wake_notice = rows.iter().find(|row| row["session"] == "wake-notice").unwrap();
+    assert_eq!(wake_notice["kind"], "completed");
+    assert_eq!(wake_notice["turn"], 3);
+
+    // A model failure pauses and notifies phone/wake turns, but a user stop
+    // never creates a notice.
+    struct FailingHost;
+    impl Host for FailingHost {
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("no tool call") }
+        fn candidates(&self) -> Vec<String> { vec!["worker".into()] }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            bail!("推理连接中断")
+        }
+    }
+    let failed = rt
+        .request(
+            &json!({"op":"start","text":"会失败的手机","phone":"小屏"}),
+            Arc::new(FailingHost),
+            cfg.clone(),
+        )
+        .unwrap();
+    let failed_id = failed["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &failed_id, "Paused");
+    let rows = notice_rows(&rt);
+    let paused = rows.iter().find(|row| row["session"] == failed_id).unwrap();
+    assert_eq!(paused["kind"], "paused");
+    assert!(paused["summary"].as_str().unwrap().starts_with("已暂停："));
+    let failed = rt
+        .request(
+            &json!({"op":"start","text":"会失败的电脑"}),
+            Arc::new(FailingHost),
+            cfg.clone(),
+        )
+        .unwrap();
+    let failed_id = failed["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &failed_id, "Paused");
+    assert!(notice_rows(&rt).iter().all(|row| row["session"] != failed_id));
+
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"用户停止","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    let stopped = started["id"].as_str().unwrap().to_owned();
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rt.request(
+        &json!({"op":"stop","session":stopped,"phone":"小屏"}),
+        host.clone(),
+        cfg,
+    )
+    .unwrap();
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    wait_state(&rt, &stopped, "Cancelled");
+    assert!(notice_rows(&rt).iter().all(|row| row["session"] != stopped));
+}
+
+#[test]
+fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
+    let path = temp_db("notices-restart");
+    let base = 2_000_000_000_000u64;
+    let notice_id = {
+        let rt = Runtime::open(&path).unwrap();
+        let first = save_message_notice(&rt, "a", "提醒内容", base);
+        // Saving the same logical event again keeps one row.
+        let again = save_message_notice(&rt, "a", "提醒内容", base);
+        assert_eq!(first, again);
+        assert_eq!(notice_rows(&rt).len(), 1);
+        assert_eq!(notice_rows(&rt)[0]["summary"], "提醒内容");
+        first
+    };
+    let rt = Runtime::open(&path).unwrap();
+    let recipients = vec!["phone-a".to_owned()];
+    let plan = rt
+        .notices_plan(base, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["notice_id"], notice_id);
+    assert_eq!(plan["send"][0]["phone"], "phone-a");
+    assert_eq!(plan["send"][0]["summary"], "提醒内容");
+    assert_eq!(plan["send"][0]["kind"], "message");
+    assert!(rt.notice_claim(&notice_id, "phone-a", base).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", None, Some("超时"), base + 1_000)
+        .unwrap();
+    let deliveries = delivery_rows(&rt);
+    assert_eq!(deliveries[0]["status"], "pending");
+    assert_eq!(deliveries[0]["attempts"], 1);
+    assert_eq!(deliveries[0]["last_attempt_ms"], base);
+    // Without a newer successful connection record the pending attempt is not
+    // repeated, even at the same timestamp.
+    for success in [0, base] {
+        let plan = rt
+            .notices_plan(base + 2_000, &recipients, &[("phone-a".into(), success)])
+            .unwrap();
+        assert!(plan["send"].as_array().unwrap().is_empty(), "{success} {plan}");
+    }
+    let plan = rt
+        .notices_plan(
+            base + 2_000,
+            &recipients,
+            &[("phone-a".into(), base + 1_500)],
+        )
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&notice_id, "phone-a", base + 2_000).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", None, Some("再次超时"), base + 2_000)
+        .unwrap();
+
+    // A second notice whose approval ticket is gone is never sent.
+    {
+        let g = rt.lock().unwrap();
+        g.db
+            .execute(
+                "INSERT INTO notices(id,session,turn,kind,ticket,title,summary,created_ms,due_ms,expires_ms,state)
+                 VALUES('stale-notice','a',1,'approval','missing-ticket','标题','等待确认：无',?1,?1,?2,'active')",
+                params![base as i64, (base + 10_000) as i64],
+            )
+            .unwrap();
+    }
+    let plan = rt
+        .notices_plan(
+            base + 3_000,
+            &recipients,
+            &[("phone-a".into(), base + 2_500)],
+        )
+        .unwrap();
+    assert!(plan["send"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["notice_id"] != "stale-notice"));
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != "stale-notice"));
+
+    // Notices older than 24 hours are discarded.
+    let plan = rt
+        .notices_plan(
+            base + 24 * 60 * 60 * 1000 + 1,
+            &recipients,
+            &[("phone-a".into(), base + 10_000)],
+        )
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(plan["withdraw"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
+    let rt = memory_runtime();
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let started = rt
+        .request(&json!({"op":"start","text":"电脑任务"}), host.clone(), cfg.clone())
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+    let row = notice_rows(&rt).into_iter().next().unwrap();
+    let notice_id = row["id"].as_str().unwrap().to_owned();
+    let base = row["due_ms"].as_u64().unwrap();
+    let recipients = vec!["phone-a".to_owned()];
+    let plan = rt
+        .notices_plan(base, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&notice_id, "phone-a", base).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", Some(true), None, base).unwrap();
+    // Resolving the approval on the desktop withdraws the delivered notice once.
+    rt.request(
+        &json!({"op":"deny","session":id,"ticket":ticket}),
+        host.clone(),
+        cfg,
+    )
+    .unwrap();
+    wait_state(&rt, &id, "Completed");
+    let plan = rt
+        .notices_plan(base + 1, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty(), "{plan}");
+    assert_eq!(plan["withdraw"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["withdraw"][0]["notice_id"], notice_id);
+    assert_eq!(plan["withdraw"][0]["phone"], "phone-a");
+    rt.notice_withdraw_finish(&notice_id, "phone-a").unwrap();
+    let plan = rt
+        .notices_plan(base + 2, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert!(plan["withdraw"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != notice_id));
+    assert!(delivery_rows(&rt).is_empty());
+
+    // shown:false counts as delivered, keeps its reason, and is not retried.
+    let notice = save_message_notice(&rt, "b", "该提醒", base + 10);
+    let plan = rt
+        .notices_plan(base + 10, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&notice, "phone-a", base + 10).unwrap().is_some());
+    rt.notice_finish(
+        &notice,
+        "phone-a",
+        Some(false),
+        Some("系统通知已关闭"),
+        base + 11,
+    )
+    .unwrap();
+    let plan = rt
+        .notices_plan(base + 20, &recipients, &[("phone-a".into(), base + 15)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != notice));
+    assert_eq!(
+        rt.phone_notice_reasons(&["phone-a".into()]).unwrap()["phone-a"],
+        "系统通知已关闭"
+    );
+    let next = save_message_notice(&rt, "c", "恢复了", base + 30);
+    let plan = rt
+        .notices_plan(base + 30, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&next, "phone-a", base + 30).unwrap().is_some());
+    rt.notice_finish(&next, "phone-a", Some(true), None, base + 31)
+        .unwrap();
+    assert_eq!(rt.phone_notice_reasons(&["phone-a".into()]).unwrap(), json!({}));
+
+    // Deleting the session removes its notices too.
+    let remaining = save_message_notice(&rt, "d", "删除测试", base + 40);
+    rt.lock()
+        .unwrap()
+        .db
+        .execute("DELETE FROM sessions WHERE id='d'", [])
+        .unwrap();
+    let plan = rt
+        .notices_plan(base + 50, &recipients, &[("phone-a".into(), base + 45)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != remaining));
+}
+
+#[test]
+fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secrets() {
+    let none = inference_tools(&json!({"events":true}), vec![]);
+    let with_phone = inference_tools(&json!({"events":true,"phone_notify":true}), vec![]);
+    assert!(none.iter().all(|tool| tool["function"]["name"] != "notify_user"));
+    assert_eq!(with_phone.last().unwrap()["function"]["name"], "notify_user");
+    assert_eq!(&with_phone[..with_phone.len() - 1], &none[..]);
+    let no_events = inference_tools(&json!({"events":false,"phone_notify":true}), vec![]);
+    assert!(no_events.iter().all(|tool| tool["function"]["name"] != "notify_user"));
+    let baseline = inference_tools(&json!({"events":false}), vec![]);
+    assert_eq!(no_events, baseline);
+    assert_eq!(
+        minimum_input(&json!({"window":8192,"events":false}), vec![]),
+        minimum_input(&json!({"window":8192,"events":false,"phone_notify":false}), vec![])
+    );
+
+    let mut cfg = notify_cfg("r", &["phone-a"]);
+    cfg["phone_notify"] = json!(true);
+    let rt = memory_runtime();
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[
+        ("n1", "notify_user", json!({"text":"第一条提醒"})),
+        ("n2", "notify_user", json!({"text":"第二条提醒"})),
+        ("n3", "notify_user", json!({"text":"第三条提醒"})),
+        ("n4", "notify_user", json!({"text":"第四条提醒"})),
+    ]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let id = start(&rt, host.clone(), cfg.clone(), "主动通知");
+    let done = wait_state(&rt, &id, "Completed");
+    let notices = notice_rows(&rt);
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    assert!(notices.iter().all(|row| row["kind"] == "message"));
+    assert_eq!(notices[0]["summary"], "第一条提醒");
+    let done_text = serde_json::to_string(&done).unwrap();
+    assert!(done_text.contains("每轮最多通知 3 次"));
+    assert!(done_text.contains("queued"));
+    assert!(done_text.contains("手机连上后送达，最多保留 24 小时"));
+    let events = done["events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event["text"] == "notify_user · 已提交通知：第一条提醒"));
+
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[(
+        "s1",
+        "notify_user",
+        json!({"text":"password=example 不能发送"}),
+    )]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let id = start(&rt, host.clone(), cfg.clone(), "敏感通知");
+    let done = wait_state(&rt, &id, "Completed");
+    assert!(serde_json::to_string(&done).unwrap().contains("密钥或敏感内容"));
+    assert_eq!(
+        notice_rows(&rt).iter().filter(|row| row["session"] == id).count(),
+        0
+    );
+
+    // A message keeps all 300 allowed characters in its summary.
+    let long = "长".repeat(300);
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[("l1", "notify_user", json!({"text":long}))]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let id = start(&rt, host, cfg, "长通知");
+    wait_state(&rt, &id, "Completed");
+    let row = notice_rows(&rt)
+        .into_iter()
+        .find(|row| row["session"] == id && row["kind"] == "message")
+        .unwrap();
+    assert_eq!(row["summary"].as_str().unwrap().chars().count(), 300);
+}
+
+#[test]
+fn notice_insert_failure_rolls_back_session_state_atomically() {
+    let rt = memory_runtime();
+    let g = rt.lock().unwrap();
+    let mut s = fixture_in("Running");
+    s["turn_source"] = json!("phone");
+    g.save(&s).unwrap();
+    g.db
+        .execute_batch(
+            "CREATE TRIGGER fail_notice BEFORE INSERT ON notices
+             BEGIN SELECT RAISE(ABORT,'notice insert failed'); END;",
+        )
+        .unwrap();
+    let mut changed = s.clone();
+    changed["state"] = json!("WaitingUser");
+    changed["approval"] = json!({"ticket":"t1"});
+    crate::notices::approval(
+        &mut changed,
+        "测试操作",
+        &notify_cfg("r", &["phone-a"]),
+        1000,
+    );
+    assert!(g.save_notices(&mut changed).is_err());
+    let stored = g.load("a").unwrap();
+    assert!(stored["approval"].is_null());
+    assert_eq!(stored["state"], "Running");
+    drop(g);
+    assert!(notice_rows(&rt).is_empty());
+}
+
+#[test]
+fn legacy_database_without_turn_source_opens_and_defaults_to_desktop() {
+    let path = temp_db("legacy-notice");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE sessions(id TEXT UNIQUE NOT NULL, body TEXT NOT NULL);")
+            .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES('legacy',?)",
+            [fixture_in("Completed").to_string()],
+        )
+        .unwrap();
+    }
+    let rt = Runtime::open(&path).unwrap();
+    let s = rt.lock().unwrap().load("legacy").unwrap();
+    assert_eq!(crate::notices::turn_source(&s), "desktop");
+    assert_eq!(notice_rows(&rt).len(), 0);
+    let tables: i64 = rt
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('notices','notice_deliveries')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 2);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unavailable_phone_keeps_delivery_and_new_recipients_are_not_backfilled() {
+    let rt = memory_runtime();
+    let base = 3_000_000_000_000u64;
+    let mut s = fixture_in("Completed");
+    s["id"] = json!("two-phones");
+    s["title"] = json!("两台手机");
+    s["turn"] = json!(1);
+    s["turn_source"] = json!("phone");
+    crate::notices::message(
+        &mut s,
+        "需要两台都能收到",
+        &notify_cfg("r", &["phone-a", "phone-b"]),
+        base,
+    );
+    rt.lock().unwrap().save_notices(&mut s).unwrap();
+    let notice_id = notice_rows(&rt)[0]["id"].as_str().unwrap().to_owned();
+    let recipients = vec!["phone-a".to_owned(), "phone-b".to_owned()];
+    let plan = rt
+        .notices_plan(base, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["phone"], "phone-a");
+    assert!(rt.notice_claim(&notice_id, "phone-a", base).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", Some(true), None, base).unwrap();
+
+    // phone-b is not in the available list, so its pending row stays and the
+    // notice is not deleted even though phone-a already finished.
+    let plan = rt
+        .notices_plan(base + 1, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty(), "{plan}");
+    let deliveries = delivery_rows(&rt);
+    assert!(deliveries.iter().any(|row| row["phone"] == "phone-b" && row["status"] == "pending"));
+    assert_eq!(notice_rows(&rt).len(), 1);
+
+    // A phone authorized later is not added as a recipient for this notice.
+    let later = vec![
+        "phone-a".to_owned(),
+        "phone-b".to_owned(),
+        "phone-c".to_owned(),
+    ];
+    let plan = rt
+        .notices_plan(
+            base + 2,
+            &later,
+            &[("phone-a".into(), 0), ("phone-b".into(), 0), ("phone-c".into(), 0)],
+        )
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["phone"], "phone-b");
+    assert!(delivery_rows(&rt).iter().all(|row| row["phone"] != "phone-c"));
+    assert!(rt.notice_claim(&notice_id, "phone-b", base + 2).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-b", Some(true), None, base + 2)
+        .unwrap();
+    let plan = rt
+        .notices_plan(base + 3, &later, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+
+    // Removing a phone from the authorized list deletes its delivery record.
+    let mut s = fixture_in("Completed");
+    s["id"] = json!("revoked");
+    s["turn"] = json!(1);
+    crate::notices::message(
+        &mut s,
+        "撤销前创建",
+        &notify_cfg("r", &["phone-a", "phone-b"]),
+        base + 10,
+    );
+    rt.lock().unwrap().save_notices(&mut s).unwrap();
+    let removed = vec!["phone-a".to_owned()];
+    let plan = rt
+        .notices_plan(base + 10, &removed, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["phone"], "phone-a");
+    assert!(delivery_rows(&rt).iter().all(|row| row["phone"] == "phone-a"));
+}
+
+#[test]
+fn no_phone_notification_config_writes_nothing_and_plans_do_not_backfill() {
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+    let s = session_with_wait("Completed", json!({"kind":"delay","until":0}));
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    let host = Arc::new(ScriptHost::new());
+    rt.wake(&waits[0].0, &waits[0].1, host.clone(), cfg.clone()).unwrap();
+    wait_state(&rt, "a", "Completed");
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+
+    let mut confirm = ScriptHost::with_tool("effect");
+    confirm.grant = Some(("effect", Access::Ask));
+    confirm.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let confirm = Arc::new(confirm);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"没有手机时确认"}),
+            confirm,
+            cfg,
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "WaitingUser");
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+
+    // Authorizing a phone later does not turn earlier events into notices.
+    let plan = rt
+        .notices_plan(
+            5_000_000_000_000,
+            &["phone-a".into()],
+            &[("phone-a".into(), 5_000_000_000_000)],
+        )
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(plan["withdraw"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+}
+
+#[test]
+fn repeated_pause_in_one_turn_creates_distinct_notices() {
+    struct FailingHost;
+    impl Host for FailingHost {
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("no tool call") }
+        fn candidates(&self) -> Vec<String> { vec!["worker".into()] }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            bail!("推理连接中断")
+        }
+    }
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"两次暂停","phone":"小屏"}),
+            Arc::new(FailingHost),
+            cfg.clone(),
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "Paused");
+    rt.request(
+        &json!({"op":"resume","session":id,"phone":"小屏"}),
+        Arc::new(FailingHost),
+        cfg,
+    )
+    .unwrap();
+    wait_state(&rt, &id, "Paused");
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id && row["kind"] == "paused")
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+}
+
+#[test]
+fn reopen_after_interruption_adds_one_paused_notice_for_phone_and_wake_turns() {
+    let path = temp_db("interrupted-notice");
+    {
+        let rt = Runtime::open(&path).unwrap();
+        let g = rt.lock().unwrap();
+        for (id, state, source, phones) in [
+            ("phone-run", "Running", Some("phone"), Some(vec!["phone-a"])),
+            ("wake-run", "WaitingModel", Some("wake"), Some(vec!["phone-a"])),
+            ("desktop-run", "Running", None, Some(vec!["phone-a"])),
+            ("done", "Completed", Some("phone"), Some(vec!["phone-a"])),
+        ] {
+            let mut s = fixture_in(state);
+            s["id"] = json!(id);
+            if let Some(source) = source {
+                s["turn_source"] = json!(source);
+            }
+            if let Some(phones) = phones {
+                s["notice_phones"] = json!(phones);
+            }
+            g.save(&s).unwrap();
+        }
+    }
+    let rt = Runtime::open(&path).unwrap();
+    for id in ["phone-run", "wake-run", "desktop-run"] {
+        let s = rt.lock().unwrap().load(id).unwrap();
+        assert_eq!(s["state"], "Paused");
+        assert_eq!(s["error"], "节点中断，确认后恢复");
+    }
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["kind"], "paused");
+        assert!(row["summary"].as_str().unwrap().starts_with("已暂停：节点中断"));
+        assert!(row["session"] == "phone-run" || row["session"] == "wake-run");
+    }
+    let deliveries = delivery_rows(&rt);
+    assert_eq!(deliveries.len(), 2);
+    assert!(deliveries
+        .iter()
+        .all(|row| row["phone"] == "phone-a" && row["status"] == "pending"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_wait_problem_notifies_once_with_stopped_summary() {
+    let mut host = ScriptHost::new();
+    host.authority = json!("new");
+    host.bind_identity = json!("id");
+    host.ready = Some(json!({"online":true,"device":"d"}));
+    let host = Arc::new(host);
+    let rt = memory_runtime();
+    let s = session_with_wait("Completed", json!({"kind":"online","device":"d","identity":"id"}));
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    let cfg = notify_cfg("r", &["phone-a"]);
+    rt.wake("a", &waits[0].1, host.clone(), cfg.clone()).unwrap();
+    let blocked = rt.lock().unwrap().load("a").unwrap();
+    assert!(blocked["waits"][0]["problem"].is_string());
+    rt.wake("a", &blocked["waits"][0], host.clone(), cfg.clone()).unwrap();
+    rt.wake("a", &waits[0].1, host, cfg).unwrap();
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == "a")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["kind"], "paused");
+    assert!(rows[0]["summary"].as_str().unwrap().starts_with("等待已停止："));
+    assert!(rows[0]["summary"].as_str().unwrap().contains("身份"));
+    assert_eq!(delivery_rows(&rt).len(), 1);
+}
+
+#[test]
+fn notify_user_or_remaining_waits_suppress_completed_notice() {
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[("n1", "notify_user", json!({"text":"先提醒"}))]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"提醒过","phone":"小屏"}),
+            host,
+            cfg.clone(),
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "Completed");
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id)
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["kind"], "message");
+
+    // A wake turn that still has another registered wait is only an
+    // intermediate check and does not create a completed notice.
+    let mut s = session_with_wait("Completed", json!({"kind":"delay","until":0}));
+    s["id"] = json!("two-waits");
+    let second = wait_entry("t2", "r", "auth", json!({"kind":"delay","until":0}));
+    let first = s["waits"][0].clone();
+    s["waits"] = json!([first, second]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    let wait = waits.into_iter().find(|(id, _)| id == "two-waits").unwrap();
+    let host = Arc::new(ScriptHost::new());
+    rt.wake(&wait.0, &wait.1, host, cfg).unwrap();
+    let done = wait_state(&rt, "two-waits", "Completed");
+    assert_eq!(done["waits"].as_array().unwrap().len(), 1);
+    assert!(notice_rows(&rt)
+        .iter()
+        .all(|row| !(row["session"] == "two-waits" && row["kind"] == "completed")));
+}
+
+#[test]
+fn desktop_approval_confirmed_on_phone_makes_followup_and_completion_notices_immediate() {
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    host.reply(calls_reply(&[("a2", "effect", json!({}))]));
+    host.reply(stop_reply("全部完成"));
+    let host = Arc::new(host);
+    let started = rt
+        .request(&json!({"op":"start","text":"电脑任务"}), host.clone(), cfg.clone())
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    let first = wait_state(&rt, &id, "WaitingUser");
+    let t1 = first["approval"]["ticket"].as_str().unwrap().to_owned();
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "approval");
+    assert_eq!(
+        rows[0]["due_ms"].as_i64().unwrap() - rows[0]["created_ms"].as_i64().unwrap(),
+        60_000
+    );
+    let created = rows[0]["created_ms"].as_u64().unwrap();
+    assert!(!rt.notices_pending(created + 1).unwrap());
+    assert!(rt.notices_pending(created + 60_000).unwrap());
+    let first_id = rows[0]["id"].clone();
+
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":t1,"phone":"小屏"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    let second = wait_state(&rt, &id, "WaitingUser");
+    let t2 = second["approval"]["ticket"].as_str().unwrap().to_owned();
+    assert_ne!(t1, t2);
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id && row["kind"] == "approval")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_ne!(rows[0]["id"], first_id);
+    assert_eq!(
+        rows[0]["due_ms"].as_i64().unwrap(),
+        rows[0]["created_ms"].as_i64().unwrap()
+    );
+
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":t2,"phone":"小屏"}),
+        host,
+        cfg,
+    )
+    .unwrap();
+    let done = wait_state(&rt, &id, "Completed");
+    assert_eq!(done["turn_source"], "phone");
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id && row["kind"] == "completed")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["summary"], "全部完成");
+    assert_eq!(rows[0]["due_ms"], rows[0]["created_ms"]);
+}
+
+#[test]
+fn notices_stop_after_thirty_attempts_and_explicit_refusal() {
+    let rt = memory_runtime();
+    let base = 4_000_000_000_000u64;
+    let recipients = vec!["phone-a".to_owned()];
+    let id = save_message_notice(&rt, "retry", "重复重试", base);
+    for _ in 0..30 {
+        assert!(rt.notice_claim(&id, "phone-a", base).unwrap().is_some());
+        rt.notice_finish(&id, "phone-a", None, Some("超时"), base).unwrap();
+    }
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != id));
+    assert!(delivery_rows(&rt).is_empty());
+    let plan = rt
+        .notices_plan(base + 100, &recipients, &[("phone-a".into(), base + 100)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+
+    let refused = save_message_notice(&rt, "refused", "明确拒绝", base + 200);
+    let plan = rt
+        .notices_plan(base + 200, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&refused, "phone-a", base + 200).unwrap().is_some());
+    rt.notice_reject(&refused, "phone-a", Some("手机应用不支持通知"))
+        .unwrap();
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != refused));
+    let plan = rt
+        .notices_plan(base + 300, &recipients, &[("phone-a".into(), base + 300)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
 }

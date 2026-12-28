@@ -92,6 +92,108 @@ async fn reused_rpc_waits_for_dispatcher_readiness_without_replay() {
     let _ = service.await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn assistant_dispatch_requires_registration_and_keeps_request_identity() {
+    use crate::assistant::{
+        AssistantContext, AssistantDispatcher, AssistantFuture, AssistantOperation,
+        AssistantProvider,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct Provider {
+        seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+    impl AssistantProvider for Provider {
+        fn call(&self, context: AssistantContext, operation: AssistantOperation) -> AssistantFuture {
+            let seen = self.seen.clone();
+            seen.lock().unwrap().push((
+                context.member.endpoint.clone(),
+                context.owner_account.clone(),
+                context.request_id.clone(),
+            ));
+            Box::pin(async move {
+                operation.validate()?;
+                Ok(json!({"accepted": true}))
+            })
+        }
+    }
+
+    let (mut client, server, trust) = client_pair().await;
+    let base = Arc::new(
+        Dispatcher::new(
+            "fixture-account".into(),
+            Arc::new(Counting {
+                calls: Arc::new(AtomicUsize::new(0)),
+                block_second: false,
+            }),
+        )
+        .unwrap(),
+    );
+    let service = tokio::spawn(serve(server, base.clone(), trust));
+    let request = RpcRequest::new(
+        "phone-status".into(),
+        RpcOperation::Assistant {
+            operation: AssistantOperation::Status {},
+        },
+        Duration::from_secs(3),
+    );
+    let response = client.call(request.clone()).await.unwrap();
+    let RpcResponse::Error { error, .. } = response else {
+        panic!("unregistered assistant call unexpectedly succeeded");
+    };
+    assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+    assert_eq!(error.execution, ExecutionState::NotStarted);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = Arc::new(
+        Dispatcher::new(
+            "fixture-account".into(),
+            Arc::new(Counting {
+                calls: Arc::new(AtomicUsize::new(0)),
+                block_second: false,
+            }),
+        )
+        .unwrap(),
+    );
+    dispatcher
+        .set_assistant(Arc::new(AssistantDispatcher::new(Arc::new(Provider {
+            seen: seen.clone(),
+        }))))
+        .unwrap();
+    // Replace the shared server's dispatcher by serving a fresh authenticated pair.
+    service.abort();
+    let _ = service.await;
+    let (mut client, server, trust) = client_pair().await;
+    let service = tokio::spawn(serve(server, dispatcher, trust));
+    let result = client.call(request).await.unwrap();
+    let RpcResponse::Ok { result, owner_account, .. } = result else {
+        panic!("registered assistant call failed");
+    };
+    assert_eq!(owner_account, "fixture-account");
+    assert_eq!(result, json!({"accepted": true}));
+    let rows = seen.lock().unwrap().clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "01".repeat(32));
+    assert_eq!(rows[0].1, "fixture-account");
+    assert_eq!(rows[0].2, "phone-status");
+
+    let invalid = RpcRequest::new(
+        "bad-send".into(),
+        RpcOperation::Assistant {
+            operation: AssistantOperation::Send {
+                session: None,
+                text: " ".into(),
+            },
+        },
+        Duration::from_secs(3),
+    );
+    let error = client.call(invalid).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    service.abort();
+    let _ = service.await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn readiness_failure_or_timeout_does_not_submit() {
     for close in [false, true] {

@@ -74,6 +74,7 @@ class CoreService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val worker = coreWorker
     private val networkWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-network") }
+    private val assistantWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-assistant") }
     private val closed = AtomicBoolean(false)
     private var sampling = false
     private var samplePending = false
@@ -255,6 +256,7 @@ class CoreService : Service() {
             store.setOwner(JSONObject(created.status()).getJSONObject("profile"))
             created.nativeSetStorage(NativeStorageBridge(store, receiver))
             created.nativeSetAndroidControl(NativeAndroidControlBridge(this))
+            created.nativeSetAssistant(NativeAssistantBridge(this))
             lastAuthorization = store.authorizationFingerprint()
             lastStorageRevision = store.revision
             lastStorage = store.localStatus()
@@ -288,20 +290,93 @@ class CoreService : Service() {
         }
     }
 
+    private fun drainAssistantWorker() {
+        val pending = try { assistantWorker.submit(Runnable {}) }
+            catch (_: RejectedExecutionException) { null }
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    if (pending != null) pending.get()
+                    else if (!assistantWorker.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) continue
+                    return
+                } catch (_: InterruptedException) { interrupted = true }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    /** Assistant UI borrows the core on its own lane, never the shared storage worker. */
+    internal fun assistantCall(
+        target: JSONObject, operation: JSONObject, requestId: String, timeoutMs: Long,
+        done: (JSONObject) -> Unit,
+    ) {
+        val current = core
+        if (closed.get() || stopRequested.get() || current == null) {
+            val reply = assistantFailure("connection_closed", "节点尚未启动或正在停止。")
+            main.post { done(reply) }
+            return
+        }
+        val request = JSONObject().put("protocol", 1).put("request_id", requestId)
+            .put("deadline_unix_ms", System.currentTimeMillis() + timeoutMs.coerceIn(1000L, 30_000L))
+            .put("operation", JSONObject().put("method", "assistant").put("operation", operation))
+        try {
+            assistantWorker.execute {
+                if (closed.get() || stopRequested.get() || core !== current) {
+                    val reply = assistantFailure("connection_closed", "连接已变化，请重试。")
+                    main.post { if (!closed.get()) done(reply) }
+                    return@execute
+                }
+                val reply = try {
+                    JSONObject(current.call(target.toString(), request.toString()))
+                } catch (error: Exception) {
+                    assistantFailure("internal", error.message ?: error.javaClass.simpleName)
+                }
+                main.post { if (!closed.get()) done(reply) }
+            }
+        } catch (_: RejectedExecutionException) {
+            val reply = assistantFailure("connection_closed", "连接正在停止。")
+            main.post { done(reply) }
+        }
+    }
+
+    private fun assistantFailure(code: String, message: String): JSONObject =
+        JSONObject().put("response", JSONObject().put("status", "error")
+            .put("error", JSONObject().put("code", code).put("message", message).put("execution", "not_started")))
+
     private fun release(): JSONObject {
         val current = core ?: return JSONObject(lastCore.toString()).put("running", false)
-        // Stop/closed prevents new borrowers. Drain the last FFI call so destroy
-        // releases its final Rust handle before the next Service can open a core.
-        drainNetworkWorker()
-        synchronized(controlBorrow) {
-            core = null
-        }
-        // Detaching under the borrow lock is enough: no new local takeover can
-        // borrow this handle. Endpoint shutdown must not hold up the main thread.
-        return try {
+        // Stop/closed already refuse new borrowers. Detach the borrowed handle
+        // first, then stop the node so in-flight calls fail instead of waiting
+        // out their full deadline while the service sits in "stopping".
+        synchronized(controlBorrow) { if (core === current) core = null }
+        var stopError: Exception? = null
+        var stopped: JSONObject? = null
+        try {
             current.stop()
-            JSONObject(current.status())
-        } finally { receiver.drain(); synchronized(updateBorrow) { current.destroy() } }
+            stopped = JSONObject(current.status())
+        } catch (error: Exception) {
+            stopError = error
+        }
+        try {
+            drainAssistantWorker()
+        } finally {
+            try {
+                drainNetworkWorker()
+            } finally {
+                try {
+                    receiver.drain()
+                } finally {
+                    try {
+                        synchronized(updateBorrow) { current.destroy() }
+                    } finally {
+                        stopError?.let { throw it }
+                    }
+                }
+            }
+        }
+        return stopped ?: JSONObject(lastCore.toString()).put("running", false)
     }
 
     private fun updateSample(networkSnapshot: JSONObject, refreshResources: Boolean = false) {
@@ -766,7 +841,7 @@ class CoreService : Service() {
         runCatching { unregisterReceiver(systemState) }
         listeners.clear()
         controlListeners.clear()
-        worker.execute { try { release() } finally { networkWorker.shutdown() } }
+        worker.execute { try { release() } finally { networkWorker.shutdown(); assistantWorker.shutdown() } }
         super.onDestroy()
     }
 }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::{network::NativeNode, content::ContentOperation,
     android_control::{AndroidControlContext, AndroidControlFuture, AndroidControlProvider},
+    assistant::{AssistantContext, AssistantFuture, AssistantOperation, AssistantProvider},
     rpc::{ErrorCode, RpcError, MAX_RESPONSE_BYTES},
     storage::{StorageContext, StorageOperation, StorageProvider, StorageFuture, ReadRequest, WriteRequest, ReadStream, WriteStream}};
 pub use crate::storage::fd::NativeFd;
@@ -113,6 +114,13 @@ impl NativeCore {
             .map_err(Into::into)
     }
 
+    /// Phone-side notification receiver. Only assistant.notify and
+    /// assistant.withdraw are accepted from active desktop members.
+    pub fn native_set_assistant(&self, provider: Box<dyn PlatformAssistant>) -> Result<(), CoreError> {
+        self.node.set_phone_assistant_provider(Arc::new(ForeignAssistant { provider: Arc::from(provider) }))
+            .map_err(Into::into)
+    }
+
     pub fn native_android_control_changed(&self) {
         self.node.android_control_changed();
     }
@@ -140,6 +148,37 @@ pub trait PlatformAndroidControl: Send + Sync {
     fn stop(&self);
 }
 struct ForeignAndroidControl { provider: Arc<dyn PlatformAndroidControl> }
+
+#[uniffi::export(callback_interface)]
+pub trait PlatformAssistant: Send + Sync {
+    fn control(&self, request_json: String) -> String;
+}
+struct ForeignAssistant { provider: Arc<dyn PlatformAssistant> }
+impl AssistantProvider for ForeignAssistant {
+    fn call(&self, context: AssistantContext, operation: AssistantOperation) -> AssistantFuture {
+        if !matches!(
+            &operation,
+            AssistantOperation::Notify { .. } | AssistantOperation::Withdraw { .. }
+        ) {
+            return Box::pin(async {
+                Err(RpcError::before(
+                    ErrorCode::UnsupportedCapability,
+                    "该中控能力仅由电脑提供。",
+                ))
+            });
+        }
+        let provider = self.provider.clone();
+        let mut request = serde_json::to_value(&context).expect("assistant context serializable");
+        request["operation"] = serde_json::to_value(&operation).expect("assistant operation serializable");
+        let request = request.to_string();
+        Box::pin(async move {
+            let text = tokio::task::spawn_blocking(move || provider.control(request))
+                .await
+                .map_err(platform_error)?;
+            platform_result(text)
+        })
+    }
+}
 impl AndroidControlProvider for ForeignAndroidControl {
     fn control(&self, context: AndroidControlContext, operation: Value) -> AndroidControlFuture {
         let provider = self.provider.clone();
@@ -317,5 +356,53 @@ mod android_callback_tests {
                 crate::rpc::ExecutionState::Unknown
             } else {crate::rpc::ExecutionState::NotStarted});
         }
+    }
+}
+
+#[cfg(test)]
+mod assistant_callback_tests {
+    use super::*;
+    use crate::assistant::AssistantNoticeKind;
+    use std::sync::Mutex;
+
+    struct Callback(Mutex<Option<String>>);
+    impl PlatformAssistant for Callback {
+        fn control(&self, request_json: String) -> String {
+            let request: Value = serde_json::from_str(&request_json).unwrap();
+            assert_eq!(request["operation"]["method"], "assistant.notify");
+            assert_eq!(request["member"]["endpoint"], "a".repeat(64));
+            *self.0.lock().unwrap() = Some(request_json);
+            json!({"ok":true,"result":{"shown":false,"reason":"系统通知已关闭"}}).to_string()
+        }
+    }
+
+    #[test]
+    fn platform_assistant_round_trips_notify_and_rejects_control_operations() {
+        let callback = Arc::new(Callback(Mutex::new(None)));
+        let provider = ForeignAssistant { provider: callback.clone() };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let context = AssistantContext {
+            member: crate::identity::MemberRef {
+                endpoint: "a".repeat(64),
+                member: "b".repeat(64),
+                incarnation: "c".repeat(32),
+            },
+            owner_account: "fixture".into(),
+            request_id: "req".into(),
+            deadline_unix_ms: 1,
+        };
+        let notify = AssistantOperation::Notify {
+            id: "n1".into(),
+            kind: AssistantNoticeKind::Message,
+            session: "s".repeat(32),
+            title: "标题".into(),
+            summary: "摘要".into(),
+        };
+        let result = runtime.block_on(provider.call(context.clone(), notify)).unwrap();
+        assert_eq!(result["shown"], false);
+        assert_eq!(result["reason"], "系统通知已关闭");
+        assert!(callback.0.lock().unwrap().is_some());
+        let error = runtime.block_on(provider.call(context, AssistantOperation::Status {})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsupportedCapability);
     }
 }

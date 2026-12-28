@@ -17,6 +17,7 @@ internal object AndroidNavigation {
     private data class Page(val id: String, val label: String, val activity: Class<out Activity>)
     private val pages = listOf(
         Page("device", "设备", MainActivity::class.java),
+        Page("assistant", "中控", AssistantActivity::class.java),
         Page("storage", "存储", StorageActivity::class.java),
         Page("exchange", "消息", ExchangeActivity::class.java),
         Page("settings", "设置", SettingsActivity::class.java),

@@ -103,6 +103,12 @@ fn short_read(op: &RpcOperation) -> bool {
         ),
         RpcOperation::DeviceStatus => false,
         RpcOperation::ListCapabilities { .. } | RpcOperation::DescribeCapability { .. } => true,
+        RpcOperation::Assistant { operation } => matches!(
+            operation,
+            weviar_core::assistant::AssistantOperation::Status {}
+                | weviar_core::assistant::AssistantOperation::List { .. }
+                | weviar_core::assistant::AssistantOperation::Get { .. }
+        ),
     }
 }
 
@@ -164,10 +170,14 @@ impl Sessions {
     ) -> Result<Value> {
         let op: RpcOperation = serde_json::from_value(operation)
             .map_err(|e| before_submit(ErrorCode::InvalidRequest, e.into()))?;
-        let seconds = if matches!(op, RpcOperation::DeviceStatus) {
-            45
-        } else {
-            30
+        let seconds = match &op {
+            RpcOperation::DeviceStatus => 45,
+            RpcOperation::Assistant {
+                operation:
+                    weviar_core::assistant::AssistantOperation::Notify { .. }
+                    | weviar_core::assistant::AssistantOperation::Withdraw { .. },
+            } => 10,
+            _ => 30,
         };
         let deadline = tokio::time::Instant::from_std(trace.start + Duration::from_secs(seconds));
         let profile = mesh::current_profile(state)

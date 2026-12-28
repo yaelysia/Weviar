@@ -59,7 +59,7 @@ internal class UiIcon(private val name: String, color: Int) : Drawable() {
             "copy" -> { rect(8f, 8f, 21f, 21f); line(16f, 8f, 16f, 3f, 3f, 3f, 3f, 16f, 8f, 16f) }
             "add" -> { line(12f, 4f, 12f, 20f); line(4f, 12f, 20f, 12f) }
             "more" -> { circle(5f, 12f, 1f); circle(12f, 12f, 1f); circle(19f, 12f, 1f) }
-            "activity" -> line(2f, 12f, 6f, 12f, 9f, 4f, 14f, 20f, 17f, 12f, 22f, 12f)
+            "assistant", "activity" -> line(2f, 12f, 6f, 12f, 9f, 4f, 14f, 20f, 17f, 12f, 22f, 12f)
             "globe" -> { circle(12f, 12f, 9f); canvas.drawOval(RectF(8f, 3f, 16f, 21f), ink); line(3f, 12f, 21f, 12f) }
             "palette" -> { circle(12f, 12f, 9f); circle(8f, 8f, 1f); circle(15f, 7f, 1f); circle(7f, 14f, 1f); circle(15f, 15f, 2f) }
             "trash" -> { line(3f, 6f, 21f, 6f); line(9f, 6f, 9f, 3f, 15f, 3f, 15f, 6f); line(5f, 6f, 6f, 21f, 18f, 21f, 19f, 6f); line(10f, 10f, 10f, 17f); line(14f, 10f, 14f, 17f) }

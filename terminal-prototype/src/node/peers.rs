@@ -720,6 +720,7 @@ impl Peers {
             Some("android") => "control",
             Some("storage") => "storage",
             Some("content") => "messages",
+            Some("assistant") => "assistant",
             _ => "probe",
         };
         let mut trace = crate::storage::native_client::Timing::new();

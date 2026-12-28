@@ -1182,6 +1182,10 @@ const weviarAiSettings = (() => {
                 create('p', '', 'sub ai-watch-access'),
                 row('记住我的偏好', '你保存的内容可跨模型使用。中控记下的内容只在读取、操作和图片权限一致时使用。', btn('查看记忆', () => weviarHome.memory(), 'plain'), toggle('memory', '记住我的偏好')),
                 row('把图片交给模型', '允许粘贴或选择图片，也包括已授权的工具图片和手机截图。每条消息最多两张，需要模型支持图片。', toggle('vision', '把图片交给模型'))),
+            make('section', 'sect', create('h2', '手机'),
+                create('p', '打开开关后，这台手机可以给中控下指令并确认操作。授权即时生效，不影响已有会话、待确认操作和等待。', 'sub'),
+                make('div', 'ai-roles ai-phone-list'),
+                Object.assign(create('p', '', 'sub ai-phone-note'), {role: 'status'})),
             make('details', 'fold sect', create('summary', '推理设备'), create('p', '可以让其他设备代为调用模型。对方会收到对话内容，用它自己的密钥，允许对方用本机的模型后，对方可以直接使用当前服务，不会收到密钥。若要为本机已有配置选择代推理设备，双方的地址、模型和思考强度须一致。', 'sub'),
                 row('优先交给其他设备', '失败时回到本机。', toggle('prefer_remote', '优先交给其他设备')), make('div', 'ai-members')),
             make('div', 'ai-save', Object.assign(create('p', '', 'sub grow'), {role: 'status'}), act('probe', '测试连接'), save));
@@ -1234,6 +1238,47 @@ const weviarAiSettings = (() => {
             const missing = [...common, ...ids.filter(id => find('[data-cap="' + id + '"]')?.value !== 'allow').map(weviarHome.verb)];
             return name + (missing.length ? ' 跟踪还需始终允许「' + missing.join('」「') + '」' : ' 可以跟踪');
         }).join('。') + '。';
+    }
+    let phoneBusy = false;
+    function drawPhones() {
+        const list = find('.ai-phone-list'), rows = config.phone_members || [];
+        if (!list) return;
+        list.replaceChildren(...(rows.length ? rows.map(member => {
+            const label = member.name || '未命名手机', control = make('button', 'switch');
+            control.type = 'button';
+            control.setAttribute('role', 'switch');
+            control.setAttribute('aria-checked', String(Boolean(member.allowed)));
+            control.setAttribute('aria-label', '允许「' + label + '」使用中控');
+            control.addEventListener('click', () => togglePhone(member, control));
+            const states = [
+                WeviarUI.state(member.online ? '在线' : '离线', member.online ? 'good' : 'none'),
+                member.notify === true ? WeviarUI.state('支持通知', 'good')
+                    : member.notify === false ? WeviarUI.state('手机应用需要更新', 'warn')
+                        : member.online ? WeviarUI.state('状态未知', 'none') : null,
+                member.notice_reason ? WeviarUI.state(member.notice_reason, 'warn') : null,
+            ].filter(Boolean);
+            return make('div', 'row', make('div', 'grow', WeviarUI.dev(member.device, label)), ...states, control);
+        }) : [create('p', '没有可授权的手机。先在「织域成员」里加入启用原生接入的手机。', 'sub')]));
+    }
+    async function togglePhone(member, control) {
+        if (phoneBusy || form.hasAttribute('inert')) return;
+        phoneBusy = true;
+        const status = find('.ai-phone-note'), allow = !member.allowed;
+        control.disabled = true;
+        status.classList.remove('near');
+        status.textContent = allow ? '正在允许这台手机…' : '正在撤销这台手机…';
+        try {
+            const data = await weviarHome.request('phones', {member: member.key, allow});
+            config = {...config, ...data, phone_members: data.phone_members || [], phones: data.phones || []};
+            weviarHome.apply(data, false);
+            drawPhones();
+            status.textContent = allow ? '已允许这台手机使用中控。' : '已撤销这台手机的中控权限。';
+        } catch (error) {
+            control.disabled = false;
+            control.setAttribute('aria-checked', String(member.allowed));
+            status.textContent = error.message;
+            status.classList.add('near');
+        } finally { phoneBusy = false; }
     }
     function permissionGroup(key, title, list, profile) {
         const section = make('section', '', create('h3', title)), seg = make('div', 'seg');
@@ -1405,13 +1450,16 @@ const weviarAiSettings = (() => {
         note('');
     }
     function load(data) {
-        config = {...data, catalog: data.catalog || []};
+        config = {...data, catalog: data.catalog || [], phone_members: data.phone_members || [], phones: data.phones || []};
         field('profileId').replaceChildren(...data.profiles.map(row => new Option(row.name + (row.share ? ' · ' + (row.share.role === 'owner' ? '本机共享' : (data.members || []).find(m=>m.key === row.share.owner)?.name || '共享') : '') + (row.id === (data.effective || data.active) ? '（使用中）' : ''), row.id)), new Option('新增配置…', ''));
         const current = data.effective || data.active;
         const incoming = !current && data.profiles.find(p => p.share && p.share.role !== 'owner');
         select(incoming ? incoming.id : current);
         if (incoming) note('可在中控首页直接选择模型，无需重新保存。');
         else if (current && !data.active) note('正在使用其他设备提供的模型。需要更改本机权限时再保存。');
+        drawPhones();
+        const phoneNote = find('.ai-phone-note');
+        if (phoneNote) { phoneNote.textContent = ''; phoneNote.classList.remove('near'); }
         dirty = false;
         lock(false);
     }

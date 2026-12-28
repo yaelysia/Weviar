@@ -67,6 +67,7 @@ pub(in crate::node::service) struct Worker {
     pub(super) syncing: AtomicBool,
     pub(super) last_sync: Mutex<Option<Instant>>,
     checking: Arc<Mutex<HashSet<String>>>,
+    sending: Arc<Mutex<HashSet<String>>>,
 }
 impl Worker {
     pub(super) fn claim_check(&self, ticket: &str) -> Option<CheckGuard> {
@@ -78,6 +79,16 @@ impl Worker {
         Some(CheckGuard {
             set: self.checking.clone(),
             key: ticket.to_owned(),
+        })
+    }
+    pub(super) fn claim_send(&self, phone: &str) -> Option<CheckGuard> {
+        let mut set = self.sending.lock().unwrap_or_else(|error| error.into_inner());
+        if !set.insert(phone.to_owned()) {
+            return None;
+        }
+        Some(CheckGuard {
+            set: self.sending.clone(),
+            key: phone.to_owned(),
         })
     }
     #[cfg(test)]

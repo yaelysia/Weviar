@@ -14,6 +14,7 @@ class WeviarApplication : Application() {
         NativeBootstrap.initialize(applicationContext)
         val notices = StorageNotices(applicationContext)
         runCatching { notices.register() }
+        runCatching { AssistantNotifier.register(applicationContext) }
         StorageStore.onEvent = notices::enqueue
     }
 }
