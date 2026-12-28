@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Instant};
+use std::{collections::VecDeque, sync::atomic::AtomicUsize, sync::Condvar, time::Instant};
 
 struct Dummy;
 impl Host for Dummy {
@@ -1248,6 +1248,7 @@ struct ScriptHost {
     requests: Mutex<Vec<Vec<Value>>>,
     call_result: Value,
     calls: AtomicUsize,
+    gate: Option<(Mutex<bool>, Condvar)>,
 }
 
 impl ScriptHost {
@@ -1374,6 +1375,14 @@ impl Host for ScriptHost {
         _: &mut dyn FnMut(&str),
     ) -> Result<Value> {
         self.requests.lock().unwrap().push(req.messages.to_vec());
+        if let Some((lock, cv)) = &self.gate {
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let (next, waited) = cv.wait_timeout(released, Duration::from_secs(5)).unwrap();
+                released = next;
+                ensure!(!waited.timed_out(), "推理测试等待释放超时");
+            }
+        }
         let queued = self.replies.lock().unwrap().pop_front();
         let mut reply = queued.unwrap_or_else(|| stop_reply("完成"));
         if reply["usage"]["total_tokens"].is_null() {
@@ -3957,6 +3966,82 @@ fn phone_send_request_id_deduplicates_new_and_existing_sessions() {
     let saved = rt.lock().unwrap().load(&existing).unwrap();
     assert_eq!(user_count(&saved), 2);
     assert_eq!(saved["remote_request_ids"], json!(["req-existing"]));
+}
+
+#[test]
+fn phone_send_adds_one_user_message_to_running_and_idle_sessions_and_dedupes() {
+    let user_count = |s: &Value| {
+        s["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .count()
+    };
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+
+    // A running turn receives the phone message as pending input once.
+    let mut blocked = ScriptHost::new();
+    blocked.gate = Some((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(blocked);
+    let running = start(&rt, host.clone(), cfg.clone(), "第一轮");
+    let until = Instant::now() + Duration::from_secs(5);
+    while host.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "等待首轮推理启动超时");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let append = json!({"op":"append","session":running,"text":"运行中补充","phone":"小屏","request_id":"req-run"});
+    let accepted = rt.request(&append, host.clone(), cfg.clone()).unwrap();
+    assert!(matches!(
+        accepted["state"].as_str(),
+        Some("Running" | "WaitingModel" | "WaitingTool" | "Recovering")
+    ), "{accepted}");
+    let again = rt.request(&append, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(again["state"], accepted["state"]);
+    {
+        let s = rt.lock().unwrap().load(&running).unwrap();
+        assert_eq!(s["pending"].as_array().map(Vec::len), Some(1));
+        assert_eq!(user_count(&s), 1);
+    }
+    if let Some((lock, cv)) = &host.gate {
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let done = wait_state(&rt, &running, "Completed");
+    assert_eq!(user_count(&done), 2);
+    let requests = host.requests.lock().unwrap().len();
+    assert!(requests >= 1);
+    // Resending the same request id returns the current state without adding input.
+    let duplicate = rt.request(&append, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicate["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), requests);
+    assert_eq!(user_count(&rt.lock().unwrap().load(&running).unwrap()), 2);
+
+    // An idle session refuses append and then accepts start with the same request id.
+    let host = Arc::new(ScriptHost::new());
+    let existing = start(&rt, host.clone(), cfg.clone(), "空闲会话第一轮");
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 1);
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    let send = json!({"op":"append","session":existing,"text":"空闲补充","phone":"小屏","request_id":"req-idle"});
+    assert!(rt
+        .request(&send, host.clone(), cfg.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("当前没有运行中的轮次"));
+    let mut fallback = send.clone();
+    fallback["op"] = json!("start");
+    rt.request(&fallback, host.clone(), cfg.clone()).unwrap();
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 2);
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    let duplicate = rt.request(&send, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicate["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    let saved = rt.lock().unwrap().load(&existing).unwrap();
+    assert_eq!(user_count(&saved), 2);
+    assert_eq!(saved["remote_request_ids"], json!(["req-idle"]));
 }
 
 #[test]

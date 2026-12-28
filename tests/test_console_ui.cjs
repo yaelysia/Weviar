@@ -2349,7 +2349,9 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
     const phone='b'.repeat(64), phoneKey='b'.repeat(96);
     let phoneRevision=0;
     let settings={active:'',profiles:[],revision:'',catalog,members,phones:[],phone_members:[
-        {key:phoneKey,name:'随身机',device:phone,online:true,notify:false,allowed:false}
+        {key:phoneKey,name:'随身机',device:phone,online:true,known:true,notify:false,allowed:false},
+        {key:'c'.repeat(96),name:'能力未知机',device:'c'.repeat(64),online:true,known:false,notify:null,allowed:false},
+        {key:'d'.repeat(96),name:'离线机',device:'d'.repeat(64),online:false,known:false,notify:null,allowed:false}
     ]};
     panelEvents();
     panelApi((p = {}, options) => {
@@ -2455,6 +2457,9 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
     await until(()=>input('model').value==='fixture-v1','没有选中唯一的模型');
     const phoneRow=()=>config.querySelector('.ai-phone-list .row'), phoneSwitch=()=>config.querySelector('.ai-phone-list .switch');
     check(phoneRow()?.textContent.includes('随身机') && phoneRow().textContent.includes('在线') && phoneRow().textContent.includes('手机应用需要更新'),'手机列表缺少在线或通知状态');
+    const phoneRows=config.querySelectorAll('.ai-phone-list .row');
+    check(phoneRows[1]?.textContent.includes('状态未知') && !phoneRows[1].textContent.includes('手机应用需要更新'),'能力未知的手机被误报为需要更新');
+    check(phoneRows[2]?.textContent.includes('离线') && !phoneRows[2].textContent.includes('手机应用需要更新'),'离线且能力未知的手机误报或未显示离线');
     check([...config.querySelectorAll('section h2')].some(h=>h.textContent==='手机'),'缺少手机设置节');
     check(config.textContent.includes('打开开关后，这台手机可以给中控下指令并确认操作'),'手机授权说明缺失');
     const beforeUrl=input('url').value;

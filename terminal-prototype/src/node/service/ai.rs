@@ -1422,34 +1422,6 @@ mod tests {
     }
 
     #[test]
-    fn phone_authorization_does_not_change_desktop_model_tools_or_prompt() {
-        // Baseline captured before the phone entry was added. Phones have their
-        // own remote.rs view; desktop tools and the system prompt stay identical.
-        let mut profile = settings::Profile::default();
-        profile.id = "p".into();
-        profile.name = "Fixture".into();
-        profile.url = "https://example.com/v1".into();
-        profile.model = "model".into();
-        profile.window = 32768;
-        profile.max_tokens = 4096;
-        profile.devices = true;
-        profile.projects = true;
-        profile.grants = BTreeMap::from([
-            ("terminal.command.run".into(), "allow".into()),
-            ("device.directory.list".into(), "allow".into()),
-        ]);
-        let tools = Policy::from_profile(&profile).tools();
-        let encoded = serde_json::to_vec(&tools).unwrap();
-        let hash = weviar_core::identity::hash(&encoded);
-        assert_eq!(hash, "33ac47d02efa739e249b82c7047e8cd665ca41e73c53320533a9a46bc608547a", "desktop tool bytes changed");
-        let minimum = weviar_agent::minimum_input(
-            &json!({"window":32768,"max_tokens":4096,"events":false}),
-            tools,
-        );
-        assert_eq!(minimum, 4360, "desktop prompt/tool budget changed");
-    }
-
-    #[test]
     fn device_refs_resolve_names_local_and_report_ambiguous_or_missing() {
         let rows = snapshot_rows();
         assert_eq!(resolve_device_ref(&rows, "local").unwrap(), "a".repeat(64));

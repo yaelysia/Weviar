@@ -14,7 +14,6 @@ const PHONE_LIST_PAGE: usize = 50;
 const RECENT_EVENTS: usize = 100;
 const EVENT_TEXT_LIMIT: usize = 32 * 1024;
 const PHONE_RESPONSE_LIMIT: usize = 1024 * 1024;
-const EVENT_BODY_LIMIT: usize = 64 * 1024;
 
 struct Phone {
     name: String,
@@ -86,12 +85,9 @@ fn map_error(error: anyhow::Error) -> RpcError {
     {
         ErrorCode::CapabilityUnavailable
     } else if [
-        "请输入有效消息",
+        "请输入有效消息（最多 32000 字节）",
         "会话标识无效",
-        "手机成员标识",
-        "缺少",
-        "无效",
-        "参数",
+        "缺少等待票据",
     ]
     .iter()
     .any(|needle| full.contains(needle))
@@ -206,26 +202,77 @@ fn approval_input(params: &Value, operation_call: &Value) -> Value {
     }
 }
 
-fn approval_device(rows: &[Value], params: &Value, operation_call: &Value) -> Value {
-    let input = approval_input(params, operation_call);
-    let device = ["device", "device_id", "endpoint", "owner_device"]
-        .iter()
-        .find_map(|key| input.get(*key).and_then(Value::as_str))
-        .or_else(|| {
-            input["task"]["owner_device"]
-                .as_str()
-        });
-    let name = match device {
-        Some(device) => Some(device_label(rows, device)),
-        None => rows
-            .iter()
+fn known_device_name(rows: &[Value], value: &str) -> Option<String> {
+    let name = if value == "local" {
+        rows.iter()
             .find(|row| row["local"] == true)
             .and_then(|row| row["name"].as_str())
-            .map(str::to_owned),
+            .map(str::to_owned)
+            .unwrap_or_else(|| "本机".into())
+    } else {
+        rows.iter()
+            .find(|row| row["id"] == value || row["name"] == value)
+            .and_then(|row| row["name"].as_str())
+            .map(str::to_owned)?
     };
-    name.filter(|value| !value.is_empty())
-        .map(Value::String)
-        .unwrap_or(Value::Null)
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn location_device(rows: &[Value], location: &Value) -> Option<String> {
+    let source = if location.is_object() {
+        if !location["object"].is_null() {
+            return None;
+        }
+        peer_source(location)
+            .or_else(|| location["source"].as_str().filter(|s| *s == "local"))?
+    } else {
+        location.as_str()?
+    };
+    if source == "local" {
+        known_device_name(rows, "local")
+    } else if let Some(id) = source.strip_prefix("peer/") {
+        known_device_name(rows, id)
+    } else {
+        None
+    }
+}
+
+fn approval_devices(rows: &[Value], params: &Value, operation_call: &Value) -> Vec<String> {
+    let input = approval_input(params, operation_call);
+    let mut devices = Vec::new();
+    for key in [
+        "device",
+        "device_id",
+        "endpoint",
+        "owner_device",
+        "executor_device",
+        "execution_device",
+        "provider_device",
+    ] {
+        if let Some(value) = input[key].as_str() {
+            push_device(&mut devices, known_device_name(rows, value));
+        }
+    }
+    if let Some(value) = input["task"]["owner_device"].as_str() {
+        push_device(&mut devices, known_device_name(rows, value));
+    }
+    if devices.is_empty() {
+        for field in ["location", "source", "destination"] {
+            if let Some(location) = input.get(field) {
+                push_device(&mut devices, location_device(rows, location));
+            }
+        }
+    }
+    devices
+}
+
+fn push_device(devices: &mut Vec<String>, name: Option<String>) {
+    if let Some(name) = name {
+        if !devices.contains(&name) {
+            devices.push(name);
+        }
+    }
 }
 
 fn approval_view(rows: &[Value], approval: &Value) -> Option<Value> {
@@ -239,10 +286,18 @@ fn approval_view(rows: &[Value], approval: &Value) -> Option<Value> {
         Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned())),
         None => arguments.clone(),
     };
+    let devices = approval_devices(rows, &parsed, &approval["call"]);
+    let device = match devices.as_slice() {
+        [] => Value::Null,
+        [one] => json!(one),
+        many => json!(many.join(" 到 ")),
+    };
     let mut view = json!({
         "ticket": ticket,
+        "operation": operation,
         "description": describe_operation(operation),
-        "device": approval_device(rows, &parsed, &approval["call"]),
+        "device": device,
+        "devices": devices,
     });
     if phone_approval_too_large(approval) {
         view["too_large"] = json!(true);
@@ -256,7 +311,14 @@ fn approval_view(rows: &[Value], approval: &Value) -> Option<Value> {
     Some(view)
 }
 
-fn clip_wait(wait: &Value) -> Value {
+fn wait_is_stale(wait: &Value, current: Option<(&str, &Value)>) -> bool {
+    let Some((revision, authority)) = current else {
+        return true;
+    };
+    wait["revision"].as_str() != Some(revision) || wait["authority"] != *authority
+}
+
+fn clip_wait(wait: &Value, current: Option<(&str, &Value)>) -> Value {
     let mut row = json!({
         "ticket": wait["ticket"],
         "detail": wait["detail"],
@@ -275,60 +337,115 @@ fn clip_wait(wait: &Value) -> Value {
             }
         }
     }
+    if wait_is_stale(wait, current) {
+        row["stale"] = json!(true);
+    }
     row
 }
 
-fn waits_view(waits: &Value) -> Value {
+fn waits_view(waits: &Value, current: Option<(&str, &Value)>) -> Value {
     Value::Array(
         waits
             .as_array()
             .into_iter()
             .flatten()
-            .map(clip_wait)
+            .map(|wait| clip_wait(wait, current))
             .collect(),
     )
+}
+
+fn phone_event(event: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in ["seq", "kind", "text", "note", "elapsed_ms"] {
+        if let Some(value) = event.get(key) {
+            if !value.is_null() {
+                out.insert(key.into(), value.clone());
+            }
+        }
+    }
+    let mut truncated = event["truncated"] == true;
+    for key in ["text", "note"] {
+        if let Some(text) = out.get(key).and_then(Value::as_str) {
+            let (clipped, cut) = clip_text(text, EVENT_TEXT_LIMIT);
+            if cut {
+                out.insert(key.into(), json!(clipped));
+                truncated = true;
+            }
+        }
+    }
+    if truncated {
+        out.insert("truncated".into(), json!(true));
+    }
+    Value::Object(out)
+}
+
+fn shrink_base(out: &mut Value, mut size: usize, reserve: usize) -> usize {
+    while size.saturating_add(reserve) > PHONE_RESPONSE_LIMIT {
+        let mut shrunk = false;
+        if let Some(waits) = out["waits"].as_array_mut() {
+            if waits.pop().is_some() {
+                out["waits_truncated"] = json!(true);
+                shrunk = true;
+            }
+        }
+        if !shrunk {
+            if let Some(draft) = out["draft"].as_str() {
+                if !draft.is_empty() {
+                    let (clipped, _) = clip_text(draft, draft.len() / 2);
+                    out["draft"] = json!(clipped);
+                    out["draft_truncated"] = json!(true);
+                    shrunk = true;
+                }
+            }
+        }
+        if !shrunk {
+            if let Some(error) = out["error"].as_str() {
+                if !error.is_empty() {
+                    let (clipped, _) = clip_text(error, error.len() / 2);
+                    out["error"] = json!(clipped);
+                    shrunk = true;
+                }
+            }
+        }
+        if !shrunk {
+            if let Some(approval) = out["approval"].as_object_mut() {
+                if approval.remove("params").is_some() {
+                    approval.insert("too_large".into(), json!(true));
+                    shrunk = true;
+                }
+            }
+        }
+        if !shrunk {
+            break;
+        }
+        size = serde_json::to_vec(out).map(|bytes| bytes.len()).unwrap_or(usize::MAX);
+    }
+    size
 }
 
 fn phone_view(
     rows: &[Value],
     session: &str,
     requested_after: u64,
+    current: Option<(&str, &Value)>,
     view: Value,
 ) -> std::result::Result<Value, RpcError> {
-    let mut events = view["events"].as_array().cloned().unwrap_or_default();
+    let returned_after = view["after"].as_u64().unwrap_or(0);
+    let first = returned_after == 0;
+    let reset = requested_after > 0 && first;
+    let all = view["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(phone_event)
+        .collect::<Vec<_>>();
     let mut earlier = false;
-    if requested_after == 0 && events.len() > RECENT_EVENTS {
-        events.drain(..events.len() - RECENT_EVENTS);
+    let candidates = if first && all.len() > RECENT_EVENTS {
         earlier = true;
-    }
-    for event in &mut events {
-        if let Some(object) = event.as_object_mut() {
-            if let Some(text) = object.get("text").and_then(Value::as_str) {
-                let (clipped, truncated) = clip_text(text, EVENT_TEXT_LIMIT);
-                if truncated {
-                    object.insert("text".into(), json!(clipped));
-                    object.insert("truncated".into(), json!(true));
-                }
-            }
-        }
-        if serde_json::to_vec(&event).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > EVENT_BODY_LIMIT {
-            if let Some(object) = event.as_object_mut() {
-                object.remove("receipt");
-                object.insert("truncated".into(), json!(true));
-            }
-            if serde_json::to_vec(&event).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > EVENT_BODY_LIMIT {
-                let seq = event["seq"].clone();
-                let kind = event["kind"].clone();
-                let text = event["text"].clone();
-                *event = json!({"seq":seq,"kind":kind,"text":text,"truncated":true});
-            }
-        }
-    }
-    let next_after = events
-        .iter()
-        .rev()
-        .find_map(|event| event["seq"].as_u64())
-        .unwrap_or(requested_after);
+        all[all.len() - RECENT_EVENTS..].to_vec()
+    } else {
+        all
+    };
     let approval = approval_view(rows, &view["approval"]);
     let uncertain = if view["uncertain"].is_null() {
         Value::Null
@@ -342,56 +459,94 @@ fn phone_view(
         draft = clipped.0;
         draft_truncated = clipped.1;
     }
+    let mut error = view["error"].clone();
+    if let Some(text) = error.as_str() {
+        let (clipped, cut) = clip_text(text, EVENT_TEXT_LIMIT);
+        if cut {
+            error = json!(clipped);
+        }
+    }
+    let base_after = returned_after;
     let mut out = json!({
         "id": session,
         "version": view["version"],
         "state": view["state"],
-        "error": view["error"],
+        "error": error,
         "draft": draft,
-        "after": next_after,
+        "after": base_after,
         "earlier": earlier,
-        "events": events,
+        "reset": reset,
+        "more": false,
+        "events": Vec::<Value>::new(),
         "approval": approval,
-        "waits": waits_view(&view["waits"]),
+        "waits": waits_view(&view["waits"], current),
         "uncertain": uncertain,
         "can_answer": view["budget"]["can_answer"] == true,
     });
     if draft_truncated {
         out["draft_truncated"] = json!(true);
     }
-    while serde_json::to_vec(&out).map(|bytes| bytes.len()).unwrap_or(usize::MAX)
-        > PHONE_RESPONSE_LIMIT
-    {
-        let mut shrunk = false;
-        if let Some(error) = out["error"].as_str() {
-            if error.len() > 1024 {
-                let (clipped, _) = clip_text(error, error.len() / 2);
-                out["error"] = json!(clipped);
-                shrunk = true;
+    let sizes = candidates
+        .iter()
+        .map(|event| serde_json::to_vec(event).map_or(usize::MAX, |bytes| bytes.len()))
+        .collect::<Vec<_>>();
+    let reserve = if first {
+        sizes.last().copied().unwrap_or(0)
+    } else {
+        sizes.first().copied().unwrap_or(0)
+    };
+    let base_size = serde_json::to_vec(&out).map_or(usize::MAX, |bytes| bytes.len());
+    let mut used = shrink_base(&mut out, base_size, reserve);
+    let mut selected = Vec::new();
+    let mut more = false;
+    if first {
+        for index in (0..candidates.len()).rev() {
+            let cost = sizes[index] + usize::from(!selected.is_empty());
+            if !selected.is_empty() && used.saturating_add(cost) > PHONE_RESPONSE_LIMIT {
+                break;
             }
+            selected.push(candidates[index].clone());
+            used = used.saturating_add(cost);
         }
-        if !shrunk {
-            if let Some(waits) = out["waits"].as_array_mut() {
-                if waits.pop().is_some() {
-                    out["waits_truncated"] = json!(true);
-                    shrunk = true;
-                }
+        selected.reverse();
+        if selected.len() < candidates.len() {
+            earlier = true;
+        }
+    } else {
+        for index in 0..candidates.len() {
+            let cost = sizes[index] + usize::from(!selected.is_empty());
+            if !selected.is_empty() && used.saturating_add(cost) > PHONE_RESPONSE_LIMIT {
+                more = true;
+                break;
             }
+            selected.push(candidates[index].clone());
+            used = used.saturating_add(cost);
         }
-        if !shrunk {
-            if let Some(events) = out["events"].as_array_mut() {
-                if !events.is_empty() {
-                    events.remove(0);
-                    out["earlier"] = json!(true);
-                    shrunk = true;
-                }
-            }
-        }
-        if !shrunk {
-            break;
+        if selected.len() < candidates.len() {
+            more = true;
         }
     }
+    let after = selected
+        .last()
+        .and_then(|event| event["seq"].as_u64())
+        .unwrap_or(base_after);
+    out["events"] = Value::Array(selected);
+    out["after"] = json!(after);
+    out["earlier"] = json!(earlier);
+    out["more"] = json!(more);
+    if more {
+        out["version"] = Value::Null;
+    }
     Ok(out)
+}
+
+fn current_wait_state(node: &Node) -> (Option<String>, Value) {
+    let revision = settings::Settings::load(&node.state.join("ai/settings.json"))
+        .ok()
+        .map(|settings| settings.runtime_revision().to_owned());
+    let member = crate::node::mesh::current_profile(&node.state).ok().flatten();
+    let authority = json!({"account": node.owner, "member": member.as_ref().map(MemberRef::from)});
+    (revision, authority)
 }
 
 fn get(
@@ -418,8 +573,23 @@ fn get(
             "draft_truncated": view.get("draft_truncated").cloned().unwrap_or(Value::Null),
         }));
     }
-    let rows = operations::snapshot(node).unwrap_or_default();
-    phone_view(&rows, session, after.unwrap_or(0), view)
+    let rows = if view["approval"].is_object() {
+        operations::snapshot(node).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (revision, authority) = if view["waits"].as_array().is_some_and(|waits| !waits.is_empty()) {
+        current_wait_state(node)
+    } else {
+        (None, Value::Null)
+    };
+    phone_view(
+        &rows,
+        session,
+        after.unwrap_or(0),
+        revision.as_deref().map(|revision| (revision, &authority)),
+        view,
+    )
 }
 
 fn derived_session_id(member_key: &str, request_id: &str) -> String {
@@ -436,16 +606,7 @@ fn send(
 ) -> std::result::Result<Value, RpcError> {
     let new_id = derived_session_id(&phone.key, request_id);
     let id = session.clone().unwrap_or_else(|| new_id.clone());
-    let mut op = "start";
-    if session.is_some() {
-        let current = call_ai(node, &json!({"op": "get", "session": id}))?;
-        if matches!(
-            current["state"].as_str(),
-            Some("Running" | "WaitingModel" | "WaitingTool" | "Recovering")
-        ) {
-            op = "append";
-        }
-    }
+    let op = if session.is_some() { "append" } else { "start" };
     let mut request = json!({
         "op": op,
         "session": id,
@@ -537,6 +698,20 @@ fn handle(
     }
 }
 
+fn notify_support(row: Option<&Value>) -> Option<bool> {
+    let row = row?;
+    let known = matches!(
+        row["capability_source"].as_str(),
+        Some("verified_probe" | "last_probe" | "shared_directory")
+    ) && row["capabilities"].is_array();
+    known.then(|| {
+        row["capabilities"].as_array().is_some_and(|caps| {
+            caps.iter()
+                .any(|value| value == weviar_core::assistant::NOTIFY_CAPABILITY)
+        })
+    })
+}
+
 pub(super) fn phone_choices(node: &Node) -> Value {
     let Ok(members) = crate::node::mesh::active(&node.state) else {
         return json!([]);
@@ -566,17 +741,14 @@ pub(super) fn phone_choices(node: &Node) -> Value {
                         && row["incarnation"] == profile.incarnation
                 });
                 let online = row.is_some_and(|row| row["connection_state"] == "online");
-                let notify = row.is_some_and(|row| {
-                    row["capabilities"].as_array().is_some_and(|caps| {
-                        caps.iter()
-                            .any(|value| value == weviar_core::assistant::NOTIFY_CAPABILITY)
-                    })
-                });
+                let row = row.copied();
+                let notify = notify_support(row);
                 json!({
                     "key": key,
                     "name": profile.name,
                     "device": profile.endpoint,
                     "online": online,
+                    "known": notify.is_some(),
                     "notify": notify,
                     "allowed": settings.phones.iter().any(|allowed| allowed == &key),
                 })
@@ -800,9 +972,31 @@ mod tests {
         assert_eq!(rows[0]["device"], phone.endpoint);
         assert_eq!(rows[0]["allowed"], true);
         assert_eq!(rows[0]["online"], false);
-        assert_eq!(rows[0]["notify"], false);
+        assert_eq!(rows[0]["known"], false);
+        assert_eq!(rows[0]["notify"], Value::Null);
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&local));
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&both));
+    }
+
+    #[test]
+    fn phone_choices_notify_is_unknown_until_capabilities_are_reported() {
+        assert_eq!(notify_support(None), None);
+        assert_eq!(
+            notify_support(Some(&json!({"capability_source":"membership","capabilities":[]}))),
+            None
+        );
+        assert_eq!(
+            notify_support(Some(&json!({"capability_source":"shared_directory","capabilities":["other"]}))),
+            Some(false)
+        );
+        assert_eq!(
+            notify_support(Some(&json!({"capability_source":"verified_probe","capabilities":[weviar_core::assistant::NOTIFY_CAPABILITY]}))),
+            Some(true)
+        );
+        assert_eq!(
+            notify_support(Some(&json!({"capability_source":"last_probe","capabilities":[weviar_core::assistant::NOTIFY_CAPABILITY]}))),
+            Some(true)
+        );
     }
 
     #[test]
@@ -811,6 +1005,11 @@ mod tests {
             .map(|seq| json!({"seq":seq,"kind":"status","text":format!("事件{seq}")}))
             .collect::<Vec<_>>();
         events[119]["text"] = json!("x".repeat(EVENT_TEXT_LIMIT + 10));
+        events[119]["note"] = json!("提示");
+        events[119]["elapsed_ms"] = json!(12);
+        events[119]["trace"] = json!({"worker":"secret"});
+        events[119]["receipt"] = json!({"stdout":"secret"});
+        events[119]["secret"] = json!("leak");
         let mut view = json!({
             "id":"s".repeat(32),"version":7,"state":"WaitingUser","error":null,
             "draft":"draft","events":events,
@@ -820,8 +1019,11 @@ mod tests {
                     "device":"a".repeat(64),"command":"echo hi"
                 }).to_string()}}
             },
-            "waits":[{"ticket":"w1","revision":"r","authority":"auth","detail":"跟踪会话","notice":null,"problem":null,
-                "condition":{"device":"a".repeat(64)}}],
+            "waits":[
+                {"ticket":"w1","revision":"r","authority":"auth","detail":"跟踪会话","notice":null,"problem":null,
+                    "condition":{"device":"a".repeat(64)}},
+                {"ticket":"w2","revision":"old","authority":"auth","detail":"旧等待","notice":null,"problem":null}
+            ],
             "uncertain":{"operation":"secret"},
             "budget":{"can_answer":true},
             "route":{"worker":"secret"},
@@ -831,21 +1033,39 @@ mod tests {
             json!({"id":"a".repeat(64),"name":"Phone","local":false}),
         ];
         let session = "s".repeat(32);
-        let out = phone_view(&rows, &session, 0, view.clone()).unwrap();
+        let authority = json!("auth");
+        let current = Some(("r", &authority));
+        let out = phone_view(&rows, &session, 0, current, view.clone()).unwrap();
         assert_eq!(out["events"].as_array().unwrap().len(), 100);
         assert_eq!(out["earlier"], true);
+        assert_eq!(out["reset"], false);
         assert_eq!(out["events"][0]["seq"], 21);
         assert_eq!(out["events"][99]["truncated"], true);
         assert!(out["events"][99]["text"].as_str().unwrap().len() <= EVENT_TEXT_LIMIT);
+        let mut keys = out["events"][99]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["elapsed_ms", "kind", "note", "seq", "text", "truncated"]
+        );
         assert_eq!(out["after"], 120);
         assert!(out["approval"].get("revision").is_none());
         assert!(out["approval"].get("authority").is_none());
+        assert_eq!(out["approval"]["operation"], "terminal.command.run");
         assert_eq!(out["approval"]["params"]["command"], "echo hi");
         assert_eq!(out["approval"]["device"], "Phone");
         assert_eq!(out["approval"]["description"], lookup("terminal.command.run").unwrap().summary());
         assert_eq!(out["waits"][0]["ticket"], "w1");
         assert!(out["waits"][0].get("revision").is_none());
         assert!(out["waits"][0].get("authority").is_none());
+        assert!(out["waits"][0].get("stale").is_none());
+        assert_eq!(out["waits"][1]["stale"], true);
+        assert!(out["waits"][1].get("revision").is_none());
         assert_eq!(out["uncertain"], "有一项操作结果待核对，请在电脑上处理");
         assert_eq!(out["can_answer"], true);
         assert!(out.get("route").is_none());
@@ -854,9 +1074,71 @@ mod tests {
         let card = &mut view["approval"];
         card["call"]["function"]["arguments"] =
             Value::String(json!({"command":"x".repeat(PHONE_APPROVAL_PARAM_LIMIT + 10)}).to_string());
-        let out = phone_view(&rows, &session, 0, view).unwrap();
+        let out = phone_view(&rows, &session, 0, current, view).unwrap();
         assert_eq!(out["approval"]["too_large"], true);
         assert!(out["approval"].get("params").is_none());
+    }
+
+    #[test]
+    fn session_view_resets_when_requested_cursor_gets_all_events() {
+        let rows = vec![json!({"id":"local","name":"Desk","local":true})];
+        let events = (1..=120)
+            .map(|seq| json!({"seq":seq,"kind":"status","text":format!("事件{seq}")}))
+            .collect::<Vec<_>>();
+        let view = json!({"id":"s".repeat(32),"after":0,"version":5,"state":"Completed","error":null,
+            "draft":"","events":events,"approval":null,"waits":[],"uncertain":null,"budget":{}});
+        let out = phone_view(&rows, &"s".repeat(32), 50, None, view).unwrap();
+        assert_eq!(out["reset"], true);
+        assert_eq!(out["earlier"], true);
+        assert_eq!(out["events"].as_array().unwrap().len(), 100);
+        assert_eq!(out["events"][0]["seq"], 21);
+        assert_eq!(out["events"][99]["seq"], 120);
+        assert_eq!(out["after"], 120);
+        assert_eq!(out["version"], 5);
+    }
+
+    #[test]
+    fn session_view_incremental_pages_cover_more_than_one_megabyte_without_gaps() {
+        let rows = vec![json!({"id":"local","name":"Desk","local":true})];
+        let session = "s".repeat(32);
+        let events = (2..=42)
+            .map(|seq| json!({"seq":seq,"kind":"assistant","text":"x".repeat(EVENT_TEXT_LIMIT)}))
+            .collect::<Vec<_>>();
+        assert!(serde_json::to_vec(&events).unwrap().len() > PHONE_RESPONSE_LIMIT);
+        let mut cursor = 1u64;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let pending = events
+                .iter()
+                .filter(|event| event["seq"].as_u64().unwrap() > cursor)
+                .cloned()
+                .collect::<Vec<_>>();
+            let view = json!({"id":session,"after":cursor,"version":9,"state":"Completed","error":null,
+                "draft":"","events":pending,"approval":null,"waits":[],"uncertain":null,"budget":{}});
+            let out = phone_view(&rows, &session, cursor, None, view).unwrap();
+            assert!(serde_json::to_vec(&out).unwrap().len() <= PHONE_RESPONSE_LIMIT);
+            let page = out["events"].as_array().unwrap();
+            assert!(!page.is_empty());
+            for event in page {
+                seen.push(event["seq"].as_u64().unwrap());
+            }
+            let after = out["after"].as_u64().unwrap();
+            assert!(after > cursor);
+            assert_eq!(after, page.last().unwrap()["seq"].as_u64().unwrap());
+            pages += 1;
+            if out["more"] == true {
+                assert!(out["version"].is_null());
+                cursor = after;
+                assert!(pages < 50);
+            } else {
+                assert_eq!(out["version"], 9);
+                assert_eq!(after, 42);
+                break;
+            }
+        }
+        assert!(pages >= 2);
+        assert_eq!(seen, (2..=42).collect::<Vec<_>>());
     }
 
     #[test]
@@ -872,6 +1154,7 @@ mod tests {
         let view = approval_view(&rows, &wrapped).unwrap();
         assert_eq!(view["params"], json!({"device":"local","command":"echo hi"}));
         assert_eq!(view["device"], "Desk");
+        assert_eq!(view["operation"], "terminal.command.run");
         assert_eq!(
             map_error(anyhow::anyhow!("授权已失效")).code,
             ErrorCode::Conflict
@@ -889,6 +1172,64 @@ mod tests {
             map_error(RpcError::before(ErrorCode::PermissionDenied, "拒绝").into()).code,
             ErrorCode::PermissionDenied
         );
+        assert_eq!(
+            map_error(anyhow::anyhow!("请输入有效消息（最多 32000 字节）")).code,
+            ErrorCode::InvalidRequest
+        );
+        for internal in ["内部缺少缓存条目", "无效的内部指针", "参数解析失败"] {
+            assert_eq!(
+                map_error(anyhow::anyhow!(internal.to_owned())).code,
+                ErrorCode::Internal,
+                "{internal}"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_view_names_peer_targets_copy_pair_or_null() {
+        let rows = vec![
+            json!({"id":"local","name":"Desk","local":true}),
+            json!({"id":"a".repeat(64),"name":"Phone","local":false}),
+            json!({"id":"b".repeat(64),"name":"Server","local":false}),
+        ];
+        let card = |params: Value| {
+            json!({
+                "ticket":"t1","operation":"storage.transfer.start",
+                "call":{"function":{"name":"call_capability","arguments":json!({
+                    "id":"storage.transfer.start","arguments":params
+                }).to_string()}}
+            })
+        };
+        let removed = approval_view(
+            &rows,
+            &card(json!({"location":{"source":format!("peer/{}", "b".repeat(64)),"path":"/gone"}})),
+        )
+        .unwrap();
+        assert_eq!(removed["operation"], "storage.transfer.start");
+        assert_eq!(removed["device"], "Server");
+        assert_eq!(removed["devices"], json!(["Server"]));
+
+        let copied = approval_view(
+            &rows,
+            &card(json!({
+                "source":{"source":format!("peer/{}", "b".repeat(64)),"path":"/a"},
+                "destination":{"source":format!("peer/{}", "a".repeat(64)),"path":"/b"}
+            })),
+        )
+        .unwrap();
+        assert_eq!(copied["devices"], json!(["Server", "Phone"]));
+        assert_eq!(copied["device"], "Server 到 Phone");
+
+        let local_target = approval_view(
+            &rows,
+            &card(json!({"location":{"source":"local","path":"/x"}})),
+        )
+        .unwrap();
+        assert_eq!(local_target["device"], "Desk");
+
+        let unknown = approval_view(&rows, &card(json!({"command":"echo hi"}))).unwrap();
+        assert!(unknown["device"].is_null());
+        assert_eq!(unknown["devices"], json!([]));
     }
 
     #[test]
@@ -909,21 +1250,21 @@ mod tests {
             .collect::<Vec<_>>();
         let view = json!({"id":"s".repeat(32),"version":3,"state":"Completed","error":null,
             "draft":"","events":events,"approval":null,"waits":[],"uncertain":null,"budget":{}});
-        let out = phone_view(&rows, &"s".repeat(32), 0, view).unwrap();
+        let out = phone_view(&rows, &"s".repeat(32), 0, None, view).unwrap();
         assert!(serde_json::to_vec(&out).unwrap().len() <= PHONE_RESPONSE_LIMIT);
         assert_eq!(out["earlier"], true);
         assert_eq!(out["after"], 80);
         let kept = out["events"].as_array().unwrap();
         assert!(!kept.is_empty());
         assert_eq!(kept.last().unwrap()["seq"], 80);
-        // An oversized non-text payload is dropped before the response can exceed the limit.
+        // Internal payload fields never reach the phone.
         let big = json!({"id":"s".repeat(32),"version":4,"state":"Completed","error":null,
-            "draft":"","events":[{"seq":1,"kind":"tool","text":"ok","receipt":{"stdout":"y".repeat(2 * EVENT_BODY_LIMIT)}}],
+            "draft":"","events":[{"seq":1,"kind":"tool","text":"ok","receipt":{"stdout":"y".repeat(2 * EVENT_TEXT_LIMIT)}}],
             "approval":null,"waits":[],"uncertain":null,"budget":{}});
-        let out = phone_view(&rows, &"s".repeat(32), 0, big).unwrap();
+        let out = phone_view(&rows, &"s".repeat(32), 0, None, big).unwrap();
         assert_eq!(out["events"][0]["seq"], 1);
         assert_eq!(out["events"][0]["text"], "ok");
-        assert_eq!(out["events"][0]["truncated"], true);
         assert!(out["events"][0].get("receipt").is_none());
+        assert!(out["events"][0].get("truncated").is_none());
     }
 }

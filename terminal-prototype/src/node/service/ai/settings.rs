@@ -461,17 +461,19 @@ impl Settings {
         let member = v["member"].as_str().context("缺少手机成员标识。")?;
         let allow = v["allow"].as_bool().context("请指定是否允许手机使用中控。")?;
         ensure!(weviar_core::identity::hex_id(member, 96), "手机成员标识无效。");
-        let mut changed = false;
+        let members = crate::node::mesh::active(state)?;
+        let eligible = |key: &str| {
+            members.iter().any(|p| {
+                super::delegate::identity(p) == key
+                    && p.native_access.is_some()
+                    && p.ssh_access.is_none()
+            })
+        };
+        let before = self.phones.len();
+        self.phones.retain(|key| eligible(key));
+        let mut changed = self.phones.len() != before;
         if allow {
-            let members = crate::node::mesh::active(state)?;
-            ensure!(
-                members.iter().any(|p| {
-                    super::delegate::identity(p) == member
-                        && p.native_access.is_some()
-                        && p.ssh_access.is_none()
-                }),
-                "只能授权仍在织域内、启用原生接入且没有 SSH 账户的手机。"
-            );
+            ensure!(eligible(member), "只能授权仍在织域内、启用原生接入且没有 SSH 账户的手机。");
             if !self.phones.iter().any(|key| key == member) {
                 ensure!(self.phones.len() < 64, "授权手机数量已达上限。");
                 self.phones.push(member.to_owned());
@@ -699,6 +701,31 @@ mod tests {
             .set_phone(state, &path, &json!({"member":key,"allow":true}))
             .unwrap();
         assert_eq!(settings.revision, revision);
+    }
+
+    #[test]
+    fn phone_switch_prunes_entries_no_longer_in_roster() {
+        let (temp, _, phone, _) = mesh_with_phone();
+        let state = temp.path();
+        let path = state.join("ai/settings.json");
+        let key = super::super::delegate::identity(&phone);
+        let stale = "ab".repeat(48);
+        let mut settings = Settings {
+            revision: "r1".into(),
+            phones: vec![stale.clone(), key.clone()],
+            ..Settings::default()
+        };
+        save_settings(state, &settings);
+        let runtime = settings.runtime_revision().to_owned();
+        settings
+            .set_phone(state, &path, &json!({"member":key,"allow":true}))
+            .unwrap();
+        assert_eq!(settings.phones, vec![key.clone()]);
+        assert_eq!(settings.runtime_revision(), runtime);
+        assert_ne!(settings.revision, "r1");
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.phones, vec![key]);
+        assert_eq!(saved.runtime_revision(), runtime);
     }
 
     struct ApprovalHost {

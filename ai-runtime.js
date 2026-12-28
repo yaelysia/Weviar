@@ -1250,9 +1250,13 @@ const weviarAiSettings = (() => {
             control.setAttribute('aria-checked', String(Boolean(member.allowed)));
             control.setAttribute('aria-label', '允许「' + label + '」使用中控');
             control.addEventListener('click', () => togglePhone(member, control));
-            return make('div', 'row', make('div', 'grow', WeviarUI.dev(member.device, label)),
+            const states = [
                 WeviarUI.state(member.online ? '在线' : '离线', member.online ? 'good' : 'none'),
-                WeviarUI.state(member.notify ? '支持通知' : '手机应用需要更新', member.notify ? 'good' : 'warn'), control);
+                member.notify === true ? WeviarUI.state('支持通知', 'good')
+                    : member.notify === false ? WeviarUI.state('手机应用需要更新', 'warn')
+                        : member.online ? WeviarUI.state('状态未知', 'none') : null,
+            ].filter(Boolean);
+            return make('div', 'row', make('div', 'grow', WeviarUI.dev(member.device, label)), ...states, control);
         }) : [create('p', '没有可授权的手机。先在「织域成员」里加入启用原生接入的手机。', 'sub')]));
     }
     async function togglePhone(member, control) {
