@@ -708,7 +708,7 @@ pub fn run(
                     let resolved = req["project_roots"][string(dir, "id")?]["resolved"]
                         .as_str().map(std::path::PathBuf::from)
                         .or_else(|| dunce::canonicalize(registered).ok())
-                        .unwrap_or_else(|_| Path::new(registered).to_owned());
+                        .unwrap_or_else(|| Path::new(registered).to_owned());
                     if seen.insert(resolved) {
                         roots.push(cli_path(&cmd, registered)?);
                     }
