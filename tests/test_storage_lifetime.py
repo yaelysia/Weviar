@@ -25,6 +25,21 @@ until = partial(wait_for, seconds=6, interval=.03)
 
 
 class LifetimeTest(unittest.TestCase):
+    def test_finished_writer_releases_update_without_probing_a_recycled_pid(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            (folder / 'cancel').touch()
+            write_json(folder / 'writer-fixture.json', dict(stage='finished', lease='writer-fixture.lease',
+                                                          identity={'pid': 123, 'birth': 'old'}))
+            row = dict(phase='running', lifecycle='unknown', lifecycle_error='access denied')
+            with mock.patch.object(lifetime, 'identity', side_effect=PermissionError()) as probe:
+                with mock.patch.object(lifetime, 'lease_busy', return_value=True):
+                    self.assertTrue(lifetime.recover(folder, row))
+                self.assertFalse(lifetime.recover(folder, row))
+                probe.assert_not_called()
+            self.assertEqual(row['lifecycle'], 'finished')
+            self.assertNotIn('lifecycle_error', row)
+
     def test_partial_go_never_runs_target(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)

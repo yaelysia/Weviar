@@ -278,6 +278,11 @@ def recover(folder, row):
             if not isinstance(lease, str) or '/' in lease or '\\' in lease or lease == '..':
                 raise ValueError('复制租约无效')
             busy = lease_busy(folder / lease)
+            # close() already waited for this writer. Its old PID may have
+            # been reused by a protected process, but the lease still matters.
+            if record.get('stage') == 'finished':
+                active |= busy
+                continue
             expected = record.get('identity') or {}
             live = same(expected, identity(expected['pid'])) if 'pid' in expected else False
             active |= busy or live

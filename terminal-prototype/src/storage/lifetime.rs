@@ -370,6 +370,10 @@ pub(super) fn recover(folder: &Path, row: &mut Value) -> Result<bool> {
             let mut record=crate::node::json_file(&entry.path())?;
             let lease=record["lease"].as_str().filter(|s|!s.contains(['/', '\\']) && *s!=".." ).context("复制租约无效。")?;
             let busy=lease_busy(&folder.join(lease))?;
+            // Writer::drop records completion only after reaping the group.
+            // A recycled PID may now be inaccessible (e.g. vmmemWSL). Keep
+            // checking the inherited lease, but never probe or signal that PID.
+            if record["stage"] == "finished" { return Ok(busy); }
             let expected=&record["identity"];
             let pid=expected["pid"].as_u64().and_then(|n|u32::try_from(n).ok());
             let live=pid.map(identity).transpose()?.flatten().is_some_and(|v|matches(expected,&v));
@@ -448,6 +452,28 @@ pub(super) fn legacy(folder: &Path, row: &mut Value) -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+#[test]
+fn finished_writer_only_keeps_the_transfer_busy_while_its_lease_is_held() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path();
+    let receipt = folder.join("writer-fixture.json");
+    let mut row = json!({});
+    // Use a live PID to make any stale PID check observable, without signals.
+    let mut writer = json!({"stage":"armed","lease":"writer-fixture.lease",
+        "identity":identity(std::process::id())?.unwrap()});
+    persist(&receipt, &writer)?;
+    assert!(recover(folder, &mut row)?);
+    let lease = log_file(&folder.join("writer-fixture.lease"))?;
+    #[cfg(unix)] lease.lock()?;
+    writer["stage"] = json!("finished");
+    persist(&receipt, &writer)?;
+    assert!(recover(folder, &mut row)?);
+    drop(lease);
+    assert!(!recover(folder, &mut row)?);
+    assert_eq!(row["lifecycle"], "finished");
+    Ok(())
 }
 
 #[cfg(all(test,windows))]
