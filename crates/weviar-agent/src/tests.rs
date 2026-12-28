@@ -3748,9 +3748,11 @@ fn poll_versions_and_pages_do_not_hide_old_open_sessions() -> Result<()> {
     let request = |req: Value| rt.request(&req, Arc::new(Dummy), Value::Null);
     let first = request(json!({"op":"get","session":"a","after":9999}))?;
     assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["title"], s["title"]);
     let poll = json!({"op":"get","session":"a","after":10000,"known_version":first["version"]});
     let same = request(poll.clone())?;
     assert_eq!(same["same"], true);
+    assert_eq!(same["title"], s["title"]);
     assert!(same.to_string().len() < 200);
     s["state"] = json!("Paused");
     rt.lock()?.save(&s)?;

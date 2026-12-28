@@ -287,6 +287,11 @@ impl Inner {
             .query_row([id], |r| r.get(0))
             .context("未找到会话")
     }
+    fn version_title(&self, id: &str) -> Result<(i64, String)> {
+        self.db.prepare_cached("SELECT version,title FROM session_list WHERE id=?")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .context("未找到会话")
+    }
     // Mutations append to the journal. Keep its immutable prefix in SQLite
     // instead of rebuilding thousands of Value maps under the runtime lock.
     // Repairing a legacy closing answer and reading a trace need the full log.
@@ -619,10 +624,10 @@ impl Runtime {
             return continuity::manage(&inner.db, &config, host.as_ref(), req);
         }
         if op == "get" {
-            let version = inner.version(&id)?;
+            let (version, title) = inner.version_title(&id)?;
             let draft = inner.jobs.get(&id).map(|j|budget::preview(&j.draft)).unwrap_or("");
             if req["known_version"] == version {
-                return Ok(json!({"id":id,"version":version,"same":true,"draft":draft}));
+                return Ok(json!({"id":id,"version":version,"same":true,"title":title,"draft":draft}));
             }
             let draft = draft.to_owned();
             let after = req["after"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
@@ -636,7 +641,7 @@ impl Runtime {
             drop(inner);
             let (mut s, after) = panel_page(body, index, after)?;
             let waits = s["waits"].as_array().map(Vec::as_slice).unwrap_or_default();
-            let mut view = json!({"id":id, "after":after, "version":version, "state":s["state"], "error":s["error"],
+            let mut view = json!({"id":id, "after":after, "version":version, "title":title, "state":s["state"], "error":s["error"],
                 "approval":s["approval"], "waits":waits, "uncertain":s["inflight"], "budget":budget::report(&s),
                 "activity":s["activity"], "ongoing":trace::ongoing(host.as_ref(), &s), "route":s["route"], "draft":draft});
             view["events"] = s["events"].take();

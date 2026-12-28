@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -15,10 +16,17 @@ import android.os.Looper
 import android.provider.Settings as AndroidSettings
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.view.Gravity
 import android.view.View
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -34,7 +42,7 @@ class AssistantActivity : Activity() {
         val ok: Boolean get() = code.isEmpty()
     }
     private data class ComputerStatus(val state: String, val message: String)
-    private data class EventRow(val wrapper: LinearLayout, val divider: View?)
+    private data class EventRow(val wrapper: LinearLayout)
 
     private lateinit var ui: UiKit
     private lateinit var scroll: ScrollView
@@ -43,7 +51,8 @@ class AssistantActivity : Activity() {
     private lateinit var listSection: LinearLayout
     private lateinit var listPendingSection: LinearLayout
     private lateinit var sessionSection: LinearLayout
-    private lateinit var sessionTitleView: TextView
+    private lateinit var pageTitle: TextView
+    private var pageSubtitle: TextView? = null
     private lateinit var earlierView: TextView
     private lateinit var eventsCard: LinearLayout
     private lateinit var draftCard: LinearLayout
@@ -74,7 +83,8 @@ class AssistantActivity : Activity() {
     private var listError: String? = null
     private var loadedEarlier = false
     private var events: MutableList<JSONObject> = mutableListOf()
-    private val eventRows = mutableListOf<EventRow>()
+    private val eventRows = mutableListOf<EventRow?>()
+    private var localName = ""
     private var eventsEarlier = false
     private var eventsOverflow = false
     private var view: JSONObject? = null
@@ -103,6 +113,8 @@ class AssistantActivity : Activity() {
     private var pendingScrollToBottom = false
     private var chooserDialog: Dialog? = null
     private var chooserBody: LinearLayout? = null
+    private var backCallback: OnBackInvokedCallback? = null
+    private var recreating = false
 
     private var computerRenderKey = ""
     private var listRenderKey = ""
@@ -110,7 +122,8 @@ class AssistantActivity : Activity() {
     private var waitsRenderKey = ""
     private var approvalRenderKey = ""
     private var statusRenderKey = ""
-    private var titleShown = ""
+    private var pageTitleShown = ""
+    private var pageSubtitleShown = ""
     private var earlierShown = ""
     private var draftShown = ""
 
@@ -160,12 +173,13 @@ class AssistantActivity : Activity() {
         }
         val screen = ui.screen("中控", "在手机上使用电脑中控", onRefresh = { refreshAll() }, onBack = { goBack() })
         scroll = screen.scroll
+        pageTitle = screen.title
+        pageSubtitle = screen.subtitle
         dynamic = ui.column()
         computerSection = ui.column()
         listSection = ui.column().apply { visibility = View.GONE }
         listPendingSection = ui.column().apply { visibility = View.GONE }
         sessionSection = ui.column().apply { visibility = View.GONE }
-        sessionTitleView = ui.sectionTitle("会话")
         earlierView = ui.text("", 13f, ui.colors.secondary).apply { visibility = View.GONE }
         eventsCard = ui.card(12).apply { visibility = View.GONE }
         draftCard = ui.card(12).apply { visibility = View.GONE }
@@ -176,7 +190,6 @@ class AssistantActivity : Activity() {
         approvalSection = ui.column()
         statusSection = ui.column()
 
-        sessionSection.addView(sessionTitleView)
         sessionSection.addView(earlierView)
         sessionSection.addView(eventsCard, topMargin(8))
         sessionSection.addView(draftCard, topMargin(8))
@@ -195,10 +208,10 @@ class AssistantActivity : Activity() {
         input = EditText(this).apply {
             setTextColor(ui.colors.text)
             setHintTextColor(ui.colors.muted)
-            hint = "给中控发消息"
+            hint = "开始新的中控会话"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 2
-            maxLines = 6
+            minLines = 1
+            maxLines = 5
             gravity = Gravity.TOP
             setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
             background = ui.rounded(ui.colors.background, 12, ui.colors.line)
@@ -213,14 +226,35 @@ class AssistantActivity : Activity() {
                 updateInputState()
             }
         })
-        inputCard.addView(input)
+        val inputRow = ui.row()
+        input.layoutParams = LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        inputRow.addView(input)
         sendButton = ui.button("发送", primary = true) { submitInput() }
-        inputCard.addView(sendButton, topMargin(10))
-        screen.body.addView(inputCard, topMargin(12))
+        inputRow.addView(sendButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = ui.dp(8) })
+        inputCard.addView(inputRow)
+        screen.root.addView(inputCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            marginStart = ui.dp(12)
+            marginEnd = ui.dp(12)
+            topMargin = ui.dp(8)
+            bottomMargin = ui.dp(8)
+        })
 
         AndroidNavigation.setContent(this, "assistant", screen.root)
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback = OnBackInvokedCallback { goBack() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback!!,
+            )
+        }
         if (selected != null) loadDraftFor(selected!!.key, currentSession)
-        updatePresence()
         render()
     }
 
@@ -313,8 +347,13 @@ class AssistantActivity : Activity() {
 
     private fun updatePresence() {
         val computer = selected
-        if (!visible || computer == null) AssistantPresence.update(false, "", "")
-        else AssistantPresence.update(true, computer.key, currentSession.orEmpty())
+        val nextVisible = visible && computer != null
+        val leaving = AssistantPresence.update(
+            nextVisible,
+            if (nextVisible) computer!!.key else "",
+            if (nextVisible) currentSession.orEmpty() else "",
+        )
+        if (leaving != null) notifier.flushSuppressed(leaving.computer, leaving.session)
     }
 
     private fun saveDraftNow(immediate: Boolean) {
@@ -346,6 +385,8 @@ class AssistantActivity : Activity() {
         val computer = selected
         val available = computer != null && statusFor(computer).state == "available"
         inputCard.visibility = if (available) View.VISIBLE else View.GONE
+        val hintText = if (currentSession != null) "继续对话" else "开始新的中控会话"
+        if (input.hint?.toString() != hintText) input.hint = hintText
         val editable = available && actionBusy == null && decisionPending == null
         input.isEnabled = editable
         val hasText = input.text.toString().trim().isNotEmpty()
@@ -359,9 +400,13 @@ class AssistantActivity : Activity() {
         scroll.post { if (!isFinishing && !isDestroyed) scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
-    private fun sessionTitle(session: String): String =
-        sessions.find { optionalText(it, "id") == session }
-            ?.let { optionalText(it, "title") }?.takeIf { it.isNotBlank() } ?: "会话"
+    private fun sessionTitle(session: String): String {
+        val fromView = view?.takeIf { optionalText(it, "id") == session }
+            ?.let { optionalText(it, "title") }.orEmpty()
+        val fromList = sessions.find { optionalText(it, "id") == session }
+            ?.let { optionalText(it, "title") }.orEmpty()
+        return fromView.ifBlank { fromList }.ifBlank { if (view == null) "读取中…" else "会话" }
+    }
 
     private fun pendingForSelected(): AssistantPending? = selected?.let { store.pending(it.key) }
 
@@ -390,42 +435,106 @@ class AssistantActivity : Activity() {
         }
     }
 
-    private fun eventView(event: JSONObject): TextView {
-        val kind = optionalText(event, "kind")
+    private fun eventBody(event: JSONObject): String {
         val text = optionalText(event, "text")
         val note = optionalText(event, "note")
-        val body = buildString {
+        return buildString {
             if (note.isNotBlank()) append(note).append('\n')
             append(text)
             if (event.optBoolean("truncated")) append("\n（内容已截断）")
         }
-        val color = when (kind) {
-            "user" -> ui.colors.accent
-            "assistant" -> ui.colors.text
-            else -> ui.colors.secondary
-        }
-        val size = if (kind == "assistant" || kind == "user") 15f else 13f
-        return ui.text(body, size, color).apply { setTextIsSelectable(true) }
     }
 
-    private fun appendEventRow(event: JSONObject) {
+    private fun isOwnPhoneMessage(event: JSONObject): Boolean {
+        if (optionalText(event, "kind") != "status") return false
+        val name = localName.trim()
+        if (name.isEmpty()) return false
+        return optionalText(event, "text").trim() == "由手机「$name」发来消息"
+    }
+
+    private fun assistantMarkdownText(event: JSONObject): CharSequence {
+        val text = optionalText(event, "text")
+        val note = optionalText(event, "note")
+        val parsed = assistantMarkdown(text)
+        val prefix = if (note.isNotBlank()) "$note\n" else ""
+        val suffix = if (event.optBoolean("truncated")) "\n（内容已截断）" else ""
+        val full = prefix + parsed.text + suffix
+        if (parsed.spans.isEmpty()) return full
+        return try {
+            val spannable = SpannableString(full)
+            val shift = prefix.length
+            for (span in parsed.spans) {
+                val start = (shift + span.start).coerceIn(0, full.length)
+                val end = (shift + span.end).coerceIn(start, full.length)
+                if (start >= end) continue
+                when (span.style) {
+                    AssistantMarkdownStyle.Bold, AssistantMarkdownStyle.Heading ->
+                        spannable.setSpan(
+                            StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    AssistantMarkdownStyle.InlineCode, AssistantMarkdownStyle.CodeBlock -> {
+                        spannable.setSpan(
+                            TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                        spannable.setSpan(
+                            BackgroundColorSpan(ui.colors.soft), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                }
+            }
+            spannable
+        } catch (_: Exception) {
+            full
+        }
+    }
+
+    private fun appendEventRow(event: JSONObject): EventRow? {
+        if (isOwnPhoneMessage(event)) return null
+        val kind = optionalText(event, "kind")
         val wrapper = ui.column()
-        val divider = if (eventRows.isNotEmpty()) ui.divider() else null
-        if (divider != null) wrapper.addView(divider)
-        wrapper.addView(eventView(event), topMargin(if (eventRows.isEmpty()) 0 else 10))
-        eventsCard.addView(wrapper)
-        eventRows.add(EventRow(wrapper, divider))
+        when (kind) {
+            "user" -> {
+                val bubble = ui.text(eventBody(event), 15f, ui.colors.text).apply {
+                    setTextIsSelectable(true)
+                    background = ui.rounded(ui.colors.soft, 14)
+                    setPadding(ui.dp(12), ui.dp(9), ui.dp(12), ui.dp(9))
+                    maxWidth = (resources.displayMetrics.widthPixels * 0.85f).toInt()
+                }
+                bubble.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { gravity = Gravity.END }
+                wrapper.addView(bubble)
+            }
+            "assistant" -> wrapper.addView(ui.text("", 15f, ui.colors.text).apply {
+                setTextIsSelectable(true)
+                text = assistantMarkdownText(event)
+            })
+            else -> wrapper.addView(ui.text(eventBody(event), 13f, ui.colors.secondary).apply {
+                setTextIsSelectable(true)
+            })
+        }
+        val first = eventsCard.childCount == 0
+        eventsCard.addView(wrapper, if (first) topMargin(0) else topMargin(if (kind == "user" || kind == "assistant") 10 else 6))
         eventsCard.visibility = View.VISIBLE
+        return EventRow(wrapper)
+    }
+
+    private fun rebuildEventRows() {
+        if (!::eventsCard.isInitialized) return
+        eventRows.clear()
+        eventsCard.removeAllViews()
+        for (event in events) eventRows.add(appendEventRow(event))
+        eventsCard.visibility = if (eventRows.any { it != null }) View.VISIBLE else View.GONE
     }
 
     private fun trimEvents() {
         while (events.size > 200) {
             events.removeAt(0)
             val row = eventRows.removeAt(0)
-            eventsCard.removeView(row.wrapper)
+            if (row != null) eventsCard.removeView(row.wrapper)
             eventsOverflow = true
         }
-        if (eventRows.isNotEmpty()) eventRows[0].divider?.visibility = View.GONE
     }
 
     private fun applyEvents(result: JSONObject, reset: Boolean) {
@@ -443,7 +552,7 @@ class AssistantActivity : Activity() {
             for (index in 0 until incoming.length()) {
                 val event = incoming.optJSONObject(index) ?: continue
                 events.add(event)
-                appendEventRow(event)
+                eventRows.add(appendEventRow(event))
             }
         }
         trimEvents()
@@ -870,12 +979,7 @@ class AssistantActivity : Activity() {
         }
     }
 
-    private fun renderSessionSections(session: String) {
-        val title = sessionTitle(session)
-        if (titleShown != title) {
-            titleShown = title
-            sessionTitleView.text = title
-        }
+    private fun renderSessionSections() {
         updateEarlierView()
         updateDraftView()
         renderPendingSection(pendingSection, pendingForSelected(), true)
@@ -885,16 +989,35 @@ class AssistantActivity : Activity() {
         renderStatus(form)
     }
 
+    private fun updatePageHeader(showSession: Boolean, computer: AssistantComputer?, session: String?) {
+        val title = if (showSession && session != null) sessionTitle(session) else "中控"
+        val subtitle = if (showSession && computer != null && session != null) {
+            val state = optionalText(view, "state")
+            val status = if (view == null || state.isBlank()) "读取中…" else assistantStateLabel(state)
+            "${computer.name.ifBlank { computer.endpoint.take(10) }} · $status"
+        } else "在手机上使用电脑中控"
+        if (pageTitleShown != title) {
+            pageTitleShown = title
+            pageTitle.text = title
+        }
+        if (pageSubtitleShown != subtitle) {
+            pageSubtitleShown = subtitle
+            pageSubtitle?.text = subtitle
+        }
+    }
+
     private fun render(wasAtBottom: Boolean? = null) {
         if (isFinishing || isDestroyed || !::dynamic.isInitialized) return
         val atBottom = wasAtBottom ?: isScrollAtBottom()
-        updateInputState()
-        renderComputerSection()
         val computer = selected
         val available = computer != null && statusFor(computer).state == "available"
         val session = currentSession
         val showSession = available && session != null
         val showList = available && session == null
+        updateInputState()
+        computerSection.visibility = if (showSession) View.GONE else View.VISIBLE
+        if (!showSession) renderComputerSection()
+        updatePageHeader(showSession, computer, session)
         listSection.visibility = if (showList) View.VISIBLE else View.GONE
         listPendingSection.visibility = if (showList) View.VISIBLE else View.GONE
         sessionSection.visibility = if (showSession) View.VISIBLE else View.GONE
@@ -903,7 +1026,7 @@ class AssistantActivity : Activity() {
             renderPendingSection(listPendingSection, store.pending(computer.key), false)
         }
         if (showSession && session != null) {
-            renderSessionSections(session)
+            renderSessionSections()
         }
         val force = pendingScrollToBottom && showSession && (view != null || events.isNotEmpty())
         if (force) pendingScrollToBottom = false
@@ -1052,8 +1175,8 @@ class AssistantActivity : Activity() {
             clearViewState()
             pendingScrollToBottom = true
         }
-        loadDraftFor(computer.key, currentSession)
         updatePresence()
+        loadDraftFor(computer.key, currentSession)
         main.removeCallbacks(pollTask)
         render()
         if (visible && service != null) {
@@ -1074,10 +1197,10 @@ class AssistantActivity : Activity() {
         }
         saveDraftNow(false)
         currentSession = id
+        updatePresence()
         clearViewState()
         pendingScrollToBottom = true
         loadDraftFor(computer.key, id)
-        updatePresence()
         main.removeCallbacks(pollTask)
         render()
         if (visible && service != null && statusFor(computer).state == "available") startSelectedWork()
@@ -1091,9 +1214,9 @@ class AssistantActivity : Activity() {
         }
         saveDraftNow(false)
         currentSession = null
+        updatePresence()
         clearViewState()
         loadDraftFor(computer.key, null)
-        updatePresence()
         main.removeCallbacks(pollTask)
         render()
         if (visible && service != null && statusFor(computer).state == "available") startSelectedWork()
@@ -1102,6 +1225,11 @@ class AssistantActivity : Activity() {
     private fun goBack() {
         if (currentSession != null) closeSession() else finish()
     }
+
+    @Deprecated("Compatibility with Android 12 and earlier")
+    override fun onBackPressed() { goBack() }
+
+    private fun isRecreatingPage(): Boolean = isChangingConfigurations || recreating
 
     private fun startSelectedWork() {
         val computer = selected ?: return
@@ -1537,7 +1665,13 @@ class AssistantActivity : Activity() {
     private fun renderSnapshot(state: JSONObject) {
         if (isFinishing || isDestroyed) return
         snapshot = state
-        val localEndpoint = optionalText(state.optJSONObject("profile"), "endpoint")
+        val profile = state.optJSONObject("profile")
+        val nextLocalName = optionalText(profile, "name").trim()
+        if (nextLocalName != localName) {
+            localName = nextLocalName
+            rebuildEventRows()
+        }
+        val localEndpoint = optionalText(profile, "endpoint")
         val roster = state.optJSONArray("members") ?: JSONArray()
         val candidates = mutableListOf<AssistantComputer>()
         for (index in 0 until roster.length()) {
@@ -1634,6 +1768,7 @@ class AssistantActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (UiKit.isDark(this) != darkTheme) {
+            recreating = true
             recreate()
             return
         }
@@ -1651,14 +1786,14 @@ class AssistantActivity : Activity() {
         visible = false
         main.removeCallbacks(pollTask)
         saveDraftNow(true)
-        updatePresence()
+        if (!isRecreatingPage()) updatePresence()
         super.onPause()
     }
 
     override fun onStop() {
         main.removeCallbacks(pollTask)
         saveDraftNow(true)
-        updatePresence()
+        if (!isRecreatingPage()) updatePresence()
         chooserDialog?.dismiss()
         chooserDialog = null
         chooserBody = null
@@ -1677,6 +1812,9 @@ class AssistantActivity : Activity() {
     override fun onDestroy() {
         main.removeCallbacks(pollTask)
         chooserDialog?.dismiss()
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+        }
         super.onDestroy()
     }
 }

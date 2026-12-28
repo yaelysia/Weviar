@@ -12,18 +12,28 @@ import android.os.Build
 import org.json.JSONObject
 import org.weviar.core.PlatformAssistant
 
+internal data class AssistantPresenceLeave(val computer: String, val session: String)
+
 /** The page currently showing a session suppresses its system notification. */
 internal object AssistantPresence {
+    internal val lock = Any()
     private data class State(val visible: Boolean, val computer: String, val session: String)
-    @Volatile private var state = State(false, "", "")
+    private var state = State(false, "", "")
 
-    fun update(visible: Boolean, computer: String, session: String) {
+    /** Updates the visible page and returns the ended context, if a visible session ended. */
+    fun update(visible: Boolean, computer: String, session: String): AssistantPresenceLeave? = synchronized(lock) {
+        val previous = state
         state = State(visible, computer, session)
+        if (previous.visible && (!visible || previous.computer != computer || previous.session != session)) {
+            AssistantPresenceLeave(previous.computer, previous.session)
+        } else {
+            null
+        }
     }
 
-    fun matches(computer: String, session: String): Boolean {
+    fun matches(computer: String, session: String): Boolean = synchronized(lock) {
         val current = state
-        return current.visible && current.computer == computer && current.session == session
+        current.visible && current.computer == computer && current.session == session
     }
 }
 
@@ -39,6 +49,28 @@ internal class AssistantNotifier(context: Context) {
         private const val PREFERENCES = "weviar_assistant_notices"
         private const val MAX_RECORDS = 200
         private const val RECORD_TTL_MS = 48 * 60 * 60 * 1000L
+
+        private data class SuppressedNotice(
+            val noticeKey: String,
+            val computerKey: String,
+            val endpoint: String,
+            val member: String,
+            val incarnation: String,
+            val session: String,
+            val noticeId: String,
+            val kind: String,
+            val title: String,
+            val summary: String,
+            val receivedAt: Long,
+        )
+
+        private val suppressed = mutableListOf<SuppressedNotice>()
+
+        private fun rememberSuppressedLocked(item: SuppressedNotice) {
+            if (suppressed.any { it.noticeKey == item.noticeKey }) return
+            suppressed.add(item)
+            while (suppressed.size > ASSISTANT_DEFERRED_LIMIT) suppressed.removeAt(0)
+        }
 
         fun register(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -126,26 +158,44 @@ internal class AssistantNotifier(context: Context) {
         val noticeId = operation.optString("id")
         val noticeKey = assistantNoticeKey(computerKey, noticeId)
         val now = System.currentTimeMillis()
-        if (AssistantPresence.matches(computerKey, session)) {
-            synchronized(AssistantNotifier::class.java) {
+        val suppressedWhileVisible = synchronized(AssistantPresence.lock) {
+            if (!AssistantPresence.matches(computerKey, session)) {
+                false
+            } else {
                 val records = stored()
                 val cleaned = cleanup(records, now)
                 val removed = records.has(noticeKey)
                 records.remove(noticeKey)
                 if (cleaned || removed) save(records)
+                rememberSuppressedLocked(SuppressedNotice(
+                    noticeKey = noticeKey,
+                    computerKey = computerKey,
+                    endpoint = endpoint,
+                    member = memberId,
+                    incarnation = incarnation,
+                    session = session,
+                    noticeId = noticeId,
+                    kind = operation.optString("kind"),
+                    title = operation.optString("title"),
+                    summary = operation.optString("summary"),
+                    receivedAt = now,
+                ))
+                true
             }
+        }
+        if (suppressedWhileVisible) {
             manager.cancel(noticeKey, NOTIFICATION_ID)
             return true to null
         }
         val reason = disabledReason()
         if (reason.isNotEmpty()) {
-            synchronized(AssistantNotifier::class.java) {
+            synchronized(AssistantPresence.lock) {
                 val records = stored()
                 if (cleanup(records, now)) save(records)
             }
             return false to reason
         }
-        synchronized(AssistantNotifier::class.java) {
+        synchronized(AssistantPresence.lock) {
             val records = stored()
             val cleaned = cleanup(records, now)
             val activeKeys = records.keys().asSequence().associateWith { "shown" }
@@ -189,9 +239,38 @@ internal class AssistantNotifier(context: Context) {
         return true to null
     }
 
+    /** Replay notices suppressed only because their session was visible on screen. */
+    fun flushSuppressed(computerKey: String, session: String, now: Long = System.currentTimeMillis()) {
+        synchronized(AssistantPresence.lock) {
+            val leaving = suppressed.filter { it.computerKey == computerKey && it.session == session }
+            if (leaving.isEmpty()) return
+            val selected = assistantSelectDeferredNotices(
+                leaving.map { AssistantDeferredNotice(it.noticeKey, it.kind, it.receivedAt) },
+                now,
+            ).map { it.key }.toSet()
+            val replay = leaving.filter { it.noticeKey in selected }
+            suppressed.removeAll { it.computerKey == computerKey && it.session == session }
+            for (item in replay) {
+                val request = JSONObject().put("member", JSONObject()
+                    .put("endpoint", item.endpoint)
+                    .put("member", item.member)
+                    .put("incarnation", item.incarnation))
+                val operation = JSONObject()
+                    .put("method", "assistant.notify")
+                    .put("id", item.noticeId)
+                    .put("kind", item.kind)
+                    .put("session", item.session)
+                    .put("title", item.title)
+                    .put("summary", item.summary)
+                show(request, operation)
+            }
+        }
+    }
+
     fun withdraw(request: JSONObject, operation: JSONObject) {
         val key = assistantNoticeKey(memberKey(request), operation.optString("id"))
-        synchronized(AssistantNotifier::class.java) {
+        synchronized(AssistantPresence.lock) {
+            suppressed.removeAll { it.noticeKey == key }
             val records = stored()
             cleanup(records, System.currentTimeMillis())
             records.remove(key)
@@ -203,7 +282,10 @@ internal class AssistantNotifier(context: Context) {
     /** The user already handled this session's confirmation in the app. */
     fun cancelSession(endpoint: String, member: String, incarnation: String, session: String) {
         val computerKey = "$endpoint/$member/$incarnation"
-        synchronized(AssistantNotifier::class.java) {
+        synchronized(AssistantPresence.lock) {
+            suppressed.removeAll {
+                it.computerKey == computerKey && it.session == session && it.kind == "approval"
+            }
             val records = stored()
             val cleaned = cleanup(records, System.currentTimeMillis())
             val remove = mutableListOf<String>()

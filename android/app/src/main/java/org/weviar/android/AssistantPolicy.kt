@@ -21,6 +21,160 @@ internal data class AssistantPending(
 internal data class AssistantSessionRef(val id: String, val updated: Long)
 
 internal const val ASSISTANT_PENDING_AUTO_RETRY_MS = 2 * 60 * 1000L
+internal const val ASSISTANT_DEFERRED_LIMIT = 20
+internal const val ASSISTANT_DEFERRED_RECENT_MS = 5_000L
+
+internal data class AssistantDeferredNotice(
+    val key: String,
+    val kind: String,
+    val receivedAt: Long,
+    val handled: Boolean = false,
+    val withdrawn: Boolean = false,
+)
+
+/** Pick suppressed notices that must still be shown when the page really leaves. */
+internal fun assistantSelectDeferredNotices(
+    notices: List<AssistantDeferredNotice>,
+    nowMs: Long,
+    recentMs: Long = ASSISTANT_DEFERRED_RECENT_MS,
+): List<AssistantDeferredNotice> = notices.filter { notice ->
+    if (notice.withdrawn) return@filter false
+    if (notice.kind == "approval") !notice.handled
+    else nowMs >= notice.receivedAt && nowMs - notice.receivedAt <= recentMs
+}
+
+internal enum class AssistantMarkdownStyle { Bold, InlineCode, CodeBlock, Heading }
+
+internal data class AssistantMarkdownSpan(val start: Int, val end: Int, val style: AssistantMarkdownStyle)
+
+internal data class AssistantMarkdown(val text: String, val spans: List<AssistantMarkdownSpan>)
+
+/**
+ * Small Markdown subset for assistant replies: bold, inline code, fenced code
+ * blocks, ATX headings and unordered list bullets. Links and HTML stay literal.
+ * Output text removes only the handled markers; spans index into that text.
+ */
+internal fun assistantMarkdown(raw: String): AssistantMarkdown {
+    if (raw.isEmpty()) return AssistantMarkdown("", emptyList())
+    return try {
+        parseAssistantMarkdown(raw)
+    } catch (_: Exception) {
+        AssistantMarkdown(raw, emptyList())
+    }
+}
+
+private fun parseAssistantMarkdown(raw: String): AssistantMarkdown {
+    val out = StringBuilder(raw.length)
+    val spans = mutableListOf<AssistantMarkdownSpan>()
+    val lines = raw.split('\n')
+    var index = 0
+    var wroteLine = false
+    fun nextLine() {
+        if (wroteLine) out.append('\n')
+        wroteLine = true
+    }
+    while (index < lines.size) {
+        val line = lines[index]
+        val trimmed = line.trimStart()
+        if (trimmed.startsWith("```")) {
+            var close = index + 1
+            while (close < lines.size && !lines[close].trimStart().startsWith("```")) close++
+            if (close < lines.size) {
+                nextLine()
+                val start = out.length
+                for (offset in index + 1 until close) {
+                    if (offset > index + 1) out.append('\n')
+                    out.append(lines[offset])
+                }
+                if (out.length > start) {
+                    spans.add(AssistantMarkdownSpan(start, out.length, AssistantMarkdownStyle.CodeBlock))
+                }
+                index = close + 1
+                continue
+            }
+        }
+        nextLine()
+        val indent = line.length - trimmed.length
+        val hashes = trimmed.takeWhile { it == '#' }.length
+        if (hashes in 1..6 && trimmed.getOrNull(hashes) == ' ') {
+            val content = line.substring(indent + hashes + 1)
+            val start = out.length
+            parseInlineMarkdown(content, out, spans, allowBold = true)
+            if (out.length > start) {
+                spans.add(AssistantMarkdownSpan(start, out.length, AssistantMarkdownStyle.Heading))
+            }
+        } else if (trimmed.length >= 2 &&
+            (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') && trimmed[1] == ' ') {
+            out.append(line, 0, indent)
+            out.append("• ")
+            parseInlineMarkdown(trimmed.substring(2), out, spans, allowBold = true)
+        } else {
+            parseInlineMarkdown(line, out, spans, allowBold = true)
+        }
+        index++
+    }
+    return AssistantMarkdown(out.toString(), spans)
+}
+
+private fun parseInlineMarkdown(
+    source: String,
+    out: StringBuilder,
+    spans: MutableList<AssistantMarkdownSpan>,
+    allowBold: Boolean,
+) {
+    var index = 0
+    while (index < source.length) {
+        val ch = source[index]
+        if (ch == '`') {
+            val close = source.indexOf('`', index + 1)
+            if (close > index + 1) {
+                val start = out.length
+                out.append(source, index + 1, close)
+                if (out.length > start) {
+                    spans.add(AssistantMarkdownSpan(start, out.length, AssistantMarkdownStyle.InlineCode))
+                }
+                index = close + 1
+                continue
+            }
+            out.append(ch)
+            index++
+            continue
+        }
+        if (allowBold && ch == '*' && index + 1 < source.length && source[index + 1] == '*') {
+            val close = findBoldClose(source, index + 2)
+            if (close >= index + 3) {
+                val start = out.length
+                parseInlineMarkdown(source.substring(index + 2, close), out, spans, allowBold = false)
+                if (out.length > start) {
+                    spans.add(AssistantMarkdownSpan(start, out.length, AssistantMarkdownStyle.Bold))
+                }
+                index = close + 2
+                continue
+            }
+            out.append("**")
+            index += 2
+            continue
+        }
+        out.append(ch)
+        index++
+    }
+}
+
+private fun findBoldClose(source: String, from: Int): Int {
+    var index = from
+    while (index + 1 < source.length) {
+        if (source[index] == '`') {
+            val close = source.indexOf('`', index + 1)
+            if (close > index + 1) {
+                index = close + 1
+                continue
+            }
+        }
+        if (source[index] == '*' && source[index + 1] == '*') return index
+        index++
+    }
+    return -1
+}
 
 internal fun assistantPollInterval(state: String?): Long = when (state) {
     "Running", "WaitingModel", "WaitingTool", "Recovering" -> 1_500L

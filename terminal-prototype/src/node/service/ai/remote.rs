@@ -11,6 +11,7 @@ use weviar_core::identity::MemberRef;
 use weviar_core::rpc::{ErrorCode, RpcError};
 
 const PHONE_LIST_PAGE: usize = 50;
+const PHONE_TITLE_LIMIT: usize = 200;
 const RECENT_EVENTS: usize = 100;
 const EVENT_TEXT_LIMIT: usize = 32 * 1024;
 const PHONE_RESPONSE_LIMIT: usize = 1024 * 1024;
@@ -156,6 +157,12 @@ fn list(
     }
     let result = call_ai(node, &request)?;
     let mut rows = result["sessions"].as_array().cloned().unwrap_or_default();
+    for row in &mut rows {
+        if row.get("title").is_some() {
+            let title = phone_title(&row["title"]);
+            row["title"] = json!(title);
+        }
+    }
     let next = if rows.len() > PHONE_LIST_PAGE {
         let next = rows[PHONE_LIST_PAGE - 1]["version"].clone();
         rows.truncate(PHONE_LIST_PAGE);
@@ -175,6 +182,13 @@ fn clip_text(value: &str, limit: usize) -> (String, bool) {
         end -= 1;
     }
     (value[..end].to_owned(), true)
+}
+
+// The session list and assistant.get expose the same title bytes; new sessions
+// start with at most 50 characters (200 UTF-8 bytes), and older records are
+// clipped at the same boundary.
+fn phone_title(value: &Value) -> String {
+    clip_text(value.as_str().unwrap_or_default(), PHONE_TITLE_LIMIT).0
 }
 
 fn clip_draft(view: &mut Value, limit: usize) {
@@ -470,6 +484,7 @@ fn phone_view(
     let mut out = json!({
         "id": session,
         "version": view["version"],
+        "title": phone_title(&view["title"]),
         "state": view["state"],
         "error": error,
         "draft": draft,
@@ -569,6 +584,7 @@ fn get(
             "id": session,
             "version": view["version"],
             "same": true,
+            "title": phone_title(&view["title"]),
             "draft": view["draft"],
             "draft_truncated": view.get("draft_truncated").cloned().unwrap_or(Value::Null),
         }));
@@ -1280,6 +1296,69 @@ mod tests {
         assert_eq!(first, derived_session_id(&member, "request-one"));
         assert_ne!(first, derived_session_id(&member, "request-two"));
         assert_ne!(first, derived_session_id(&format!("{}{}", "a".repeat(64), "c".repeat(32)), "request-one"));
+    }
+
+    #[test]
+    fn phone_get_and_list_share_the_clipped_session_title() {
+        let (temp, _, phone, _) = mesh_with_phone();
+        let key = super::super::delegate::identity(&phone);
+        write_settings(temp.path(), vec![key]);
+        let session = "a".repeat(32);
+        let long_title = "长".repeat(120);
+        let db_path = temp.path().join("ai/sessions.sqlite3");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE sessions(id TEXT UNIQUE NOT NULL, body TEXT NOT NULL);")
+            .unwrap();
+        let body = json!({
+            "id": session,
+            "title": long_title,
+            "state": "Completed",
+            "messages": [{"role": "assistant", "content": "好"}],
+            "events": [{"seq": 1, "kind": "assistant", "text": "你好"}]
+        });
+        db.execute(
+            "INSERT INTO sessions(id,body) VALUES(?1,?2)",
+            rusqlite::params![session, body.to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let fixture = open_node(temp);
+        let expected_title = "长".repeat(PHONE_TITLE_LIMIT / '长'.len_utf8());
+        assert_eq!(expected_title.len(), 198);
+        let view = handle(
+            &fixture.node,
+            context(&phone, "get"),
+            AssistantOperation::Get {
+                session: session.clone(),
+                after: None,
+                known_version: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(view["title"], expected_title);
+        let same = handle(
+            &fixture.node,
+            context(&phone, "get-same"),
+            AssistantOperation::Get {
+                session: session.clone(),
+                after: None,
+                known_version: Some(view["version"].as_i64().unwrap()),
+            },
+        )
+        .unwrap();
+        assert_eq!(same["same"], true);
+        assert_eq!(same["title"], expected_title);
+        let list = handle(
+            &fixture.node,
+            context(&phone, "list"),
+            AssistantOperation::List {
+                before: None,
+                open: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(list["sessions"][0]["id"], session);
+        assert_eq!(list["sessions"][0]["title"], expected_title);
     }
 
     #[test]

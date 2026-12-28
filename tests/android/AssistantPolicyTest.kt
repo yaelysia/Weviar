@@ -64,5 +64,38 @@ fun main() {
     check(assistantFormatParams(mapOf("a\nb" to "x")) == "a\\nb\nx")
     val long = "x".repeat(5_000)
     check(assistantFormatParams(mapOf("text" to long)) == "text\n$long")
+
+    val deferredNow = 100_000L
+    check(assistantSelectDeferredNotices(emptyList(), deferredNow).isEmpty())
+    val pendingApproval = AssistantDeferredNotice("approval-1", "approval", deferredNow - 60_000L)
+    val recentCompleted = AssistantDeferredNotice("done-1", "completed", deferredNow - ASSISTANT_DEFERRED_RECENT_MS)
+    val oldCompleted = AssistantDeferredNotice("done-2", "completed", deferredNow - ASSISTANT_DEFERRED_RECENT_MS - 1L)
+    val withdrawn = AssistantDeferredNotice("done-3", "completed", deferredNow, withdrawn = true)
+    val withdrawnApproval = AssistantDeferredNotice("approval-3", "approval", deferredNow, withdrawn = true)
+    val handledApproval = AssistantDeferredNotice("approval-2", "approval", deferredNow, handled = true)
+    val picked = assistantSelectDeferredNotices(
+        listOf(pendingApproval, recentCompleted, oldCompleted, withdrawn, withdrawnApproval, handledApproval),
+        deferredNow,
+    )
+    check(picked.map { it.key } == listOf("approval-1", "done-1"))
+
+    check(assistantMarkdown("") == AssistantMarkdown("", emptyList()))
+    val unmatched = "**未闭合 `代码"
+    check(assistantMarkdown(unmatched) == AssistantMarkdown(unmatched, emptyList()))
+    val markdown = assistantMarkdown("# 标题\n- 第一项 **重点** 和 `code`\n```\n**原样**\n```")
+    check(markdown.text == "标题\n• 第一项 重点 和 code\n**原样**")
+    fun styled(result: AssistantMarkdown, style: AssistantMarkdownStyle): List<String> =
+        result.spans.filter { it.style == style }.map { result.text.substring(it.start, it.end) }
+    check(styled(markdown, AssistantMarkdownStyle.Heading) == listOf("标题"))
+    check(styled(markdown, AssistantMarkdownStyle.Bold) == listOf("重点"))
+    check(styled(markdown, AssistantMarkdownStyle.InlineCode) == listOf("code"))
+    check(styled(markdown, AssistantMarkdownStyle.CodeBlock) == listOf("**原样**"))
+    val literal = "<b>不是粗体</b> [链接](https://example.test)"
+    check(assistantMarkdown(literal) == AssistantMarkdown(literal, emptyList()))
+    val longReply = buildString { repeat(2_000) { append("**粗体** `code` ") } }
+    val parsedLong = assistantMarkdown(longReply)
+    check(parsedLong.spans.count { it.style == AssistantMarkdownStyle.Bold } == 2_000)
+    check(parsedLong.spans.count { it.style == AssistantMarkdownStyle.InlineCode } == 2_000)
+    check(parsedLong.spans.all { it.start >= 0 && it.start < it.end && it.end <= parsedLong.text.length })
     println("AssistantPolicy OK")
 }
