@@ -1,0 +1,238 @@
+//! Phone-to-desktop assistant control. Parameters are typed and bounded here;
+//! the serving node re-checks membership, enrollment and phone authorization on
+//! every call. No session, model or settings mutation logic lives in core.
+use crate::{
+    identity::MemberRef,
+    rpc::{ErrorCode, RpcError},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{future::Future, pin::Pin, sync::Arc};
+
+/// Capability announced by a phone that can receive assistant notifications.
+pub const NOTIFY_CAPABILITY: &str = "assistant.notify";
+
+fn id(value: &str) -> bool {
+    crate::storage::identifier(value)
+}
+fn invalid(message: &str) -> RpcError {
+    RpcError::before(ErrorCode::InvalidRequest, message)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "method", deny_unknown_fields)]
+pub enum AssistantOperation {
+    #[serde(rename = "assistant.status")]
+    Status {},
+    #[serde(rename = "assistant.list")]
+    List {
+        #[serde(default)]
+        before: Option<i64>,
+        #[serde(default)]
+        open: bool,
+    },
+    #[serde(rename = "assistant.get")]
+    Get {
+        session: String,
+        #[serde(default)]
+        after: Option<u64>,
+        #[serde(default)]
+        known_version: Option<i64>,
+    },
+    #[serde(rename = "assistant.send")]
+    Send {
+        #[serde(default)]
+        session: Option<String>,
+        text: String,
+    },
+    #[serde(rename = "assistant.decide")]
+    Decide {
+        session: String,
+        ticket: String,
+        allow: bool,
+    },
+    #[serde(rename = "assistant.stop")]
+    Stop { session: String },
+    #[serde(rename = "assistant.resume")]
+    Resume { session: String },
+    #[serde(rename = "assistant.answer")]
+    Answer { session: String },
+    #[serde(rename = "assistant.unwait")]
+    Unwait { session: String, ticket: String },
+}
+
+impl AssistantOperation {
+    pub fn validate(&self) -> std::result::Result<(), RpcError> {
+        match self {
+            Self::Status {} => {}
+            Self::List { before, .. } => {
+                if before.is_some_and(|value| value < 0) {
+                    return Err(invalid("会话分页位置无效。"));
+                }
+            }
+            Self::Get {
+                session,
+                after,
+                known_version,
+            } => {
+                if !id(session) {
+                    return Err(invalid("会话标识无效。"));
+                }
+                if after.is_some_and(|value| value > i64::MAX as u64)
+                    || known_version.is_some_and(|value| value < 0)
+                {
+                    return Err(invalid("会话读取位置无效。"));
+                }
+            }
+            Self::Send { session, text } => {
+                if session.as_ref().is_some_and(|value| !id(value)) {
+                    return Err(invalid("会话标识无效。"));
+                }
+                if text.trim().is_empty() || text.len() > 32_000 {
+                    return Err(invalid("请输入有效消息（最多 32000 字节）。"));
+                }
+            }
+            Self::Decide {
+                session, ticket, ..
+            } => {
+                if !id(session) || !id(ticket) {
+                    return Err(invalid("会话或确认票据无效。"));
+                }
+            }
+            Self::Stop { session }
+            | Self::Resume { session }
+            | Self::Answer { session } => {
+                if !id(session) {
+                    return Err(invalid("会话标识无效。"));
+                }
+            }
+            Self::Unwait { session, ticket } => {
+                if !id(session) || !id(ticket) {
+                    return Err(invalid("会话或等待票据无效。"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AssistantContext {
+    pub member: MemberRef,
+    pub owner_account: String,
+    pub request_id: String,
+    pub deadline_unix_ms: u64,
+}
+
+pub type AssistantFuture =
+    Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send + 'static>>;
+
+pub trait AssistantProvider: Send + Sync + 'static {
+    fn call(&self, context: AssistantContext, operation: AssistantOperation) -> AssistantFuture;
+}
+
+pub struct AssistantDispatcher {
+    provider: Arc<dyn AssistantProvider>,
+}
+
+impl AssistantDispatcher {
+    pub fn new(provider: Arc<dyn AssistantProvider>) -> Self {
+        Self { provider }
+    }
+
+    pub async fn call(
+        &self,
+        context: AssistantContext,
+        operation: AssistantOperation,
+    ) -> std::result::Result<Value, RpcError> {
+        operation.validate()?;
+        self.provider.call(context, operation).await
+    }
+}
+
+pub fn capability_entries() -> Vec<Value> {
+    [
+        ("assistant.status", true, "读取本机中控是否可用和当前模型"),
+        ("assistant.list", true, "分页读取中控会话"),
+        ("assistant.get", true, "增量读取中控会话内容"),
+        ("assistant.send", false, "向中控发送消息"),
+        ("assistant.decide", false, "确认或拒绝中控单次操作"),
+        ("assistant.stop", false, "停止中控当前轮次"),
+        ("assistant.resume", false, "恢复中控会话"),
+        ("assistant.answer", false, "根据已有结果回答"),
+        ("assistant.unwait", false, "取消中控等待"),
+    ]
+    .into_iter()
+    .map(|(id, read_only, description)| {
+        json!({"id": id, "read_only": read_only, "description": description})
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assistant_contract_rejects_unknown_fields_and_invalid_bounds() {
+        let status: AssistantOperation =
+            serde_json::from_value(json!({"method": "assistant.status"})).unwrap();
+        status.validate().unwrap();
+        let list: AssistantOperation =
+            serde_json::from_value(json!({"method": "assistant.list", "before": 12, "open": true}))
+                .unwrap();
+        list.validate().unwrap();
+        for bad in [
+            json!({"method":"assistant.status","extra":1}),
+            json!({"method":"assistant.send","text":"hello","extra":1}),
+            json!({"method":"assistant.list","before":-1}),
+            json!({"method":"assistant.get","session":"s","after":-1}),
+            json!({"method":"assistant.get","after":0}),
+            json!({"method":"assistant.send","session":"s","text":"  "}),
+            json!({"method":"assistant.send","text":"x".repeat(32_001)}),
+            json!({"method":"assistant.decide","session":"s","ticket":"","allow":true}),
+            json!({"method":"assistant.unwait","session":"s"}),
+            json!({"method":"assistant.unknown"}),
+        ] {
+            match serde_json::from_value::<AssistantOperation>(bad.clone()) {
+                Ok(operation) => assert!(operation.validate().is_err(), "{bad}"),
+                Err(_) => {}
+            }
+        }
+        let send: AssistantOperation = serde_json::from_value(
+            json!({"method":"assistant.send","text":"你好"}),
+        )
+        .unwrap();
+        send.validate().unwrap();
+        assert!(matches!(send, AssistantOperation::Send { session: None, .. }));
+        let get: AssistantOperation = serde_json::from_value(json!({
+            "method":"assistant.get","session":"0123456789abcdef0123456789abcdef",
+            "after":0,"known_version":3
+        }))
+        .unwrap();
+        get.validate().unwrap();
+    }
+
+    #[test]
+    fn capability_entries_match_the_phone_operations_only() {
+        let ids: Vec<String> = capability_entries()
+            .into_iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect();
+        for id in [
+            "assistant.status",
+            "assistant.list",
+            "assistant.get",
+            "assistant.send",
+            "assistant.decide",
+            "assistant.stop",
+            "assistant.resume",
+            "assistant.answer",
+            "assistant.unwait",
+        ] {
+            assert!(ids.iter().any(|entry| entry == id), "{id}");
+        }
+        assert!(!ids.iter().any(|entry| entry == NOTIFY_CAPABILITY));
+        assert!(!ids.iter().any(|entry| entry.contains("phones")));
+    }
+}

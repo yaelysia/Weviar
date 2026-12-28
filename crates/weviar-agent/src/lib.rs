@@ -19,7 +19,7 @@ mod http_fixture;
 #[cfg(test)]
 mod tests;
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -34,6 +34,50 @@ use std::{
 
 mod skills;
 use skills::SYSTEM;
+
+/// Phone confirmation cannot display parameters larger than this. The desktop
+/// panel still shows and confirms the same operation in full.
+pub const PHONE_APPROVAL_PARAM_LIMIT: usize = 48 * 1024;
+pub fn phone_approval_too_large(approval: &Value) -> bool {
+    let arguments = &approval["call"]["function"]["arguments"];
+    let size = match arguments {
+        Value::String(raw) => raw.len(),
+        Value::Null => 0,
+        other => serde_json::to_vec(other).map_or(usize::MAX, |bytes| bytes.len()),
+    };
+    size > PHONE_APPROVAL_PARAM_LIMIT
+}
+
+fn phone_origin(req: &Value) -> Option<&str> {
+    req.get("phone").and_then(Value::as_str).map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+fn seen_remote_request(s: &Value, request_id: &str) -> bool {
+    s["remote_request_ids"].as_array().is_some_and(|rows| {
+        rows.iter().any(|value| value.as_str() == Some(request_id))
+    })
+}
+fn remember_remote_request(s: &mut Value, request_id: &str) {
+    if !s["remote_request_ids"].is_array() {
+        s["remote_request_ids"] = json!([]);
+    }
+    let rows = s["remote_request_ids"].as_array_mut().unwrap();
+    if rows.iter().any(|value| value.as_str() == Some(request_id)) {
+        return;
+    }
+    rows.push(json!(request_id));
+    if rows.len() > 64 {
+        let overflow = rows.len() - 64;
+        rows.drain(..overflow);
+    }
+}
+fn valid_session_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn valid_request_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 
 fn inference_tools(config: &Value, mut tools: Vec<Value>) -> Vec<Value> {
     if config["events"] != true {
@@ -255,6 +299,10 @@ impl Inner {
     }
     fn load(&self, id: &str) -> Result<Value> {
         Ok(self.snapshot(id, false)?.1)
+    }
+    fn exists(&self, id: &str) -> rusqlite::Result<bool> {
+        Ok(self.db.prepare_cached("SELECT 1 FROM sessions WHERE id=?")?
+            .query_row([id], |_| Ok(())).optional()?.is_some())
     }
     fn pause(&mut self, s: &mut Value, reason: String) -> Result<()> {
         s["state"] = json!("Paused");
@@ -527,6 +575,11 @@ impl Runtime {
         };
         let mut inner = self.lock()?;
         let mut id = text(&req["session"]).to_owned();
+        let phone = phone_origin(req);
+        let remote_request = matches!(op, "start" | "append")
+            .then(|| req.get("request_id").and_then(Value::as_str))
+            .flatten()
+            .filter(|value| valid_request_id(value));
         if op == "list" {
             return inner.list(req, &config["revision"]);
         }
@@ -557,13 +610,27 @@ impl Runtime {
             view["events"] = s["events"].take();
             return Ok(view);
         }
+        let mut existing_version = None;
         let mut s = if id.is_empty() && op == "start" {
             id = new_id(&inner.db)?;
             json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
+        } else if op == "start" && remote_request.is_some() && !inner.exists(&id)? {
+            ensure!(valid_session_id(&id), "会话标识无效");
+            json!({"id":id,"title":input.chars().take(50).collect::<String>(),"events":[],"messages":[{"role":"system","content":SYSTEM}]})
         } else {
-            inner.snapshot(&id, op == "tool-detail")?.1
+            let (version, snapshot) = inner.snapshot(&id, op == "tool-detail")?;
+            existing_version = Some(version);
+            snapshot
         };
         let active = inner.jobs.contains_key(&id);
+        if let (Some(request_id), Some(version)) = (remote_request, existing_version) {
+            if seen_remote_request(&s, request_id) {
+                return Ok(json!({"id":id, "version":version, "state":s["state"]}));
+            }
+        }
+        if let Some(request_id) = remote_request.filter(|_| matches!(op, "start" | "append")) {
+            remember_remote_request(&mut s, request_id);
+        }
         // Closing a manually checked receipt must not open a new inference
         // request, require credentials or expose history to a new profile.
         if op == "resolve-stop" {
@@ -579,10 +646,16 @@ impl Runtime {
             if !s["inflight"].is_null() && active {
                 s["stopping"] = json!(true);
                 event(&mut s, "status", "停止后续操作，等待已提交操作的回执");
+                if let Some(name) = phone {
+                    event(&mut s, "status", &format!("由手机「{name}」停止"));
+                }
                 inner.save(&s)?;
                 return Ok(json!({"id":id}));
             }
             ensure!(s["inflight"].is_null(), "请先核对已提交操作的结果");
+            if let Some(name) = phone {
+                event(&mut s, "status", &format!("由手机「{name}」停止"));
+            }
             inner.stop(&id, &mut s, Some("用户已停止"))?;
             return Ok(json!({"id":id}));
         }
@@ -592,6 +665,9 @@ impl Runtime {
             let index = continuity::find_wait_index(&s, ticket).context("等待已变化")?;
             s["waits"].as_array_mut().unwrap().remove(index);
             event(&mut s, "status", "已取消等待");
+            if let Some(name) = phone {
+                event(&mut s, "status", &format!("由手机「{name}」取消等待"));
+            }
             inner.save(&s)?;
             return Ok(json!({"id":id}));
         }
@@ -614,6 +690,9 @@ impl Runtime {
                     && s["approval"]["ticket"] == req["ticket"],
                 "授权已失效"
             );
+            if op == "approve" && phone.is_some() && phone_approval_too_large(&s["approval"]) {
+                bail!("参数超过 48 KB，请在电脑上确认");
+            }
             let approval = s["approval"].take();
             ensure!(
                 op == "deny"
@@ -622,13 +701,19 @@ impl Runtime {
                 "授权配置已经更改，请拒绝旧请求"
             );
             if op == "approve" {
-                s["once"] = approval
+                s["once"] = approval;
+                if let Some(name) = phone {
+                    event(&mut s, "status", &format!("由手机「{name}」确认"));
+                }
             } else {
                 actions::record(
                     &mut s,
                     &approval["call"]["id"],
                     json!({"error":"用户拒绝执行，不得重新申请同一操作"}),
-                )
+                );
+                if let Some(name) = phone {
+                    event(&mut s, "status", &format!("由手机「{name}」拒绝"));
+                }
             }
         }
         if matches!(op, "rearm" | "continue") {
@@ -691,6 +776,9 @@ impl Runtime {
                     budget::grant(&mut s, &config, only)?;
                     event(&mut s, "status", "已按当前设置追加预算，沿用已确认的结果");
                 }
+                if let Some(name) = phone {
+                    event(&mut s, "status", &format!("由手机「{name}」继续"));
+                }
             }
             "answer" => {
                 ensure!(
@@ -700,6 +788,9 @@ impl Runtime {
                 budget::grant(&mut s, &config, true)?;
                 s["stopping"] = json!(false);
                 event(&mut s, "status", "只根据已有结果回答，不再执行操作");
+                if let Some(name) = phone {
+                    event(&mut s, "status", &format!("由手机「{name}」要求根据已有结果回答"));
+                }
             }
             _ => bail!("未知中控操作"),
         }
@@ -709,6 +800,9 @@ impl Runtime {
                 "请输入有效消息（最多 32000 字节）"
             );
             event(&mut s, "user", input);
+            if let Some(name) = phone {
+                event(&mut s, "status", &format!("由手机「{name}」发来消息"));
+            }
             if op != "append" {
                 budget::reset_answer_mode(&mut s);
                 s["stopping"] = json!(false);
@@ -730,12 +824,20 @@ impl Runtime {
                 }
                 s["pending"].as_array_mut().unwrap().push(message);
                 inner.save(&s)?;
+                if phone.is_some() {
+                    let version = inner.version(&id)?;
+                    return Ok(json!({"id":id, "version":version, "state":s["state"]}));
+                }
                 return Ok(json!({"id":id}));
             }
             push(&mut s, message);
         }
-        self.start_job(inner, id.clone(), s, config, host)?;
-        Ok(json!({"id":id}))
+        let version = self.start_job(inner, id.clone(), s, config, host)?;
+        if phone.is_some() {
+            Ok(json!({"id":id, "version":version, "state":"Running"}))
+        } else {
+            Ok(json!({"id":id}))
+        }
     }
 
     // The new generation must be durable before replacing the previous worker.
@@ -747,11 +849,12 @@ impl Runtime {
         mut s: Value,
         config: Value,
         host: Arc<dyn Host>,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         s["state"] = json!("Running");
         s["error"] = Value::Null;
         s["generation"] = json!(count(&s, "generation") + 1);
         inner.save(&s)?;
+        let version = inner.version(&key)?;
         let job = Active::default();
         let cancel = job.cancel.clone();
         if let Some(old) = inner.jobs.insert(key.clone(), job) {
@@ -777,7 +880,7 @@ impl Runtime {
                 }
             }
         });
-        Ok(())
+        Ok(version)
     }
 
     // Only completed turns can enter a rolling summary. The first goal and all

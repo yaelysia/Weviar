@@ -15,6 +15,10 @@ pub(super) struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_revision: Option<String>,
     pub(super) profiles: Vec<Profile>,
+    // Phone identities allowed to drive this computer's assistant. Membership
+    // and incarnation are checked again on every remote request.
+    #[serde(default)]
+    pub(super) phones: Vec<String>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -254,7 +258,7 @@ impl Settings {
         Ok(())
     }
     pub(super) fn public(&self) -> Value {
-        json!({"active":self.active,"effective":self.selected().map(|p|p.id.as_str()),"revision":self.revision,"runtime_revision":self.runtime_revision(),"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>()})
+        json!({"active":self.active,"effective":self.selected().map(|p|p.id.as_str()),"revision":self.revision,"runtime_revision":self.runtime_revision(),"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>(),"phones":self.phones})
     }
     pub(super) fn draft(&self, v: &Value, models_only: bool) -> Result<Profile> {
         let form = &v["profile"];
@@ -451,6 +455,39 @@ impl Settings {
         self.runtime_revision = None;
         self.write(path)
     }
+    // Phone authorization belongs to this panel only and never invalidates an
+    // existing approval or durable wait in another session.
+    pub(super) fn set_phone(&mut self, state: &Path, path: &Path, v: &Value) -> Result<()> {
+        let member = v["member"].as_str().context("缺少手机成员标识。")?;
+        let allow = v["allow"].as_bool().context("请指定是否允许手机使用中控。")?;
+        ensure!(weviar_core::identity::hex_id(member, 96), "手机成员标识无效。");
+        let mut changed = false;
+        if allow {
+            let members = crate::node::mesh::active(state)?;
+            ensure!(
+                members.iter().any(|p| {
+                    super::delegate::identity(p) == member
+                        && p.native_access.is_some()
+                        && p.ssh_access.is_none()
+                }),
+                "只能授权仍在织域内、启用原生接入且没有 SSH 账户的手机。"
+            );
+            if !self.phones.iter().any(|key| key == member) {
+                ensure!(self.phones.len() < 64, "授权手机数量已达上限。");
+                self.phones.push(member.to_owned());
+                changed = true;
+            }
+        } else if let Some(index) = self.phones.iter().position(|key| key == member) {
+            self.phones.remove(index);
+            changed = true;
+        }
+        if changed {
+            let runtime = self.runtime_revision().to_owned();
+            self.runtime_revision = Some(runtime);
+            self.write(path)?;
+        }
+        Ok(())
+    }
     // Discovering an unrelated service must not invalidate an in-flight tool
     // approval or a durable wait belonging to the active profile.
     pub(super) fn sync_write(&mut self, path: &Path, before: &Settings) -> Result<()> {
@@ -515,5 +552,251 @@ impl Settings {
         } else {
             weviar_agent::probe(&profile.config(true)?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use weviar_agent::{Access, Host, Inference};
+    use weviar_core::identity::{MemberRef, Profile as Member, SshAccess};
+    use weviar_core::tls::NativeCredentials;
+
+    fn save_settings(state: &Path, settings: &Settings) {
+        crate::node::private_directory(&state.join("ai")).unwrap();
+        crate::console::write_private_record(
+            &state.join("ai/settings.json"),
+            &serde_json::to_value(settings).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn mesh_with_phone() -> (tempfile::TempDir, Member, Member, Member) {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        crate::node::private_directory(&state.join("mesh")).unwrap();
+        let member = crate::node::mesh::local_member(state).unwrap();
+        let key = crate::node::mesh::fixture::key(1);
+        let local = Member {
+            endpoint: "11".repeat(32),
+            member,
+            incarnation: "22".repeat(16),
+            name: "Desk".into(),
+            ssh_access: Some(SshAccess {
+                user: "fixture".into(),
+                control_port: 18769,
+                public_key: key.clone(),
+                host_keys: vec![key.clone()],
+            }),
+            native_access: None,
+        };
+        crate::node::write_json(
+            &state.join("mesh/profile.json"),
+            &serde_json::to_value(&local).unwrap(),
+        )
+        .unwrap();
+        crate::node::mesh::create(state, &local).unwrap();
+        let phone = Member::native(
+            MemberRef {
+                endpoint: "33".repeat(32),
+                member: "44".repeat(32),
+                incarnation: "55".repeat(16),
+            },
+            "Phone".into(),
+            NativeCredentials::generate().unwrap().native_access().unwrap(),
+        )
+        .unwrap();
+        crate::node::mesh::admit(state, &phone).unwrap();
+        let mut both = Member::native(
+            MemberRef {
+                endpoint: "66".repeat(32),
+                member: "77".repeat(32),
+                incarnation: "88".repeat(16),
+            },
+            "Desktop with phone access".into(),
+            NativeCredentials::generate().unwrap().native_access().unwrap(),
+        )
+        .unwrap();
+        let own_key = crate::node::mesh::fixture::key(2);
+        both.ssh_access = Some(SshAccess {
+            user: "fixture2".into(),
+            control_port: 18770,
+            public_key: own_key.clone(),
+            host_keys: vec![own_key],
+        });
+        crate::node::mesh::admit(state, &both).unwrap();
+        (temp, local, phone, both)
+    }
+
+    #[test]
+    fn old_settings_default_phones_to_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        crate::node::private_directory(&state.join("ai")).unwrap();
+        crate::console::write_private_record(
+            &state.join("ai/settings.json"),
+            &json!({"active":"","revision":"old","profiles":[]}),
+        )
+        .unwrap();
+        let settings = Settings::load(&state.join("ai/settings.json")).unwrap();
+        assert!(settings.phones.is_empty());
+        assert_eq!(settings.public()["phones"], json!([]));
+    }
+
+    #[test]
+    fn phone_switch_accepts_only_native_members_without_ssh_and_keeps_runtime_revision() {
+        let (temp, local, phone, both) = mesh_with_phone();
+        let state = temp.path();
+        let path = state.join("ai/settings.json");
+        let mut settings = Settings {
+            active: "p".into(),
+            revision: "r1".into(),
+            profiles: Vec::new(),
+            ..Settings::default()
+        };
+        save_settings(state, &settings);
+        let runtime = settings.runtime_revision().to_owned();
+        let key = super::super::delegate::identity(&phone);
+        settings
+            .set_phone(state, &path, &json!({"member":key,"allow":true}))
+            .unwrap();
+        assert_eq!(settings.phones, vec![key.clone()]);
+        assert_eq!(settings.runtime_revision(), runtime);
+        assert_ne!(settings.revision, "r1");
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.phones, vec![key.clone()]);
+        assert_eq!(saved.runtime_revision(), runtime);
+
+        for rejected in [super::super::delegate::identity(&local), super::super::delegate::identity(&both)] {
+            let before = settings.clone();
+            assert!(settings
+                .set_phone(state, &path, &json!({"member":rejected,"allow":true}))
+                .is_err());
+            assert_eq!(settings.phones, before.phones);
+            assert_eq!(settings.revision, before.revision);
+        }
+        assert!(settings
+            .set_phone(state, &path, &json!({"member":"00","allow":true}))
+            .is_err());
+        assert!(settings
+            .set_phone(state, &path, &json!({"member":key,"allow":"yes"}))
+            .is_err());
+
+        // Removing an allowed phone keeps the same runtime identity as well.
+        settings
+            .set_phone(state, &path, &json!({"member":key,"allow":false}))
+            .unwrap();
+        assert!(settings.phones.is_empty());
+        assert_eq!(settings.runtime_revision(), runtime);
+        // Re-enabling an already allowed phone does not rewrite the settings.
+        settings
+            .set_phone(state, &path, &json!({"member":key,"allow":true}))
+            .unwrap();
+        let revision = settings.revision.clone();
+        settings
+            .set_phone(state, &path, &json!({"member":key,"allow":true}))
+            .unwrap();
+        assert_eq!(settings.revision, revision);
+    }
+
+    struct ApprovalHost {
+        calls: AtomicUsize,
+        replies: AtomicUsize,
+    }
+    impl Host for ApprovalHost {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"type":"function","function":{"name":"effect","description":"effect","parameters":{"type":"object"}}})]
+        }
+        fn access(&self, name: &str, _: &Value) -> Access {
+            if name == "effect" { Access::Ask } else { Access::Deny }
+        }
+        fn authority(&self) -> Result<Value> {
+            Ok(json!("auth"))
+        }
+        fn candidates(&self) -> Vec<String> {
+            vec!["worker".into()]
+        }
+        fn call(&self, name: &str, _: Value) -> Result<Value> {
+            assert_eq!(name, "effect");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({}))
+        }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            if self.replies.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(json!({
+                    "finish_reason":"tool_calls",
+                    "usage":{"total_tokens":5},
+                    "message":{"role":"assistant","content":null,"tool_calls":[
+                        {"id":"c1","type":"function","function":{"name":"effect","arguments":"{}"}}
+                    ]}
+                }))
+            } else {
+                Ok(json!({
+                    "finish_reason":"stop",
+                    "usage":{"total_tokens":5},
+                    "message":{"role":"assistant","content":"完成"}
+                }))
+            }
+        }
+    }
+
+    #[test]
+    fn toggling_phone_authorization_keeps_another_sessions_approval_confirmable() {
+        let (temp, _, phone, _) = mesh_with_phone();
+        let state = temp.path();
+        let path = state.join("ai/settings.json");
+        let mut settings = Settings {
+            active: "p".into(),
+            revision: "r1".into(),
+            profiles: Vec::new(),
+            ..Settings::default()
+        };
+        save_settings(state, &settings);
+        let cfg = json!({
+            "model":"mock","url":"http://localhost","remote_only":true,"max_tokens":128,
+            "window":8192,"revision":settings.runtime_revision(),
+            "turn_budget":{"calls":8,"extra":2,"tokens":10000}
+        });
+        let rt = weviar_agent::Runtime::open(Path::new(":memory:")).unwrap();
+        let host = Arc::new(ApprovalHost { calls: AtomicUsize::new(0), replies: AtomicUsize::new(0) });
+        let started = rt.request(&json!({"op":"start","text":"开始"}), host.clone(), cfg.clone()).unwrap();
+        let id = started["id"].as_str().unwrap().to_owned();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let waiting = loop {
+            let view = rt.request(&json!({"op":"get","session":id}), host.clone(), cfg.clone()).unwrap();
+            if view["state"] == "WaitingUser" {
+                break view;
+            }
+            assert!(std::time::Instant::now() < deadline, "state={view}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+
+        let key = super::super::delegate::identity(&phone);
+        settings
+            .set_phone(state, &path, &json!({"member":key,"allow":true}))
+            .unwrap();
+        let after = Settings::load(&path).unwrap();
+        assert_eq!(after.runtime_revision(), settings.runtime_revision());
+        let mut approved = cfg;
+        approved["revision"] = json!(after.runtime_revision());
+        rt.request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":phone.name}),
+            host.clone(),
+            approved.clone(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let view = rt.request(&json!({"op":"get","session":id}), host.clone(), approved.clone()).unwrap();
+            if view["state"] == "Completed" {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "state={view}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host.calls.load(Ordering::SeqCst), 1);
     }
 }

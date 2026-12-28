@@ -3889,3 +3889,192 @@ fn rejected_responses_charge_and_pause_in_one_commit() -> Result<()> {
     assert_eq!(version, 3); // start, dispatch, rejected response
     Ok(())
 }
+
+#[test]
+fn desktop_prompt_and_default_inference_tools_are_unchanged() {
+    let fnv = |bytes: &[u8]| {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{hash:016x}")
+    };
+    let tools = inference_tools(&json!({"events":false}), vec![]);
+    let prompt = fnv(SYSTEM.as_bytes());
+    let list = fnv(&serde_json::to_vec(&tools).unwrap());
+    assert_eq!(prompt, "21ef8a29759f780b");
+    assert_eq!(list, "a63fa6a9c4b33b5d");
+}
+
+#[test]
+fn phone_send_request_id_deduplicates_new_and_existing_sessions() {
+    let rt = memory_runtime();
+    let host = Arc::new(ScriptHost::new());
+    let cfg = wake_cfg("r");
+    let user_count = |s: &Value| {
+        s["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .count()
+    };
+    // A new session gets its id from the phone side, and a resend after the
+    // first answer is already stored must return the current state only.
+    let id = "0123456789abcdef0123456789abcdef".to_owned();
+    let request = json!({"op":"start","session":id,"text":"第一次","phone":"小屏","request_id":"req-new"});
+    let started = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(started["state"], "Running");
+    let done = wait_state(&rt, &id, "Completed");
+    assert_eq!(user_count(&done), 1);
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    let duplicates = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicates["id"], id);
+    assert_eq!(duplicates["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+    assert_eq!(user_count(&rt.lock().unwrap().load(&id).unwrap()), 1);
+    let events = rt.lock().unwrap().load(&id).unwrap()["events"].clone();
+    assert!(events.as_array().unwrap().iter().any(|e| e["text"] == "由手机「小屏」发来消息"));
+    let inference = host.requests.lock().unwrap()[0].clone();
+    assert!(!serde_json::to_string(&inference).unwrap().contains("由手机"));
+
+    // An existing session remembers the request id together with the appended
+    // user message, so a resend does not add a second turn or inference.
+    let existing = start(&rt, host.clone(), cfg.clone(), "第一轮");
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 1);
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    let request = json!({"op":"start","session":existing,"text":"第二轮","phone":"小屏","request_id":"req-existing"});
+    let started = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(started["id"], existing);
+    let done = wait_state(&rt, &existing, "Completed");
+    assert_eq!(user_count(&done), 2);
+    assert_eq!(host.requests.lock().unwrap().len(), 3);
+    let duplicates = rt.request(&request, host.clone(), cfg.clone()).unwrap();
+    assert_eq!(duplicates["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), 3);
+    let saved = rt.lock().unwrap().load(&existing).unwrap();
+    assert_eq!(user_count(&saved), 2);
+    assert_eq!(saved["remote_request_ids"], json!(["req-existing"]));
+}
+
+#[test]
+fn phone_approval_executes_once_and_origin_text_stays_out_of_model_messages() {
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+    let id = start(&rt, host.clone(), cfg.clone(), "开始");
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+    let result = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap();
+    assert_eq!(result["id"], id);
+    let done = wait_state(&rt, &id, "Completed");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+    let events = done["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["text"] == "由手机「小屏」确认"));
+    assert!(!serde_json::to_string(&done["messages"]).unwrap().contains("由手机"));
+    for messages in host.requests.lock().unwrap().iter() {
+        assert!(!serde_json::to_string(messages).unwrap().contains("由手机"));
+    }
+    // The consumed ticket can never execute the operation again.
+    let error = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            host.clone(),
+            cfg,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("授权已失效"), "{error}");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn phone_approval_conflicts_on_ticket_or_revision_and_rejects_large_parameters() {
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let host = Arc::new(host);
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+    let id = start(&rt, host.clone(), cfg.clone(), "开始");
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+
+    let wrong = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":"wrong","phone":"小屏"}),
+            host.clone(),
+            cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(wrong.to_string().contains("授权已失效"), "{wrong}");
+    let stale = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            host.clone(),
+            wake_cfg("r2"),
+        )
+        .unwrap_err();
+    assert!(stale.to_string().contains("授权配置已经更改"), "{stale}");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    let unchanged = rt.lock().unwrap().load(&id).unwrap();
+    assert_eq!(unchanged["state"], "WaitingUser");
+    assert_eq!(unchanged["approval"]["ticket"], ticket.as_str());
+    rt.request(
+        &json!({"op":"deny","session":id,"ticket":ticket,"phone":"小屏"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    let denied = wait_state(&rt, &id, "Completed");
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    let events = denied["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["text"] == "由手机「小屏」拒绝"));
+
+    // Parameters over the phone display limit cannot be approved from a phone.
+    // The desktop panel can still confirm the same pending operation.
+    let mut large = ScriptHost::with_tool("effect");
+    large.grant = Some(("effect", Access::Ask));
+    large.reply(calls_reply(&[(
+        "a1",
+        "effect",
+        json!({"blob":"x".repeat(48 * 1024)}),
+    )]));
+    let large = Arc::new(large);
+    let large_cfg = json!({"model":"mock","url":"http://localhost","remote_only":true,"max_tokens":1024,
+        "window":200000,"events":true,"revision":"r",
+        "turn_budget":{"calls":8,"extra":2,"tokens":100000}});
+    let id = start(&rt, large.clone(), large_cfg.clone(), "大参数");
+    let waiting = wait_state(&rt, &id, "WaitingUser");
+    let ticket = waiting["approval"]["ticket"].as_str().unwrap().to_owned();
+    let error = rt
+        .request(
+            &json!({"op":"approve","session":id,"ticket":ticket,"phone":"小屏"}),
+            large.clone(),
+            large_cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("参数超过 48 KB"), "{error}");
+    assert_eq!(large.calls.load(Ordering::SeqCst), 0);
+    let still = rt.lock().unwrap().load(&id).unwrap();
+    assert_eq!(still["state"], "WaitingUser");
+    assert_eq!(still["approval"]["ticket"], ticket.as_str());
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":ticket}),
+        large.clone(),
+        large_cfg,
+    )
+    .unwrap();
+    wait_state(&rt, &id, "Completed");
+    assert_eq!(large.calls.load(Ordering::SeqCst), 1);
+}

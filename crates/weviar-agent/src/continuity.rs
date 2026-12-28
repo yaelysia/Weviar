@@ -996,6 +996,6 @@ impl Runtime {
         }
         let Some(index) = current_wait(&s, wait)? else { return Ok(()) };
         resume_wait(&mut s, index, &cfg, Some(observation));
-        self.start_job(g, id.to_owned(), s, cfg, host)
+        self.start_job(g, id.to_owned(), s, cfg, host).map(|_| ())
     }
 }

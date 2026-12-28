@@ -5,6 +5,7 @@
 use crate::clock::bounded_ms as unix_ms;
 use crate::{content::ContentOperation, identity::MemberRef,
     android_control::{AndroidOperation, AndroidControlContext, AndroidControlDispatcher},
+    assistant::{AssistantContext, AssistantDispatcher, AssistantOperation},
     storage::{StorageContext, StorageDispatcher, StorageOperation, data::{self, HttpBody}},
     tls::{AuthenticatedIo, AuthenticatedSession, NativeTrust}};
 use anyhow::{ensure, Context, Result};
@@ -43,6 +44,8 @@ pub enum RpcOperation {
     Content { operation: ContentOperation },
     #[serde(rename = "android")]
     Android { operation: AndroidOperation },
+    #[serde(rename = "assistant")]
+    Assistant { operation: AssistantOperation },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +90,7 @@ impl RpcRequest {
                     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) => {
                 return Err(RpcError::before(ErrorCode::InvalidRequest, "能力标识无效。"));
             }
+            RpcOperation::Assistant { operation } => operation.validate()?,
             _ => {}
         }
         Ok(self.remaining("请求到达时已经过期。")?.min(MAX_CALL_TIME))
@@ -258,7 +262,8 @@ impl ReadOnlyHandler for SnapshotHandler {
                 RpcOperation::DescribeCapability { id } => snapshot.capabilities.into_iter()
                     .find(|value| value.get("id").and_then(Value::as_str) == Some(id.as_str()))
                     .ok_or_else(|| RpcError::before(ErrorCode::UnsupportedCapability, "该能力未登记。")),
-                RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. } =>
+                RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. }
+                    | RpcOperation::Assistant { .. } =>
                     Err(RpcError::before(ErrorCode::UnsupportedCapability, "存储能力未登记。")),
             }
         })
@@ -270,13 +275,14 @@ pub struct Dispatcher {
     handler: Arc<dyn ReadOnlyHandler>,
     storage: RwLock<Option<Arc<StorageDispatcher>>>,
     android_control: RwLock<Option<Arc<AndroidControlDispatcher>>>,
+    assistant: RwLock<Option<Arc<AssistantDispatcher>>>,
 }
 
 impl Dispatcher {
     pub fn new(owner_account: String, handler: Arc<dyn ReadOnlyHandler>) -> Result<Self> {
         ensure!(!owner_account.is_empty() && owner_account.len() <= 256
             && !owner_account.chars().any(char::is_control), "缺少本机执行账户。");
-        Ok(Self { owner_account, handler, storage: RwLock::new(None), android_control: RwLock::new(None) })
+        Ok(Self { owner_account, handler, storage: RwLock::new(None), android_control: RwLock::new(None), assistant: RwLock::new(None) })
     }
 
     pub fn owner_account(&self) -> &str { &self.owner_account }
@@ -299,6 +305,15 @@ impl Dispatcher {
         self.android_control.read().ok().and_then(|value| value.clone())
     }
 
+    pub fn set_assistant(&self, provider: Arc<AssistantDispatcher>) -> Result<()> {
+        let mut current = self.assistant.write().map_err(|_| anyhow::anyhow!("中控能力登记不可用。"))?;
+        *current = Some(provider);
+        Ok(())
+    }
+    pub fn assistant(&self) -> Option<Arc<AssistantDispatcher>> {
+        self.assistant.read().ok().and_then(|value| value.clone())
+    }
+
     async fn dispatch(&self, session: &AuthenticatedSession, trust: &NativeTrust,
         request: RpcRequest) -> RpcResponse
     {
@@ -315,9 +330,13 @@ impl Dispatcher {
             deadline_unix_ms: request.deadline_unix_ms };
         let storage = self.storage();
         let android = self.android_control();
+        let assistant = self.assistant();
         let android_context = AndroidControlContext { member:context.member.clone(),
             owner_account:context.owner_account.clone(), request_id:request.request_id.clone(),
             deadline_unix_ms:request.deadline_unix_ms, control_generation:None };
+        let assistant_context = AssistantContext { member:context.member.clone(),
+            owner_account:context.owner_account.clone(), request_id:request.request_id.clone(),
+            deadline_unix_ms:request.deadline_unix_ms };
         let result = match timeout(budget, async {
             match request.operation {
                 RpcOperation::Storage { operation } => match storage {
@@ -331,6 +350,10 @@ impl Dispatcher {
                 RpcOperation::Android { operation } => match android {
                     Some(control) => control.control(android_context, operation).await,
                     None => Err(RpcError::before(ErrorCode::UnsupportedCapability, "Android 控制能力未登记。")),
+                },
+                RpcOperation::Assistant { operation } => match assistant {
+                    Some(provider) => provider.call(assistant_context, operation).await,
+                    None => Err(RpcError::before(ErrorCode::UnsupportedCapability, "中控能力未登记。")),
                 },
                 operation => self.handler.call(context, operation).await,
             }

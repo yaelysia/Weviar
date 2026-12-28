@@ -103,6 +103,12 @@ fn short_read(op: &RpcOperation) -> bool {
         ),
         RpcOperation::DeviceStatus => false,
         RpcOperation::ListCapabilities { .. } | RpcOperation::DescribeCapability { .. } => true,
+        RpcOperation::Assistant { operation } => matches!(
+            operation,
+            weviar_core::assistant::AssistantOperation::Status {}
+                | weviar_core::assistant::AssistantOperation::List { .. }
+                | weviar_core::assistant::AssistantOperation::Get { .. }
+        ),
     }
 }
 

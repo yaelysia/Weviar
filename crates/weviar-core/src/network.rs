@@ -18,6 +18,7 @@ mod links;
 mod membership;
 mod storage;
 mod android_control;
+mod assistant;
 
 const OVERSIZE: &str = "本地原生状态超过大小限制。";
 const CONTROL_CONNECTIONS: usize = 8;

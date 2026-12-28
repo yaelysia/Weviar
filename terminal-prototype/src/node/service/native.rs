@@ -126,6 +126,9 @@ impl Node {
         ensure!(mesh::member_active(&self.state, &header.source)?, "原生来源已退出织域。");
         let dispatcher = Arc::new(Dispatcher::new(self.owner.clone(), Arc::new(NodeHandler { node: self.this.clone() }))?);
         dispatcher.set_storage(self.storage_dispatcher(&local)?)?;
+        dispatcher.set_assistant(Arc::new(weviar_core::assistant::AssistantDispatcher::new(
+            super::ai::assistant_provider(self.this.clone()),
+        )))?;
         socket.set_read_timeout(None)?;
         socket.set_write_timeout(None)?;
         socket.set_nonblocking(true)?;
@@ -177,7 +180,8 @@ impl ReadOnlyHandler for NodeHandler {
                 return Err(RpcError::before(ErrorCode::MemberRevoked, "调用成员已退役。"));
             }
             match operation {
-                RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. } =>
+                RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. }
+                    | RpcOperation::Assistant { .. } =>
                     Err(RpcError::before(ErrorCode::UnsupportedCapability,"该能力由登记的专用平台入口处理。")),
                 RpcOperation::DeviceStatus => node.local().map(|mut status| {
                     status["member"] = json!(local);
@@ -202,7 +206,7 @@ impl ReadOnlyHandler for NodeHandler {
 }
 
 fn capabilities() -> Vec<Value> {
-    vec![json!({"id":"device.status","description":"读取所属节点基础状态","read_only":true}),
+    let mut list = vec![json!({"id":"device.status","description":"读取所属节点基础状态","read_only":true}),
         json!({"id":"capabilities.list","description":"查询原生入口能力","read_only":true}),
         json!({"id":"capabilities.describe","description":"读取原生能力说明","read_only":true}),
         json!({"id":"storage.android_release","description":"为手机提供官方正式版或指定 Alpha APK","read_only":true}),
@@ -218,7 +222,9 @@ fn capabilities() -> Vec<Value> {
         json!({"id":"content.receive","description":"持久保存收件内容","read_only":false}),
         json!({"id":"content.inbox","description":"读取已保存收件","read_only":true}),
         json!({"id":"content.mark_read","description":"标记收件已读","read_only":false}),
-        json!({"id":"content.receipt","description":"查询原内容收据","read_only":true})]
+        json!({"id":"content.receipt","description":"查询原内容收据","read_only":true})];
+    list.extend(weviar_core::assistant::capability_entries());
+    list
 }
 
 #[cfg(test)]
