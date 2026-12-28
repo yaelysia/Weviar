@@ -871,28 +871,31 @@ function createAgentPage(request){
         markList();
         drawNew();
     }
+    const codexInput=p=>!p.cc && p.panel && p.active && !p.cancelling && !p.fork &&
+        p.task && p.inputTarget?.id===p.task && p.inputTarget;
     function controls(){
         const p=page;
         if(!p)return;
         const fresh=!p.thread&&!p.task, submitting=!!p.sending;
         const stuck=!p.provider?'这台设备上还不能用 Codex 或 Claude Code':p.offline?'这台设备现在连不上':!p.canSend?'这台设备上的 '+p.label+' 只能查看历史':'';
-        const drafting=!p.cc && (p.active||p.running||p.receipt);
+        const live=codexInput(p), drafting=!p.cc && !live && (p.active||p.running||p.receipt);
         const ways=(tools.can.mention(p)?'@ 引用文件，':'')+'/ 选择命令';
-        const placeholder=stuck||(fresh?'描述要做的事。'+ways:p.fork?'新会话会带上到这里为止的内容':p.active&&p.cc?'可以先排队，也可以立即引导正在做的事':'继续这个会话。'+ways);
+        const placeholder=stuck||(fresh?'描述要做的事。'+ways:p.fork?'新会话会带上到这里为止的内容':p.active&&(p.cc||live)?p.pending?'可以先排队，或回答上面的问题':'可以先排队，也可以立即引导正在做的事':'继续这个会话。'+ways);
         ui('prompt').placeholder=submitting?'正在发送，可以先写下一条':drafting?'可以先写草稿，这一轮结束后再发送':placeholder;
         ui('prompt').disabled=!!stuck;
-        const blocked=!!stuck || !!drafting || submitting || (fresh && !!p.projectId && !p.binding) || (!fresh && (!p.ready||p.reading)) || !p.dir || bare(p);
+        const blocked=!!stuck || !!drafting || submitting || (!live && ((fresh && !!p.projectId && !p.binding) || (!fresh && (!p.ready||p.reading)) || !p.dir || bare(p)));
         ui('send').disabled=blocked;
-        const how=p.bindingPending?'正在核对目录…':submitting?'正在发送…':drafting?'这一轮结束后再发送':p.cc&&p.active?'排队发送':'发送';
+        const how=p.bindingPending?'正在核对目录…':submitting?'正在发送…':drafting?'这一轮结束后再发送':p.active?'排队发送':'发送';
         setText('agents-send-text',how);
         ui('send').title=how;
-        ui('steer').disabled=blocked;
+        ui('steer').disabled=blocked || !!p.pending;
         ui('add').disabled=!!stuck || submitting;
         ui('file').accept=p.cc?'':'image/png,image/webp,image/jpeg';
         ui('stop').disabled=submitting || !!p.cancelling;
         drawSend(p);
-        ui('bare').hidden=!bare(p);
+        ui('bare').hidden=!!live || !bare(p);
         for(const name of ['place','who','can'])ui(name).disabled=submitting;
+        if(live)ui('who').disabled=ui('can').disabled=true;
         // 新建时下面一行写在哪做，已有会话的设备和目录在标题里。
         ui('under').hidden=!fresh || submitting;
         ui('delegate').hidden=!WeviarUI.assistantReady();
@@ -918,7 +921,7 @@ function createAgentPage(request){
         ui('rename').hidden=ui('console').hidden=ui('end').hidden=!p.cc;
         ui('rename').disabled=ui('end').disabled=!p.thread || !p.project || p.offline;
         ui('console').disabled=!canOpenClaude(findPeer(p.target.device),p.target.local);
-        ui('fork').disabled=submitting || !p.thread || !p.canSend || p.offline || p.fork;
+        ui('fork').disabled=submitting || !p.thread || !p.canSend || p.offline || p.fork || (!p.cc && p.active);
         ui('reload').disabled=p.reading || submitting || p.offline;
         ui('browse').disabled=ui('shell').disabled=!p.dir || p.offline;
         ui('hand').hidden=!WeviarUI.assistantReady();
@@ -929,9 +932,10 @@ function createAgentPage(request){
     function drawSend(p){
         const empty=!ui('prompt').value.trim() && !p.files.length, busy=p.active && (p.cc||!!p.task);
         ui('stop').hidden=!busy;
-        ui('send').hidden=busy && (empty || !p.cc);
+        const canGuide=p.cc || !!codexInput(p);
+        ui('send').hidden=busy && (empty || !canGuide);
         ui('send').toggleAttribute('data-empty',empty);
-        ui('steer').hidden=!(p.cc && p.active && !p.pending) || empty || !!p.sending;
+        ui('steer').hidden=!(canGuide && p.active && !p.pending) || empty || !!p.sending;
     }
     function drawOptions(p){
         const tags=[];
@@ -950,6 +954,7 @@ function createAgentPage(request){
         }]);
         if(p.fork)tags.push(['分出新会话',()=>{if(!p.sending){p.fork=false;controls();}}]);
         if(p.queued)tags.push(['已排队 '+p.queued+' 条']);
+        if(p.unconfirmed?.query)tags.push(['核对结果',null,()=>checkCodexInput(p)]);
         updateList('agents-options',[draftKey(p),tags.map(([text])=>text)],()=>tags.map(([text,drop,swap])=>{
             if(swap)return button(text,swap,'btn plain');
             const tag=make('span','tag',text);
@@ -1258,6 +1263,7 @@ function createAgentPage(request){
         const nodes=messageNodes(p,next.slice(keep).map(entry=>entry.message),next[keep-1]?.message.role);
         nodes.forEach((node,i)=>next[keep+i].node=node);
         if(p.cc && p.echoes.length)for(const entry of next.slice(keep))reconcile(p,entry.message);
+        if(!p.cc)items.querySelectorAll('[data-codex-input]').forEach(node=>node.remove());
         items.append(...nodes,...p.echoes.map(e=>e.node));
         p.recent=next;
         if(p.cc){
@@ -1509,7 +1515,37 @@ function createAgentPage(request){
                 p.dir||=task.cwd||task.workspace||'';
                 p.submission?.show(task.phase==='queued'?'已排队':task.phase==='unknown'?'待核对':'已送达',task.phase==='unknown'?'warn':task.phase==='queued'?'none':'good');
                 p.active=openTask(task);
+                const live=['running','waiting_input'].includes(task.phase) && !task.cancel_requested && task.live_input;
+                const previous=p.inputTurn;
+                p.inputTarget=live?.turn_id && live.thread_id===task.codex_session_id ?
+                    {id,thread_id:live.thread_id,turn_id:live.turn_id}:null;
+                if(p.inputTarget){
+                    p.inputTurn=live.turn_id;
+                    p.queued=live.queued.length;
+                    for(const echo of p.echoes){
+                        if(!live.queued.includes(echo.id))echo.show('已送达','good');
+                    }
+                }else if(!p.active){
+                    p.queued=0;
+                    if(task.phase!=='complete'){
+                        for(const echo of p.echoes)echo.show('未确认送达','warn');
+                        p.echoes=[];
+                    }
+                }
                 tools.render(p,{...task.progress,pending:task.pending,cancel_requested:task.cancel_requested},p.active);
+                if(previous && p.inputTurn!==previous && p.inputTarget){
+                    const key=draftKey(p);
+                    p.thread={thread_id:live.thread_id,workspace:p.dir,title:p.title||''};
+                    if(key!==draftKey(p)){clearDraft(key);remember();}
+                    p.echoes=p.echoes.filter(e=>{
+                        if(live.queued.includes(e.id))return true;
+                        e.node.remove();
+                        return false;
+                    });
+                    client.clear();
+                    await read(p,{force:true,background:true});
+                    if(!valid())return;
+                }
                 if(task.phase==='complete' && task.codex_session_id)return finish(p,task,!!initial);
                 const output=task.result?.content?.map(part=>part.text).filter(Boolean).join('\n\n')||task.error;
                 if(output && !p.thread){
@@ -1519,7 +1555,7 @@ function createAgentPage(request){
                     ui('items').append(node);
                 }
                 p.outcome={error:['失败','error'],cancelled:['已停止','none'],unknown:['待核对','warn']}[task.phase]||null;
-                note(task.phase==='unknown'?'不确定这个任务有没有做完，会继续查询原任务。':'');
+                note(p.sendError || (task.phase==='unknown'?'不确定这个任务有没有做完，会继续查询原任务。':''),!!p.sendError);
                 if(!p.active){
                     p.ready=!!p.thread&&!!p.dir;
                     feed.refresh(true,p.target.device);
@@ -1541,6 +1577,9 @@ function createAgentPage(request){
     // 任务做完后接到原生会话上。读取记录要走网络，先显示回执里的答复。
     function finish(p,task,submitted){
         p.active=p.running=false;
+        p.inputTurn=p.inputTarget=null;
+        for(const echo of p.echoes)echo.node.remove();
+        p.echoes=[];
         p.loaded=false;
         p.outcome=null;
         const previous=draftKey(p);
@@ -1633,12 +1672,69 @@ function createAgentPage(request){
         follow(p,true);
         feed.updateClaude(p);
     }
+    async function checkCodexInput(p){
+        const ref=p.unconfirmed;
+        if(!current(p) || !ref?.query || p.sending)return;
+        const result=await client.manage(p,'codex-task-input-status',ref.query).catch(()=>null);
+        if(!current(p) || ref!==p.unconfirmed)return;
+        if(result?.request_id!==ref.receipt.id || !['queued','steered','rejected'].includes(result.state))
+            return note('仍未取得确认，请核对原会话，勿重复发送。',true);
+        clearAgentReceipt(ref.receipt);
+        p.unconfirmed=null;
+        p.sendError=result.state==='rejected'?result.error:'';
+        if(!p.sendError && ownsDraft(ref.attempt,ui('prompt').value,p.files)){
+            ui('prompt').value='';
+            p.files=[];
+            tools.files(p);
+            remember();
+        }
+        note(p.sendError || 'Codex 已接收这条消息。',!!p.sendError);
+        controls();
+    }
+    async function sendCodexInput(p,target,text,mode,outgoing,valid){
+        const inline_images=await tools.encode(p);
+        const intent={...target,mode,message:text,inline_images};
+        const receipt=await agentReceipt(p.owner,intent);
+        if(!valid())return;
+        const query={id:target.id,thread_id:target.thread_id,request_id:receipt.id};
+        p.unconfirmed={query,receipt,attempt:p.sending};
+        outgoing.progress(mode==='steer'?'正在发送引导':'正在排队');
+        let reply, failure;
+        try{
+            reply=await client.manage(p,'codex-task-input',{...intent,request_id:receipt.id});
+        }catch(error){failure=error.message;}
+        if(!reply || reply.state==='unknown'){
+            // A dropped write reply is never a reason to issue another RPC.
+            reply=await client.manage(p,'codex-task-input-status',query).catch(()=>null);
+        }
+        if(reply?.request_id!==receipt.id || !['queued','steered','rejected'].includes(reply.state))
+            throw Error((failure||'未收到 Codex 的确认。')+'请核对原会话，勿重复发送。');
+        p.unconfirmed=null;
+        clearAgentReceipt(receipt);
+        if(reply.state==='rejected')throw Error(reply.error||'Codex 未接受这条消息。');
+        if(!current(p))return outgoing.acceptAway();
+        const queued=reply.state==='queued';
+        const echo=outgoing.accept(queued?'已排队':'引导已提交');
+        echo.node.dataset.codexInput=receipt.id;
+        if(queued){
+            echo.id=receipt.id;
+            p.echoes.push(echo);
+            p.queued=(p.queued||0)+1;
+        }
+        remember();
+        tools.files(p);
+        layoutPage();
+    }
     async function submit(delivery='queue'){
         const p=page, input=ui('prompt'), draft=input.value;
         if(!p || p.sending || (!p.thread && p.projectId && !p.binding) || ui('send').disabled || (!draft.trim() && !p.files.length))return;
+        const target=codexInput(p);
+        if(delivery==='steer' && (!p.active || p.pending || (!p.cc && !target)))return;
         if(p.unconfirmed && !await WeviarUI.confirm({title:'再次发送',description:'上一条消息不确定有没有送到。仍要再次发送吗？',
-            impact:'同样的要求可能被执行两次。可以先在协作台核对会话 '+p.unconfirmed.session+'。',confirmLabel:'再次发送'}))return;
+            impact:p.cc?'同样的要求可能被执行两次。可以先在协作台核对会话 '+p.unconfirmed.session+'。':'同样的要求可能被执行两次。可以先点「核对结果」。',confirmLabel:'再次发送'}))return;
         if(!current(p) || p.sending || p.invalidated || input.value!==draft)return;
+        if(target && target.turn_id!==codexInput(p)?.turn_id)return note('当前轮次已变化，请核对后再发送。',true);
+        if(!p.cc)p.unconfirmed=null;
         p.readSeq++;
         p.reading=false;
         stopFollowing();
@@ -1646,6 +1742,7 @@ function createAgentPage(request){
         const valid=()=>current(p) && !p.invalidated, outgoing=beginSend(p,text);
         let submitted=false;
         try{
+            if(target)return await sendCodexInput(p,target,text,delivery,outgoing,valid);
             const args=p.cc?claudeSettings(p):codexArgs(p,text);
             const files=p.cc||p.files.length?await tools.encode(p):[];
             if(!valid())return;
@@ -1677,6 +1774,8 @@ function createAgentPage(request){
             p.unsure=false;
             p.title||=text.slice(0,50);
             p.ready=false;
+            p.inputTurn=p.inputTarget=null;
+            p.fork=false;
             tools.reset(p);
             layoutPage();
             if(!p.thread)trail(AGENTS,address(p),true);
@@ -1684,7 +1783,10 @@ function createAgentPage(request){
             followTask(p,p.task,record);
         }catch(error){
             if(!current(p))return;
-            if(p.cc){
+            if(target){
+                p.sendError=error.message;
+                note(p.sendError,true);
+            }else if(p.cc){
                 p.sendError=error.message+(p.unconfirmed?' 发送结果待核对，请先查看原会话。':'');
                 note(p.sendError,true);
             }else if(/Git/.test(error.message) && !p.binding){p.git={git:false};p.task=null;note('');}
@@ -1693,6 +1795,7 @@ function createAgentPage(request){
             const resume=current(p) && p.thread && (p.cc?p.sending:!p.watch && !p.unsure);
             outgoing.rollback();
             if(current(p) && p.invalidated)reopen();
+            else if(current(p) && target)followTask(p,target.id);
             else if(resume)follow(p);
         }
     }

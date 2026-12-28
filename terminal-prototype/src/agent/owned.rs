@@ -104,7 +104,13 @@ pub(crate) fn panel_task(key:&str)->Result<Value> {
     let base=root()?;
     let mut row=snapshot(&base,key)?;
     if let Some(thread)=row["codex_session_id"].as_str() {
-        let view=super::panel::progress(&folder(&base,key)?,thread).unwrap_or(Value::Null);
+        let dir = folder(&base,key)?;
+        let view=super::panel::progress(&dir,thread).unwrap_or(Value::Null);
+        if row["status"]=="working" && row["cancel_requested"]!=true && runner_locked(&dir)? {
+            if let Ok(live) = super::live::state(&dir,thread) {
+                row["live_input"] = live;
+            }
+        }
         row["progress"]=view;
     }
     Ok(row)
@@ -165,8 +171,7 @@ fn submission_fields(v:&Value)->Result<()> {
     Ok(())
 }
 
-fn normalize(base:&Path,v:&Value)->Result<Value> {
-    submission_fields(v)?;
+fn validate_images(v:&Value)->Result<()> {
     if let Some(images)=v.get("inline_images") {
         let items=images.as_array().context("无效图片")?;
         ensure!(items.len()<=8 && v.get("review").is_none(),"图片数量超过限制或与审查模式冲突");
@@ -178,6 +183,38 @@ fn normalize(base:&Path,v:&Value)->Result<Value> {
             crate::capabilities::validate_image_url(url)?;
         }
     }
+    Ok(())
+}
+
+pub(crate) fn panel_input(v:&Value)->Result<Value> {
+    let base = root()?;
+    let dir = folder(&base, text(v,"id")?)?;
+    let row = read_status(&dir)?;
+    owned_record(&dir, &row)?;
+    let request = text(v,"request_id")?;
+    ensure!(hex_id(request,24),"无效的输入编号");
+    let thread = text(v,"thread_id")?;
+    ensure!(row["codex_session_id"]==thread, "会话已变化，请核对原任务");
+    if v.get("mode").is_none() { return super::live::receipt(&dir, request, None); }
+    ensure!(matches!(text(v,"mode")?, "steer" | "queue"),"未知发送方式");
+    ensure!(text(v,"message")?.len()<=128*1024,"补充消息过长");
+    validate_images(v)?;
+    let digest = weviar_core::identity::hash(&serde_json::to_vec(v)?);
+    let prior = super::live::receipt(&dir,request,Some(&digest))?;
+    if prior["state"] != "unknown" { return Ok(prior); }
+    ensure!(row["status"]=="working" && runner_locked(&dir)?,"任务已结束，请在原会话继续");
+    if row["project_binding"].is_object() {
+        let fresh = refreshed_project(&row["project_binding"])?;
+        let original = store::read(&dir.join("request.json"))?;
+        ensure!(worker::project_fragment(&fresh) == worker::project_fragment(&original["project_context"]),
+            "项目目录已变化，请在当前任务结束后继续");
+    }
+    super::live::submit(&dir, v, &digest)
+}
+
+fn normalize(base:&Path,v:&Value)->Result<Value> {
+    submission_fields(v)?;
+    validate_images(v)?;
     for k in ["write","ephemeral","skip_git_repo_check"] {
         ensure!(v.get(k).is_none_or(Value::is_boolean),"参数 {k} 必须是布尔值");
     }

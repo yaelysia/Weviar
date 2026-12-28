@@ -126,6 +126,8 @@ fn contract(action: &str, params: &Value) -> Result<(&'static [&'static str], Pu
         "codex-submit" => (&["arguments"], Refresh),
         "codex-task-list" => (&["limit", "cursor"], Quiet),
         "codex-task-progress" => (&["id"], Quiet),
+        "codex-task-input" => (&["id","thread_id","turn_id","request_id","mode","message","inline_images"], Refresh),
+        "codex-task-input-status" => (&["id","thread_id","request_id"], Quiet),
         "agent-workspace" if params["view"]=="files" && params.get("query").is_some() =>
             (&["workspace", "view", "query", "offset"], Quiet),
         "agent-workspace" => (&["workspace", "view"], Quiet),
@@ -469,6 +471,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "codex-task-list" => crate::agent::owned::execute(&json!({"op":"codex-list","limit":p["limit"],"cursor":p["cursor"]}),None),
         "codex-task-get" => crate::agent::owned::execute(&json!({"op":"codex-get","id":p["id"]}),None),
         "codex-task-progress" => crate::agent::owned::panel_task(text(p,"id")?),
+        "codex-task-input" | "codex-task-input-status" => crate::agent::owned::panel_input(p),
         "agent-workspace" => crate::agent::panel::workspace(p),
         "codex-task-respond" => crate::agent::owned::execute(&json!({"op":"codex-respond","id":p["id"],
             "request_id":p["request_id"],"answers":p["answers"]}),None),

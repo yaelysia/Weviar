@@ -106,6 +106,7 @@ pub(super) fn progress(dir:&Path, thread:&str) -> Result<Value> {
         if p["threadId"]!=thread || event.get("id").is_some() {continue;}
         let item=&p["item"];
         match event["method"].as_str() {
+            Some("turn/started") => { partial.clear(); item_id=None; }
             Some("item/agentMessage/delta") => {
                 if item_id.as_ref()!=Some(&p["itemId"]) { partial.clear();item_id=Some(p["itemId"].clone()); }
                 partial.push_str(p["delta"].as_str().unwrap_or_default());

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 pub mod catalog;
 pub mod journal;
+mod live;
 mod native;
 pub(crate) use native::{node_read,close_reader};
 pub mod probe;
@@ -33,6 +34,7 @@ pub struct Session {
     thread: Option<String>,
     items: HashMap<String, Value>,
     messages: HashMap<String, String>,
+    pub(super) submitted: HashMap<String, String>,
     total: Map<String, Value>,
     baseline: Option<Map<String, Value>>,
     usage: Option<Map<String, Value>>,
@@ -115,6 +117,11 @@ impl Session {
             return Ok(Event::Ignore);
         }
         let turn = params["turnId"].as_str();
+        if matches!(method, "item/started" | "item/completed") && params["item"]["type"] == "userMessage" {
+            if let (Some(turn), Some(id)) = (turn, params["item"]["clientId"].as_str()) {
+                self.submitted.insert(id.to_owned(), turn.to_owned());
+            }
+        }
         match method {
             "serverRequest/resolved" => return Ok(Event::Resolved(params["requestId"].clone())),
             "item/started" => {

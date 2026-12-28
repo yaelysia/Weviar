@@ -7,6 +7,7 @@ import sys
 import unittest
 import uuid
 
+from tests import wait_for
 from tests.test_native_mesh import CatalogNode
 from tests.test_native_http import NodeFixture
 from wevia_platform import ARCH
@@ -44,10 +45,35 @@ for line in sys.stdin:
             assert re.fullmatch(r'[a-z][a-z0-9_]{0,63}', context['name']), context
         turn = str(uuid.uuid4())
         emit({'id':request['id'],'result':{'turn':{'id':turn}}})
+        if request['params'].get('input',[{}])[0].get('text') == 'hold turn':
+            queued = None
+            continue
         emit({'method':'item/completed','params':{'threadId':thread,'turnId':turn,
               'item':{'type':'agentMessage','text':'合成项目结果'}}})
         emit({'method':'turn/completed','params':{'threadId':thread,'turnId':turn,
               'turn':{'id':turn,'status':'completed'}}})
+        continue
+    elif method == 'thread/queue/add':
+        params = request['params']
+        assert params['threadId'] == thread and queued is None
+        queued = params['clientUserMessageId']
+        result = {'queuedSubmission':{'id':'native-queue-id','clientUserMessageId':queued,'input':params['input']}}
+    elif method == 'turn/steer':
+        params = request['params']
+        assert params['threadId'] == thread and params['expectedTurnId'] == turn
+        if params['input'][0]['text'] == 'reject':
+            emit({'id':request['id'],'error':{'code':-32602,'message':'fixture rejected'}})
+            continue
+        emit({'id':request['id'],'result':{'turnId':turn}})
+        emit({'method':'item/completed','params':{'threadId':thread,'turnId':turn,
+              'item':{'type':'agentMessage','text':params['input'][0]['text']}}})
+        emit({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
+        if queued:
+            turn = str(uuid.uuid4())
+            emit({'method':'turn/started','params':{'threadId':thread,'turn':{'id':turn}}})
+            emit({'method':'item/started','params':{'threadId':thread,'turnId':turn,
+                  'item':{'type':'userMessage','clientId':queued}}})
+            queued = None
         continue
     else:
         raise AssertionError(request)
@@ -57,7 +83,7 @@ for line in sys.stdin:
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux account-local node fixture')
 class ProjectAgentMcpTest(unittest.TestCase):
-    def test_project_codex_start_resume_fork_receipt_and_ui_policy(self):
+    def project_node(self):
         (node,) = CatalogNode.group(self, 'a')
         node.reap()
         cli = node.home/'codex'
@@ -81,6 +107,49 @@ class ProjectAgentMcpTest(unittest.TestCase):
         selected = {'project_id':project_id,'directory_id':directory_id,
                     'working_directory':directory['path'],
                     **{key:directory[key] for key in ('member','incarnation')}}
+        return node, selected, directory
+
+    def test_running_codex_uses_native_queue_and_steers_only_the_expected_turn(self):
+        node, selected, _ = self.project_node()
+        task = node.mcp('delegate_to_codex',dict(device='local',request_id=uuid.uuid4().hex[:24],
+            task='hold turn',weviar_project=selected,skip_git_repo_check=True))['task']
+        self.addCleanup(node.mcp,'cancel_task',{'task':task})
+        def manage(op,**params):
+            return node.op('node-manage',endpoint='local',connection=None,
+                           operation='codex-task-'+op,params={'id':task['id'],**params})
+        def current(previous=None):
+            return wait_for(lambda:manage('progress').get('live_input'),
+                lambda s:s and s['turn_id']!=previous,what='原生轮次接受输入')
+        def message(live,mode,text):
+            return dict(thread_id=live['thread_id'],turn_id=live['turn_id'],request_id=uuid.uuid4().hex[:24],
+                        mode=mode,message=text,inline_images=[])
+        first=current()
+        self.assertEqual(manage('input',**message(first,'steer','reject'))['state'],'rejected')
+        later=message(first,'queue','after this turn')
+        later['inline_images']=['data:image/png;base64,iVBORw0KGgo=']
+        ack=manage('input',**later)
+        self.assertEqual(ack['state'],'queued')
+        self.assertEqual(manage('input',**later),ack)
+        self.assertEqual(current()['queued'],[later['request_id']])
+        self.assertEqual(manage('input',**message(first,'steer','now'))['state'],'steered')
+        second=current(first['turn_id'])
+        self.assertEqual(second['queued'],[])
+        self.assertEqual(manage('input-status',thread_id=first['thread_id'],request_id=later['request_id']),ack)
+        code,_=node.raw_action(dict(action='node-manage',endpoint='local',connection=None,
+            operation='codex-task-input',params=dict(id=task['id'],**message(first,'steer','stale'))),node.csrf)
+        self.assertNotEqual(code,200)
+        self.assertEqual(manage('input',**message(second,'steer','finish'))['state'],'steered')
+        record=node.await_task(task,interval=.05,terminal=('error','cancelled','unknown'))['record']
+        self.assertEqual(record['result']['content'][1]['text'],'finish')
+        calls=[json.loads(line) for line in (node.home/'requests.jsonl').read_text().splitlines()]
+        self.assertEqual([r['method'] for r in calls if r.get('method','').startswith(('turn/','thread/queue/'))],
+            ['turn/start','turn/steer','thread/queue/add','turn/steer','turn/steer'])
+        queued=next(r['params'] for r in calls if r.get('method')=='thread/queue/add')
+        self.assertEqual(queued['input'][-1],{'type':'image','url':later['inline_images'][0]})
+
+    def test_project_codex_start_resume_fork_receipt_and_ui_policy(self):
+        node, selected, directory = self.project_node()
+        project_id, directory_id = selected['project_id'], selected['directory_id']
         arguments = {'device':'local','request_id':uuid.uuid4().hex[:24],'task':'first turn',
                      'weviar_project':selected,'skip_git_repo_check':True,'model':'fixture-model',
                      'reasoning_effort':'high','web_search':'disabled','output_schema':{'type':'object'}}

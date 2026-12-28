@@ -1123,6 +1123,15 @@ async function exerciseCodex({section, nav, agentItem: item, shown, check, wait,
             if(p.operation==='agent-workspace')data=p.params.view==='files'?{files:['src/main.rs','readme.md']}:p.params.view==='diff'?{diff:'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n'}:git?{git:true,branch:'main',status:' M x',worktrees:['/fixture']}:{git:false};
             if(p.operation==='project-agent-sessions') data={sessions:[]};
             if(p.operation==='codex-task-list') data={jobs,total:jobs.length};
+            if(p.operation==='codex-task-input'){
+                const q=p.params, live=jobs.find(j=>j.id===q.id).live_input;
+                if(q.mode==='queue')live.queued.push(q.request_id);
+                if(q.message==='断线核对')throw Error('模拟丢失回执');
+                data={request_id:q.request_id,state:q.mode==='queue'?'queued':'steered'};
+                if(q.message==='过期引导')data={request_id:q.request_id,state:'rejected',error:'原轮次已结束'};
+            }
+            if(p.operation==='codex-task-input-status')
+                data={request_id:p.params.request_id,state:'queued'};
             if(p.operation==='codex-task-progress'){
                 if(p.params.id==='codex_wait' && !interrupted){interrupted=true;throw Error('进度读取断线');}
                 data=lost?null:record&&p.params.id===record.id?record:jobs.find(job=>job.id===p.params.id)||null;
@@ -1364,6 +1373,35 @@ async function exerciseCodex({section, nav, agentItem: item, shown, check, wait,
     await until(()=>calls.some(c=>c.operation==='codex-task-respond'),'提交回答');
     const answer=calls.find(c=>c.operation==='codex-task-respond').params;
     check(answer.id==='codex_wait'&&answer.request_id==='q1'&&answer.answers.decision==='允许本次','回答没有绑定原任务');
+    const job=jobs.find(j=>j.id==='codex_wait'), type=text=>{
+        get('prompt').value=text;get('prompt').dispatchEvent(new Event('input'));
+    };
+    type('补充一句');
+    check(!shown(get('steer')) && get('send').disabled,'旧任务没有运行中输入接口时仍能发送');
+    Object.assign(job,{phase:'running',pending:[],codex_session_id:'live-thread',
+        live_input:{thread_id:'live-thread',turn_id:'live-first',queued:[]}});
+    get('reload').click();
+    await until(()=>shown(get('steer'))&&shown(get('send'))&&!get('send').disabled,'Codex 运行中输入');
+    check(get('send').textContent==='排队发送'&&document.documentElement.scrollWidth<=innerWidth+1,'排队按钮内容错误或超出屏幕');
+    get('steer').click();
+    await until(()=>get('items').textContent.includes('引导已提交'),'Codex 引导没有确认');
+    const messages=()=>calls.filter(c=>c.operation==='codex-task-input').map(c=>c.params);
+    check(messages()[0].id===job.id && messages()[0].thread_id==='live-thread' && messages()[0].turn_id==='live-first' &&
+        messages()[0].message==='补充一句' && messages()[0].mode==='steer','没有引导到原轮次');
+    type('断线核对');
+    get('prompt').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+    await until(()=>get('options').textContent.includes('已排队 1 条'),'Codex 排队回执核对');
+    check(messages().length===2 && messages()[1].mode==='queue' && submits().length===sentCount &&
+        calls.some(c=>c.operation==='codex-task-input-status'&&c.params.request_id===messages()[1].request_id),
+        '排队时重复提交或启动了新任务');
+    job.live_input={thread_id:'live-thread',turn_id:'live-next',queued:[]};
+    get('reload').click();
+    await until(()=>!get('options').textContent.includes('已排队') && !get('send').disabled,'队列没有切到新轮次');
+    type('过期引导');
+    get('steer').click();
+    await until(()=>get('status').textContent.includes('原轮次已结束'),'过期引导被静默吞掉');
+    check(get('prompt').value==='过期引导' && messages().at(-1).turn_id==='live-next' &&
+        messages().length===3 && submits().length===sentCount,'未保留失败草稿或重发到了后续轮次');
     get('states').querySelector('[data-state=""]').click();
 
     // 草稿按会话保存；没有 Agent 的设备说明原因，不显示别的账户的内容。

@@ -278,24 +278,27 @@ impl Transport {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        let mut value = self.rpc(method, params)?;
+        if let Some(e) = value.get("error") {
+            return Err(error(e["message"].as_str().unwrap_or(method)));
+        }
+        value.as_object_mut().and_then(|v| v.remove("result"))
+            .ok_or_else(|| error("无效的 Codex RPC 响应"))
+    }
+
+    pub(super) fn rpc(&mut self, method: &str, params: Value) -> io::Result<Value> {
         self.sequence += 1;
         let id = self.sequence;
         self.send(&json!({"id":id,"method":method,"params":params}))?;
         let deadline = Instant::now() + Duration::from_secs(45);
         while Instant::now() < deadline {
-            let Some(mut value) = self.pump()?.0 else {
+            let Some(value) = self.pump()?.0 else {
                 continue;
             };
             if value["id"].as_u64() != Some(id) {
                 continue;
             }
-            if let Some(e) = value.get("error") {
-                return Err(error(e["message"].as_str().unwrap_or(method)));
-            }
-            return value
-                .as_object_mut()
-                .and_then(|v| v.remove("result"))
-                .ok_or_else(|| error("无效的 Codex RPC 响应"));
+            return Ok(value);
         }
         Err(error(format!("Codex App Server 响应超时：{method}")))
     }
@@ -304,11 +307,47 @@ impl Transport {
         self.wait_with_idle(turn,Duration::from_secs(90))
     }
 
+    pub fn wait_conversation(&mut self, first: &str) -> io::Result<Value> {
+        let thread = self.thread.as_deref().ok_or_else(|| error("Codex 尚未绑定会话"))?;
+        let mut channel = super::live::Channel::new(&self.target, thread);
+        let mut turn = first.to_owned();
+        loop {
+            channel.open(&turn)?;
+            let result = self.wait_active(&turn, Duration::from_secs(90), Some(&mut channel));
+            channel.close(result.is_ok())?;
+            let result = result?;
+            if result["status"] != "completed" || !channel.has_queued() {
+                return Ok(result);
+            }
+            // App Server starts queued turns itself. Never issue another
+            // turn/start or consume input belonging to another client.
+            let until = Instant::now() + Duration::from_secs(45);
+            turn = loop {
+                if let Some(next) = channel.next_turn(self) { break next; }
+                if Instant::now() >= until {
+                    return Err(error("未确认 Codex 已开始排队消息，请核对原会话，勿重复发送"));
+                }
+                self.pump()?;
+            };
+        }
+    }
+
     fn wait_with_idle(&mut self,turn:&str,idle:Duration) -> io::Result<Value> {
+        self.wait_active(turn, idle, None)
+    }
+
+    fn wait_active(&mut self,turn:&str,idle:Duration,mut channel:Option<&mut super::live::Channel>) -> io::Result<Value> {
         let mut deadline = Instant::now() + idle;
         loop {
             if let Some(result) = self.completed.remove(turn) {
                 return Ok(result);
+            }
+            if let Some(live) = channel.as_deref_mut() {
+                if Instant::now() >= self.check_at {
+                    cancelled(&self.target)?;
+                    live.poll(self)?;
+                    if self.completed.contains_key(turn) { continue; }
+                }
             }
             let (_, active) = self.pump()?;
             if active {

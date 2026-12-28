@@ -67,7 +67,7 @@ fn usage(fields: &Value) -> Value {
 
 // Stable, untrusted project data. The live directory lookup and all enrollment
 // checks still run on every turn, outside the model context.
-fn project_fragment(context: &Value) -> Value {
+pub(super) fn project_fragment(context: &Value) -> Value {
     let mut dirs: Vec<_> = context["directories"].as_array().into_iter().flatten()
         .map(|d| json!({"id":d["id"],"path":d["path"],"access":d["access"]}))
         .collect();
@@ -200,8 +200,13 @@ fn turn(
         client.call("turn/start", params)?
     };
     let id = string(&started["turn"], "id")?;
-    let complete = client.wait_turn(id)?;
-    let summary = client.session.summary(id);
+    let complete = if r["keep_thread"] == true && r["ephemeral"] != true
+        && r.get("review").is_none() && r.get("output_schema").is_none() {
+        client.wait_conversation(id)?
+    } else {
+        client.wait_turn(id)?
+    };
+    let summary = client.session.summary(string(&complete,"id")?);
     let reply = summary["message"].as_str().or_else(|| {
         complete["items"]
             .as_array()?
