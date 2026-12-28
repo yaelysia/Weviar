@@ -6,7 +6,9 @@ use super::*;
 const NOTICE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const APPROVAL_DELAY_MS: u64 = 60 * 1000;
 const SUMMARY_CHARS: usize = 120;
+const MESSAGE_SUMMARY_CHARS: usize = 300;
 const TITLE_CHARS: usize = 120;
+const MAX_ATTEMPTS: i64 = 30;
 
 pub(super) fn now_ms() -> u64 {
     std::time::UNIX_EPOCH
@@ -92,22 +94,94 @@ pub(super) fn turn_source(s: &Value) -> &str {
     s["turn_source"].as_str().unwrap_or("desktop")
 }
 
-fn enqueue(s: &mut Value, kind: &str, ticket: &str, summary: &str, due_ms: u64, now_ms: u64) {
-    let session = text(&s["id"]).to_owned();
-    if session.is_empty() {
+pub(super) fn enabled(config: &Value) -> bool {
+    config["phone_notify"] == true
+}
+
+fn parse_phones(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(list) = value.as_array() {
+        for key in list {
+            if let Some(key) = key.as_str().filter(|key| !key.is_empty()) {
+                if !out.iter().any(|existing| existing == key) {
+                    out.push(key.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn recipients_of(config: &Value) -> Vec<String> {
+    parse_phones(&config["phones"])
+}
+
+pub(super) fn recipients(config: &Value) -> Vec<String> {
+    recipients_of(&config)
+}
+
+// Remember the recipients on the session so recovery after an abrupt exit can
+// still notify the phones that were authorized when the turn was running.
+pub(super) fn remember(s: &mut Value, config: &Value) {
+    if !enabled(config) {
         return;
     }
-    let turn = count(s, "turn");
+    let list = recipients(config);
+    if !list.is_empty() {
+        s["notice_phones"] = json!(list);
+    }
+}
+
+fn configured_recipients(s: &mut Value, config: &Value) -> Vec<String> {
+    if !enabled(config) {
+        return Vec::new();
+    }
+    let list = recipients(config);
+    if !list.is_empty() {
+        s["notice_phones"] = json!(list);
+    }
+    list
+}
+
+fn enqueue(
+    s: &mut Value,
+    kind: &str,
+    ticket: &str,
+    summary: &str,
+    due_ms: u64,
+    now_ms: u64,
+    phones: &[String],
+) {
+    let session = text(&s["id"]).to_owned();
+    if session.is_empty() || phones.is_empty() {
+        return;
+    }
+    let limit = if kind == "message" {
+        MESSAGE_SUMMARY_CHARS
+    } else {
+        SUMMARY_CHARS
+    };
+    let summary = one_line(summary, limit);
+    if summary.is_empty() {
+        return;
+    }
     let title = {
         let line = one_line(text(&s["title"]), TITLE_CHARS);
         if line.is_empty() { "未命名会话".into() } else { line }
     };
-    let summary = one_line(summary, SUMMARY_CHARS);
-    if summary.is_empty() {
-        return;
-    }
+    let turn = count(s, "turn");
+    // The persisted sequence distinguishes repeated pauses or messages in one
+    // turn, while approvals still use their ticket so the same approval is one
+    // notice.
+    let seq = count(s, "notice_seq") + 1;
+    s["notice_seq"] = json!(seq);
+    let key = if kind == "approval" {
+        ticket.to_owned()
+    } else {
+        format!("#{seq}")
+    };
     let notice = json!({
-        "id": notice_id(&session, turn, kind, ticket),
+        "id": notice_id(&session, turn, kind, &key),
         "session": session,
         "turn": turn,
         "kind": kind,
@@ -117,7 +191,9 @@ fn enqueue(s: &mut Value, kind: &str, ticket: &str, summary: &str, due_ms: u64, 
         "created_ms": now_ms,
         "due_ms": due_ms,
         "expires_ms": now_ms.saturating_add(NOTICE_TTL_MS),
+        "phones": phones,
     });
+    s["notice_phones"] = json!(phones);
     if !s["_notices"].is_array() {
         s["_notices"] = json!([]);
     }
@@ -127,7 +203,11 @@ fn enqueue(s: &mut Value, kind: &str, ticket: &str, summary: &str, due_ms: u64, 
     }
 }
 
-pub(super) fn approval(s: &mut Value, description: &str, now_ms: u64) {
+pub(super) fn approval(s: &mut Value, description: &str, config: &Value, now_ms: u64) {
+    let phones = configured_recipients(s, config);
+    if phones.is_empty() {
+        return;
+    }
     let ticket = text(&s["approval"]["ticket"]).to_owned();
     if ticket.is_empty() {
         return;
@@ -144,12 +224,27 @@ pub(super) fn approval(s: &mut Value, description: &str, now_ms: u64) {
         &format!("等待确认：{description}"),
         due_ms,
         now_ms,
+        &phones,
     );
 }
 
-pub(super) fn completed(s: &mut Value, content: &str, now_ms: u64) {
-    if !matches!(turn_source(s), "phone" | "wake") {
+pub(super) fn completed(s: &mut Value, content: &str, config: &Value, now_ms: u64) {
+    let phones = configured_recipients(s, config);
+    if phones.is_empty() {
         return;
+    }
+    if count(s, "notify_count") > 0 {
+        return;
+    }
+    match turn_source(s) {
+        "phone" => {}
+        "wake" => {
+            let waiting = s["waits"].as_array().is_some_and(|waits| !waits.is_empty());
+            if waiting {
+                return;
+            }
+        }
+        _ => return,
     }
     let summary = one_line(content, SUMMARY_CHARS);
     let summary = if summary.is_empty() {
@@ -157,10 +252,14 @@ pub(super) fn completed(s: &mut Value, content: &str, now_ms: u64) {
     } else {
         summary
     };
-    enqueue(s, "completed", "", &summary, now_ms, now_ms);
+    enqueue(s, "completed", "", &summary, now_ms, now_ms, &phones);
 }
 
-pub(super) fn paused(s: &mut Value, error: &str, now_ms: u64) {
+pub(super) fn paused(s: &mut Value, error: &str, config: &Value, now_ms: u64) {
+    let phones = configured_recipients(s, config);
+    if phones.is_empty() {
+        return;
+    }
     if !matches!(turn_source(s), "phone" | "wake") {
         return;
     }
@@ -170,11 +269,48 @@ pub(super) fn paused(s: &mut Value, error: &str, now_ms: u64) {
     } else {
         format!("已暂停：{reason}")
     };
-    enqueue(s, "paused", "", &summary, now_ms, now_ms);
+    enqueue(s, "paused", "", &summary, now_ms, now_ms, &phones);
 }
 
-pub(super) fn message(s: &mut Value, call_id: &str, content: &str, now_ms: u64) {
-    enqueue(s, "message", call_id, content, now_ms, now_ms);
+pub(super) fn wait_stopped(s: &mut Value, reason: &str, config: &Value, now_ms: u64) {
+    let phones = configured_recipients(s, config);
+    if phones.is_empty() {
+        return;
+    }
+    let reason = one_line(reason, SUMMARY_CHARS);
+    let summary = if reason.is_empty() {
+        "等待已停止".to_owned()
+    } else {
+        format!("等待已停止：{reason}")
+    };
+    enqueue(s, "paused", "", &summary, now_ms, now_ms, &phones);
+}
+
+pub(super) fn message(s: &mut Value, content: &str, config: &Value, now_ms: u64) {
+    let phones = configured_recipients(s, config);
+    if phones.is_empty() {
+        return;
+    }
+    enqueue(s, "message", "", content, now_ms, now_ms, &phones);
+}
+
+// Recovery reopening a database has no live config; use the recipient list last
+// saved with the session.
+pub(super) fn recovery(s: &mut Value, error: &str, now_ms: u64) {
+    if !matches!(turn_source(s), "phone" | "wake") {
+        return;
+    }
+    let phones = parse_phones(&s["notice_phones"]);
+    if phones.is_empty() {
+        return;
+    }
+    let reason = one_line(error, SUMMARY_CHARS);
+    let summary = if reason.is_empty() {
+        "已暂停，请在电脑上查看".to_owned()
+    } else {
+        format!("已暂停：{reason}")
+    };
+    enqueue(s, "paused", "", &summary, now_ms, now_ms, &phones);
 }
 
 fn take(s: &mut Value) -> Vec<Value> {
@@ -184,23 +320,43 @@ fn take(s: &mut Value) -> Vec<Value> {
     }
 }
 
-fn insert_notice(db: &Connection, notice: &Value) -> Result<()> {
-    db.prepare_cached(
-        "INSERT OR IGNORE INTO notices(id,session,turn,kind,ticket,title,summary,created_ms,due_ms,expires_ms,state)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'active')",
-    )?
-    .execute(params![
-        text(&notice["id"]),
-        text(&notice["session"]),
-        ms(count(notice, "turn")),
-        text(&notice["kind"]),
-        text(&notice["ticket"]),
-        text(&notice["title"]),
-        text(&notice["summary"]),
-        ms(count(notice, "created_ms")),
-        ms(count(notice, "due_ms")),
-        ms(count(notice, "expires_ms")),
-    ])?;
+pub(super) fn drain(s: &mut Value) -> Vec<Value> {
+    take(s)
+}
+
+pub(super) fn insert(db: &Connection, notice: &Value) -> Result<()> {
+    let changed = db
+        .prepare_cached(
+            "INSERT OR IGNORE INTO notices(id,session,turn,kind,ticket,title,summary,created_ms,due_ms,expires_ms,state)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'active')",
+        )?
+        .execute(params![
+            text(&notice["id"]),
+            text(&notice["session"]),
+            ms(count(notice, "turn")),
+            text(&notice["kind"]),
+            text(&notice["ticket"]),
+            text(&notice["title"]),
+            text(&notice["summary"]),
+            ms(count(notice, "created_ms")),
+            ms(count(notice, "due_ms")),
+            ms(count(notice, "expires_ms")),
+        ])?;
+    if changed == 0 {
+        return Ok(());
+    }
+    if let Some(phones) = notice["phones"].as_array() {
+        for phone in phones {
+            let Some(phone) = phone.as_str().filter(|phone| !phone.is_empty()) else {
+                continue;
+            };
+            db.prepare_cached(
+                "INSERT OR IGNORE INTO notice_deliveries(notice_id,phone,status,attempts,last_attempt_ms,withdrawn)
+                 VALUES(?1,?2,'pending',0,0,0)",
+            )?
+            .execute(params![text(&notice["id"]), phone])?;
+        }
+    }
     Ok(())
 }
 
@@ -315,6 +471,31 @@ struct ActiveNotice {
     ticket: String,
     title: String,
     summary: String,
+    due_ms: u64,
+}
+
+fn cleanup_delivery(db: &Connection, notice_id: &str) -> Result<()> {
+    let info: Option<(String, String)> = db
+        .prepare_cached("SELECT kind,state FROM notices WHERE id=?1")?
+        .query_row([notice_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((kind, state)) = info else {
+        return Ok(());
+    };
+    if state == "withdrawn" {
+        cleanup_withdrawn_notice(db, notice_id)?;
+    } else if kind != "approval" {
+        let active: i64 = db
+            .prepare_cached(
+                "SELECT count(*) FROM notice_deliveries
+                 WHERE notice_id=?1 AND status IN ('pending','sending')",
+            )?
+            .query_row([notice_id], |row| row.get(0))?;
+        if active == 0 {
+            delete_notice(db, notice_id)?;
+        }
+    }
+    Ok(())
 }
 
 impl Inner {
@@ -327,7 +508,7 @@ impl Inner {
         let result = (|| -> Result<()> {
             Inner::persist(&tx, s)?;
             for notice in &notices {
-                insert_notice(&tx, notice)?;
+                insert(&tx, notice)?;
             }
             reconcile(&tx, s)?;
             tx.commit()?;
@@ -342,17 +523,61 @@ impl Inner {
 }
 
 impl Runtime {
-    /// Select due deliveries and withdrawals. This only reads and updates the
-    /// durable records; the node performs network sends on independent tasks.
-    pub fn notices_plan(&self, now_ms: u64, phones: &[(String, u64)]) -> Result<Value> {
+    /// Cheap check before reading the roster, settings or device catalog.
+    /// Expired records are cleaned in the same transaction; when nothing else
+    /// is due the node skips those reads entirely.
+    pub fn notices_pending(&self, now_ms: u64) -> Result<bool> {
         let g = self.lock()?;
         let tx = g.db.unchecked_transaction()?;
         cleanup_expired(&tx, now_ms)?;
         let now = ms(now_ms);
+        let work: i64 = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM notices WHERE state='withdrawn')
+                 OR EXISTS(SELECT 1 FROM notice_deliveries
+                     WHERE (status='pending' AND attempts>=?2) OR withdrawn=1)
+                 OR EXISTS(SELECT 1 FROM notices n
+                     WHERE n.state='active' AND n.due_ms<=?1 AND n.expires_ms>?1
+                     AND EXISTS(SELECT 1 FROM notice_deliveries d
+                         WHERE d.notice_id=n.id AND d.status='pending' AND d.attempts<?2))",
+            )?
+            .query_row(params![now, MAX_ATTEMPTS], |row| row.get(0))?;
+        tx.commit()?;
+        Ok(work != 0)
+    }
+
+    /// `recipients` are the currently authorized phones still in the roster.
+    /// `available` are only the phones that can receive right now, with their
+    /// newest successful connection time; temporarily unavailable recipients
+    /// keep their pending deliveries until the 24 hour expiry.
+    pub fn notices_plan(
+        &self,
+        now_ms: u64,
+        recipients: &[String],
+        available: &[(String, u64)],
+    ) -> Result<Value> {
+        let g = self.lock()?;
+        let tx = g.db.unchecked_transaction()?;
+        cleanup_expired(&tx, now_ms)?;
+        let now = ms(now_ms);
+        let known_phones: Vec<String> = tx
+            .prepare("SELECT DISTINCT phone FROM notice_deliveries")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for phone in known_phones {
+            if !recipients.iter().any(|key| key == &phone) {
+                tx.execute("DELETE FROM notice_deliveries WHERE phone=?1", [&phone])?;
+            }
+        }
+        tx.execute(
+            "UPDATE notice_deliveries SET status='failed'
+             WHERE status='pending' AND attempts>=?1",
+            [MAX_ATTEMPTS],
+        )?;
         let active = {
             let mut stmt = tx.prepare(
-                "SELECT id,session,kind,ticket,title,summary FROM notices
-                 WHERE state='active' AND due_ms<=?1 AND expires_ms>?1
+                "SELECT id,session,kind,ticket,title,summary,due_ms FROM notices
+                 WHERE state='active' AND expires_ms>?1
                  ORDER BY created_ms,id",
             )?;
             let rows = stmt
@@ -364,6 +589,7 @@ impl Runtime {
                         ticket: row.get(3)?,
                         title: row.get(4)?,
                         summary: row.get(5)?,
+                        due_ms: row.get::<_, i64>(6)?.max(0) as u64,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -377,54 +603,29 @@ impl Runtime {
                 withdraw_notice(&tx, &notice.id)?;
                 continue;
             }
-            for (phone, _) in phones {
-                tx.prepare_cached(
-                    "INSERT OR IGNORE INTO notice_deliveries(notice_id,phone,status,attempts,last_attempt_ms,withdrawn)
-                     VALUES(?1,?2,'pending',0,0,0)",
+            let active_count: i64 = tx
+                .prepare_cached(
+                    "SELECT count(*) FROM notice_deliveries
+                     WHERE notice_id=?1 AND status IN ('pending','sending')",
                 )?
-                .execute(params![notice.id, phone])?;
+                .query_row([&notice.id], |row| row.get(0))?;
+            let total: i64 = tx
+                .prepare_cached("SELECT count(*) FROM notice_deliveries WHERE notice_id=?1")?
+                .query_row([&notice.id], |row| row.get(0))?;
+            if total == 0 || (notice.kind != "approval" && active_count == 0) {
+                delete_notice(&tx, &notice.id)?;
+                continue;
             }
-            let pending_phones: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT phone FROM notice_deliveries
-                     WHERE notice_id=?1 AND status='pending'",
-                )?;
-                let rows = stmt
-                    .query_map([&notice.id], |row| row.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
-            for phone in pending_phones {
-                if !phones.iter().any(|(key, _)| key == &phone) {
-                    tx.execute(
-                        "DELETE FROM notice_deliveries
-                         WHERE notice_id=?1 AND phone=?2 AND status='pending'",
-                        params![notice.id, phone],
-                    )?;
-                }
-            }
-            if notice.kind != "approval" {
-                let active_count: i64 = tx
-                    .prepare_cached(
-                        "SELECT count(*) FROM notice_deliveries
-                         WHERE notice_id=?1 AND status IN ('pending','sending')",
-                    )?
-                    .query_row([&notice.id], |row| row.get(0))?;
-                let total: i64 = tx
-                    .prepare_cached("SELECT count(*) FROM notice_deliveries WHERE notice_id=?1")?
-                    .query_row([&notice.id], |row| row.get(0))?;
-                if active_count == 0 && total > 0 {
-                    delete_notice(&tx, &notice.id)?;
-                    continue;
-                }
+            if notice.due_ms > now_ms {
+                continue;
             }
             let pending = {
                 let mut stmt = tx.prepare(
                     "SELECT phone,attempts,last_attempt_ms FROM notice_deliveries
-                     WHERE notice_id=?1 AND status='pending' ORDER BY phone",
+                     WHERE notice_id=?1 AND status='pending' AND attempts<?2 ORDER BY phone",
                 )?;
                 let rows = stmt
-                    .query_map([&notice.id], |row| {
+                    .query_map(params![notice.id, MAX_ATTEMPTS], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, i64>(1)?,
@@ -435,9 +636,7 @@ impl Runtime {
                 rows
             };
             for (phone, attempts, last_attempt_ms) in pending {
-                let Some((_, success_ms)) =
-                    phones.iter().find(|(key, _)| key == &phone)
-                else {
+                let Some((_, success_ms)) = available.iter().find(|(key, _)| key == &phone) else {
                     continue;
                 };
                 if attempts == 0 || *success_ms > last_attempt_ms.max(0) as u64 {
@@ -529,9 +728,9 @@ impl Runtime {
             .prepare_cached(
                 "UPDATE notice_deliveries
                  SET status='sending', attempts=attempts+1, last_attempt_ms=?1
-                 WHERE notice_id=?2 AND phone=?3 AND status='pending'",
+                 WHERE notice_id=?2 AND phone=?3 AND status='pending' AND attempts<?4",
             )?
-            .execute(params![ms(now_ms), notice_id, phone])?;
+            .execute(params![ms(now_ms), notice_id, phone, MAX_ATTEMPTS])?;
         if changed == 0 {
             tx.commit()?;
             return Ok(None);
@@ -560,7 +759,7 @@ impl Runtime {
             .prepare_cached("SELECT kind,state FROM notices WHERE id=?1")?
             .query_row([notice_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        let Some((kind, state)) = info else {
+        let Some((_kind, state)) = info else {
             return Ok(());
         };
         let withdrawn = state == "withdrawn";
@@ -611,65 +810,51 @@ impl Runtime {
                     )?;
                 } else {
                     tx.execute(
-                        "UPDATE notice_deliveries SET status='pending', last_error=?3
+                        "UPDATE notice_deliveries
+                         SET status=CASE WHEN attempts>=?4 THEN 'failed' ELSE 'pending' END,
+                             last_error=?3
                          WHERE notice_id=?1 AND phone=?2 AND status='sending'",
-                        params![notice_id, phone, error],
+                        params![notice_id, phone, error, MAX_ATTEMPTS],
                     )?;
                 }
             }
         }
-        if withdrawn {
-            cleanup_withdrawn_notice(&tx, notice_id)?;
-        } else if kind != "approval" {
-            let active: i64 = tx
-                .prepare_cached(
-                    "SELECT count(*) FROM notice_deliveries
-                     WHERE notice_id=?1 AND status IN ('pending','sending')",
-                )?
-                .query_row([notice_id], |row| row.get(0))?;
-            let total: i64 = tx
-                .prepare_cached("SELECT count(*) FROM notice_deliveries WHERE notice_id=?1")?
-                .query_row([notice_id], |row| row.get(0))?;
-            if active == 0 && total > 0 {
-                delete_notice(&tx, notice_id)?;
-            }
-        }
+        cleanup_delivery(&tx, notice_id)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Drop a pending delivery when the phone is no longer authorized or can
-    /// no longer receive notifications at send time.
-    pub fn notice_discard(&self, notice_id: &str, phone: &str) -> Result<()> {
+    /// Record an explicit refusal from the phone as terminal, without retries.
+    pub fn notice_reject(
+        &self,
+        notice_id: &str,
+        phone: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
         let g = self.lock()?;
         let tx = g.db.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM notice_deliveries
-             WHERE notice_id=?1 AND phone=?2 AND status='pending'",
-            params![notice_id, phone],
-        )?;
-        let info: Option<(String, String)> = tx
-            .prepare_cached("SELECT kind,state FROM notices WHERE id=?1")?
-            .query_row([notice_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        let clean_reason = reason.map(|value| one_line(value, 120));
+        let error = clean_reason
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "手机拒绝了通知".into());
+        let state: Option<String> = tx
+            .prepare_cached("SELECT state FROM notices WHERE id=?1")?
+            .query_row([notice_id], |row| row.get(0))
             .optional()?;
-        if let Some((kind, state)) = info {
-            if state == "withdrawn" {
-                cleanup_withdrawn_notice(&tx, notice_id)?;
-            } else if kind != "approval" {
-                let active: i64 = tx
-                    .prepare_cached(
-                        "SELECT count(*) FROM notice_deliveries
-                         WHERE notice_id=?1 AND status IN ('pending','sending')",
-                    )?
-                    .query_row([notice_id], |row| row.get(0))?;
-                let total: i64 = tx
-                    .prepare_cached("SELECT count(*) FROM notice_deliveries WHERE notice_id=?1")?
-                    .query_row([notice_id], |row| row.get(0))?;
-                if active == 0 && total == 0 {
-                    delete_notice(&tx, notice_id)?;
-                }
-            }
+        if state.as_deref() == Some("withdrawn") {
+            tx.execute(
+                "DELETE FROM notice_deliveries
+                 WHERE notice_id=?1 AND phone=?2 AND status='sending'",
+                params![notice_id, phone],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE notice_deliveries SET status='failed', last_error=?3
+                 WHERE notice_id=?1 AND phone=?2 AND status='sending'",
+                params![notice_id, phone, error],
+            )?;
         }
+        cleanup_delivery(&tx, notice_id)?;
         tx.commit()?;
         Ok(())
     }

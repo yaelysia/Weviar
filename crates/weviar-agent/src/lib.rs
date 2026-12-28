@@ -87,7 +87,7 @@ pub fn inference_tools(config: &Value, mut tools: Vec<Value>) -> Vec<Value> {
     tools.push(json!({"type":"function","function":{"name":"read_result","description":"按字符读取被省略的长结果或查找关键字。offset 从 0 开始；limit 为字符数，默认按单条上限换算；query 不区分大小写，最多返回 20 处命中的字符位置和前后各 200 字。","parameters":{"type":"object","properties":{"ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1},"query":{"type":"string"}},"required":["ref"]}}}));
     continuity::add_tools(config, &mut tools);
     if config["events"] == true && config["phone_notify"] == true {
-        tools.push(json!({"type":"function","function":{"name":"notify_user","description":"只有在用户要求完成后告诉他，或者发现需要他马上知道的事情时才用，日常答复和一般进度不要用。给获准的手机发一条通知，每轮最多 3 次，text 不超过 300 字，不要包含密钥或敏感内容。","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":300}},"required":["text"],"additionalProperties":false}}}));
+        tools.push(json!({"type":"function","function":{"name":"notify_user","description":"只有在用户要求完成后告诉他，或者发现需要他马上知道的事情时才用，日常答复和一般进度不要用。给获准的手机提交一条通知，手机连上后送达，最多保留 24 小时；每轮最多 3 次，text 不超过 300 字，不要包含密钥或敏感内容。","parameters":{"type":"object","properties":{"text":{"type":"string","maxLength":300}},"required":["text"],"additionalProperties":false}}}));
     }
     tools
 }
@@ -312,10 +312,10 @@ impl Inner {
         Ok(self.db.prepare_cached("SELECT 1 FROM sessions WHERE id=?")?
             .query_row([id], |_| Ok(())).optional()?.is_some())
     }
-    fn pause(&mut self, s: &mut Value, reason: String) -> Result<()> {
+    fn pause(&mut self, s: &mut Value, reason: String, config: &Value) -> Result<()> {
         s["state"] = json!("Paused");
         s["error"] = json!(reason);
-        notices::paused(s, &reason, notices::now_ms());
+        notices::paused(s, &reason, config, notices::now_ms());
         self.save_notices(s)?;
         self.jobs.remove(text(&s["id"]));
         Ok(())
@@ -510,9 +510,30 @@ impl Runtime {
         notices::init(&tx)?;
         // A panel connected before a restart still has the old rowid. Recovery
         // must change the version too, otherwise polling reports "same" forever.
-        tx.execute_batch("INSERT OR REPLACE INTO sessions(id,body)
-            SELECT id,json_set(body,'$.state','Paused','$.error','节点中断，确认后恢复')
-            FROM sessions WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool');")?;
+        let interrupted: Vec<(String, String)> = {
+            let mut query = tx.prepare(
+                "SELECT id,body FROM sessions
+                 WHERE json_extract(body,'$.state') IN ('Running','WaitingModel','WaitingTool')",
+            )?;
+            let rows = query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for (id, body) in interrupted {
+            let mut s: Value = serde_json::from_str(&body)?;
+            s["state"] = json!("Paused");
+            s["error"] = json!("节点中断，确认后恢复");
+            notices::recovery(&mut s, "节点中断，确认后恢复", notices::now_ms());
+            let pending = notices::drain(&mut s);
+            tx.execute(
+                "INSERT OR REPLACE INTO sessions(id,body) VALUES(?1,?2)",
+                params![id, serde_json::to_string(&s)?],
+            )?;
+            for notice in &pending {
+                notices::insert(&tx, notice)?;
+            }
+        }
         // The old partial index reparses the entire JSON on every replacement.
         // Waiting conditions now use the same transactional list projection.
         // Older releases recreate their index when opening this database.
@@ -641,6 +662,16 @@ impl Runtime {
         }
         if let Some(request_id) = remote_request.filter(|_| matches!(op, "start" | "append")) {
             remember_remote_request(&mut s, request_id);
+        }
+        // A phone confirming, continuing, answering, or appending proves the
+        // user is at the phone; only a new desktop turn resets the source.
+        if phone.is_some()
+            && matches!(op, "start" | "append" | "approve" | "deny" | "resume" | "answer")
+        {
+            s["turn_source"] = json!("phone");
+        }
+        if notices::enabled(&config) {
+            notices::remember(&mut s, &config);
         }
         // Closing a manually checked receipt must not open a new inference
         // request, require credentials or expose history to a new profile.
@@ -887,7 +918,7 @@ impl Runtime {
                         if let Ok(mut s) = g.load(&key) {
                             s["state"] = json!("Paused");
                             s["error"] = json!(e.to_string());
-                            notices::paused(&mut s, &e.to_string(), notices::now_ms());
+                            notices::paused(&mut s, &e.to_string(), &config, notices::now_ms());
                             let _ = g.save_notices(&mut s);
                         }
                     }
@@ -1122,10 +1153,10 @@ impl Runtime {
             // Keep the charge and pause atomic. No tool is accepted on either path.
             let validated = match prepared {
                 Ok(reply) => reply,
-                Err(error) => return g.pause(&mut s, error.to_string()),
+                Err(error) => return g.pause(&mut s, error.to_string(), &config),
             };
             if out["finish_reason"] == "length" {
-                return g.pause(&mut s, format!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens")));
+                return g.pause(&mut s, format!("这次回复达到单次输出上限（{} Token），可在「设置 → 中控 AI → 思考强度和上下文」调高后恢复。",count(config,"max_tokens")), &config);
             }
             let malformed = budget::malformed(text(&out["message"]["content"]));
             let unexpected = closing
@@ -1155,11 +1186,11 @@ impl Runtime {
                     g.save(&s)?;
                     continue;
                 }
-                return g.pause(&mut s, "模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。".into());
+                return g.pause(&mut s, "模型返回了工具指令，未执行操作。尚未取得有效答复，请按已有结果回答。".into(), &config);
             }
             let msg = match validated {
                 Ok(message) => message,
-                Err(error) => return g.pause(&mut s, error.to_string()),
+                Err(error) => return g.pause(&mut s, error.to_string(), &config),
             };
             let has_tools = msg["tool_calls"].as_array().is_some_and(|v| !v.is_empty());
             s["calls"] = json!(count(&s, "calls") + 1);
@@ -1189,7 +1220,7 @@ impl Runtime {
                 "Running"
             });
             if done {
-                notices::completed(&mut s, &answer, notices::now_ms());
+                notices::completed(&mut s, &answer, &config, notices::now_ms());
             }
             g.save_notices(&mut s)?;
             if done {

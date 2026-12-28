@@ -1000,7 +1000,7 @@ mod tests {
         assert_eq!(rows[0]["notify"], Value::Null);
         let settings =
             settings::Settings::load(&fixture.node.state.join("ai/settings.json")).unwrap();
-        assert!(super::super::has_authorized_phone(&fixture.node, &settings));
+        assert!(!super::super::authorized_phones(&fixture.node, &settings).is_empty());
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&local));
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&both));
     }

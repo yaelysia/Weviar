@@ -4,6 +4,7 @@
 use super::*;
 use weviar_core::assistant::AssistantNoticeResult;
 use weviar_core::identity::MemberRef;
+use weviar_core::rpc::{ErrorCode, RpcError};
 
 #[derive(Clone)]
 struct Target {
@@ -37,15 +38,7 @@ pub(super) fn success_ms(row: &Value) -> u64 {
     newest
 }
 
-fn build_target(
-    profile: &mesh::Profile,
-    key: &str,
-    settings: &settings::Settings,
-    rows: &[Value],
-) -> Option<Target> {
-    if !settings.phones.iter().any(|allowed| allowed == key) {
-        return None;
-    }
+fn build_target(profile: &mesh::Profile, key: &str, rows: &[Value]) -> Option<Target> {
     if profile.native_access.is_none() || profile.ssh_access.is_some() {
         return None;
     }
@@ -65,32 +58,6 @@ fn build_target(
     })
 }
 
-fn targets(node: &Node) -> Vec<Target> {
-    let Ok(members) = mesh::active(&node.state) else {
-        return Vec::new();
-    };
-    let settings = settings::Settings::load(&node.state.join("ai/settings.json")).unwrap_or_default();
-    if settings.phones.is_empty() {
-        return Vec::new();
-    }
-    let rows = operations::snapshot(node).unwrap_or_default();
-    members
-        .iter()
-        .filter_map(|profile| {
-            let key = delegate::identity(profile);
-            let mut target = build_target(profile, &key, &settings, &rows)?;
-            let (connection, entry) = node.peers.pairing(&profile.endpoint).ok()?;
-            if entry["mesh_member"].as_str() != Some(profile.member.as_str())
-                || entry["mesh_incarnation"].as_str() != Some(profile.incarnation.as_str())
-            {
-                return None;
-            }
-            target.connection = connection;
-            Some(target)
-        })
-        .collect()
-}
-
 fn target_for(node: &Node, key: &str) -> Option<Target> {
     let members = mesh::active(&node.state).ok()?;
     let profile = members.iter().find(|profile| {
@@ -99,8 +66,11 @@ fn target_for(node: &Node, key: &str) -> Option<Target> {
             && profile.ssh_access.is_none()
     })?;
     let settings = settings::Settings::load(&node.state.join("ai/settings.json")).ok()?;
+    if !settings.phones.iter().any(|allowed| allowed == key) {
+        return None;
+    }
     let rows = operations::snapshot(node).ok()?;
-    let mut target = build_target(profile, key, &settings, &rows)?;
+    let mut target = build_target(profile, key, &rows)?;
     let (connection, entry) = node.peers.pairing(&profile.endpoint).ok()?;
     if entry["mesh_member"].as_str() != Some(profile.member.as_str())
         || entry["mesh_incarnation"].as_str() != Some(profile.incarnation.as_str())
@@ -111,9 +81,22 @@ fn target_for(node: &Node, key: &str) -> Option<Target> {
     Some(target)
 }
 
+fn rejected(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<RpcError>().map(|error| error.code),
+        Some(
+            ErrorCode::InvalidRequest
+                | ErrorCode::UnsupportedProtocol
+                | ErrorCode::UnsupportedCapability
+                | ErrorCode::PermissionDenied
+        )
+    )
+}
+
 fn send_notify(node: &Arc<Node>, rt: &Arc<Assistant>, key: &str, notice_id: &str) {
     let Some(fresh) = target_for(node, key) else {
-        let _ = rt.notice_discard(notice_id, key);
+        // A temporarily unavailable phone keeps its pending delivery until it
+        // can receive; revocation is handled by the plan pass.
         return;
     };
     let claimed = match rt.notice_claim(notice_id, key, weviar_core::clock::unix_ms()) {
@@ -140,7 +123,13 @@ fn send_notify(node: &Arc<Node>, rt: &Arc<Assistant>, key: &str, notice_id: &str
             Ok(parsed) => (Some(parsed.shown), parsed.reason),
             Err(_) => (None, Some("手机返回的通知结果无效".to_owned())),
         },
-        Err(error) => (None, Some(error.to_string())),
+        Err(error) => {
+            if rejected(&error) {
+                let _ = rt.notice_reject(notice_id, key, Some(&error.to_string()));
+                return;
+            }
+            (None, Some(error.to_string()))
+        }
     };
     let _ = rt.notice_finish(
         notice_id,
@@ -170,12 +159,50 @@ fn send_withdraw(node: &Arc<Node>, rt: &Arc<Assistant>, key: &str, notice_id: &s
 impl Node {
     pub(super) fn dispatch_notices(self: &Arc<Self>) -> Result<()> {
         let rt = self.assistant()?;
-        let targets = targets(self);
-        let phones: Vec<(String, u64)> = targets
+        if !rt.notices_pending(weviar_core::clock::unix_ms())? {
+            return Ok(());
+        }
+        // Reading any of these fails the whole tick without touching records:
+        // a transient failure must not look like a revoked phone.
+        let Ok(members) = mesh::active(&self.state) else {
+            return Ok(());
+        };
+        let Ok(settings) = settings::Settings::load(&self.state.join("ai/settings.json")) else {
+            return Ok(());
+        };
+        let Ok(rows) = operations::snapshot(self) else {
+            return Ok(());
+        };
+        let authorized: Vec<(&mesh::Profile, String)> = members
+            .iter()
+            .filter_map(|profile| {
+                let key = delegate::identity(profile);
+                (settings.phones.iter().any(|allowed| allowed == &key)
+                    && profile.native_access.is_some()
+                    && profile.ssh_access.is_none())
+                .then_some((profile, key))
+            })
+            .collect();
+        let recipients: Vec<String> = authorized.iter().map(|(_, key)| key.clone()).collect();
+        let targets: Vec<Target> = authorized
+            .iter()
+            .filter_map(|(profile, key)| {
+                let mut target = build_target(profile, key, &rows)?;
+                let (connection, entry) = self.peers.pairing(&profile.endpoint).ok()?;
+                if entry["mesh_member"].as_str() != Some(profile.member.as_str())
+                    || entry["mesh_incarnation"].as_str() != Some(profile.incarnation.as_str())
+                {
+                    return None;
+                }
+                target.connection = connection;
+                Some(target)
+            })
+            .collect();
+        let available: Vec<(String, u64)> = targets
             .iter()
             .map(|target| (target.key.clone(), target.success_ms))
             .collect();
-        let plan = rt.notices_plan(weviar_core::clock::unix_ms(), &phones)?;
+        let plan = rt.notices_plan(weviar_core::clock::unix_ms(), &recipients, &available)?;
         if let Some(withdraws) = plan["withdraw"].as_array() {
             for item in withdraws {
                 let key = item["phone"].as_str().unwrap_or_default().to_owned();
@@ -199,10 +226,6 @@ impl Node {
                 let key = item["phone"].as_str().unwrap_or_default().to_owned();
                 let notice_id = item["notice_id"].as_str().unwrap_or_default().to_owned();
                 if key.is_empty() || notice_id.is_empty() {
-                    continue;
-                }
-                if !targets.iter().any(|target| target.key == key) {
-                    let _ = rt.notice_discard(&notice_id, &key);
                     continue;
                 }
                 let Some(guard) = self.ai_worker.claim_send(&key) else {
@@ -239,5 +262,27 @@ mod tests {
         assert!(newest > parse_ms("2026-01-01T00:00:05Z"));
         assert_eq!(success_ms(&json!({"last_seen": null})), 0);
         assert_eq!(success_ms(&json!({"last_seen": "invalid"})), 0);
+    }
+
+    #[test]
+    fn explicit_phone_refusals_are_not_retried_but_transient_errors_are() {
+        for code in [
+            ErrorCode::InvalidRequest,
+            ErrorCode::UnsupportedProtocol,
+            ErrorCode::UnsupportedCapability,
+            ErrorCode::PermissionDenied,
+        ] {
+            let error = anyhow::Error::new(RpcError::before(code, "拒绝"));
+            assert!(rejected(&error), "{code:?}");
+        }
+        for code in [
+            ErrorCode::DeadlineExceeded,
+            ErrorCode::ConnectionClosed,
+            ErrorCode::CapabilityUnavailable,
+            ErrorCode::MemberRevoked,
+        ] {
+            let error = anyhow::Error::new(RpcError::before(code, "暂时失败"));
+            assert!(!rejected(&error), "{code:?}");
+        }
     }
 }

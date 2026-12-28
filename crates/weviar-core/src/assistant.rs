@@ -142,10 +142,10 @@ impl AssistantOperation {
             }
             Self::Notify {
                 id: notice,
+                kind,
                 session,
                 title,
                 summary,
-                ..
             } => {
                 if !id(notice) || !id(session) {
                     return Err(invalid("通知或会话标识无效。"));
@@ -156,11 +156,16 @@ impl AssistantOperation {
                 {
                     return Err(invalid("通知标题无效。"));
                 }
+                let limit = if matches!(kind, AssistantNoticeKind::Message) {
+                    300
+                } else {
+                    120
+                };
                 if summary.trim().is_empty()
-                    || summary.chars().count() > 120
+                    || summary.chars().count() > limit
                     || summary.chars().any(char::is_control)
                 {
-                    return Err(invalid("通知摘要最多 120 字且不能含控制字符。"));
+                    return Err(invalid("通知摘要过长且不能含控制字符。"));
                 }
             }
             Self::Withdraw { id: notice } => {
@@ -254,7 +259,8 @@ mod tests {
             json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"","summary":"摘要"}),
             json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标\n题","summary":"摘要"}),
             json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"题".repeat(201),"summary":"摘要"}),
-            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标题","summary":"要".repeat(121)}),
+            json!({"method":"assistant.notify","id":"n1","kind":"approval","session":"s","title":"标题","summary":"要".repeat(121)}),
+            json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标题","summary":"要".repeat(301)}),
             json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标题","summary":"摘\n要"}),
             json!({"method":"assistant.notify","id":"n1","kind":"other","session":"s","title":"标题","summary":"摘要"}),
             json!({"method":"assistant.notify","id":"n1","kind":"message","session":"s","title":"标题","summary":"摘要","extra":1}),
@@ -273,6 +279,12 @@ mod tests {
         .unwrap();
         notice.validate().unwrap();
         assert!(matches!(notice, AssistantOperation::Notify { kind: AssistantNoticeKind::Approval, .. }));
+        let message: AssistantOperation = serde_json::from_value(json!({
+            "method":"assistant.notify","id":"notice-2","kind":"message",
+            "session":"0123456789abcdef0123456789abcdef","title":"会话标题","summary":"要".repeat(300)
+        }))
+        .unwrap();
+        message.validate().unwrap();
         assert_eq!(
             serde_json::to_value(&notice).unwrap()["method"],
             "assistant.notify"

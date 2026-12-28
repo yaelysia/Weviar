@@ -895,16 +895,31 @@ impl Runtime {
         self.wait_entries(true)
     }
     pub fn note_wait_error(&self, id: &str, wait: &Value) -> Result<()> {
-        self.set_wait_field(id, wait, "notice", json!("检查等待条件失败，正在重试"))
+        self.set_wait_field(id, wait, "notice", json!("检查等待条件失败，正在重试"), None)
     }
 
-    fn set_wait_field(&self, id: &str, wait: &Value, field: &str, value: Value) -> Result<()> {
+    fn set_wait_field(
+        &self,
+        id: &str,
+        wait: &Value,
+        field: &str,
+        value: Value,
+        cfg: Option<&Value>,
+    ) -> Result<()> {
         let g = self.lock()?;
         let mut live = g.load(id)?;
         if let Some(index) = current_wait(&live, wait)? {
             if live["waits"][index][field] != value {
+                let stopped = if field == "problem" {
+                    value.as_str().filter(|text| !text.is_empty()).map(str::to_owned)
+                } else {
+                    None
+                };
                 live["waits"][index][field] = value;
-                g.save(&live)?;
+                if let (Some(cfg), Some(reason)) = (cfg, stopped) {
+                    notices::wait_stopped(&mut live, &reason, cfg, notices::now_ms());
+                }
+                g.save_notices(&mut live)?;
             }
         }
         Ok(())
@@ -934,19 +949,27 @@ impl Runtime {
                 Ok(true) => g.save(&s)?,
                 Ok(false) => {}
                 Err(error) => {
-                    let problem = json!(error.to_string());
+                    let reason = error.to_string();
+                    let problem = json!(reason);
                     if s["waits"][index]["problem"] != problem {
                         s["waits"][index]["problem"] = problem;
-                        g.save(&s)?;
+                        notices::wait_stopped(&mut s, &reason, &cfg, notices::now_ms());
+                        g.save_notices(&mut s)?;
                     }
                     return Ok(());
                 }
             }
             count(&s, "generation")
         };
-        let changed_account = || self.set_wait_field(
-            id, wait, "problem", json!("本机账户或成员身份已变化，请核对后恢复等待")
-        );
+        let changed_account = || {
+            self.set_wait_field(
+                id,
+                wait,
+                "problem",
+                json!("本机账户或成员身份已变化，请核对后恢复等待"),
+                Some(&cfg),
+            )
+        };
         if wait["authority"] != host.authority()? {
             return changed_account();
         }
@@ -968,10 +991,11 @@ impl Runtime {
                     let msg = error.to_string();
                     if ["身份", "账户", "授权", "代次", "已不在当前目录"].iter().any(|key| msg.contains(key)) {
                         return self.set_wait_field(id, wait, "problem",
-                            json!("等待对象的身份、账户或授权已变化，请核对后恢复等待"));
+                            json!("等待对象的身份、账户或授权已变化，请核对后恢复等待"),
+                            Some(&cfg));
                     }
                     if c["kind"] != "session" || c["trigger"] != "disconnect" {
-                        return self.set_wait_field(id, wait, "notice", json!("暂时无法读取目标，正在重试"));
+                        return self.set_wait_field(id, wait, "notice", json!("暂时无法读取目标，正在重试"), None);
                     }
                     Some(json!({"finding":"unreachable","error":"未取得会话状态，不能确认已结束"}))
                 }
@@ -979,7 +1003,7 @@ impl Runtime {
         };
         let Some(observation) = result else {
             if !wait["notice"].is_null() {
-                self.set_wait_field(id, wait, "notice", Value::Null)?;
+                self.set_wait_field(id, wait, "notice", Value::Null, None)?;
             }
             return Ok(());
         };
@@ -999,6 +1023,7 @@ impl Runtime {
         s["turn"] = json!(count(&s, "turn") + 1);
         s["turn_source"] = json!("wake");
         s["notify_count"] = json!(0);
+        notices::remember(&mut s, &cfg);
         self.start_job(g, id.to_owned(), s, cfg, host).map(|_| ())
     }
 }

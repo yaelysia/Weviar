@@ -47,7 +47,7 @@ fn parse(call: &Value) -> Result<Value> {
     ensure!(args.is_object(), "工具参数必须为对象");
     Ok(args)
 }
-fn notify_user(s: &mut Value, call_id: &Value, args: &Value, config: &Value) -> Result<Value> {
+fn notify_user(s: &mut Value, args: &Value, config: &Value) -> Result<Value> {
     ensure!(
         config["events"] == true && config["phone_notify"] == true,
         "当前不能发送主动通知"
@@ -62,8 +62,8 @@ fn notify_user(s: &mut Value, call_id: &Value, args: &Value, config: &Value) -> 
     );
     ensure!(count(s, "notify_count") < 3, "每轮最多通知 3 次");
     s["notify_count"] = json!(count(s, "notify_count") + 1);
-    notices::message(s, text(call_id), content, notices::now_ms());
-    Ok(json!({"sent":true}))
+    notices::message(s, content, config, notices::now_ms());
+    Ok(json!({"queued":true,"message":"手机连上后送达，最多保留 24 小时"}))
 }
 fn name(call: &Value) -> &str {
     text(&call["function"]["name"])
@@ -367,6 +367,7 @@ impl Runtime {
                 notices::approval(
                     &mut s,
                     &host.notice_summary(&first.op),
+                    config,
                     notices::now_ms(),
                 );
                 g.save_notices(&mut s)?;
@@ -431,15 +432,19 @@ impl Runtime {
                 }
                 if name(call) == "notify_user" {
                     let result = parse(call)
-                        .and_then(|args| notify_user(&mut s, &call["id"], &args, config))
+                        .and_then(|args| notify_user(&mut s, &args, config))
                         .unwrap_or_else(|e| json!({"error":e.to_string()}));
-                    let sent = result["sent"] == true;
+                    let queued = result["queued"] == true;
+                    let detail = if queued {
+                        format!(
+                            "notify_user · 已提交通知：{}",
+                            parse(call).map(|args| text(&args["text"]).trim().to_owned()).unwrap_or_default()
+                        )
+                    } else {
+                        "notify_user · 未提交通知".to_owned()
+                    };
                     record(&mut s, &call["id"], result);
-                    event(
-                        &mut s,
-                        "tool",
-                        &format!("notify_user · {}", if sent { "已发送" } else { "未发送" }),
-                    );
+                    event(&mut s, "tool", &detail);
                     g.save_notices(&mut s)?;
                     return Ok(true);
                 }

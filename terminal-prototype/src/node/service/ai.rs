@@ -963,9 +963,7 @@ impl Node {
                     config = settings.selected().unwrap().config(
                         !op.starts_with("memory-") && !matches!(op, "append" | "tool-detail"),
                     )?;
-                    if has_authorized_phone(self, &settings) {
-                        config["phone_notify"] = json!(true);
-                    }
+                    add_phone_config(self, &settings, &mut config);
                     config["revision"] = json!(settings.runtime_revision());
                 }
             }
@@ -1017,9 +1015,7 @@ impl Node {
         let settings = settings::Settings::load(&path.join("settings.json"))?;
         let host = Arc::new(PanelHost::create(self, &settings)?);
         let mut cfg = settings.selected().unwrap().config(true)?;
-        if has_authorized_phone(self, &settings) {
-            cfg["phone_notify"] = json!(true);
-        }
+        add_phone_config(self, &settings, &mut cfg);
         cfg["revision"] = json!(settings.runtime_revision());
         for (id, wait) in waiting {
             let Some(ticket) = wait["ticket"].as_str().map(str::to_owned) else {
@@ -1051,20 +1047,35 @@ pub(super) fn assistant_provider(
     remote::provider(node)
 }
 
-fn has_authorized_phone(node: &Node, settings: &settings::Settings) -> bool {
+fn authorized_phones(node: &Node, settings: &settings::Settings) -> Vec<String> {
     if settings.phones.is_empty() {
-        return false;
+        return Vec::new();
     }
     let Ok(members) = mesh::active(&node.state) else {
-        return false;
+        return Vec::new();
     };
-    settings.phones.iter().any(|key| {
-        members.iter().any(|profile| {
+    let mut out = Vec::new();
+    for key in &settings.phones {
+        if out.iter().any(|existing| existing == key) {
+            continue;
+        }
+        if members.iter().any(|profile| {
             delegate::identity(profile) == *key
                 && profile.native_access.is_some()
                 && profile.ssh_access.is_none()
-        })
-    })
+        }) {
+            out.push(key.clone());
+        }
+    }
+    out
+}
+
+fn add_phone_config(node: &Node, settings: &settings::Settings, config: &mut Value) {
+    let phones = authorized_phones(node, settings);
+    if !phones.is_empty() {
+        config["phone_notify"] = json!(true);
+        config["phones"] = json!(phones);
+    }
 }
 
 #[cfg(test)]

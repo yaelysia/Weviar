@@ -4218,13 +4218,20 @@ fn delivery_rows(rt: &Runtime) -> Vec<Value> {
     .collect()
 }
 
-fn save_message_notice(rt: &Runtime, id: &str, call: &str, text: &str, now: u64) -> String {
+fn notify_cfg(revision: &str, phones: &[&str]) -> Value {
+    let mut cfg = wake_cfg(revision);
+    cfg["phone_notify"] = json!(true);
+    cfg["phones"] = json!(phones);
+    cfg
+}
+
+fn save_message_notice(rt: &Runtime, id: &str, text: &str, now: u64) -> String {
     let mut s = fixture_in("Completed");
     s["id"] = json!(id);
     s["title"] = json!("通知标题");
     s["turn"] = json!(1);
     s["turn_source"] = json!("phone");
-    crate::notices::message(&mut s, call, text, now);
+    crate::notices::message(&mut s, text, &notify_cfg("r", &["phone-a"]), now);
     rt.lock().unwrap().save_notices(&mut s).unwrap();
     notice_rows(rt)
         .into_iter()
@@ -4235,7 +4242,7 @@ fn save_message_notice(rt: &Runtime, id: &str, call: &str, text: &str, now: u64)
 
 #[test]
 fn approval_notices_timing_follows_turn_source_and_does_not_duplicate() {
-    let cfg = wake_cfg("r");
+    let cfg = notify_cfg("r", &["phone-a"]);
     let rt = memory_runtime();
     let mut host = ScriptHost::with_tool("effect");
     host.grant = Some(("effect", Access::Ask));
@@ -4288,7 +4295,7 @@ fn approval_notices_timing_follows_turn_source_and_does_not_duplicate() {
 
 #[test]
 fn completion_and_pause_notices_follow_phone_or_wake_source_only() {
-    let cfg = wake_cfg("r");
+    let cfg = notify_cfg("r", &["phone-a"]);
     let rt = memory_runtime();
     let host = Arc::new(ScriptHost::new());
     let started = rt
@@ -4372,8 +4379,11 @@ fn completion_and_pause_notices_follow_phone_or_wake_source_only() {
         cv.notify_all();
     }
     let done = wait_state(&rt, &running, "Completed");
-    assert_eq!(done["turn_source"], "desktop");
-    assert!(notice_rows(&rt).iter().all(|row| row["session"] != running));
+    assert_eq!(done["turn_source"], "phone");
+    assert_eq!(
+        notice_rows(&rt).iter().filter(|row| row["session"] == running).count(),
+        1
+    );
 
     // Automatic wake starts a new turn and is notifiable.
     let mut woken = session_with_wait("Completed", json!({"kind":"delay","until":0}));
@@ -4383,7 +4393,7 @@ fn completion_and_pause_notices_follow_phone_or_wake_source_only() {
     let waits = rt.waiting().unwrap();
     let wait = waits.into_iter().find(|(id, _)| id == "wake-notice").unwrap();
     let host = Arc::new(ScriptHost::new());
-    rt.wake(&wait.0, &wait.1, host.clone(), wake_cfg("r")).unwrap();
+    rt.wake(&wait.0, &wait.1, host.clone(), notify_cfg("r", &["phone-a"])).unwrap();
     let done = wait_state(&rt, "wake-notice", "Completed");
     assert_eq!(done["turn"], 3);
     assert_eq!(done["turn_source"], "wake");
@@ -4453,7 +4463,7 @@ fn completion_and_pause_notices_follow_phone_or_wake_source_only() {
         *lock.lock().unwrap() = true;
         cv.notify_all();
     }
-    let stopped_state = wait_state(&rt, &stopped, "Cancelled");
+    wait_state(&rt, &stopped, "Cancelled");
     assert!(notice_rows(&rt).iter().all(|row| row["session"] != stopped));
 }
 
@@ -4463,16 +4473,19 @@ fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
     let base = 2_000_000_000_000u64;
     let notice_id = {
         let rt = Runtime::open(&path).unwrap();
-        let first = save_message_notice(&rt, "a", "call-1", "提醒内容", base);
+        let first = save_message_notice(&rt, "a", "提醒内容", base);
         // Saving the same logical event again keeps one row.
-        let again = save_message_notice(&rt, "a", "call-1", "提醒内容", base);
+        let again = save_message_notice(&rt, "a", "提醒内容", base);
         assert_eq!(first, again);
         assert_eq!(notice_rows(&rt).len(), 1);
         assert_eq!(notice_rows(&rt)[0]["summary"], "提醒内容");
         first
     };
     let rt = Runtime::open(&path).unwrap();
-    let plan = rt.notices_plan(base, &[("phone-a".into(), 0)]).unwrap();
+    let recipients = vec!["phone-a".to_owned()];
+    let plan = rt
+        .notices_plan(base, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
     assert_eq!(plan["send"].as_array().unwrap().len(), 1);
     assert_eq!(plan["send"][0]["notice_id"], notice_id);
     assert_eq!(plan["send"][0]["phone"], "phone-a");
@@ -4489,12 +4502,16 @@ fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
     // repeated, even at the same timestamp.
     for success in [0, base] {
         let plan = rt
-            .notices_plan(base + 2_000, &[("phone-a".into(), success)])
+            .notices_plan(base + 2_000, &recipients, &[("phone-a".into(), success)])
             .unwrap();
         assert!(plan["send"].as_array().unwrap().is_empty(), "{success} {plan}");
     }
     let plan = rt
-        .notices_plan(base + 2_000, &[("phone-a".into(), base + 1_500)])
+        .notices_plan(
+            base + 2_000,
+            &recipients,
+            &[("phone-a".into(), base + 1_500)],
+        )
         .unwrap();
     assert_eq!(plan["send"].as_array().unwrap().len(), 1);
     assert!(rt.notice_claim(&notice_id, "phone-a", base + 2_000).unwrap().is_some());
@@ -4513,7 +4530,11 @@ fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
             .unwrap();
     }
     let plan = rt
-        .notices_plan(base + 3_000, &[("phone-a".into(), base + 2_500)])
+        .notices_plan(
+            base + 3_000,
+            &recipients,
+            &[("phone-a".into(), base + 2_500)],
+        )
         .unwrap();
     assert!(plan["send"]
         .as_array()
@@ -4524,7 +4545,11 @@ fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
 
     // Notices older than 24 hours are discarded.
     let plan = rt
-        .notices_plan(base + 24 * 60 * 60 * 1000 + 1, &[("phone-a".into(), base + 10_000)])
+        .notices_plan(
+            base + 24 * 60 * 60 * 1000 + 1,
+            &recipients,
+            &[("phone-a".into(), base + 10_000)],
+        )
         .unwrap();
     assert!(plan["send"].as_array().unwrap().is_empty());
     assert!(plan["withdraw"].as_array().unwrap().is_empty());
@@ -4536,7 +4561,7 @@ fn notices_survive_restart_deduplicate_and_retry_only_after_new_connection() {
 #[test]
 fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
     let rt = memory_runtime();
-    let cfg = wake_cfg("r");
+    let cfg = notify_cfg("r", &["phone-a"]);
     let mut host = ScriptHost::with_tool("effect");
     host.grant = Some(("effect", Access::Ask));
     host.reply(calls_reply(&[("a1", "effect", json!({}))]));
@@ -4550,7 +4575,10 @@ fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
     let row = notice_rows(&rt).into_iter().next().unwrap();
     let notice_id = row["id"].as_str().unwrap().to_owned();
     let base = row["due_ms"].as_u64().unwrap();
-    let plan = rt.notices_plan(base, &[("phone-a".into(), 0)]).unwrap();
+    let recipients = vec!["phone-a".to_owned()];
+    let plan = rt
+        .notices_plan(base, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
     assert_eq!(plan["send"].as_array().unwrap().len(), 1);
     assert!(rt.notice_claim(&notice_id, "phone-a", base).unwrap().is_some());
     rt.notice_finish(&notice_id, "phone-a", Some(true), None, base).unwrap();
@@ -4562,20 +4590,26 @@ fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
     )
     .unwrap();
     wait_state(&rt, &id, "Completed");
-    let plan = rt.notices_plan(base + 1, &[("phone-a".into(), 0)]).unwrap();
+    let plan = rt
+        .notices_plan(base + 1, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
     assert!(plan["send"].as_array().unwrap().is_empty(), "{plan}");
     assert_eq!(plan["withdraw"].as_array().unwrap().len(), 1);
     assert_eq!(plan["withdraw"][0]["notice_id"], notice_id);
     assert_eq!(plan["withdraw"][0]["phone"], "phone-a");
     rt.notice_withdraw_finish(&notice_id, "phone-a").unwrap();
-    let plan = rt.notices_plan(base + 2, &[("phone-a".into(), 0)]).unwrap();
+    let plan = rt
+        .notices_plan(base + 2, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
     assert!(plan["withdraw"].as_array().unwrap().is_empty());
     assert!(notice_rows(&rt).iter().all(|row| row["id"] != notice_id));
     assert!(delivery_rows(&rt).is_empty());
 
     // shown:false counts as delivered, keeps its reason, and is not retried.
-    let notice = save_message_notice(&rt, "b", "call-msg", "该提醒", base + 10);
-    let plan = rt.notices_plan(base + 10, &[("phone-a".into(), 0)]).unwrap();
+    let notice = save_message_notice(&rt, "b", "该提醒", base + 10);
+    let plan = rt
+        .notices_plan(base + 10, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
     assert_eq!(plan["send"].as_array().unwrap().len(), 1);
     assert!(rt.notice_claim(&notice, "phone-a", base + 10).unwrap().is_some());
     rt.notice_finish(
@@ -4587,7 +4621,7 @@ fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
     )
     .unwrap();
     let plan = rt
-        .notices_plan(base + 20, &[("phone-a".into(), base + 15)])
+        .notices_plan(base + 20, &recipients, &[("phone-a".into(), base + 15)])
         .unwrap();
     assert!(plan["send"].as_array().unwrap().is_empty());
     assert!(notice_rows(&rt).iter().all(|row| row["id"] != notice));
@@ -4595,8 +4629,10 @@ fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
         rt.phone_notice_reasons(&["phone-a".into()]).unwrap()["phone-a"],
         "系统通知已关闭"
     );
-    let next = save_message_notice(&rt, "c", "call-msg-2", "恢复了", base + 30);
-    let plan = rt.notices_plan(base + 30, &[("phone-a".into(), 0)]).unwrap();
+    let next = save_message_notice(&rt, "c", "恢复了", base + 30);
+    let plan = rt
+        .notices_plan(base + 30, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
     assert_eq!(plan["send"].as_array().unwrap().len(), 1);
     assert!(rt.notice_claim(&next, "phone-a", base + 30).unwrap().is_some());
     rt.notice_finish(&next, "phone-a", Some(true), None, base + 31)
@@ -4604,14 +4640,14 @@ fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
     assert_eq!(rt.phone_notice_reasons(&["phone-a".into()]).unwrap(), json!({}));
 
     // Deleting the session removes its notices too.
-    let remaining = save_message_notice(&rt, "d", "call-msg-3", "删除测试", base + 40);
+    let remaining = save_message_notice(&rt, "d", "删除测试", base + 40);
     rt.lock()
         .unwrap()
         .db
         .execute("DELETE FROM sessions WHERE id='d'", [])
         .unwrap();
     let plan = rt
-        .notices_plan(base + 50, &[("phone-a".into(), base + 45)])
+        .notices_plan(base + 50, &recipients, &[("phone-a".into(), base + 45)])
         .unwrap();
     assert!(plan["send"].as_array().unwrap().is_empty());
     assert!(notice_rows(&rt).iter().all(|row| row["id"] != remaining));
@@ -4633,7 +4669,7 @@ fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secre
         minimum_input(&json!({"window":8192,"events":false,"phone_notify":false}), vec![])
     );
 
-    let mut cfg = wake_cfg("r");
+    let mut cfg = notify_cfg("r", &["phone-a"]);
     cfg["phone_notify"] = json!(true);
     let rt = memory_runtime();
     let mut host = ScriptHost::new();
@@ -4651,7 +4687,14 @@ fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secre
     assert_eq!(notices.len(), 3, "{notices:?}");
     assert!(notices.iter().all(|row| row["kind"] == "message"));
     assert_eq!(notices[0]["summary"], "第一条提醒");
-    assert!(serde_json::to_string(&done).unwrap().contains("每轮最多通知 3 次"));
+    let done_text = serde_json::to_string(&done).unwrap();
+    assert!(done_text.contains("每轮最多通知 3 次"));
+    assert!(done_text.contains("queued"));
+    assert!(done_text.contains("手机连上后送达，最多保留 24 小时"));
+    let events = done["events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event["text"] == "notify_user · 已提交通知：第一条提醒"));
 
     let mut host = ScriptHost::new();
     host.reply(calls_reply(&[(
@@ -4661,13 +4704,27 @@ fn notify_user_requires_phone_and_events_limits_three_per_turn_and_rejects_secre
     )]));
     host.reply(stop_reply("完成"));
     let host = Arc::new(host);
-    let id = start(&rt, host.clone(), cfg, "敏感通知");
+    let id = start(&rt, host.clone(), cfg.clone(), "敏感通知");
     let done = wait_state(&rt, &id, "Completed");
     assert!(serde_json::to_string(&done).unwrap().contains("密钥或敏感内容"));
     assert_eq!(
         notice_rows(&rt).iter().filter(|row| row["session"] == id).count(),
         0
     );
+
+    // A message keeps all 300 allowed characters in its summary.
+    let long = "长".repeat(300);
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[("l1", "notify_user", json!({"text":long}))]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let id = start(&rt, host, cfg, "长通知");
+    wait_state(&rt, &id, "Completed");
+    let row = notice_rows(&rt)
+        .into_iter()
+        .find(|row| row["session"] == id && row["kind"] == "message")
+        .unwrap();
+    assert_eq!(row["summary"].as_str().unwrap().chars().count(), 300);
 }
 
 #[test]
@@ -4686,7 +4743,12 @@ fn notice_insert_failure_rolls_back_session_state_atomically() {
     let mut changed = s.clone();
     changed["state"] = json!("WaitingUser");
     changed["approval"] = json!({"ticket":"t1"});
-    crate::notices::approval(&mut changed, "测试操作", 1000);
+    crate::notices::approval(
+        &mut changed,
+        "测试操作",
+        &notify_cfg("r", &["phone-a"]),
+        1000,
+    );
     assert!(g.save_notices(&mut changed).is_err());
     let stored = g.load("a").unwrap();
     assert!(stored["approval"].is_null());
@@ -4724,4 +4786,381 @@ fn legacy_database_without_turn_source_opens_and_defaults_to_desktop() {
         .unwrap();
     assert_eq!(tables, 2);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unavailable_phone_keeps_delivery_and_new_recipients_are_not_backfilled() {
+    let rt = memory_runtime();
+    let base = 3_000_000_000_000u64;
+    let mut s = fixture_in("Completed");
+    s["id"] = json!("two-phones");
+    s["title"] = json!("两台手机");
+    s["turn"] = json!(1);
+    s["turn_source"] = json!("phone");
+    crate::notices::message(
+        &mut s,
+        "需要两台都能收到",
+        &notify_cfg("r", &["phone-a", "phone-b"]),
+        base,
+    );
+    rt.lock().unwrap().save_notices(&mut s).unwrap();
+    let notice_id = notice_rows(&rt)[0]["id"].as_str().unwrap().to_owned();
+    let recipients = vec!["phone-a".to_owned(), "phone-b".to_owned()];
+    let plan = rt
+        .notices_plan(base, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["phone"], "phone-a");
+    assert!(rt.notice_claim(&notice_id, "phone-a", base).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-a", Some(true), None, base).unwrap();
+
+    // phone-b is not in the available list, so its pending row stays and the
+    // notice is not deleted even though phone-a already finished.
+    let plan = rt
+        .notices_plan(base + 1, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty(), "{plan}");
+    let deliveries = delivery_rows(&rt);
+    assert!(deliveries.iter().any(|row| row["phone"] == "phone-b" && row["status"] == "pending"));
+    assert_eq!(notice_rows(&rt).len(), 1);
+
+    // A phone authorized later is not added as a recipient for this notice.
+    let later = vec![
+        "phone-a".to_owned(),
+        "phone-b".to_owned(),
+        "phone-c".to_owned(),
+    ];
+    let plan = rt
+        .notices_plan(
+            base + 2,
+            &later,
+            &[("phone-a".into(), 0), ("phone-b".into(), 0), ("phone-c".into(), 0)],
+        )
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["phone"], "phone-b");
+    assert!(delivery_rows(&rt).iter().all(|row| row["phone"] != "phone-c"));
+    assert!(rt.notice_claim(&notice_id, "phone-b", base + 2).unwrap().is_some());
+    rt.notice_finish(&notice_id, "phone-b", Some(true), None, base + 2)
+        .unwrap();
+    let plan = rt
+        .notices_plan(base + 3, &later, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+
+    // Removing a phone from the authorized list deletes its delivery record.
+    let mut s = fixture_in("Completed");
+    s["id"] = json!("revoked");
+    s["turn"] = json!(1);
+    crate::notices::message(
+        &mut s,
+        "撤销前创建",
+        &notify_cfg("r", &["phone-a", "phone-b"]),
+        base + 10,
+    );
+    rt.lock().unwrap().save_notices(&mut s).unwrap();
+    let removed = vec!["phone-a".to_owned()];
+    let plan = rt
+        .notices_plan(base + 10, &removed, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["send"][0]["phone"], "phone-a");
+    assert!(delivery_rows(&rt).iter().all(|row| row["phone"] == "phone-a"));
+}
+
+#[test]
+fn no_phone_notification_config_writes_nothing_and_plans_do_not_backfill() {
+    let rt = memory_runtime();
+    let cfg = wake_cfg("r");
+    let s = session_with_wait("Completed", json!({"kind":"delay","until":0}));
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    let host = Arc::new(ScriptHost::new());
+    rt.wake(&waits[0].0, &waits[0].1, host.clone(), cfg.clone()).unwrap();
+    wait_state(&rt, "a", "Completed");
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+
+    let mut confirm = ScriptHost::with_tool("effect");
+    confirm.grant = Some(("effect", Access::Ask));
+    confirm.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    let confirm = Arc::new(confirm);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"没有手机时确认"}),
+            confirm,
+            cfg,
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "WaitingUser");
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+
+    // Authorizing a phone later does not turn earlier events into notices.
+    let plan = rt
+        .notices_plan(
+            5_000_000_000_000,
+            &["phone-a".into()],
+            &[("phone-a".into(), 5_000_000_000_000)],
+        )
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+    assert!(plan["withdraw"].as_array().unwrap().is_empty());
+    assert!(notice_rows(&rt).is_empty());
+    assert!(delivery_rows(&rt).is_empty());
+}
+
+#[test]
+fn repeated_pause_in_one_turn_creates_distinct_notices() {
+    struct FailingHost;
+    impl Host for FailingHost {
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> Result<Value> { panic!("no tool call") }
+        fn candidates(&self) -> Vec<String> { vec!["worker".into()] }
+        fn remote(&self, _: &str, _: &Inference<'_>, _: &mut dyn FnMut(&str)) -> Result<Value> {
+            bail!("推理连接中断")
+        }
+    }
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"两次暂停","phone":"小屏"}),
+            Arc::new(FailingHost),
+            cfg.clone(),
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "Paused");
+    rt.request(
+        &json!({"op":"resume","session":id,"phone":"小屏"}),
+        Arc::new(FailingHost),
+        cfg,
+    )
+    .unwrap();
+    wait_state(&rt, &id, "Paused");
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id && row["kind"] == "paused")
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_ne!(rows[0]["id"], rows[1]["id"]);
+}
+
+#[test]
+fn reopen_after_interruption_adds_one_paused_notice_for_phone_and_wake_turns() {
+    let path = temp_db("interrupted-notice");
+    {
+        let rt = Runtime::open(&path).unwrap();
+        let g = rt.lock().unwrap();
+        for (id, state, source, phones) in [
+            ("phone-run", "Running", Some("phone"), Some(vec!["phone-a"])),
+            ("wake-run", "WaitingModel", Some("wake"), Some(vec!["phone-a"])),
+            ("desktop-run", "Running", None, Some(vec!["phone-a"])),
+            ("done", "Completed", Some("phone"), Some(vec!["phone-a"])),
+        ] {
+            let mut s = fixture_in(state);
+            s["id"] = json!(id);
+            if let Some(source) = source {
+                s["turn_source"] = json!(source);
+            }
+            if let Some(phones) = phones {
+                s["notice_phones"] = json!(phones);
+            }
+            g.save(&s).unwrap();
+        }
+    }
+    let rt = Runtime::open(&path).unwrap();
+    for id in ["phone-run", "wake-run", "desktop-run"] {
+        let s = rt.lock().unwrap().load(id).unwrap();
+        assert_eq!(s["state"], "Paused");
+        assert_eq!(s["error"], "节点中断，确认后恢复");
+    }
+    let rows = notice_rows(&rt);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["kind"], "paused");
+        assert!(row["summary"].as_str().unwrap().starts_with("已暂停：节点中断"));
+        assert!(row["session"] == "phone-run" || row["session"] == "wake-run");
+    }
+    let deliveries = delivery_rows(&rt);
+    assert_eq!(deliveries.len(), 2);
+    assert!(deliveries
+        .iter()
+        .all(|row| row["phone"] == "phone-a" && row["status"] == "pending"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn failed_wait_problem_notifies_once_with_stopped_summary() {
+    let mut host = ScriptHost::new();
+    host.authority = json!("new");
+    host.bind_identity = json!("id");
+    host.ready = Some(json!({"online":true,"device":"d"}));
+    let host = Arc::new(host);
+    let rt = memory_runtime();
+    let s = session_with_wait("Completed", json!({"kind":"online","device":"d","identity":"id"}));
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    let cfg = notify_cfg("r", &["phone-a"]);
+    rt.wake("a", &waits[0].1, host.clone(), cfg.clone()).unwrap();
+    let blocked = rt.lock().unwrap().load("a").unwrap();
+    assert!(blocked["waits"][0]["problem"].is_string());
+    rt.wake("a", &blocked["waits"][0], host.clone(), cfg.clone()).unwrap();
+    rt.wake("a", &waits[0].1, host, cfg).unwrap();
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == "a")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["kind"], "paused");
+    assert!(rows[0]["summary"].as_str().unwrap().starts_with("等待已停止："));
+    assert!(rows[0]["summary"].as_str().unwrap().contains("身份"));
+    assert_eq!(delivery_rows(&rt).len(), 1);
+}
+
+#[test]
+fn notify_user_or_remaining_waits_suppress_completed_notice() {
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let mut host = ScriptHost::new();
+    host.reply(calls_reply(&[("n1", "notify_user", json!({"text":"先提醒"}))]));
+    host.reply(stop_reply("完成"));
+    let host = Arc::new(host);
+    let started = rt
+        .request(
+            &json!({"op":"start","text":"提醒过","phone":"小屏"}),
+            host,
+            cfg.clone(),
+        )
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    wait_state(&rt, &id, "Completed");
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id)
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["kind"], "message");
+
+    // A wake turn that still has another registered wait is only an
+    // intermediate check and does not create a completed notice.
+    let mut s = session_with_wait("Completed", json!({"kind":"delay","until":0}));
+    s["id"] = json!("two-waits");
+    let second = wait_entry("t2", "r", "auth", json!({"kind":"delay","until":0}));
+    let first = s["waits"][0].clone();
+    s["waits"] = json!([first, second]);
+    rt.lock().unwrap().save(&s).unwrap();
+    let waits = rt.waiting().unwrap();
+    let wait = waits.into_iter().find(|(id, _)| id == "two-waits").unwrap();
+    let host = Arc::new(ScriptHost::new());
+    rt.wake(&wait.0, &wait.1, host, cfg).unwrap();
+    let done = wait_state(&rt, "two-waits", "Completed");
+    assert_eq!(done["waits"].as_array().unwrap().len(), 1);
+    assert!(notice_rows(&rt)
+        .iter()
+        .all(|row| !(row["session"] == "two-waits" && row["kind"] == "completed")));
+}
+
+#[test]
+fn desktop_approval_confirmed_on_phone_makes_followup_and_completion_notices_immediate() {
+    let cfg = notify_cfg("r", &["phone-a"]);
+    let rt = memory_runtime();
+    let mut host = ScriptHost::with_tool("effect");
+    host.grant = Some(("effect", Access::Ask));
+    host.reply(calls_reply(&[("a1", "effect", json!({}))]));
+    host.reply(calls_reply(&[("a2", "effect", json!({}))]));
+    host.reply(stop_reply("全部完成"));
+    let host = Arc::new(host);
+    let started = rt
+        .request(&json!({"op":"start","text":"电脑任务"}), host.clone(), cfg.clone())
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_owned();
+    let first = wait_state(&rt, &id, "WaitingUser");
+    let t1 = first["approval"]["ticket"].as_str().unwrap().to_owned();
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "approval");
+    assert_eq!(
+        rows[0]["due_ms"].as_i64().unwrap() - rows[0]["created_ms"].as_i64().unwrap(),
+        60_000
+    );
+    let created = rows[0]["created_ms"].as_u64().unwrap();
+    assert!(!rt.notices_pending(created + 1).unwrap());
+    assert!(rt.notices_pending(created + 60_000).unwrap());
+    let first_id = rows[0]["id"].clone();
+
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":t1,"phone":"小屏"}),
+        host.clone(),
+        cfg.clone(),
+    )
+    .unwrap();
+    let second = wait_state(&rt, &id, "WaitingUser");
+    let t2 = second["approval"]["ticket"].as_str().unwrap().to_owned();
+    assert_ne!(t1, t2);
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id && row["kind"] == "approval")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_ne!(rows[0]["id"], first_id);
+    assert_eq!(
+        rows[0]["due_ms"].as_i64().unwrap(),
+        rows[0]["created_ms"].as_i64().unwrap()
+    );
+
+    rt.request(
+        &json!({"op":"approve","session":id,"ticket":t2,"phone":"小屏"}),
+        host,
+        cfg,
+    )
+    .unwrap();
+    let done = wait_state(&rt, &id, "Completed");
+    assert_eq!(done["turn_source"], "phone");
+    let rows: Vec<Value> = notice_rows(&rt)
+        .into_iter()
+        .filter(|row| row["session"] == id && row["kind"] == "completed")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["summary"], "全部完成");
+    assert_eq!(rows[0]["due_ms"], rows[0]["created_ms"]);
+}
+
+#[test]
+fn notices_stop_after_thirty_attempts_and_explicit_refusal() {
+    let rt = memory_runtime();
+    let base = 4_000_000_000_000u64;
+    let recipients = vec!["phone-a".to_owned()];
+    let id = save_message_notice(&rt, "retry", "重复重试", base);
+    for _ in 0..30 {
+        assert!(rt.notice_claim(&id, "phone-a", base).unwrap().is_some());
+        rt.notice_finish(&id, "phone-a", None, Some("超时"), base).unwrap();
+    }
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != id));
+    assert!(delivery_rows(&rt).is_empty());
+    let plan = rt
+        .notices_plan(base + 100, &recipients, &[("phone-a".into(), base + 100)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
+
+    let refused = save_message_notice(&rt, "refused", "明确拒绝", base + 200);
+    let plan = rt
+        .notices_plan(base + 200, &recipients, &[("phone-a".into(), 0)])
+        .unwrap();
+    assert_eq!(plan["send"].as_array().unwrap().len(), 1);
+    assert!(rt.notice_claim(&refused, "phone-a", base + 200).unwrap().is_some());
+    rt.notice_reject(&refused, "phone-a", Some("手机应用不支持通知"))
+        .unwrap();
+    assert!(notice_rows(&rt).iter().all(|row| row["id"] != refused));
+    let plan = rt
+        .notices_plan(base + 300, &recipients, &[("phone-a".into(), base + 300)])
+        .unwrap();
+    assert!(plan["send"].as_array().unwrap().is_empty());
 }
