@@ -1,6 +1,6 @@
 //! The idle node checks cached CLI credentials and the dashboard's health in
 //! process. Python starts only to restore a verified user's optional adapter.
-use super::{bin, executable, home, install_binary};
+use super::{executable, home, install_terminal};
 use crate::{agent::transport::ChildGroup, capabilities};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -318,9 +318,7 @@ fn discover(app: &Path, state: &Path, force: bool) -> Result<Value> {
         "workbench-terminal-{release}{}",
         env::consts::EXE_SUFFIX
     ));
-    if !managed.is_file() {
-        install_binary(&bin(app, "workbench-terminal")?, &managed)?;
-    }
+    let managed = install_terminal(app, managed)?;
     let mut cmd = Command::new(python);
     cmd.args(["-B", "-X", "utf8"])
         .arg(app.join("wevia_claude.py"))

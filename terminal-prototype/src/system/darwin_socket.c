@@ -12,7 +12,7 @@ int wevia_darwin_socket_match(int pid, int fd, uint32_t client, uint16_t cp,
         return 0;
     const struct socket_info *s = &info.psi;
     if (s->soi_kind != SOCKINFO_TCP ||
-        s->soi_proto.pri_tcp.tcpsi_state != TSI_S_ESTABLISHED)
+        s->soi_proto.pri_tcp.tcpsi_state != (sp == 0 ? TSI_S_LISTEN : TSI_S_ESTABLISHED))
         return 0;
     const struct in_sockinfo *in = &s->soi_proto.pri_tcp.tcpsi_ini;
     if (in->insi_lport != htons(cp) || in->insi_fport != htons(sp))

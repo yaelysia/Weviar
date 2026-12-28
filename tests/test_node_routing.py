@@ -125,11 +125,18 @@ class NodeRoutingTest(unittest.TestCase):
             wb.start_terminal_service()
             self.assertEqual(program.read_bytes(), b'new')
             self.assertEqual(run.call_args.args[0], [str(program), 'ensure'])
+            source.write_bytes(b'next')
+            source.chmod(0o700)
+            with patch.object(wb, 'WINDOWS', True), patch.object(wb, 'atomic', side_effect=PermissionError):
+                wb.start_terminal_service()
+            self.assertEqual(run.call_args.args[0], [str(source), 'ensure'])
+            self.assertEqual(program.read_bytes(), b'new')
             for status in (1, 0):
                 run.return_value.returncode = status
                 self.node.codex_probe_until = 0
                 self.node.probe_agents()
                 self.node.agent_probe_job.result(timeout=2)
+                self.assertEqual(run.call_args.args[0], [str(source), 'service-info'])
                 self.assertEqual(wb.TERMINAL_SESSIONS in self.node.local()['capabilities'], status == 0)
 
     def test_windows_uses_pinned_transport_asset_for_native_and_emulated_x64(self):

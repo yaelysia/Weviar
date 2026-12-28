@@ -257,35 +257,34 @@ def install_node_cli(state):
         save(binding, value)
 
 
+def bundled_terminal():
+    return next((file for folder in ('terminal-bin', 'output/terminal')
+                 if (file := ROOT / folder / ARCH / TERMINAL_PROGRAM.name).is_file()), None)
+
+
+def install_terminal(program):
+    source = bundled_terminal()
+    if source is None:
+        raise FileNotFoundError('节点包缺少此平台的终端服务。')
+    data = source.read_bytes()
+    if not os.access(program, os.X_OK) or program.read_bytes() != data:
+        program.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            atomic(program, data, executable=True)
+        except PermissionError:
+            if not WINDOWS or not os.access(program, os.X_OK):
+                raise
+            return source
+    return program
+
+
 def start_terminal_service():
-    for folder in ('terminal-bin', 'output/terminal'):
-        source = ROOT / folder / ARCH / TERMINAL_PROGRAM.name
-        if source.is_file():
-            data = source.read_bytes()
-            if not os.access(TERMINAL_PROGRAM, os.X_OK) or TERMINAL_PROGRAM.read_bytes() != data:
-                TERMINAL_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
-                try:
-                    atomic(TERMINAL_PROGRAM, data, executable=True)
-                except PermissionError:
-                    # Windows can lock a running server image until its sessions finish.
-                    if not WINDOWS or not os.access(TERMINAL_PROGRAM, os.X_OK):
-                        raise
-                    print('运行中的终端程序暂未替换，节点下次启动时重试。', file=sys.stderr)
-            break
-    if os.access(TERMINAL_PROGRAM, os.X_OK):
-        subprocess.run([str(TERMINAL_PROGRAM), 'ensure'], timeout=6, check=True, **BACKGROUND)
+    launcher = install_terminal(TERMINAL_PROGRAM)
+    subprocess.run([str(launcher), 'ensure'], timeout=6, check=True, **BACKGROUND)
 
 
 def managed_program(state):
-    program = state / 'managed' / f'workbench-terminal-{VERSION}{SUFFIX}'
-    if os.access(program, os.X_OK):
-        return program
-    source = next((file for folder in ('terminal-bin', 'output/terminal')
-                   if (file := ROOT / folder / ARCH / TERMINAL_PROGRAM.name).is_file()), None)
-    if source is not None:
-        program.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        atomic(program, source.read_bytes(), executable=True)
-    return program
+    return install_terminal(state / 'managed' / f'workbench-terminal-{VERSION}{SUFFIX}')
 
 
 def terminal_command(peer, operation, session_id=''):
@@ -664,9 +663,9 @@ class Node:
             }.items())
         except (OSError, RuntimeError, ValueError):
             claude = False
-        return (codex,
-                os.access(TERMINAL_PROGRAM, os.X_OK) and responds([str(TERMINAL_PROGRAM), 'ping']),
-                claude)
+        # The public CLI can still be a locked legacy executable on Windows.
+        launcher = bundled_terminal()
+        return codex, launcher is not None and responds([str(launcher), 'service-info']), claude
 
     def probe_agents(self):
         with self.lock:
@@ -884,7 +883,10 @@ class Node:
         if operation in ('attach', 'close') and (not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id)):
             raise ValueError('终端会话 ID 无效。')
         if peer is None:
-            command = [str(TERMINAL_PROGRAM), operation] + ([session_id] if session_id else [])
+            launcher = bundled_terminal()
+            if launcher is None:
+                raise ValueError('节点包缺少此平台的终端服务。')
+            command = [str(launcher), operation] + ([session_id] if session_id else [])
         else:
             node = (peer.get('result') or {}).get('node') or {}
             if TERMINAL_SESSIONS not in node.get('capabilities', []):

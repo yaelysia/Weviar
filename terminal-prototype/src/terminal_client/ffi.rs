@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 fn process(directory: &str, op: &str, key: &str, payload: &[u8]) -> Result<Value> {
     let with_payload = matches!(op, "process-start" | "cc-open" | "cc-write" | "cc-size" | "cc-screen");
     match op {
-        "ping" | "list" => ensure!(key.is_empty() && payload.is_empty(), "Unexpected terminal request parameters"),
+        "ping" | "service-info" | "list" => ensure!(key.is_empty() && payload.is_empty(), "Unexpected terminal request parameters"),
         "process-status" | "process-stop" | "process-start"
         | "cc-open" | "cc-screen" | "cc-write" | "cc-size" | "cc-stop" => {
             ensure!(

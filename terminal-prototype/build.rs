@@ -162,6 +162,21 @@ fn build_panel() {
 }
 
 fn main() {
+    // Cargo's package version is fixed. Bind every client and server in a
+    // release to the same terminal implementation, including local rebuilds.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    println!("cargo:rerun-if-changed=../wevia-release.json");
+    let release: Value = serde_json::from_slice(&fs::read("../wevia-release.json").unwrap()).unwrap();
+    println!("cargo:rustc-env=WEVIAR_TERMINAL_VERSION={}", release["version"].as_str().unwrap());
+    let mut build = DefaultHasher::new();
+    for path in ["src/main.rs", "src/terminal_service.rs", "src/terminal_rpc.rs",
+                 "src/terminal_client.rs", "src/node/transport.rs", "src/lib.rs",
+                 "src/terminal_shell.rs", "src/system.rs", "src/system/windows.rs",
+                 "src/system/linux.rs", "src/system/macos.rs", "src/system/darwin_socket.c"] {
+        println!("cargo:rerun-if-changed={path}");
+        fs::read(path).unwrap().hash(&mut build);
+    }
+    println!("cargo:rustc-env=WEVIAR_TERMINAL_BUILD={:016x}", build.finish());
     build_catalog();
     build_panel();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

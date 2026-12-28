@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use workbench_terminal_prototype::node::private_directory;
+use workbench_terminal_prototype::terminal_client as terminal;
 
 struct TerminalService(Child);
 
@@ -16,6 +17,58 @@ impl Drop for TerminalService {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn protocol_one_owner_keeps_its_worker_but_never_receives_a_new_start() {
+    use std::{fs, net::{TcpListener, TcpStream}};
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("terminal");
+    private_directory(&home).unwrap();
+    let old = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = old.local_addr().unwrap();
+    fs::write(home.join("server.info"), format!("{} fixture\n",address.port())).unwrap();
+    fs::write(home.join("server.pid"), std::process::id().to_string()).unwrap();
+    let peer = thread::spawn(move || {
+        for connection in old.incoming() {
+            let mut stream = connection.unwrap();
+            let Ok(frame) = terminal::read_frame(&mut stream) else { break };
+            let header = String::from_utf8(frame).unwrap();
+            let reply = match header.split(' ').nth(1).unwrap() {
+                "ping" => "+1",
+                "service-info" => "-Unknown terminal command",
+                "list" => "+[]",
+                "process-status" if header.contains("aaaaaaaaaaaaaaaa") =>
+                    r#"+{"running":true,"started":false,"pid":111}"#,
+                "process-status" | "process-stop" => r#"+{"running":false,"started":false}"#,
+                _ => panic!("unexpected request to old service: {header}"),
+            };
+            terminal::write_frame(&mut stream,reply.as_bytes()).unwrap();
+        }
+    });
+    assert!(terminal::client(&home, "ping", "").is_ok());
+    assert!(terminal::client(&home, "new", "").is_err());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_workbench-terminal"));
+    cmd.env("WORKBENCH_TERMINAL_HOME", &home);
+    let mut server = TerminalService(cmd.arg("serve").spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while terminal::current(&home).is_err() {
+        assert!(Instant::now() < deadline && server.0.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(40));
+    }
+    let key = "aaaaaaaaaaaaaaaa";
+    for op in ["process-status", "process-start", "process-stop"] {
+        let (_, bytes) = terminal::request(&home,op,key,(op=="process-start").then_some(b"duplicate")).unwrap();
+        let result:Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["running"],op!="process-stop");
+        if op!="process-stop" { assert_eq!(result["pid"],111); }
+    }
+    // A malformed new start must be rejected by this service's own parser.
+    let err = terminal::request(&home,"process-start","bbbbbbbbbbbbbbbb",Some(b"bad")).unwrap_err();
+    assert!(err.to_string().contains("absolute working directory"),"{err}");
+    drop(server);
+    drop(TcpStream::connect(address).unwrap());
+    peer.join().unwrap();
 }
 
 fn rpc(home: &Path, request: &Value) -> Value {

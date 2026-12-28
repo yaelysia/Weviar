@@ -1,9 +1,12 @@
 mod console;
 mod terminal_rpc;
+mod terminal_service;
+use terminal_service::Service;
+use workbench_terminal_prototype::terminal_client as terminal;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
@@ -16,7 +19,7 @@ use std::time::{Duration, Instant};
 use portable_pty::CommandBuilder;
 use weviar_core::identity::random_hex as nonce;
 use workbench_terminal_prototype::{Session, Size};
-use workbench_terminal_prototype::terminal_client::{client,home,read_bounded_frame,read_frame,request,write_frame,MAX_FRAME,PROCESS_START_REJECTED,PROTOCOL};
+use workbench_terminal_prototype::terminal_client::{home,read_bounded_frame,read_frame,request,write_frame,MAX_FRAME,PROCESS_START_REJECTED,PROTOCOL};
 #[cfg(unix)]
 use workbench_terminal_prototype::terminal_client::check_directory;
 
@@ -56,31 +59,12 @@ fn prepare_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn lock_server(directory: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0);
-    }
-    let file = options.open(directory.join("server.lock"))?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(file)
-}
-
 fn valid_id(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn ensure(directory: &Path) -> io::Result<()> {
-    match client(directory, "ping", "") {
+    match terminal::current(directory) {
         Ok(_) => return Ok(()),
         Err(problem) if problem.kind() == io::ErrorKind::Unsupported => return Err(problem),
         Err(_) => {}
@@ -90,7 +74,12 @@ fn ensure(directory: &Path) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(directory.join("server.log"))?;
-    let mut command = Command::new(env::current_exe()?);
+    // Keep a concurrent cleanup from unlinking the new image before spawn.
+    #[cfg(windows)]
+    let launch = terminal_service::switch_lock(directory)?;
+    #[cfg(windows)]
+    launch.lock()?;
+    let mut command = Command::new(terminal_service::program(directory)?);
     command
         .arg("serve")
         .stdin(Stdio::null())
@@ -116,8 +105,10 @@ fn ensure(directory: &Path) -> io::Result<()> {
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     command.spawn()?;
+    #[cfg(windows)]
+    drop(launch);
     for _ in 0..25 {
-        if client(directory, "ping", "").is_ok() {
+        if terminal::current(directory).is_ok() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(80));
@@ -140,21 +131,16 @@ fn shell() -> CommandBuilder {
 
 fn serve(directory: &Path) -> io::Result<()> {
     prepare_directory(directory)?;
-    let _lock = lock_server(directory)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let token = nonce::<32>()?;
-    let temporary = directory.join(format!("server.{}.tmp", std::process::id()));
-    fs::write(&temporary, format!("{}\n", std::process::id()))?;
-    fs::rename(&temporary, directory.join("server.pid"))?;
-    fs::write(
-        &temporary,
-        format!("{} {token}\n", listener.local_addr()?.port()),
-    )?;
-    fs::rename(&temporary, directory.join("server.info"))?;
+    let Some(service) = Service::activate(directory, listener.local_addr()?.port(), &token)? else {
+        return Ok(());
+    };
     let entries = Arc::new(Registry::default());
     let processes = Arc::new(Processes::default());
     let reap = entries.clone();
     let reap_processes = processes.clone();
+    let generation = service.clone();
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(400));
         reap_processes
@@ -173,6 +159,13 @@ fn serve(directory: &Path) -> io::Result<()> {
                 }
             }
         }
+        // In addition to PTYs and workers, a viewer may still be attached
+        // through this generation to a terminal two upgrades back.
+        if Arc::strong_count(&generation) == 2 && generation.retired()
+            && reap.lock().unwrap().is_empty() && reap_processes.lock().unwrap().is_empty()
+        {
+            std::process::exit(0);
+        }
     });
     for connection in listener.incoming() {
         let mut stream = match connection {
@@ -187,8 +180,9 @@ fn serve(directory: &Path) -> io::Result<()> {
         let entries = entries.clone();
         let processes = processes.clone();
         let token = token.clone();
+        let service = service.clone();
         thread::spawn(move || {
-            if let Err(problem) = handle(&mut stream, &token, &entries, &processes) {
+            if let Err(problem) = handle(&mut stream, &token, &entries, &processes, Some(&service)) {
                 let _ = write_frame(&mut stream, format!("-{problem}").as_bytes());
             }
         });
@@ -201,6 +195,7 @@ fn handle(
     token: &str,
     entries: &Registry,
     processes: &Processes,
+    service: Option<&Service>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -217,7 +212,32 @@ fn handle(
     if protocol.is_some_and(|version| version != PROTOCOL) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible terminal service protocol"));
     }
+    let _guard = if terminal::starts_work(operation) {
+        match service.map(Service::start_guard).transpose() {
+            Err(e) if operation == "process-start" => {
+                // Consume the second frame so the client receives the definite
+                // rejection instead of a reset and an ambiguous submission.
+                read_frame(stream)?;
+                return Err(error(&format!("{PROCESS_START_REJECTED}{e}")));
+            }
+            result => result?,
+        }
+    } else { None };
+    let active = service.filter(|s| s.has_previous() && !s.retired());
+    if let Some(s) = active {
+        if valid_id(id) {
+            // Drop local registry locks before any remote I/O. An attachment
+            // to an older PTY can outlive every local session.
+            let local = if operation.starts_with("process-") {
+                processes.lock().unwrap().contains_key(id)
+            } else {
+                operation != "cc-open" && entries.lock().unwrap().contains_key(id)
+            };
+            if !local && s.forward(operation, id, stream)? { return Ok(()); }
+        }
+    }
     let response = match operation {
+        "service-info" => terminal::service_info().to_string(),
         "ping" if protocol.is_some() => PROTOCOL.to_owned(),
         "ping" => String::new(),
         "agent-features" => "1".into(),
@@ -230,7 +250,7 @@ fn handle(
             managed_process(operation, id, stream, processes)?
         }
         "list" => {
-            let records = entries
+            let mut records = entries
                 .lock()
                 .unwrap()
                 .iter()
@@ -241,6 +261,7 @@ fn handle(
                     row
                 })
                 .collect::<Vec<_>>();
+            if let Some(s) = active { s.append_sessions(&mut records)?; }
             serde_json::to_string(&records).map_err(io::Error::other)?
         }
         "new" => {
@@ -565,10 +586,11 @@ fn main() -> io::Result<()> {
     let directory = home()?;
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("version") => { println!("{}", terminal::service_info()); Ok(()) }
         Some("serve") => serve(&directory),
         Some("ensure") => ensure(&directory),
         Some(
-            operation @ ("ping" | "list" | "new" | "close" | "attach" | "process-start"
+            operation @ ("ping" | "service-info" | "list" | "new" | "close" | "attach" | "process-start"
             | "process-status" | "process-stop" | "cc-open" | "cc-screen" | "cc-write" | "cc-size" | "cc-stop"),
         ) => {
             let mut body = Vec::new();
@@ -651,7 +673,7 @@ mod protocol_tests {
             let address = listener.local_addr().unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                handle(&mut stream, "token", &Registry::default(), &Processes::default()).unwrap();
+                handle(&mut stream, "token", &Registry::default(), &Processes::default(), None).unwrap();
             });
             let mut client = TcpStream::connect(address).unwrap();
             write_frame(&mut client, header.as_bytes()).unwrap();

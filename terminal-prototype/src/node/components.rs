@@ -331,25 +331,34 @@ pub fn install_cli(app: &Path, state: &Path, port: u16) -> Result<()> {
     }
     Ok(())
 }
-pub fn ensure_terminal(app: &Path) -> Result<()> {
-    let cmd = terminal_program()?;
-    if let Err(err) = install_binary(&bin(app, "workbench-terminal")?, &cmd) {
+// A pre-upgrade Windows server may hold the old CLI open. Use the bundled
+// launcher in that case, never the stale executable at the destination.
+fn install_terminal(app: &Path, cmd: PathBuf) -> Result<PathBuf> {
+    let source = bin(app, "workbench-terminal")?;
+    if let Err(err) = install_binary(&source, &cmd) {
         if !cfg!(windows)
             || !cmd.is_file()
             || !err
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(32 | 33)))
         {
             return Err(err);
         }
+        return Ok(source);
     }
-    super::update::output(Command::new(cmd).arg("ensure"), 6, 65536)?;
+    Ok(cmd)
+}
+pub fn ensure_terminal(app: &Path) -> Result<()> {
+    let launcher = install_terminal(app, terminal_program()?)?;
+    super::update::output(Command::new(launcher).arg("ensure"), 6, 65536)?;
+    crate::terminal_client::current(&crate::terminal_client::home()?)?;
     Ok(())
 }
 pub fn terminal_ready() -> bool {
     terminal_program().is_ok_and(|program| program.is_file())
         && crate::terminal_client::home()
-            .and_then(|dir| crate::terminal_client::client(&dir, "ping", ""))
+            .and_then(|dir| crate::terminal_client::current(&dir))
             .is_ok()
 }
 pub fn terminal_agent_ready() -> bool {

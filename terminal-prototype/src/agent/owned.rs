@@ -380,7 +380,7 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
     }
     let program=dunce::canonicalize(program.context("执行账户缺少 Workbench Worker")?)?;
     provider::codex()?;
-    terminal::client(&terminal::home()?,"ping","").context("执行账户的持久进程服务不可用")?;
+    terminal::current(&terminal::home()?).context("执行账户的持久进程服务未就绪")?;
     let worker_key = weviar_core::identity::random_hex::<8>()?;
     let payload=terminal_agent::managed_payload(&dir,&program,&["codex-task",dir.to_str().context("任务路径编码无效")?,"managed"])?;
     store::save(&receipt,&receipt_value)?;
@@ -390,9 +390,18 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
         "workspace":spec["workspace"],"worktree":spec["workspace"],"cwd":spec["cwd"],"project_binding":binding});
     worker::store_status(&dir, &mut initial)?;
     let sent=terminal::request(&terminal::home()?,"process-start",&worker_key,Some(payload.as_bytes()));
+    let rejection = sent.as_ref().err().and_then(terminal::start_rejection);
+    if let Some(reason) = rejection {
+        initial["status"] = "failed".into();
+        initial["stage"] = "结束".into();
+        initial["error"] = format!("Codex 工作进程未启动：{reason}").into();
+        worker::store_status(&dir, &mut initial)?;
+    }
     drop(_lock);
     let mut result=snapshot(base,&task)?;
-    if let Err(e)=sent {result["submission_warning"]=format!("未确认启动：{e}；查询原任务，勿重新派单").into();}
+    if let Some(e)=sent.as_ref().err().filter(|_| rejection.is_none()) {
+        result["submission_warning"]=format!("未确认启动：{e}；查询原任务，勿重新派单").into();
+    }
     Ok(result)
 }
 /// An already-published operation stays queryable by its original request even

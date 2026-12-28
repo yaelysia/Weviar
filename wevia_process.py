@@ -125,7 +125,7 @@ def ensure(env=None):
     env = environment() if env is None else env
     if (lib := _library()) is not None:
         try:
-            _request(lib, env, 'ping')
+            _request(lib, env, 'service-info')
             return
         except RuntimeError:
             pass  # The existing launcher handles a stopped or incompatible daemon.
@@ -133,6 +133,8 @@ def ensure(env=None):
     with log.open('ab') as output:
         subprocess.run([env['WEVIA_SESSION_PROGRAM'], 'ensure'], stdin=subprocess.DEVNULL,
                        stdout=output, stderr=output, env=env, timeout=8, check=True, **BACKGROUND)
+    if lib is not None:
+        _request(lib, env, 'service-info')
 
 
 def call(action, control, payload=None, *, env=None):

@@ -11,6 +11,23 @@ fn error(message: &str) -> io::Error {
     io::Error::other(message)
 }
 pub const PROTOCOL: &str = "1";
+pub const VERSION: &str = env!("WEVIAR_TERMINAL_VERSION");
+pub const BUILD: &str = env!("WEVIAR_TERMINAL_BUILD");
+pub fn service_info() -> serde_json::Value {
+    serde_json::json!({"version":VERSION,"build":BUILD,"no_window":true})
+}
+
+pub fn compatible(info: &serde_json::Value) -> bool {
+    info["version"] == VERSION && info["build"] == BUILD && info["no_window"] == true
+}
+
+pub fn starts_work(op: &str) -> bool {
+    matches!(op, "new" | "agent-new" | "agent-new-wsl" | "cc-open" | "process-start")
+}
+
+pub fn current(directory: &Path) -> io::Result<()> {
+    client(directory, "service-info", "").map(|_| ())
+}
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const PROCESS_START_REJECTED: &str = "Process start rejected: ";
 
@@ -146,13 +163,28 @@ fn request_until(
     body: Option<&[u8]>,
     deadline: Option<Instant>,
 ) -> io::Result<(TcpStream, Vec<u8>)> {
-    request_verified(directory, operation, id, body, deadline, crate::system::verify_socket_server)
+    let before_send = |e: io::Error| {
+        if operation == "process-start" {
+            io::Error::other(ProcessStartRejected(e.to_string()))
+        } else { e }
+    };
+    let info = endpoint(directory).map_err(before_send)?;
+    // Pin both exchanges to the same credential. A concurrent upgrade must
+    // never redirect a start to an unverified endpoint or cause a retry.
+    if starts_work(operation) || operation == "service-info" {
+        let response = exchange(&info, "service-info", "", None, deadline, crate::system::verify_socket_server)
+            .map_err(before_send)?;
+        let actual: serde_json::Value = serde_json::from_slice(&response.1)
+            .map_err(|e| before_send(io::Error::other(e)))?;
+        if !compatible(&actual) {
+            return Err(before_send(error("持久终端服务版本不匹配或不支持无窗口启动")));
+        }
+        if operation == "service-info" { return Ok(response); }
+    }
+    exchange(&info, operation, id, body, deadline, crate::system::verify_socket_server)
 }
 
-fn request_verified(
-    directory: &Path, operation: &str, id: &str, body: Option<&[u8]>, deadline: Option<Instant>,
-    verify: impl FnOnce(&TcpStream, Option<Instant>) -> io::Result<()>,
-) -> io::Result<(TcpStream, Vec<u8>)> {
+pub fn endpoint(directory: &Path) -> io::Result<String> {
     #[cfg(unix)]
     check_directory(directory).map_err(|problem| {
         if problem.kind() == io::ErrorKind::NotFound {
@@ -161,8 +193,19 @@ fn request_verified(
             problem
         }
     })?;
-    let info = fs::read_to_string(directory.join("server.info"))
-        .map_err(|_| error("Terminal service is offline"))?;
+    fs::read_to_string(directory.join("server.info"))
+}
+
+/// Old owners are only queried for existing sessions and process keys.
+pub fn previous(info: &str, op: &str, id: &str, body: Option<&[u8]>) -> io::Result<(TcpStream, Vec<u8>)> {
+    if starts_work(op) { return Err(error("旧服务不能接收新任务")); }
+    exchange(info, op, id, body, None, crate::system::verify_socket_server)
+}
+
+fn exchange(
+    info: &str, operation: &str, id: &str, body: Option<&[u8]>, deadline: Option<Instant>,
+    verify: impl FnOnce(&TcpStream, Option<Instant>) -> io::Result<()>,
+) -> io::Result<(TcpStream, Vec<u8>)> {
     let (port, token) = info
         .trim()
         .split_once(' ')
@@ -170,9 +213,15 @@ fn request_verified(
     let port = port
         .parse()
         .map_err(|_| error("Invalid terminal service port"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(2))
-            .map_err(|_| error("Terminal service is offline"))?;
+    // Windows may time out instead of refusing a closed loopback port.
+    // Only a definite absence of a listener is evidence of a stopped owner.
+    #[cfg(windows)]
+    if crate::system::port_owners(port)
+        .is_some_and(|rows| !rows.iter().any(|(state, _)| *state == 2)) {
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "Terminal service is offline"));
+    }
+    let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(2))
+        .map_err(|e| io::Error::new(e.kind(), "Terminal service is offline"))?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -215,7 +264,22 @@ mod account_tests {
     use super::*;
 
     #[test]
+    fn protocol_one_alone_does_not_qualify_a_service_for_new_work() {
+        assert!(compatible(&service_info()));
+        assert!(!compatible(&serde_json::json!(1)));
+        for (field, value) in [("version", serde_json::json!("old")),
+            ("build", serde_json::json!("old")), ("no_window", serde_json::json!(false))] {
+            let mut other = service_info();
+            other[field] = value;
+            assert!(!compatible(&other));
+        }
+    }
+
+    #[test]
     fn only_definite_process_start_rejections_are_classified() {
+        let offline = tempfile::tempdir().unwrap();
+        let not_sent = request(offline.path(), "process-start", "1234567890abcdef", Some(b"task")).unwrap_err();
+        assert!(start_rejection(&not_sent).is_some());
         let rejected = response_error("process-start", b"Process start rejected: cannot open log");
         assert_eq!(start_rejection(&rejected), Some("cannot open log"));
         let legacy = response_error("process-start", b"Invalid process environment key");
@@ -238,7 +302,7 @@ mod account_tests {
             socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut bytes=Vec::new(); socket.read_to_end(&mut bytes).unwrap(); bytes
         });
-        let result = request_verified(directory.path(),"input","session",Some(b"private payload"),None,
+        let result = exchange(&endpoint(directory.path()).unwrap(),"input","session",Some(b"private payload"),None,
             |_,_| Err(io::ErrorKind::PermissionDenied.into()));
         assert_eq!(result.unwrap_err().kind(),io::ErrorKind::PermissionDenied);
         assert!(server.join().unwrap().is_empty());

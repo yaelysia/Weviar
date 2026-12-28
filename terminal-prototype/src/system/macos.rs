@@ -170,6 +170,14 @@ pub fn terminate(pid: u32, stamp: u64) -> Termination {
 }
 
 pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
+    socket_match(client, cp, server, sp, None)
+}
+
+pub(super) fn owns_listener(pid: u32, port: u16) -> bool {
+    socket_match(u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets()), port, 0, 0, Some(pid))
+}
+
+fn socket_match(client: u32, cp: u16, server: u32, sp: u16, owner: Option<u32>) -> bool {
     use std::sync::atomic::{AtomicI32, Ordering};
     static RECENT: AtomicI32 = AtomicI32::new(0);
     extern "C" {
@@ -198,6 +206,7 @@ pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
                 fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32 &&
                 wevia_darwin_socket_match(pid, fd.proc_fd, client, cp, server, sp) == 1) && identity() == Some(before)
         };
+        if let Some(pid) = owner { return matches(pid as i32); }
         let recent = RECENT.load(Ordering::Relaxed);
         if matches(recent) { return true; }
         const PROC_UID_ONLY: u32 = 4;

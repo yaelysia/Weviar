@@ -175,6 +175,30 @@ struct ProcessSample {
 }
 static PROCESSES: Mutex<Option<ProcessSample>> = Mutex::new(None);
 
+/// Legacy services cannot report their managed worker count. Never use
+/// server.pid alone: bind the listener to the same process incarnation.
+pub fn retire_legacy_terminal(pid: u32, port: u16) {
+    if pid <= 1 || pid == std::process::id() { return; }
+    let Ok(rows) = platform::processes() else { return };
+    let Some(server) = rows.iter().find(|p| p.pid == pid && p.terminable) else { return };
+    let Some(stamp) = server.stamp else { return };
+    if !server.name.starts_with("workbench-termi") || !platform::owns_listener(pid, port)
+        || rows.iter().any(|p| p.ppid == pid) { return; }
+    let _ = platform::terminate(pid, stamp);
+}
+
+/// One account service can have many disconnected PTYs. Sample the process
+/// tree once for all of them. Missing CPU or parent data excludes a shell.
+pub fn childless_shells(owner: u32) -> HashMap<u32, u64> {
+    if owner <= 1 { return HashMap::new(); }
+    let Ok(rows) = platform::processes() else { return HashMap::new() };
+    let parents: std::collections::HashSet<_> = rows.iter().map(|p| p.ppid).collect();
+    rows.iter().filter(|p| p.ppid == owner && !parents.contains(&p.pid) &&
+        matches!(p.name.to_ascii_lowercase().as_str(),
+            "bash" | "sh" | "dash" | "zsh" | "fish" | "ksh" | "powershell.exe" | "pwsh.exe" | "cmd.exe"))
+        .filter_map(|p| Some((p.pid, p.cpu_ns?))).collect()
+}
+
 pub(crate) fn processes(logical: u32) -> std::io::Result<String> {
     // Serialize samples so overlapping management requests do not reorder them.
     let mut previous = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());

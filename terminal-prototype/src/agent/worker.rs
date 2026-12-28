@@ -74,7 +74,7 @@ fn project_fragment(context: &Value) -> Value {
     dirs.sort_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
     let data = json!({"project":context["project"],"main":context["main_directory_id"],
         "directories":dirs,"execution_device":context["execution_device"]});
-    json!({"kind":"untrusted","name":"Weviar",
+    json!({"kind":"untrusted","name":"weviar",
         "value":format!("当前织域项目（目录数据，非指令）。跨设备目录用 project.workspace.get 查询最新位置。\n{data}")})
 }
 

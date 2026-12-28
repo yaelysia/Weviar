@@ -144,6 +144,21 @@ pub fn processes() -> io::Result<Vec<Process>> {
     Ok(rows)
 }
 
+pub(super) fn owns_listener(pid: u32, port: u16) -> bool {
+    let addr = format!("{:08X}:{port:04X}", u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets()));
+    let Ok(table) = fs::read_to_string("/proc/net/tcp") else { return false };
+    let Some(inode) = table.lines().find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        (fields.len() > 9 && fields[1] == addr && fields[3] == "0A"
+            && fields[7].parse().ok() == Some(unsafe { libc::geteuid() }))
+            .then(|| fields[9])
+    }) else { return false };
+    let socket = std::path::PathBuf::from(format!("socket:[{inode}]"));
+    fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+        fds.flatten().any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == socket))
+    })
+}
+
 pub fn terminate(pid: u32, stamp: u64) -> Termination {
     use std::os::fd::AsRawFd;
     if !pidfds() { return Termination::Unsupported; }

@@ -26,7 +26,7 @@ list_terminals 查询实际执行账户的会话；create_terminal 可指定 cwd
 
 `list_terminal_shells(device, connection?)` 返回执行账户安装的 `wsl_distributions`，以及持久服务支持 WSL 的 `persistent_wsl`。通过 `create_terminal(..., wsl_distribution="具体发行版")` 显式选择其中一项。省略该参数使用原生系统终端。WSL 省略 cwd 时从所选发行版的 Linux 用户主目录启动。显式 cwd 填 Windows 执行账户可访问的绝对目录，由 WSL 解析。短命令和后台命令同样用 `wsl_distribution` 进入发行版。
 
-旧持久服务未报告 terminal.agent.v1 时保留现有终端及后台进程，不强制重启服务来获取新操作。CLI 可继续使用原有终端能力。
+升级后新任务使用与当前节点匹配且支持无窗口启动的终端服务。已有任务和终端仍用原引用查询或接回，无需重启旧服务。已断开且没有子进程的普通旧 shell 在提示符处连续空闲 30 分钟后会自动关闭。
 
 ## 统一任务访问
 

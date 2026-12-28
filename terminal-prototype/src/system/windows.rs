@@ -234,6 +234,11 @@ unsafe fn tcp_rows<T>(buffer: &[u32]) -> Option<&[T]> {
     Some(std::slice::from_raw_parts(words.as_ptr().cast::<T>(), count as usize))
 }
 
+pub(super) fn owns_listener(pid: u32, port: u16) -> bool {
+    process_owned_by_current_user(pid).ok() == Some(Some(true)) &&
+        port_owners(port).is_some_and(|rows| rows.contains(&(2, pid))) // MIB_TCP_STATE_LISTEN
+}
+
 pub(crate) fn port_owners(port: u16) -> Option<Vec<(u32,u32)>> {
     use windows_sys::Win32::{NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID, Networking::WinSock::AF_INET};
     let data = tcp_table(AF_INET)?;

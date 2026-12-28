@@ -363,7 +363,7 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     let _=shell(v)?;
     number(v,"timeout_seconds",0,0,604800)?;
     let worker=dunce::canonicalize(worker.context("当前执行账户缺少 Workbench 工作进程组件")?)?;
-    terminal::client(&terminal::home()?,"ping","").context("当前执行账户的持久进程服务不可用")?;
+    terminal::current(&terminal::home()?).context("当前执行账户的持久进程服务未就绪")?;
     // The durable receipt precedes submission; retry with the same ID never
     // launches a second process even when the transport result is unknown.
     let worker_key = weviar_core::identity::random_hex::<8>()?;
@@ -553,7 +553,7 @@ fn terminal_op(v:&Value,op:&str)->Result<Value> {
             }
         })?
     } else {
-        response.context("终端服务操作失败；若正在使用旧版持久服务，请保留已有会话并在空闲时更新终端服务")?
+        response.context("终端服务操作失败，请检查执行设备的终端服务状态")?
     };
     if op=="close" {return Ok(json!({"accepted":true}));}
     let data:Value=serde_json::from_slice(&body)?;

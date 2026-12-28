@@ -13,7 +13,7 @@ from wevia_platform import ARCH
 
 
 APP_SERVER = r'''
-import json, sys, uuid
+import json, re, sys, uuid
 from pathlib import Path
 root = Path(__file__).parent
 if sys.argv[1:] == ['--version']:
@@ -40,6 +40,8 @@ for line in sys.stdin:
             assert request['params']['approvalPolicy']=='on-request'
             result.update(approvalsReviewer=request['params']['approvalsReviewer'],approvalPolicy='on-request',sandbox={'type':'workspaceWrite'})
     elif method in ('turn/start','review/start'):
+        for context in request['params'].get('additionalContext', {}).values():
+            assert re.fullmatch(r'[a-z][a-z0-9_]{0,63}', context['name']), context
         turn = str(uuid.uuid4())
         emit({'id':request['id'],'result':{'turn':{'id':turn}}})
         emit({'method':'item/completed','params':{'threadId':thread,'turnId':turn,

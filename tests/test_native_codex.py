@@ -426,6 +426,7 @@ class NativeCodexTest(unittest.TestCase):
             turn = next(r for r in reversed(requests) if r.get('method') == 'turn/start')
             prompt, = turn['params']['input']
             metadata = turn['params']['additionalContext']['weviar.project']
+            self.assertEqual(metadata['name'], 'weviar')
             fragments.append(metadata)
             data = json.loads(metadata['value'].split('\n',1)[1])
             self.assertEqual(data['project'],context['project'])
@@ -828,6 +829,8 @@ class NativeTaskStateTest(SourceTaskStateTest):
         home = self.folder / 'managed-sessions'
         home.mkdir(mode=0o700)
         key = hashlib.sha256(os.fsencode(self.target.resolve())).hexdigest()[:16]
+        terminal = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / ('workbench-terminal' + SUFFIX)
+        current = subprocess.check_output([terminal, 'version']).strip()
         listen = socket.socket()
         self.addCleanup(listen.close)
         listen.bind(('127.0.0.1', 0))
@@ -840,7 +843,7 @@ class NativeTaskStateTest(SourceTaskStateTest):
 
         def responder():
             try:
-                for op in ('ping', 'process-status', 'process-start'):
+                for op in ('service-info', 'process-status', 'service-info', 'process-start'):
                     conn, _ = listen.accept()
                     with conn, conn.makefile('rb') as stream:
                         def frame():
@@ -849,7 +852,7 @@ class NativeTaskStateTest(SourceTaskStateTest):
                         if op == 'process-start':
                             seen.append(frame())
                             return  # Request accepted, response lost.
-                        body = b'+1' if op == 'ping' else b'+{"running":true}'
+                        body = b'+' + current if op == 'service-info' else b'+{"running":true}'
                         conn.sendall(len(body).to_bytes(4, 'big') + body)
             except OSError as exc:
                 errors.append(exc)
@@ -865,5 +868,6 @@ class NativeTaskStateTest(SourceTaskStateTest):
         peer.join(4)
         self.assertFalse(peer.is_alive())
         self.assertFalse(errors)
-        self.assertEqual(seen, [b'fixture ping  1', f'fixture process-status {key} 1'.encode(),
+        self.assertEqual(seen, [b'fixture service-info  1', f'fixture process-status {key} 1'.encode(),
+                                b'fixture service-info  1',
                                 f'fixture process-start {key} 1'.encode(), b'fixture\0argv'])
