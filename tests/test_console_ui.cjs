@@ -441,8 +441,16 @@ async function exerciseClaudeOwnership({check, wait, loaded, consoleApi}) {
     }
     type('');chat.pending=[];savePending(chat);
     const dt=new DataTransfer();dt.items.add(new File([blob],'draft.json'));
-    $('draft-file').files=dt.files;$('draft-file').dispatchEvent(new Event('change'));
-    await until(()=>editor.value==='本机草稿甲');
+    // Chrome can consume the virtual timer budget before File.text() finishes.
+    // Dispatch the real change event and await the handler's actual import.
+    const picker=$('draft-file'), importFile=picker.onchange;
+    let importing;
+    picker.onchange=event=>{importing=importFile.call(picker,event)};
+    picker.files=dt.files;
+    picker.dispatchEvent(new Event('change'));
+    picker.onchange=importFile;
+    await importing;
+    check(editor.value==='本机草稿甲'&&chat.pending.length===1,'导入没有恢复原会话的草稿和回执');
     check(writes.length===1&&!JSON.stringify(requests).includes('本机草稿'),'导入触发上传或重发');
     type(writes[0].text);releaseSend=null;
     const repeat=sendChat();await until(()=>releaseSend);
