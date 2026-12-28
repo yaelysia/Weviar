@@ -204,7 +204,7 @@ class AssistantActivity : Activity() {
         sessionSection.addView(uncertainView, topMargin(8))
         sessionSection.addView(waitsSection)
         sessionSection.addView(approvalSection)
-        sessionSection.addView(statusSection)
+        sessionSection.addView(statusSection, topMargin(8))
 
         dynamic.addView(computerSection)
         dynamic.addView(listSection)
@@ -1004,7 +1004,10 @@ class AssistantActivity : Activity() {
 
     private fun renderStatus(form: JSONObject?) {
         val state = optionalText(form, "state")
-        val errorText = optionalText(form, "error").ifBlank { viewError.orEmpty() }
+        val sessionError = optionalText(form, "error")
+        val errorText = sessionError.ifBlank {
+            if (canActOnComputer()) viewError.orEmpty() else ""
+        }
         val canAnswer = form != null && form.optBoolean("can_answer")
         val canAct = canActOnComputer()
         val key = "${currentSession.orEmpty()}|${form != null}|$state|$errorText|$canAnswer|$actionBusy|$decisionPending|$canAct"
@@ -1214,6 +1217,7 @@ class AssistantActivity : Activity() {
         if (probeQueue.isEmpty()) {
             autoSelectIfNeeded()
             updateChooserRows()
+            if (selected == null && visible) schedulePoll(15_000)
             return
         }
         if (service == null) return
@@ -1247,6 +1251,8 @@ class AssistantActivity : Activity() {
                     if (computer != null && statusFor(computer).state == "available" && visible && !justSelected) {
                         startSelectedWork()
                     } else if (computer != null && statusFor(computer).state != "available" && computer.native && visible) {
+                        schedulePoll(15_000)
+                    } else if (selected == null && visible) {
                         schedulePoll(15_000)
                     }
                 }
@@ -1362,13 +1368,19 @@ class AssistantActivity : Activity() {
 
     private fun schedulePoll(delay: Long) {
         main.removeCallbacks(pollTask)
-        if (!visible || service == null || selected == null) return
+        if (!visible || service == null) return
+        if (selected == null && computers.isEmpty()) return
         main.postDelayed(pollTask, delay)
     }
 
     private fun pollNow() {
         if (!visible || service == null) return
-        val computer = selected ?: return
+        val computer = selected
+        if (computer == null) {
+            if (computers.isNotEmpty() && !probing) probeForCurrentSelection()
+            schedulePoll(15_000)
+            return
+        }
         if (statusFor(computer).state != "available") {
             if (computer.native) {
                 if (!probing) {
