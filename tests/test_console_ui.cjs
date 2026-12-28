@@ -2346,7 +2346,11 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
         {kind:'assistant',text:'## 标题\n\n[织域](https://example.org) ![无图片](https://example.org/x) <img src=x>\n\n|列|\n|---|\n|值|\n\n    demo()'}];
     let mode='running', deviceTasks=[], eventRearmed=false;
     const members=[{device:member,name:'Server',account:'demo',key:'a'.repeat(96),sharing:true}];
-    let settings={active:'',profiles:[],revision:'',catalog,members};
+    const phone='b'.repeat(64), phoneKey='b'.repeat(96);
+    let phoneRevision=0;
+    let settings={active:'',profiles:[],revision:'',catalog,members,phones:[],phone_members:[
+        {key:phoneKey,name:'随身机',device:phone,online:true,notify:false,allowed:false}
+    ]};
     panelEvents();
     panelApi((p = {}, options) => {
         let result={};
@@ -2403,7 +2407,13 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
             if(p.op==='save') {
                 if ((!p.profile.id && p.profile.key!=='fixture-key') || p.profile.model!=='fixture-v1')throw Error('错误的模型配置');
                 const share=p.profile.shared?{owner:'me',role:'owner',local:'me',roles:p.profile.roles,version:1,key_version:1}:null;
-                settings=result={active:'local',revision:'one',profiles:[{...p.profile,id:'local',key:undefined,has_key:true,share}],catalog,members};
+                settings=result={active:'local',revision:'one',profiles:[{...p.profile,id:'local',key:undefined,has_key:true,share}],catalog,members,
+                    phones:settings.phones,phone_members:settings.phone_members};
+            }
+            if(p.op==='phones') {
+                if (p.member!==phoneKey || typeof p.allow!=='boolean') throw Error('手机授权参数无效');
+                settings=result={...settings,revision:'phones-'+(++phoneRevision),phones:p.allow?[phoneKey]:[],
+                    phone_members:settings.phone_members.map(row=>({...row,allowed:p.allow}))};
             }
         }
         return result;
@@ -2443,12 +2453,29 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
     input('key').value='fixture-key';
     press(config,'获取模型');
     await until(()=>input('model').value==='fixture-v1','没有选中唯一的模型');
+    const phoneRow=()=>config.querySelector('.ai-phone-list .row'), phoneSwitch=()=>config.querySelector('.ai-phone-list .switch');
+    check(phoneRow()?.textContent.includes('随身机') && phoneRow().textContent.includes('在线') && phoneRow().textContent.includes('手机应用需要更新'),'手机列表缺少在线或通知状态');
+    check([...config.querySelectorAll('section h2')].some(h=>h.textContent==='手机'),'缺少手机设置节');
+    check(config.textContent.includes('打开开关后，这台手机可以给中控下指令并确认操作'),'手机授权说明缺失');
+    const beforeUrl=input('url').value;
+    phoneSwitch().click();
+    await until(()=>calls.some(c=>c.op==='phones'&&c.member===phoneKey&&c.allow===true),'未能开启手机授权');
+    await until(()=>phoneSwitch()?.getAttribute('aria-checked')==='true','手机授权开关没有更新');
+    check(input('url').value===beforeUrl && input('model').value==='fixture-v1','切换手机授权重置了未保存的模型设置');
+    check(config.textContent.includes('已允许这台手机使用中控'),'没有显示手机授权结果');
+    phoneSwitch().click();
+    await until(()=>calls.some(c=>c.op==='phones'&&c.member===phoneKey&&c.allow===false),'未能撤销手机授权');
+    await until(()=>phoneSwitch()?.getAttribute('aria-checked')==='false','手机授权撤销开关没有更新');
+    phoneSwitch().click();
+    await until(()=>calls.filter(c=>c.op==='phones').length===3 && phoneSwitch()?.getAttribute('aria-checked')==='true','重新开启手机授权失败');
+    check(document.documentElement.scrollWidth<=innerWidth,'手机设置横向溢出');
     press(config,'测试连接');
     await until(()=>config.textContent.includes('连接成功'),'连接测试未通过');
     press(config,'保存');
     await until(()=>config.textContent.includes('已保存'),'未能保存设置');
     check(!input('key').value,'未清除输入的密钥');
     check(calls.find(c=>c.op==='save').profile.turn_budget.tokens===500000 && input('turn_tokens').value==='500000','累计预算没有保存或回显');
+    check(phoneSwitch()?.getAttribute('aria-checked')==='true','保存设置后手机授权状态丢失');
 
     // 首页提交后进入会话。
     $id('main-nav').querySelector('[data-key=home]').click();
