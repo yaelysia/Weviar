@@ -58,6 +58,7 @@ class AssistantActivity : Activity() {
     private lateinit var draftCard: LinearLayout
     private lateinit var draftView: TextView
     private lateinit var pendingSection: LinearLayout
+    private lateinit var uncertainView: TextView
     private lateinit var waitsSection: LinearLayout
     private lateinit var approvalSection: LinearLayout
     private lateinit var statusSection: LinearLayout
@@ -83,6 +84,7 @@ class AssistantActivity : Activity() {
     private var nextBefore: Long? = null
     private var listError: String? = null
     private var loadedEarlier = false
+    private var listLoaded = false
     private var events: MutableList<JSONObject> = mutableListOf()
     private val eventRows = mutableListOf<EventRow?>()
     private var localName = ""
@@ -116,6 +118,8 @@ class AssistantActivity : Activity() {
     private var chooserBody: LinearLayout? = null
     private var backCallback: OnBackInvokedCallback? = null
     private var recreating = false
+    private var lastPageMode = ""
+    private var pageTitleSessionStyle = false
 
     private var computerRenderKey = ""
     private var listRenderKey = ""
@@ -127,6 +131,7 @@ class AssistantActivity : Activity() {
     private var pageSubtitleShown = ""
     private var earlierShown = ""
     private var draftShown = ""
+    private var uncertainShown = ""
 
     private val pollTask = Runnable { pollNow() }
     private val observer: (JSONObject) -> Unit = { renderSnapshot(it) }
@@ -187,6 +192,7 @@ class AssistantActivity : Activity() {
         draftView = ui.text("", 14f, ui.colors.secondary)
         draftCard.addView(draftView)
         pendingSection = ui.column()
+        uncertainView = ui.text("", 14f, ui.colors.warning).apply { visibility = View.GONE }
         waitsSection = ui.column()
         approvalSection = ui.column()
         statusSection = ui.column()
@@ -195,6 +201,7 @@ class AssistantActivity : Activity() {
         sessionSection.addView(eventsCard, topMargin(8))
         sessionSection.addView(draftCard, topMargin(8))
         sessionSection.addView(pendingSection)
+        sessionSection.addView(uncertainView, topMargin(8))
         sessionSection.addView(waitsSection)
         sessionSection.addView(approvalSection)
         sessionSection.addView(statusSection)
@@ -315,6 +322,21 @@ class AssistantActivity : Activity() {
         return statuses[computer.key] ?: ComputerStatus("unknown", "检查中…")
     }
 
+    private fun isConnectionRetry(computer: AssistantComputer?): Boolean {
+        if (computer == null) return false
+        val state = statusFor(computer).state
+        return state == "offline" || state == "unknown"
+    }
+
+    private fun canActOnComputer(computer: AssistantComputer? = selected): Boolean =
+        computer != null && statusFor(computer).state == "available"
+
+    private fun sessionRetainedOffline(computer: AssistantComputer? = selected): Boolean =
+        computer != null && currentSession != null && view != null && isConnectionRetry(computer)
+
+    private fun inputPageAvailable(computer: AssistantComputer?): Boolean =
+        canActOnComputer(computer) || sessionRetainedOffline(computer)
+
     private fun parseReply(raw: JSONObject): Reply {
         val response = raw.optJSONObject("response")
         if (response == null) {
@@ -389,8 +411,8 @@ class AssistantActivity : Activity() {
     private fun updateInputState() {
         if (!::inputCard.isInitialized) return
         val computer = selected
-        val available = computer != null && statusFor(computer).state == "available"
-        inputCard.visibility = if (available) View.VISIBLE else View.GONE
+        val pageAvailable = inputPageAvailable(computer)
+        inputCard.visibility = if (pageAvailable) View.VISIBLE else View.GONE
         val hintText = if (currentSession != null) "继续对话" else "开始新的中控会话"
         if (input.hint?.toString() != hintText) input.hint = hintText
         val state = optionalText(view, "state")
@@ -398,17 +420,26 @@ class AssistantActivity : Activity() {
         val blockedHint = assistantSendBlockedHint(state)
         if (sendHint.text.toString() != blockedHint) sendHint.text = blockedHint
         sendHint.visibility = if (blockedHint.isEmpty()) View.GONE else View.VISIBLE
-        val editable = available && actionBusy == null && decisionPending == null
-        input.isEnabled = editable
+        if (input.isEnabled != pageAvailable) input.isEnabled = pageAvailable
         val hasText = input.text.toString().trim().isNotEmpty()
-        sendButton.isEnabled = editable && !blocked && hasText
-        sendButton.alpha = if (sendButton.isEnabled) 1f else .48f
+        val sendEnabled = canActOnComputer(computer) && actionBusy == null &&
+            decisionPending == null && !blocked && hasText
+        if (sendButton.isEnabled != sendEnabled) sendButton.isEnabled = sendEnabled
+        sendButton.alpha = if (sendEnabled) 1f else .48f
     }
 
     private fun isScrollAtBottom(): Boolean = !scroll.canScrollVertically(1)
 
     private fun scrollToBottom() {
-        scroll.post { if (!isFinishing && !isDestroyed) scroll.fullScroll(View.FOCUS_DOWN) }
+        scroll.post {
+            if (isFinishing || isDestroyed) return@post
+            val content = scroll.getChildAt(0) ?: return@post
+            scroll.scrollTo(0, content.height)
+        }
+    }
+
+    private fun scrollToTop() {
+        scroll.post { if (!isFinishing && !isDestroyed) scroll.scrollTo(0, 0) }
     }
 
     private fun sessionTitle(session: String): String {
@@ -587,6 +618,11 @@ class AssistantActivity : Activity() {
             earlierView.text = ""
             earlierView.visibility = View.GONE
         }
+        if (::uncertainView.isInitialized) {
+            uncertainShown = ""
+            uncertainView.text = ""
+            uncertainView.visibility = View.GONE
+        }
         view = null
         viewError = null
         serverDraft = ""
@@ -603,6 +639,7 @@ class AssistantActivity : Activity() {
         approvalRenderKey = ""
         statusRenderKey = ""
         pendingRenderKey = ""
+        uncertainShown = ""
     }
 
     private fun invalidateViewCalls() {
@@ -634,6 +671,7 @@ class AssistantActivity : Activity() {
             "unsupported" -> "电脑端需要更新"
             "denied" -> "未获准使用中控"
             "not_ready" -> "中控未配置"
+            "offline" -> "无法连接"
             else -> status.message.ifBlank { "无法连接" }
         }
     }
@@ -779,9 +817,10 @@ class AssistantActivity : Activity() {
     }
 
     private fun renderListSection() {
+        val canAct = canActOnComputer()
         val key = buildString {
             append(sessions.toString()).append('|').append(nextBefore).append('|').append(listError)
-                .append('|').append(actionBusy).append('|').append(pollBusy)
+                .append('|').append(actionBusy).append('|').append(pollBusy).append('|').append(canAct)
         }
         if (key == listRenderKey) return
         listRenderKey = key
@@ -801,7 +840,10 @@ class AssistantActivity : Activity() {
             if (row.optBoolean("waiting_problem")) parts.add("等待需处理")
             else if (row.optInt("waiting") > 0) parts.add("等待 ${row.optInt("waiting")} 项")
             if (row.optBoolean("uncertain")) parts.add("结果待核对")
-            val item = ui.actionRow(title, parts.joinToString(" · "), "text") { openSession(optionalText(row, "id")) }
+            val item = ui.actionRow(title, parts.joinToString(" · "), "text") {
+                if (canActOnComputer()) openSession(optionalText(row, "id"))
+                else notice("连接中断，恢复后再打开")
+            }
             item.title.maxLines = 2
             item.title.ellipsize = TextUtils.TruncateAt.END
             card.addView(item.view)
@@ -809,16 +851,19 @@ class AssistantActivity : Activity() {
         listSection.addView(card, topMargin(8))
         if (nextBefore != null) {
             val more = ui.button("加载更早会话") { loadMoreList() }
-            enabled(more, actionBusy == null && !pollBusy)
+            enabled(more, actionBusy == null && !pollBusy && canAct)
             listSection.addView(more, topMargin(10))
         }
     }
 
     private fun renderPendingSection(container: LinearLayout, pending: AssistantPending?, sessionMode: Boolean) {
-        val show = pending != null && (if (sessionMode) pending.session == currentSession else true)
+        val show = pending != null
+        val sameSession = pending != null && pending.session == currentSession
+        val sending = actionBusy == "send"
+        val canAct = canActOnComputer()
         val auto = pending != null && assistantPendingCanAutoRetry(pending.firstSentAt, System.currentTimeMillis())
         val mode = if (sessionMode) "s|${currentSession.orEmpty()}" else "l"
-        val key = "$mode|$show|${pending?.target}|${pending?.session}|${pending?.text}|${pending?.requestId}|${pending?.firstSentAt}|$auto|$actionBusy|$decisionPending"
+        val key = "$mode|$show|$sameSession|$sending|$canAct|${pending?.target}|${pending?.session}|${pending?.text}|${pending?.requestId}|${pending?.firstSentAt}|$auto|$actionBusy|$decisionPending"
         if (key == pendingRenderKey) return
         pendingRenderKey = key
         container.removeAllViews()
@@ -826,25 +871,29 @@ class AssistantActivity : Activity() {
         if (!show || pending == null) return
         val card = ui.card(14)
         val label = when {
-            actionBusy == "send" && auto -> "正在发送消息"
+            sending -> "正在发送"
+            !sameSession -> "另一个会话的消息没有确认送达"
             auto -> "上一条消息结果未确认，将自动重发"
             else -> "上一条消息没有确认送达"
         }
         card.addView(ui.text(label, 14f, ui.colors.warning, true))
         card.addView(ui.text(pending.text, 14f).apply { setTextIsSelectable(true) }, topMargin(8))
-        val blocked = actionBusy != null || decisionPending != null
-        val retry = ui.button("重发", primary = true) { retryPending(pending) }
-        enabled(retry, !blocked)
-        card.addView(retry, topMargin(10))
-        val abandon = ui.button("放弃", danger = true) { abandonPending(pending) }
-        enabled(abandon, !blocked)
-        card.addView(abandon, topMargin(8))
+        if (!sending) {
+            val blocked = actionBusy != null || decisionPending != null || !canAct
+            val retry = ui.button("重发", primary = true) { retryPending(pending) }
+            enabled(retry, !blocked)
+            card.addView(retry, topMargin(10))
+            val abandon = ui.button("放弃", danger = true) { abandonPending(pending) }
+            enabled(abandon, !blocked)
+            card.addView(abandon, topMargin(8))
+        }
         container.addView(card, topMargin(8))
     }
 
     private fun renderWaits(form: JSONObject?) {
         val waits = form?.optJSONArray("waits")
-        val key = "${currentSession.orEmpty()}|${waits?.toString() ?: "null"}|$actionBusy|$decisionPending"
+        val canAct = canActOnComputer()
+        val key = "${currentSession.orEmpty()}|${waits?.toString() ?: "null"}|$actionBusy|$decisionPending|$canAct"
         if (key == waitsRenderKey) return
         waitsRenderKey = key
         waitsSection.removeAllViews()
@@ -872,7 +921,7 @@ class AssistantActivity : Activity() {
             }
             val ticket = optionalText(wait, "ticket")
             val cancel = ui.button("取消等待") { unwait(ticket) }
-            enabled(cancel, actionBusy == null && decisionPending == null && ticket.isNotBlank())
+            enabled(cancel, actionBusy == null && decisionPending == null && canAct && ticket.isNotBlank())
             column.addView(cancel, topMargin(10))
             card.addView(column)
         }
@@ -927,7 +976,7 @@ class AssistantActivity : Activity() {
             }
         }
         val ticket = optionalText(approval, "ticket")
-        val disabled = decisionPending != null || actionBusy != null
+        val disabled = decisionPending != null || actionBusy != null || !canActOnComputer()
         if (!tooLarge) {
             val allow = ui.button("允许一次", primary = true) { decide(ticket, true) }
             enabled(allow, !disabled && ticket.isNotBlank())
@@ -941,7 +990,8 @@ class AssistantActivity : Activity() {
 
     private fun renderApproval(form: JSONObject?) {
         val approval = form?.optJSONObject("approval")
-        val key = "${currentSession.orEmpty()}|${approval?.toString() ?: "null"}|$actionBusy|$decisionPending"
+        val canAct = canActOnComputer()
+        val key = "${currentSession.orEmpty()}|${approval?.toString() ?: "null"}|$actionBusy|$decisionPending|$canAct"
         if (key == approvalRenderKey) return
         approvalRenderKey = key
         approvalSection.removeAllViews()
@@ -956,38 +1006,53 @@ class AssistantActivity : Activity() {
         val state = optionalText(form, "state")
         val errorText = optionalText(form, "error").ifBlank { viewError.orEmpty() }
         val canAnswer = form != null && form.optBoolean("can_answer")
-        val key = "${currentSession.orEmpty()}|${form != null}|$state|$errorText|$canAnswer|$actionBusy|$decisionPending"
+        val canAct = canActOnComputer()
+        val key = "${currentSession.orEmpty()}|${form != null}|$state|$errorText|$canAnswer|$actionBusy|$decisionPending|$canAct"
         if (key == statusRenderKey) return
         statusRenderKey = key
         statusSection.removeAllViews()
-        val stateText = if (form == null || state.isBlank()) "读取中…" else assistantStateLabel(state)
-        statusSection.visibility = View.VISIBLE
-        statusSection.addView(ui.text(stateText, 14f, ui.colors.secondary))
-        if (errorText.isNotBlank()) statusSection.addView(ui.text(errorText, 14f, ui.colors.danger), topMargin(6))
+        var hasContent = false
+        if (errorText.isNotBlank()) {
+            statusSection.addView(ui.text(errorText, 14f, ui.colors.danger))
+            hasContent = true
+        }
         if (form != null) {
-            val blocked = actionBusy != null || decisionPending != null
+            val blocked = actionBusy != null || decisionPending != null || !canAct
             if (state in setOf("Running", "WaitingModel", "WaitingTool", "WaitingUser", "Recovering", "Paused")) {
                 val stop = ui.button("停止", danger = true) {
                     sessionAction("stop", JSONObject().put("method", "assistant.stop").put("session", currentSession))
                 }
                 enabled(stop, !blocked)
-                statusSection.addView(stop, topMargin(8))
+                statusSection.addView(stop, topMargin(if (hasContent) 8 else 0))
+                hasContent = true
             }
             if (state == "Paused") {
                 val resume = ui.button("继续", primary = true) {
                     sessionAction("resume", JSONObject().put("method", "assistant.resume").put("session", currentSession))
                 }
                 enabled(resume, !blocked)
-                statusSection.addView(resume, topMargin(8))
+                statusSection.addView(resume, topMargin(if (hasContent) 8 else 0))
+                hasContent = true
             }
             if (canAnswer) {
                 val answer = ui.button("根据已有结果回答", primary = true) {
                     sessionAction("answer", JSONObject().put("method", "assistant.answer").put("session", currentSession))
                 }
                 enabled(answer, !blocked)
-                statusSection.addView(answer, topMargin(8))
+                statusSection.addView(answer, topMargin(if (hasContent) 8 else 0))
+                hasContent = true
             }
         }
+        statusSection.visibility = if (hasContent) View.VISIBLE else View.GONE
+    }
+
+    private fun updateUncertainView(form: JSONObject?) {
+        val text = optionalText(form, "uncertain")
+        if (uncertainShown != text) {
+            uncertainShown = text
+            uncertainView.text = text
+        }
+        uncertainView.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
     }
 
     private fun renderSessionSections() {
@@ -995,18 +1060,37 @@ class AssistantActivity : Activity() {
         updateDraftView()
         renderPendingSection(pendingSection, pendingForSelected(), true)
         val form = view
+        updateUncertainView(form)
         renderWaits(form)
         renderApproval(form)
         renderStatus(form)
     }
 
     private fun updatePageHeader(showSession: Boolean, computer: AssistantComputer?, session: String?) {
+        val sessionMode = showSession && computer != null && session != null
         val title = if (showSession && session != null) sessionTitle(session) else "中控"
         val subtitle = if (showSession && computer != null && session != null) {
+            val name = computer.name.ifBlank { computer.endpoint.take(10) }
+            val status = statusFor(computer).state
             val state = optionalText(view, "state")
-            val status = if (view == null || state.isBlank()) "读取中…" else assistantStateLabel(state)
-            "${computer.name.ifBlank { computer.endpoint.take(10) }} · $status"
+            when {
+                status == "offline" || status == "unknown" -> "$name · 连接中断，正在重试"
+                view == null || state.isBlank() -> "$name · 读取中…"
+                else -> "$name · ${assistantSubtitleState(state)}"
+            }
         } else "在手机上使用电脑中控"
+        if (pageTitleSessionStyle != sessionMode) {
+            pageTitleSessionStyle = sessionMode
+            if (sessionMode) {
+                pageTitle.textSize = 18f
+                pageTitle.maxLines = 2
+                pageTitle.ellipsize = TextUtils.TruncateAt.END
+            } else {
+                pageTitle.textSize = 24f
+                pageTitle.maxLines = Int.MAX_VALUE
+                pageTitle.ellipsize = null
+            }
+        }
         if (pageTitleShown != title) {
             pageTitleShown = title
             pageTitle.text = title
@@ -1019,12 +1103,23 @@ class AssistantActivity : Activity() {
 
     private fun render(wasAtBottom: Boolean? = null) {
         if (isFinishing || isDestroyed || !::dynamic.isInitialized) return
-        val atBottom = wasAtBottom ?: isScrollAtBottom()
         val computer = selected
-        val available = computer != null && statusFor(computer).state == "available"
+        val status = if (computer != null) statusFor(computer).state else ""
+        val available = status == "available"
+        val retrying = status == "offline" || status == "unknown"
         val session = currentSession
-        val showSession = available && session != null
-        val showList = available && session == null
+        val keepSession = retrying && computer != null && session != null && view != null
+        val showSession = computer != null && session != null && (available || keepSession)
+        val keepList = retrying && computer != null && session == null && listLoaded
+        val showList = computer != null && session == null && (available || keepList)
+        val atBottom = if (showSession) (wasAtBottom ?: isScrollAtBottom()) else false
+        val previousMode = lastPageMode
+        val mode = when {
+            showSession -> "session"
+            showList -> "list"
+            else -> "computer"
+        }
+        lastPageMode = mode
         updateInputState()
         computerSection.visibility = if (showSession) View.GONE else View.VISIBLE
         if (!showSession) renderComputerSection()
@@ -1039,9 +1134,13 @@ class AssistantActivity : Activity() {
         if (showSession && session != null) {
             renderSessionSections()
         }
-        val force = pendingScrollToBottom && showSession && (view != null || events.isNotEmpty())
-        if (force) pendingScrollToBottom = false
-        if (atBottom || force) scrollToBottom()
+        if (showSession) {
+            val force = pendingScrollToBottom && (view != null || events.isNotEmpty())
+            if (force) pendingScrollToBottom = false
+            if (atBottom || force) scrollToBottom()
+        } else if (showList && previousMode != "list") {
+            scrollToTop()
+        }
     }
 
     private fun classify(reply: Reply): ComputerStatus {
@@ -1178,6 +1277,7 @@ class AssistantActivity : Activity() {
             nextBefore = null
             listError = null
             loadedEarlier = false
+            listLoaded = false
             listRenderKey = ""
             clearViewState()
         }
@@ -1392,15 +1492,18 @@ class AssistantActivity : Activity() {
             }
             if (reply.ok) {
                 val result = reply.result ?: JSONObject()
+                val freshNext = if (result.isNull("next")) null else result.optLong("next").takeIf { it > 0 }
                 val rows = parseSessions(result.optJSONArray("sessions"))
-                sessions = mergeSessionRows(sessions, rows)
+                sessions = mergeSessionRows(sessions, rows, before == null, freshNext)
                 if (before == null) {
-                    if (!loadedEarlier) {
-                        nextBefore = if (result.isNull("next")) null else result.optLong("next").takeIf { it > 0 }
+                    listLoaded = true
+                    if (!loadedEarlier || freshNext == null) {
+                        nextBefore = freshNext
+                        if (freshNext == null) loadedEarlier = false
                     }
                 } else {
                     loadedEarlier = true
-                    nextBefore = if (result.isNull("next")) null else result.optLong("next").takeIf { it > 0 }
+                    nextBefore = freshNext
                 }
                 listError = null
             } else {
@@ -1427,13 +1530,20 @@ class AssistantActivity : Activity() {
         }
     }
 
-    private fun mergeSessionRows(existing: List<JSONObject>, fresh: List<JSONObject>): List<JSONObject> {
+    private fun mergeSessionRows(
+        existing: List<JSONObject>,
+        fresh: List<JSONObject>,
+        firstPage: Boolean,
+        next: Long?,
+    ): List<JSONObject> {
         val byId = LinkedHashMap<String, JSONObject>()
         for (row in existing) byId[optionalText(row, "id")] = row
         for (row in fresh) byId[optionalText(row, "id")] = row
         val order = assistantMergeSessionOrder(
             existing.map { AssistantSessionRef(optionalText(it, "id"), it.optLong("version")) },
             fresh.map { AssistantSessionRef(optionalText(it, "id"), it.optLong("version")) },
+            firstPage,
+            next,
         )
         return order.mapNotNull { byId[it] }
     }
@@ -1724,6 +1834,7 @@ class AssistantActivity : Activity() {
             nextBefore = null
             listError = null
             loadedEarlier = false
+            listLoaded = false
             listRenderKey = ""
             store.saveSelected(null)
             if (intentComputer?.key == oldKey) {

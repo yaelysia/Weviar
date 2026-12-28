@@ -39,11 +39,31 @@ fun main() {
     check(assistantMergeSessionOrder(existing, fresh) == listOf("c", "a", "b", "old"))
     check(assistantMergeSessionOrder(emptyList(), fresh) == listOf("c", "a"))
     check(assistantMergeSessionOrder(existing, emptyList()) == listOf("b", "old", "a"))
+    check(assistantMergeSessionOrder(existing, fresh, firstPage = false, next = 2L) == listOf("c", "a", "b", "old"))
+    val pageExisting = listOf(
+        AssistantSessionRef("kept", 1),
+        AssistantSessionRef("covered", 5),
+        AssistantSessionRef("updated", 10),
+        AssistantSessionRef("same", 5),
+    )
+    val pageFresh = listOf(
+        AssistantSessionRef("updated", 12),
+        AssistantSessionRef("new", 11),
+        AssistantSessionRef("same", 7),
+    )
+    check(assistantMergeSessionOrder(pageExisting, pageFresh, firstPage = true, next = 5L) ==
+        listOf("updated", "new", "same", "kept"))
+    check(assistantMergeSessionOrder(pageExisting, pageFresh, firstPage = true, next = null) ==
+        listOf("updated", "new", "same"))
+    check(assistantMergeSessionOrder(existing, emptyList(), firstPage = true, next = null).isEmpty())
 
     check(assistantDevicesLabel(emptyList()) == "未能识别设备，请看参数")
     check(assistantDevicesLabel(listOf("电脑", "手机")) == "电脑、手机")
     check(assistantStateLabel("Running") == "运行中")
     check(assistantStateLabel("WaitingUser") == "等待确认")
+    check(assistantSubtitleState("WaitingModel") == "正在思考")
+    check(assistantSubtitleState("WaitingTool") == "正在操作")
+    check(assistantSubtitleState("Completed") == "已完成")
     check(assistantSendBlocked("WaitingUser"))
     check(assistantSendBlocked("Paused"))
     check(!assistantSendBlocked("Running"))

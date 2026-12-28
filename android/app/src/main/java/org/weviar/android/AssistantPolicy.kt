@@ -216,13 +216,23 @@ internal fun assistantNoticeKey(memberKey: String, noticeId: String): String = "
 internal fun assistantNoticeIsNew(active: Map<String, String>, key: String): Boolean = key !in active
 
 // Fresh first-page rows win by id, previously loaded older pages stay, and the
-// merged list is ordered by the desktop's update version (newest first).
+// merged list is ordered by the desktop's update version (newest first). A
+// first page covers versions >= next (or everything when next is null), so
+// existing rows in that range that are absent from fresh are removed.
 internal fun assistantMergeSessionOrder(
     existing: List<AssistantSessionRef>,
     fresh: List<AssistantSessionRef>,
+    firstPage: Boolean = false,
+    next: Long? = null,
 ): List<String> {
     val merged = LinkedHashMap<String, Long>()
-    for (row in existing) merged[row.id] = row.updated
+    when {
+        !firstPage -> for (row in existing) merged[row.id] = row.updated
+        next == null -> Unit
+        else -> for (row in existing) {
+            if (row.updated < next) merged[row.id] = row.updated
+        }
+    }
     for (row in fresh) merged[row.id] = row.updated
     return merged.entries
         .sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
@@ -243,6 +253,12 @@ internal fun assistantStateLabel(state: String): String = when (state) {
     "Failed" -> "失败"
     "Recovering" -> "恢复中"
     else -> state.ifBlank { "未知状态" }
+}
+
+internal fun assistantSubtitleState(state: String?): String = when (state) {
+    "WaitingModel" -> "正在思考"
+    "WaitingTool" -> "正在操作"
+    else -> assistantStateLabel(state.orEmpty())
 }
 
 // Sending a new turn would be rejected while an approval or paused turn is

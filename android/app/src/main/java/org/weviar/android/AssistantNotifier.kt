@@ -287,20 +287,24 @@ internal class AssistantNotifier(context: Context) {
         manager.cancel(key, NOTIFICATION_ID)
     }
 
-    /** Content was read in the visible session: clear its other notices from the shade but keep dedup records. */
+    /** Content was read in the visible session: clear its other notices from the shade once, keeping dedup records. */
     fun cancelSessionRead(endpoint: String, member: String, incarnation: String, session: String) {
         val computerKey = "$endpoint/$member/$incarnation"
         synchronized(AssistantPresence.lock) {
             val records = stored()
+            var changed = false
             val names = records.keys()
             while (names.hasNext()) {
                 val name = names.next()
                 val row = records.optJSONObject(name) ?: continue
                 if (row.optString("computer") == computerKey && row.optString("session") == session &&
-                    row.optString("kind") != "approval") {
+                    row.optString("kind") != "approval" && !row.optBoolean("cleared", false)) {
                     manager.cancel(name, NOTIFICATION_ID)
+                    row.put("cleared", true)
+                    changed = true
                 }
             }
+            if (changed) save(records)
         }
     }
 
