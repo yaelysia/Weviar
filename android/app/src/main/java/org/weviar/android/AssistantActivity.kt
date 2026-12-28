@@ -648,8 +648,14 @@ class AssistantActivity : Activity() {
         refreshRequested = false
     }
 
+    /** The user stopped this phone's own connection, so the computer is not the thing to check. */
+    private fun phoneStopped() = optionalText(snapshot.optJSONObject("android_runtime"), "phase") in setOf("stopping", "stopped")
+
     private fun unavailableText(computer: AssistantComputer): String {
         val status = statusFor(computer)
+        if (phoneStopped() && status.state in setOf("offline", "unknown")) {
+            return "手机已停止连接织域，请在「设备」页点「连接节点」"
+        }
         return when (status.state) {
             "unknown" -> "正在检查这台电脑是否可用…"
             "denied" -> "这台电脑还没有允许本手机使用中控，请在电脑的 设置 → 中控 AI → 手机 中开启"
