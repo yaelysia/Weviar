@@ -37,6 +37,8 @@ internal class AssistantNotifier(context: Context) {
         const val EXTRA_SESSION = "assistant_session"
         private const val NOTIFICATION_ID = 2101
         private const val PREFERENCES = "weviar_assistant_notices"
+        private const val MAX_RECORDS = 200
+        private const val RECORD_TTL_MS = 48 * 60 * 60 * 1000L
 
         fun register(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -60,6 +62,43 @@ internal class AssistantNotifier(context: Context) {
 
     private fun save(records: JSONObject) {
         prefs.edit().putString("active", records.toString()).commit()
+    }
+
+    /** Drop expired completed/message records and cap the rest; pending approvals stay. */
+    private fun cleanup(records: JSONObject, now: Long): Boolean {
+        var changed = false
+        val expired = mutableListOf<String>()
+        val names = records.keys()
+        while (names.hasNext()) {
+            val name = names.next()
+            val row = records.optJSONObject(name) ?: continue
+            if (row.optString("kind") == "approval") continue
+            val shownAt = row.optLong("shown_at", 0L)
+            if (shownAt <= 0L || now - shownAt > RECORD_TTL_MS) expired.add(name)
+        }
+        for (name in expired) {
+            records.remove(name)
+            manager.cancel(name, NOTIFICATION_ID)
+            changed = true
+        }
+        if (records.length() > MAX_RECORDS) {
+            val candidates = mutableListOf<Pair<String, Long>>()
+            val rest = records.keys()
+            while (rest.hasNext()) {
+                val name = rest.next()
+                val row = records.optJSONObject(name) ?: continue
+                if (row.optString("kind") == "approval") continue
+                candidates.add(name to row.optLong("shown_at", Long.MAX_VALUE))
+            }
+            candidates.sortBy { it.second }
+            for ((name, _) in candidates) {
+                if (records.length() <= MAX_RECORDS) break
+                records.remove(name)
+                manager.cancel(name, NOTIFICATION_ID)
+                changed = true
+            }
+        }
+        return changed
     }
 
     private fun memberKey(request: JSONObject): String {
@@ -86,23 +125,34 @@ internal class AssistantNotifier(context: Context) {
         val session = operation.optString("session")
         val noticeId = operation.optString("id")
         val noticeKey = assistantNoticeKey(computerKey, noticeId)
+        val now = System.currentTimeMillis()
         if (AssistantPresence.matches(computerKey, session)) {
             synchronized(AssistantNotifier::class.java) {
                 val records = stored()
-                if (records.has(noticeKey)) {
-                    records.remove(noticeKey)
-                    save(records)
-                }
+                val cleaned = cleanup(records, now)
+                val removed = records.has(noticeKey)
+                records.remove(noticeKey)
+                if (cleaned || removed) save(records)
             }
             manager.cancel(noticeKey, NOTIFICATION_ID)
             return true to null
         }
         val reason = disabledReason()
-        if (reason.isNotEmpty()) return false to reason
+        if (reason.isNotEmpty()) {
+            synchronized(AssistantNotifier::class.java) {
+                val records = stored()
+                if (cleanup(records, now)) save(records)
+            }
+            return false to reason
+        }
         synchronized(AssistantNotifier::class.java) {
             val records = stored()
+            val cleaned = cleanup(records, now)
             val activeKeys = records.keys().asSequence().associateWith { "shown" }
-            if (!assistantNoticeIsNew(activeKeys, noticeKey)) return true to null
+            if (!assistantNoticeIsNew(activeKeys, noticeKey)) {
+                if (cleaned) save(records)
+                return true to null
+            }
             val title = operation.optString("title").ifBlank { "中控" }
             val summary = operation.optString("summary")
             val intent = Intent(app, AssistantActivity::class.java)
@@ -132,7 +182,7 @@ internal class AssistantNotifier(context: Context) {
             records.put(noticeKey, JSONObject().put("computer", computerKey)
                 .put("endpoint", endpoint).put("member", memberId)
                 .put("incarnation", incarnation).put("session", session)
-                .put("kind", operation.optString("kind")))
+                .put("kind", operation.optString("kind")).put("shown_at", now))
             save(records)
             manager.notify(noticeKey, NOTIFICATION_ID, notice)
         }
@@ -143,6 +193,7 @@ internal class AssistantNotifier(context: Context) {
         val key = assistantNoticeKey(memberKey(request), operation.optString("id"))
         synchronized(AssistantNotifier::class.java) {
             val records = stored()
+            cleanup(records, System.currentTimeMillis())
             records.remove(key)
             save(records)
         }
@@ -154,6 +205,7 @@ internal class AssistantNotifier(context: Context) {
         val computerKey = "$endpoint/$member/$incarnation"
         synchronized(AssistantNotifier::class.java) {
             val records = stored()
+            val cleaned = cleanup(records, System.currentTimeMillis())
             val remove = mutableListOf<String>()
             val names = records.keys()
             while (names.hasNext()) {
@@ -166,7 +218,7 @@ internal class AssistantNotifier(context: Context) {
                 records.remove(name)
                 manager.cancel(name, NOTIFICATION_ID)
             }
-            if (remove.isNotEmpty()) save(records)
+            if (remove.isNotEmpty() || cleaned) save(records)
         }
     }
 }

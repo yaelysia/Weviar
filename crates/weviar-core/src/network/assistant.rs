@@ -3,6 +3,7 @@ use super::*;
 use crate::assistant::{
     AssistantContext, AssistantDispatcher, AssistantFuture, AssistantOperation, AssistantProvider,
 };
+use std::sync::Weak;
 
 impl NativeNode {
     pub fn set_assistant_provider(&self, provider: Arc<dyn AssistantProvider>) -> Result<()> {
@@ -15,7 +16,7 @@ impl NativeNode {
     /// A phone only receives notifications. Desktop control operations and
     /// notices from retired, revoked, or non-desktop members stay refused.
     pub fn set_phone_assistant_provider(&self, provider: Arc<dyn AssistantProvider>) -> Result<()> {
-        let guarded = Arc::new(PhoneAssistant { inner: self.inner.clone(), provider });
+        let guarded = Arc::new(PhoneAssistant { inner: Arc::downgrade(&self.inner), provider });
         let dispatcher = Arc::new(AssistantDispatcher::new(guarded));
         self.inner.dispatcher.set_assistant(dispatcher)?;
         self.inner.handler.register_capabilities(crate::assistant::phone_capability_entries())?;
@@ -24,7 +25,7 @@ impl NativeNode {
 }
 
 struct PhoneAssistant {
-    inner: Arc<Inner>,
+    inner: Weak<Inner>,
     provider: Arc<dyn AssistantProvider>,
 }
 
@@ -41,11 +42,18 @@ impl AssistantProvider for PhoneAssistant {
                 ))
             });
         }
-        let permitted = self.inner.roster.lock().ok().is_some_and(|roster| {
-            roster.view.active_member(&context.member).is_some_and(|profile| {
-                profile.native_access.is_some() && profile.ssh_access.is_some()
-            })
-        });
+        let permitted = match self.inner.upgrade() {
+            Some(inner) => inner.roster.lock().ok().is_some_and(|roster| {
+                roster.view.active_member(&context.member).is_some_and(|profile| {
+                    profile.native_access.is_some() && profile.ssh_access.is_some()
+                })
+            }),
+            None => {
+                return Box::pin(async {
+                    Err(RpcError::before(ErrorCode::ConnectionClosed, "节点已关闭。"))
+                });
+            }
+        };
         if !permitted {
             return Box::pin(async {
                 Err(RpcError::before(
@@ -130,5 +138,16 @@ mod tests {
         };
         let denied = node.runtime.block_on(dispatcher.call(context, notify)).unwrap_err();
         assert_eq!(denied.code, ErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn dropping_node_releases_phone_assistant_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().to_str().unwrap();
+        let node = NativeNode::open(state, "fixture").unwrap();
+        node.set_phone_assistant_provider(Arc::new(Provider)).unwrap();
+        let weak = Arc::downgrade(&node.inner);
+        drop(node);
+        assert!(weak.upgrade().is_none(), "phone assistant provider kept its node alive");
     }
 }

@@ -347,19 +347,36 @@ class CoreService : Service() {
 
     private fun release(): JSONObject {
         val current = core ?: return JSONObject(lastCore.toString()).put("running", false)
-        // Stop/closed prevents new borrowers. Drain the last FFI call so destroy
-        // releases its final Rust handle before the next Service can open a core.
-        drainAssistantWorker()
-        drainNetworkWorker()
-        synchronized(controlBorrow) {
-            core = null
-        }
-        // Detaching under the borrow lock is enough: no new local takeover can
-        // borrow this handle. Endpoint shutdown must not hold up the main thread.
-        return try {
+        // Stop/closed already refuse new borrowers. Detach the borrowed handle
+        // first, then stop the node so in-flight calls fail instead of waiting
+        // out their full deadline while the service sits in "stopping".
+        synchronized(controlBorrow) { if (core === current) core = null }
+        var stopError: Exception? = null
+        var stopped: JSONObject? = null
+        try {
             current.stop()
-            JSONObject(current.status())
-        } finally { receiver.drain(); synchronized(updateBorrow) { current.destroy() } }
+            stopped = JSONObject(current.status())
+        } catch (error: Exception) {
+            stopError = error
+        }
+        try {
+            drainAssistantWorker()
+        } finally {
+            try {
+                drainNetworkWorker()
+            } finally {
+                try {
+                    receiver.drain()
+                } finally {
+                    try {
+                        synchronized(updateBorrow) { current.destroy() }
+                    } finally {
+                        stopError?.let { throw it }
+                    }
+                }
+            }
+        }
+        return stopped ?: JSONObject(lastCore.toString()).put("running", false)
     }
 
     private fun updateSample(networkSnapshot: JSONObject, refreshResources: Boolean = false) {

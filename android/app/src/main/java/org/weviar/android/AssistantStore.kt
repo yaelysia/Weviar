@@ -54,12 +54,13 @@ internal class AssistantStore(context: Context) {
         val requestId = value.optString("request_id")
         if (text.isEmpty() || requestId.isEmpty()) return null
         val session = if (value.isNull("session")) null else value.optString("session").takeIf { it.isNotEmpty() }
-        return AssistantPending(target, session, text, requestId)
+        return AssistantPending(target, session, text, requestId, value.optLong("first_sent_at", 0L))
     }
 
     fun savePending(pending: AssistantPending) {
         val pendingMap = objectValue("pending")
         val value = JSONObject().put("text", pending.text).put("request_id", pending.requestId)
+            .put("first_sent_at", pending.firstSentAt)
         if (pending.session != null) value.put("session", pending.session)
         pendingMap.put(pending.target, value)
         prefs.edit().putString("pending", pendingMap.toString()).commit()

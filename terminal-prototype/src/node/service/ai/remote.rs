@@ -290,7 +290,7 @@ fn approval_view(rows: &[Value], approval: &Value) -> Option<Value> {
     let device = match devices.as_slice() {
         [] => Value::Null,
         [one] => json!(one),
-        many => json!(many.join(" 到 ")),
+        many => json!(many.join(if operation == "storage.transfer.start" { " 到 " } else { "、" })),
     };
     let mut view = json!({
         "ticket": ticket,
@@ -1257,6 +1257,19 @@ mod tests {
         let unknown = approval_view(&rows, &card(json!({"command":"echo hi"}))).unwrap();
         assert!(unknown["device"].is_null());
         assert_eq!(unknown["devices"], json!([]));
+
+        let other = approval_view(
+            &rows,
+            &json!({
+                "ticket":"t2","operation":"terminal.command.run",
+                "call":{"function":{"name":"call_capability","arguments":json!({
+                    "id":"terminal.command.run","arguments":{"device":"local","endpoint":"a".repeat(64)}
+                }).to_string()}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(other["devices"], json!(["Desk", "Phone"]));
+        assert_eq!(other["device"], "Desk、Phone");
     }
 
     #[test]
