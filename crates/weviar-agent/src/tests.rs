@@ -3967,7 +3967,20 @@ fn phone_send_request_id_deduplicates_new_and_existing_sessions() {
     assert_eq!(host.requests.lock().unwrap().len(), 3);
     let saved = rt.lock().unwrap().load(&existing).unwrap();
     assert_eq!(user_count(&saved), 2);
-    assert_eq!(saved["remote_request_ids"], json!(["req-existing"]));
+    assert!(saved["remote_receipts"]["req-existing"].is_string());
+    let mut changed = request.clone();
+    changed["text"] = json!("错发");
+    changed["request_digest"] = json!("different");
+    let err = rt.request(&changed, host.clone(), cfg.clone()).unwrap_err();
+    assert!(err.to_string().contains("发送编号已用于其他消息"));
+    // A delayed retry from the phone must survive more than 64 newer requests.
+    let mut after = saved;
+    for n in 0..65 {
+        assert!(remember_remote_request(&mut after, &format!("req-{n}"), "digest").unwrap());
+    }
+    rt.lock().unwrap().save(&after).unwrap();
+    assert_eq!(rt.request(&request, host.clone(), cfg.clone()).unwrap()["state"], "Completed");
+    assert_eq!(host.requests.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -4043,7 +4056,7 @@ fn phone_send_adds_one_user_message_to_running_and_idle_sessions_and_dedupes() {
     assert_eq!(host.requests.lock().unwrap().len(), 2);
     let saved = rt.lock().unwrap().load(&existing).unwrap();
     assert_eq!(user_count(&saved), 2);
-    assert_eq!(saved["remote_request_ids"], json!(["req-idle"]));
+    assert!(saved["remote_receipts"]["req-idle"].is_string());
 }
 
 #[test]
@@ -4599,6 +4612,13 @@ fn resolved_approval_withdraws_once_and_shown_false_is_delivered_with_reason() {
     assert_eq!(plan["withdraw"].as_array().unwrap().len(), 1);
     assert_eq!(plan["withdraw"][0]["notice_id"], notice_id);
     assert_eq!(plan["withdraw"][0]["phone"], "phone-a");
+    rt.notice_withdraw_retry(&notice_id, "phone-a", base + 1).unwrap();
+    for available in [vec![], vec![("phone-a".into(), base + 1)]] {
+        let plan = rt.notices_plan(base + 2, &recipients, &available).unwrap();
+        assert!(plan["withdraw"].as_array().unwrap().is_empty());
+    }
+    let plan = rt.notices_plan(base + 3, &recipients, &[("phone-a".into(), base + 2)]).unwrap();
+    assert_eq!(plan["withdraw"][0]["notice_id"], notice_id);
     rt.notice_withdraw_finish(&notice_id, "phone-a").unwrap();
     let plan = rt
         .notices_plan(base + 2, &recipients, &[("phone-a".into(), 0)])

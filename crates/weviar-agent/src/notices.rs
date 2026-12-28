@@ -86,7 +86,11 @@ pub(super) fn init(tx: &Connection) -> Result<()> {
             updated_ms INTEGER NOT NULL
         );",
     )?;
-    tx.execute_batch("UPDATE notice_deliveries SET status='pending' WHERE status='sending';")?;
+    tx.execute_batch(
+        "UPDATE notice_deliveries SET status='failed', withdrawn=1, attempts=0, last_attempt_ms=0
+         WHERE status='sending' AND notice_id IN (SELECT id FROM notices WHERE state='withdrawn');
+         UPDATE notice_deliveries SET status='pending' WHERE status='sending';"
+    )?;
     Ok(())
 }
 
@@ -391,7 +395,7 @@ fn withdraw_notice(db: &Connection, id: &str) -> Result<()> {
         [id],
     )?;
     db.execute(
-        "DELETE FROM notice_deliveries WHERE notice_id=?1 AND status='pending'",
+        "DELETE FROM notice_deliveries WHERE notice_id=?1 AND status='pending' AND attempts=0",
         [id],
     )?;
     db.execute(
@@ -400,8 +404,10 @@ fn withdraw_notice(db: &Connection, id: &str) -> Result<()> {
         [id],
     )?;
     db.execute(
-        "UPDATE notice_deliveries SET withdrawn=1
-         WHERE notice_id=?1 AND withdrawn=0 AND status='delivered'",
+        "UPDATE notice_deliveries SET withdrawn=1, attempts=0, last_attempt_ms=0,
+            status=CASE WHEN status='pending' THEN 'failed' ELSE status END
+         WHERE notice_id=?1 AND withdrawn=0 AND
+           (status='delivered' OR (status IN ('pending','failed') AND attempts>0))",
         [id],
     )?;
     cleanup_withdrawn_notice(db, id)
@@ -671,18 +677,21 @@ impl Runtime {
         }
         let withdraws = {
             let mut stmt = tx.prepare(
-                "SELECT d.notice_id,d.phone FROM notice_deliveries d
+                "SELECT d.notice_id,d.phone,d.attempts,d.last_attempt_ms FROM notice_deliveries d
                  JOIN notices n ON n.id=d.notice_id
                  WHERE n.state='withdrawn' AND d.withdrawn=1
                  ORDER BY n.created_ms,d.phone",
             )?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?, row.get::<_, i64>(3)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
-                .map(|(notice_id, phone)| json!({"notice_id":notice_id, "phone":phone}))
+                .filter(|(_, phone, attempts, last)| available.iter().any(|(key, success)|
+                    key == phone && (*attempts == 0 || *success > (*last).max(0) as u64)))
+                .map(|(notice_id, phone, _, _)| json!({"notice_id":notice_id, "phone":phone}))
                 .collect::<Vec<_>>()
         };
         tx.commit()?;
@@ -769,7 +778,8 @@ impl Runtime {
                 tx.execute(
                     "UPDATE notice_deliveries
                      SET status='delivered', reason=NULL, last_error=NULL,
-                         withdrawn=CASE WHEN ?3=1 THEN 1 ELSE withdrawn END
+                         withdrawn=CASE WHEN ?3=1 THEN 1 ELSE withdrawn END,
+                         attempts=CASE WHEN ?3=1 THEN 0 ELSE attempts END
                      WHERE notice_id=?1 AND phone=?2 AND status='sending'",
                     params![notice_id, phone, i64::from(withdrawn)],
                 )?;
@@ -803,8 +813,9 @@ impl Runtime {
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| "通知发送失败".into());
                 if withdrawn {
+                    // Lost send replies do not establish that the phone never showed it.
                     tx.execute(
-                        "DELETE FROM notice_deliveries
+                        "UPDATE notice_deliveries SET status='failed', withdrawn=1, attempts=0, last_attempt_ms=0
                          WHERE notice_id=?1 AND phone=?2 AND status='sending'",
                         params![notice_id, phone],
                     )?;
@@ -855,6 +866,20 @@ impl Runtime {
             )?;
         }
         cleanup_delivery(&tx, notice_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn notice_withdraw_retry(&self, notice_id: &str, phone: &str, now_ms: u64) -> Result<()> {
+        let g = self.lock()?;
+        let tx = g.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE notice_deliveries SET attempts=attempts+1, last_attempt_ms=?3,
+                withdrawn=CASE WHEN attempts+1>=?4 THEN 2 ELSE 1 END
+             WHERE notice_id=?1 AND phone=?2 AND withdrawn=1",
+            params![notice_id, phone, ms(now_ms), MAX_ATTEMPTS],
+        )?;
+        cleanup_withdrawn_notice(&tx, notice_id)?;
         tx.commit()?;
         Ok(())
     }

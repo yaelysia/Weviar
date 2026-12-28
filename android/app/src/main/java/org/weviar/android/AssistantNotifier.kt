@@ -214,6 +214,7 @@ internal class AssistantNotifier(context: Context) {
             val title = operation.optString("title").ifBlank { "中控" }
             val summary = operation.optString("summary")
             val intent = Intent(app, AssistantActivity::class.java)
+                .setIdentifier(noticeKey)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(EXTRA_ENDPOINT, endpoint)
                 .putExtra(EXTRA_MEMBER, memberId)
@@ -241,8 +242,8 @@ internal class AssistantNotifier(context: Context) {
                 .put("endpoint", endpoint).put("member", memberId)
                 .put("incarnation", incarnation).put("session", session)
                 .put("kind", operation.optString("kind")).put("shown_at", now))
-            save(records)
             manager.notify(noticeKey, NOTIFICATION_ID, notice)
+            save(records)
         }
         return true to null
     }
@@ -275,65 +276,47 @@ internal class AssistantNotifier(context: Context) {
         }
     }
 
+    // A withdrawal may arrive before a delayed delivery or after a lost acknowledgement.
+    // Keep only its dedup key, with the same bounds as other cleared records.
+    private fun markCleared(records: JSONObject, key: String, now: Long) {
+        records.put(key, JSONObject().put("cleared", true).put("shown_at", now))
+        manager.cancel(key, NOTIFICATION_ID)
+    }
+
     fun withdraw(request: JSONObject, operation: JSONObject) {
         val key = assistantNoticeKey(memberKey(request), operation.optString("id"))
         synchronized(AssistantPresence.lock) {
             suppressed.removeAll { it.noticeKey == key }
             val records = stored()
-            cleanup(records, System.currentTimeMillis())
-            records.remove(key)
+            val now = System.currentTimeMillis()
+            cleanup(records, now)
+            markCleared(records, key, now)
             save(records)
         }
-        manager.cancel(key, NOTIFICATION_ID)
     }
 
-    /**
-     * Content was read in the visible session: clear its notices from the shade once, keeping dedup records.
-     * An approval notice stays until the session no longer has an approval, which also covers a lost withdrawal.
-     */
-    fun cancelSessionRead(
-        endpoint: String, member: String, incarnation: String, session: String, approvalGone: Boolean,
+    // Never clear notices received after the read or decision began.
+    fun clearSessionNotices(
+        computerKey: String, session: String, started: Long, approvalGone: Boolean, read: Boolean,
     ) {
-        val computerKey = "$endpoint/$member/$incarnation"
         synchronized(AssistantPresence.lock) {
-            val records = stored()
-            var changed = false
-            val names = records.keys()
-            while (names.hasNext()) {
-                val name = names.next()
-                val row = records.optJSONObject(name) ?: continue
-                if (row.optString("computer") == computerKey && row.optString("session") == session &&
-                    (approvalGone || row.optString("kind") != "approval") && !row.optBoolean("cleared", false)) {
-                    manager.cancel(name, NOTIFICATION_ID)
-                    row.put("cleared", true)
-                    changed = true
-                }
-            }
-            if (changed) save(records)
-        }
-    }
-
-    /** The user already handled this session's confirmation in the app. */
-    fun cancelSession(endpoint: String, member: String, incarnation: String, session: String) {
-        val computerKey = "$endpoint/$member/$incarnation"
-        synchronized(AssistantPresence.lock) {
-            suppressed.removeAll {
-                it.computerKey == computerKey && it.session == session && it.kind == "approval"
-            }
             val records = stored()
             val cleaned = cleanup(records, System.currentTimeMillis())
             val remove = mutableListOf<String>()
-            val names = records.keys()
-            while (names.hasNext()) {
-                val name = names.next()
+            suppressed.removeAll {
+                val resolved = it.computerKey == computerKey && it.session == session &&
+                    it.kind == "approval" && approvalGone && it.receivedAt <= started
+                if (resolved) remove.add(it.noticeKey)
+                resolved
+            }
+            for (name in records.keys()) {
                 val row = records.optJSONObject(name) ?: continue
-                if (row.optString("computer") == computerKey && row.optString("session") == session &&
-                    row.optString("kind") == "approval") remove.add(name)
+                if (row.optString("computer") != computerKey || row.optString("session") != session) continue
+                if (assistantNoticeHandled(row.optString("kind"), row.optLong("shown_at"), started, approvalGone, read)) {
+                    remove.add(name)
+                }
             }
-            for (name in remove) {
-                records.remove(name)
-                manager.cancel(name, NOTIFICATION_ID)
-            }
+            for (name in remove) markCleared(records, name, started)
             if (remove.isNotEmpty() || cleaned) save(records)
         }
     }

@@ -1424,6 +1424,7 @@ class AssistantActivity : Activity() {
         val operation = JSONObject().put("method", "assistant.get").put("session", session).put("after", viewAfter)
         val version = knownVersion
         if (version != null) operation.put("known_version", version)
+        val readStarted = System.currentTimeMillis()
         call(computer, operation, randomRequestId(), 15_000) { reply ->
             if (generation != viewGeneration) return@call
             if (isFinishing || isDestroyed) return@call
@@ -1437,8 +1438,8 @@ class AssistantActivity : Activity() {
                 val result = reply.result ?: JSONObject()
                 if (visible) {
                     val current = if (result.optBoolean("same")) view else result
-                    notifier.cancelSessionRead(computer.endpoint, computer.member, computer.incarnation, session,
-                        approvalGone = current != null && current.optJSONObject("approval") == null)
+                    notifier.clearSessionNotices(computer.key, session, readStarted,
+                        approvalGone = current != null && current.optJSONObject("approval") == null, read = true)
                 }
                 viewError = null
                 if (result.optBoolean("same")) {
@@ -1666,10 +1667,7 @@ class AssistantActivity : Activity() {
 
     private fun finishSend(pending: AssistantPending, computer: AssistantComputer, reply: Reply, generation: Long) {
         if (generation != actionGeneration || isFinishing || isDestroyed) {
-            if (reply.ok) {
-                store.clearPending(computer.key, pending.requestId)
-                store.clearDraft(computer.key, pending.session, immediate = true)
-            }
+            if (reply.ok) store.acknowledge(pending)
             return
         }
         actionBusy = null
@@ -1677,9 +1675,8 @@ class AssistantActivity : Activity() {
         if (reply.ok) {
             val result = reply.result ?: JSONObject()
             val id = optionalText(result, "id").ifBlank { pending.session.orEmpty() }
-            store.clearPending(computer.key, pending.requestId)
-            store.clearDraft(computer.key, pending.session, immediate = true)
-            if (stillTarget && currentSession == pending.session && input.text.toString() == pending.text) {
+            val acknowledged = store.acknowledge(pending)
+            if (acknowledged && stillTarget && currentSession == pending.session && input.text.toString() == pending.text) {
                 loadingDraft = true
                 input.setText("")
                 loadingDraft = false
@@ -1731,6 +1728,7 @@ class AssistantActivity : Activity() {
         render()
         val operation = JSONObject().put("method", "assistant.decide")
             .put("session", session).put("ticket", ticket).put("allow", allow)
+        val decidedAt = System.currentTimeMillis()
         call(computer, operation, randomRequestId(), 30_000) { reply ->
             if (generation != actionGeneration) return@call
             decisionPending = null
@@ -1738,7 +1736,7 @@ class AssistantActivity : Activity() {
             if (!isFinishing && !isDestroyed) {
                 if (selected?.key == computer.key && currentSession == session) {
                     if (reply.ok) {
-                        notifier.cancelSession(computer.endpoint, computer.member, computer.incarnation, session)
+                        notifier.clearSessionNotices(computer.key, session, decidedAt, approvalGone = true, read = false)
                         render()
                         fetchViewNow()
                     } else if (reply.code == "conflict") {

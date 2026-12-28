@@ -70,6 +70,7 @@ fn map_error(error: anyhow::Error) -> RpcError {
         "请先核对原操作",
         "请先核对已提交操作的结果",
         "请先恢复或停止当前轮次",
+        "发送编号已用于其他消息",
     ]
     .iter()
     .any(|needle| full.contains(needle))
@@ -628,7 +629,8 @@ fn send(
         "session": id,
         "text": text,
         "phone": phone.name,
-        "request_id": request_id,
+        "request_id": new_id,
+        "request_digest": weviar_core::identity::hash(text.as_bytes()),
     });
     match node.ai_request(&request) {
         Ok(result) => Ok(result),

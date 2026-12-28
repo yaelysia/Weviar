@@ -66,6 +66,16 @@ internal class AssistantStore(context: Context) {
         prefs.edit().putString("pending", pendingMap.toString()).commit()
     }
 
+    fun acknowledge(sent: AssistantPending): Boolean {
+        val current = pending(sent.target)
+        if (current != sent) return false
+        if (assistantAckClearsDraft(sent, current, draft(sent.target, sent.session))) {
+            clearDraft(sent.target, sent.session)
+        }
+        clearPending(sent.target, sent.requestId)
+        return true
+    }
+
     fun clearPending(target: String, requestId: String? = null) {
         val pendingMap = objectValue("pending")
         val existing = pendingMap.optJSONObject(target)

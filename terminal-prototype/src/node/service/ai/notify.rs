@@ -146,14 +146,18 @@ fn send_withdraw(node: &Arc<Node>, rt: &Arc<Assistant>, key: &str, notice_id: &s
             "method": "assistant",
             "operation": {"method":"assistant.withdraw","id":notice_id},
         });
-        let _ = node.peers.native_request(
+        let result = node.peers.native_request(
             &fresh.member,
             &fresh.connection,
             &format!("withdraw-{notice_id}"),
             request,
         );
+        if result.is_ok() || result.as_ref().is_err_and(rejected) {
+            let _ = rt.notice_withdraw_finish(notice_id, key);
+            return;
+        }
     }
-    let _ = rt.notice_withdraw_finish(notice_id, key);
+    let _ = rt.notice_withdraw_retry(notice_id, key, weviar_core::clock::unix_ms());
 }
 
 impl Node {

@@ -53,24 +53,15 @@ fn phone_origin(req: &Value) -> Option<&str> {
     req.get("phone").and_then(Value::as_str).map(str::trim)
         .filter(|name| !name.is_empty())
 }
-fn seen_remote_request(s: &Value, request_id: &str) -> bool {
-    s["remote_request_ids"].as_array().is_some_and(|rows| {
-        rows.iter().any(|value| value.as_str() == Some(request_id))
-    })
-}
-fn remember_remote_request(s: &mut Value, request_id: &str) {
-    if !s["remote_request_ids"].is_array() {
-        s["remote_request_ids"] = json!([]);
+// The receipt is committed with the session. A phone can recover a pending
+// submission long after other clients have appended more messages.
+fn remember_remote_request(s: &mut Value, request_id: &str, digest: &str) -> Result<bool> {
+    if let Some(saved) = s["remote_receipts"][request_id].as_str() {
+        ensure!(saved == digest, "发送编号已用于其他消息");
+        return Ok(false);
     }
-    let rows = s["remote_request_ids"].as_array_mut().unwrap();
-    if rows.iter().any(|value| value.as_str() == Some(request_id)) {
-        return;
-    }
-    rows.push(json!(request_id));
-    if rows.len() > 64 {
-        let overflow = rows.len() - 64;
-        rows.drain(..overflow);
-    }
+    s["remote_receipts"][request_id] = json!(digest);
+    Ok(true)
 }
 fn valid_session_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -613,7 +604,7 @@ impl Runtime {
         let mut inner = self.lock()?;
         let mut id = text(&req["session"]).to_owned();
         let phone = phone_origin(req);
-        let remote_request = matches!(op, "start" | "append")
+        let remote_request = (phone.is_some() && matches!(op, "start" | "append"))
             .then(|| req.get("request_id").and_then(Value::as_str))
             .flatten()
             .filter(|value| valid_request_id(value));
@@ -660,13 +651,11 @@ impl Runtime {
             snapshot
         };
         let active = inner.jobs.contains_key(&id);
-        if let (Some(request_id), Some(version)) = (remote_request, existing_version) {
-            if seen_remote_request(&s, request_id) {
+        if let Some(request_id) = remote_request {
+            if !remember_remote_request(&mut s, request_id, text(&req["request_digest"]))? {
+                let version = existing_version.context("原会话记录缺失")?;
                 return Ok(json!({"id":id, "version":version, "state":s["state"]}));
             }
-        }
-        if let Some(request_id) = remote_request.filter(|_| matches!(op, "start" | "append")) {
-            remember_remote_request(&mut s, request_id);
         }
         // A phone confirming, continuing, answering, or appending proves the
         // user is at the phone; only a new desktop turn resets the source.

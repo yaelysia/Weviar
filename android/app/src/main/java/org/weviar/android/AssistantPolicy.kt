@@ -20,6 +20,10 @@ internal data class AssistantPending(
 
 internal data class AssistantSessionRef(val id: String, val updated: Long)
 
+// A late receipt belongs to the exact pending send, never to the editor's next draft.
+internal fun assistantAckClearsDraft(sent: AssistantPending, current: AssistantPending?, draft: String): Boolean =
+    sent == current && draft == sent.text
+
 internal const val ASSISTANT_PENDING_AUTO_RETRY_MS = 2 * 60 * 1000L
 internal const val ASSISTANT_DEFERRED_LIMIT = 20
 internal const val ASSISTANT_DEFERRED_RECENT_MS = 5_000L
@@ -214,6 +218,9 @@ internal fun assistantSendDefinitive(code: String): Boolean = code in setOf(
 internal fun assistantNoticeKey(memberKey: String, noticeId: String): String = "$memberKey:$noticeId"
 
 internal fun assistantNoticeIsNew(active: Map<String, String>, key: String): Boolean = key !in active
+
+internal fun assistantNoticeHandled(kind: String, shownAt: Long, started: Long, approvalGone: Boolean, read: Boolean): Boolean =
+    shownAt <= started && (if (kind == "approval") approvalGone else read)
 
 // Fresh first-page rows win by id, previously loaded older pages stay, and the
 // merged list is ordered by the desktop's update version (newest first). A
