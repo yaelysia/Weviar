@@ -54,6 +54,7 @@ internal object ConsoleHub {
     private var store: ConsoleStore? = null
     private val listeners = LinkedHashSet<() -> Unit>()
     private var generation = 0
+    private var attachedAt = 0L
     private var roster = ""
     private var threads: Map<String, Int> = emptyMap()
 
@@ -68,7 +69,7 @@ internal object ConsoleHub {
     var reading = false; private set
 
     val status: Status get() = entry?.let { statuses[it.key] } ?: Status()
-    val ready: Boolean get() = entry != null && status.state == ConsoleState.Ready
+    val ready: Boolean get() = entry != null && status.state == ConsoleState.Ready && service?.nodeReady == true
     /** The roster keeps the name a computer enrolled with; its own device list knows a later rename. */
     val entryName: String get() = devices.firstOrNull { it.local }?.name?.takeIf { it.isNotEmpty() } ?: entry?.name.orEmpty()
 
@@ -86,6 +87,7 @@ internal object ConsoleHub {
     fun attach(service: CoreService?) {
         if (this.service === service) return
         this.service = service
+        attachedAt = System.currentTimeMillis()
         generation++
         reading = false
     }
@@ -151,6 +153,8 @@ internal object ConsoleHub {
     /** Without a chosen computer, take the first one that allows this phone. */
     fun refresh(force: Boolean = false) {
         if (service == null || reading) return
+        // The phone's own node needs a moment after a page opens. That says nothing about the computer.
+        if (service?.nodeReady != true && System.currentTimeMillis() - attachedAt < 8_000) return
         if (!force && System.currentTimeMillis() - readAt < (if (ready) 30_000 else 12_000)) return
         val current = entry
         if (current == null) probe(computers.filter { it.native }, choose = true) else read(current) {}

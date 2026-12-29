@@ -310,6 +310,8 @@ class CoreService : Service() {
         borrowCall(consoleWorkers, target, JSONObject().put("method", "capabilities.call").put("id", id).put("arguments", arguments),
             java.util.UUID.randomUUID().toString().replace("-", ""), timeoutMs, done)
 
+    val nodeReady: Boolean get() = core != null && !closed.get() && !stopRequested.get()
+
     private fun borrowCall(
         executor: ExecutorService, target: JSONObject, operation: JSONObject, requestId: String, timeoutMs: Long,
         done: (JSONObject) -> Unit,

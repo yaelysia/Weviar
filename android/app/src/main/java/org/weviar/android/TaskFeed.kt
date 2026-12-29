@@ -155,6 +155,7 @@ internal class TaskSheet(private val page: ConsoleActivity, private val device: 
     private var shown = StringBuilder()
     private var offset = 0L
     private var reading = false
+    private var fetched = false
     private var record = JSONObject()
     private var operations: List<String> = emptyList()
     private val clock = Runnable { poll() }
@@ -220,7 +221,8 @@ internal class TaskSheet(private val page: ConsoleActivity, private val device: 
         stream = next
         shown = StringBuilder()
         offset = 0
-        output.redraw(Any()) {}
+        fetched = false
+        drawOutput("")
         read()
     }
 
@@ -234,7 +236,10 @@ internal class TaskSheet(private val page: ConsoleActivity, private val device: 
         page.call("task.record.output", jsonOf("task" to reference, "stream" to wanted,
             "offset" to if ((command || pages) && offset > 0) offset else null, "limit" to if (command) 32_768 else null)) { reply ->
             reading = false
-            if (!open || stream != wanted) return@call
+            // Another output was chosen while this one was on its way.
+            if (stream != wanted) return@call read()
+            if (!open) return@call
+            fetched = true
             var more = false
             if (reply.ok) when {
                 command -> {
@@ -257,12 +262,12 @@ internal class TaskSheet(private val page: ConsoleActivity, private val device: 
         }
     }
 
-    private fun drawOutput(error: String) = output.redraw(listOf(stream, shown.length, error, streams)) {
+    private fun drawOutput(error: String) = output.redraw(listOf(stream, shown.length, error, streams, fetched, jobBusy(phase))) {
         val names = mapOf("stdout" to "输出", "stderr" to "错误输出", "results" to "逐个文件", "log" to "日志", "result" to "结果", "events" to "过程")
         addView(ui.chips(*streams.map { name -> ui.chip(names[name] ?: name, name == stream) { if (name != stream) pick(name) } }.toTypedArray()), fill(ui.dp(12)))
         when {
             error.isNotEmpty() -> addView(ui.note("没有读到内容。$error", "warning"), fill(ui.dp(8)))
-            shown.isEmpty() -> addView(ui.note(if (jobBusy(phase)) "还没有内容。" else "没有内容。"), fill(ui.dp(8)))
+            shown.isEmpty() -> addView(ui.note(if (!fetched) "正在读取…" else if (jobBusy(phase)) "还没有内容。" else "没有内容。"), fill(ui.dp(8)))
             else -> {
                 val text = shown.toString()
                 if (text.length > 60_000) addView(ui.note("只显示最近的内容。"), fill(ui.dp(8)))
