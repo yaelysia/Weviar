@@ -179,12 +179,12 @@ internal class OverviewPanel(page: DeviceActivity) : DevicePanel(page) {
     private fun draw(row: JSONObject) {
         val target = device
         val native = ConsoleHub.members.find { it.endpoint == page.deviceId }?.native == true
-        head.redraw(listOf(target, row.text("message"), row.text("error"), row.text("last_seen"), page.reachable(page.deviceId))) {
+        head.redraw(listOf(target, row.text("message"), row.text("error"), row.text("last_seen"), page.reachable(page.deviceId), ConsoleHub.ready)) {
             if (target == null) {
                 if (ConsoleHub.ready) addView(ui.note("${ConsoleHub.entryName} 的设备列表里没有它，所以只能使用手机自己能做的操作。", "warning"), fill(ui.dp(8)))
                 return@redraw
             }
-            val state = deviceState(target, page.reachable(target.id))
+            val state = if (ConsoleHub.ready) deviceState(target, page.reachable(target.id)) else DeviceState("未确认", "muted")
             addView(ui.card(16).apply {
                 addView(ui.row().apply {
                     addView(ui.deviceTag(target, 15f), grow())
@@ -209,7 +209,7 @@ internal class OverviewPanel(page: DeviceActivity) : DevicePanel(page) {
             if (target != null && agentSources(target).isNotEmpty()) rows += ui.actionRow("会话", "这台设备上的 Codex 和 Claude Code", "sessions") {
                 page.openPage(SessionsActivity::class.java, SessionsActivity.DEVICE to target.id)
             }.view
-            if (native) rows += ui.actionRow("消息", "互传文字和文件", "exchange") { page.openPage(ExchangeActivity::class.java) }.view
+            if (native) rows += ui.actionRow("消息", "互传文字和文件", "exchange") { page.openPage(ExchangeActivity::class.java, ExchangeActivity.PEER to page.deviceId) }.view
             if (rows.isNotEmpty()) addView(ui.card(4).apply {
                 rows.forEachIndexed { index, item -> if (index > 0) addView(ui.divider()); addView(item) }
             }, fill(ui.dp(12)))

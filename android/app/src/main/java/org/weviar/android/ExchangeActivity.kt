@@ -31,6 +31,8 @@ class ExchangeActivity : Activity() {
     private var detail: Message? = null
     private lateinit var conversation: android.widget.Button
     private var conversationId: String? = null
+    /** A device page opens the messages with that device. Its member details arrive with the mailbox. */
+    private var wantedPeer: String? = null
     private fun conversationKey(peer: Recipient) = listOf(peer.endpoint, peer.member, peer.incarnation).joinToString("/")
     private var filter = 0
     private var limit = 20
@@ -50,6 +52,7 @@ class ExchangeActivity : Activity() {
         conversationId = state?.getString("conversation")
         selecting = state?.getString("selecting")
         if (state == null && intent.action == StorageNotices.OPEN_INBOX) filter = 1
+        if (state == null) wantedPeer = intent.getStringExtra(PEER)
         if (state?.getBoolean("preview") == true ||
             (state == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0))
             sharePreview = system.shared(intent)
@@ -164,6 +167,9 @@ class ExchangeActivity : Activity() {
     private fun render(value: Mailbox) {
         val refreshPreview = mailbox?.peers != value.peers || mailbox?.active != value.active
         mailbox = value
+        wantedPeer?.let { wanted ->
+            value.peers.find { it.endpoint == wanted }?.let { conversationId = conversationKey(it); wantedPeer = null }
+        }
         AndroidNavigation.unread(this, value.unread)
         renderFeed()
         detail?.takeIf { sheet?.isShowing == true }?.let { old ->
@@ -342,6 +348,7 @@ class ExchangeActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        intent.getStringExtra(PEER)?.let { wanted -> wantedPeer = wanted; mailbox?.let(::render) }
         previewDialog?.setOnDismissListener(null)
         previewDialog?.dismiss()
         previewDialog = null
@@ -372,4 +379,6 @@ class ExchangeActivity : Activity() {
     override fun onStart() { super.onStart(); repository.connect() }
     override fun onStop() { repository.disconnect(); mailbox = null; super.onStop() }
     override fun onDestroy() { sheet?.dismiss(); super.onDestroy() }
+
+    companion object { internal const val PEER = "peer" }
 }
