@@ -303,7 +303,7 @@ class TerminalActivity : ConsoleActivity() {
 internal fun ConsoleActivity.endTerminal(device: ConsoleDevice, session: String, account: String, done: () -> Unit) =
     ui.confirm("结束终端", "结束 ${device.name} 上的终端 ${session.take(8)}？里面正在运行的程序会退出。", "结束终端", true) {
         call("terminal.session.close", device.args("session_id" to session, "owner_account" to account)) { reply ->
-            if (reply.ok) done() else ui.toast(if (reply.unknown) "没有收到结果，请刷新列表核对" else reply.message)
+            if (reply.ok) done() else if (reply.unknown) ui.toast("没有收到结果，请刷新列表核对") else ui.tell("没有完成", reply.message)
         }
     }
 
@@ -317,8 +317,8 @@ internal fun ConsoleActivity.newTerminal(device: ConsoleDevice, folder: String =
             val id = reply.result.child("session").text("id")
             when {
                 reply.ok && id.isNotEmpty() -> startActivity(TerminalActivity.intent(this, device, id, reply.result.text("owner_account")))
-                reply.unknown -> ui.confirm("没有收到结果", "终端可能已经建好。请先刷新终端列表，没有再新建。", "知道了") {}
-                else -> ui.confirm("没有新建终端", reply.message, "知道了") {}
+                reply.unknown -> ui.tell("没有收到结果", "终端可能已经建好。请先刷新终端列表，没有再新建。")
+                else -> ui.tell("没有新建终端", reply.message)
             }
         }
     }
@@ -496,7 +496,7 @@ internal class TerminalPanel(page: DeviceActivity) : DevicePanel(page) {
                 }
                 // The id is the task id, so the device recognises a repeated request.
                 reply.unknown -> ui.confirm("没有收到结果", "可以再发一次。同一个请求不会运行两遍。", "再发一次") { launch(text, id, target) }
-                else -> ui.confirm("没有放到后台", reply.message, "知道了") {}
+                else -> ui.tell("没有放到后台", reply.message)
             }
         }
     }

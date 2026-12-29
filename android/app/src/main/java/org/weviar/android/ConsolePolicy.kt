@@ -55,6 +55,16 @@ internal fun consoleStateShort(state: ConsoleState): String = when (state) {
     ConsoleState.Failed -> "不可用"
 }
 
+/**
+ * Reads that name a device only. They refuse a connection, which every other operation on a further
+ * device takes. The node's catalogue test compares this list with its own operations.
+ */
+internal val readsWithoutConnection = setOf(
+    "device.connection.get", "device.connection.network", "device.connection.probe", "device.directory.get", "device.lifecycle.status",
+    "device.logs.read", "device.update.check", "storage.cloud.summary", "system.environment.get", "system.power.get",
+    "system.process.list", "system.resources.get",
+)
+
 /** An unanswered write may have run. Only an explicit "not started" is safe to repeat. */
 internal fun consoleWriteUnknown(code: String, execution: String): Boolean =
     code.isNotEmpty() && execution != "not_started"

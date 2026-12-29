@@ -118,6 +118,7 @@ internal class CarePanel(page: DeviceActivity) : DevicePanel(page) {
         val blocked = when {
             value == null -> "正在读取状态"
             value.optBoolean("copying") -> "正在复制文件，结束后才能更新或重启"
+            phase == "checking" -> "正在检查更新"
             value.optBoolean("updating") || jobBusy(phase) || delivery != null -> "正在更新或重启"
             value.optBoolean("busy") -> "正在更新接入"
             else -> ""
@@ -317,8 +318,8 @@ internal abstract class CareSheet(protected val page: DeviceActivity, private va
         page.call(id, target.args(*extra), 28_000) { reply ->
             when {
                 reply.ok -> ui.toast(reply.result.text("message").ifEmpty { "已请求$label" })
-                reply.unknown -> ui.confirm("没有收到结果", "${label}可能已经执行。请先看现在的状态，再决定要不要重做。", "知道了") {}
-                else -> ui.confirm("没有完成$label", reply.message, "知道了") {}
+                reply.unknown -> ui.tell("没有收到结果", "${label}可能已经执行。请先看现在的状态，再决定要不要重做。")
+                else -> ui.tell("没有完成$label", reply.message)
             }
             done()
         }
@@ -366,7 +367,7 @@ internal class ConnectionSheet(page: DeviceActivity) : CareSheet(page, "连接")
                 when { peer.optBoolean("checking") -> "检查中"; online == true -> "能连上"; online == false -> "没有连上"; else -> "未确认" }) {
                 change("检查连接", "device.connection.probe", "peer" to peer.text("endpoint")) { load() }
             }
-            row.view.contentDescription = "${row.title.text}，${row.value.text}，$detail。点按重新检查连接"
+            row.view.contentDescription = "${row.title.text}，${row.value.text}，${detail.trimEnd('。')}。点按重新检查连接"
             addView(row.view)
         }
         addView(ui.note("点一台设备会重新检查连接。耗时包含登录和读取状态，不是单纯的网络延迟。"), fill(ui.dp(8)))
@@ -396,7 +397,11 @@ internal class ProcessSheet(page: DeviceActivity) : CareSheet(page, "进程") {
         if (sampling && asked.isEmpty()) { addView(ui.note("正在读取进程…"), fill(ui.dp(10))); return }
         val rows = value.rows("processes")
         val total = value.optInt("total", rows.size)
-        addView(ui.note(if (rows.size < total) "共 $total 个，显示前 ${rows.size} 个。可以搜索名称缩小范围。" else "共 $total 个"), fill(ui.dp(10)))
+        addView(ui.note(when {
+            rows.isEmpty() && asked.isNotEmpty() -> "没有匹配「$asked」的进程。"
+            rows.size < total -> "共 $total 个，显示前 ${rows.size} 个。可以搜索名称缩小范围。"
+            else -> "共 $total 个"
+        }), fill(ui.dp(10)))
         for (row in rows) {
             addView(ui.divider())
             val cpu = if (row.isNull("cpu")) "" else "CPU ${"%.1f".format(row.optDouble("cpu"))}%"

@@ -188,6 +188,12 @@ internal fun UiKit.copy(label: String, value: String) {
     toast("已复制$label")
 }
 
+/** Say what happened when there is nothing to decide. A toast cuts a longer reason off. */
+internal fun UiKit.tell(title: String, message: String) {
+    if (!activity.isDestroyed && !activity.isFinishing)
+        AlertDialog.Builder(activity).setTitle(title).setMessage(message).setPositiveButton("知道了", null).show()
+}
+
 /** Ask for one line of text. The dialog stays open until the value is usable. */
 internal fun UiKit.ask(title: String, hint: String, value: String = "", confirm: String = "确定", done: (String) -> Unit) {
     val input = field(hint, value)

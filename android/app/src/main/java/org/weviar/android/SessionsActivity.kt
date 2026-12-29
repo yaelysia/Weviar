@@ -42,7 +42,10 @@ class SessionsActivity : ConsoleActivity() {
             main.removeCallbacks(search)
             main.postDelayed(search, 350)
         }, grow())
-        head.addView(ui.button("新建", primary = true) { openPage(SessionActivity::class.java) }, wrap(ui.dp(8)))
+        head.addView(ui.button("新建", primary = true) {
+            // Looking at one device's sessions also says where the next one belongs.
+            openPage(SessionActivity::class.java, *listOfNotNull(devices.singleOrNull()?.let { "device" to it }).toTypedArray())
+        }, wrap(ui.dp(8)))
         screen.body.addView(head, fill(ui.dp(4)))
         screen.body.addView(filters, fill(ui.dp(10)))
         screen.body.addView(notice)

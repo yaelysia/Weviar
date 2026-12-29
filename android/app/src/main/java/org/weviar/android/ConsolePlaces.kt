@@ -63,8 +63,8 @@ internal fun ConsoleActivity.changeProject(label: String, id: String, arguments:
         if (reply.ok) ui.toast("已$label")
         else if (reply.unknown && arguments.has("request_id")) ui.confirm("没有收到结果", "可以再试一次，不会重复登记。", "再试一次") {
             changeProject(label, id, arguments, done)
-        } else ui.confirm(if (reply.unknown) "没有收到结果" else "没有完成$label",
-            if (reply.unknown) "登记已经重新读取，请核对现在的内容。" else reply.message, "知道了") {}
+        } else ui.tell(if (reply.unknown) "没有收到结果" else "没有完成$label",
+            if (reply.unknown) "登记已经重新读取，请核对现在的内容。" else reply.message)
         ProjectCatalog.read(force = true) { if (!isDestroyed) done(reply.ok) }
     }
 }
@@ -77,7 +77,7 @@ internal fun ConsoleActivity.pickDirectory(device: ConsoleDevice, start: String 
     }
     if (!device.online) return typed()
     ui.choose(device.name, listOf(
-        UiChoice("浏览文件夹", icon = "folder") { FolderPicker(this, device, done).open() },
+        UiChoice("浏览文件夹", icon = "folder") { FolderPicker(this, device, done = done).open() },
         UiChoice("输入完整路径", icon = "edit") { typed() },
     ))
 }
@@ -110,8 +110,19 @@ internal data class ConsolePlace(val device: ConsoleDevice, val path: String, va
 
 internal val ConsoleDevice.storageSource: String get() = if (local) "local" else "peer/$id"
 
-/** Walk the folders of one device and return the path that device itself uses. */
-internal class FolderPicker(private val page: ConsoleActivity, private val device: ConsoleDevice, private val done: (String) -> Unit) {
+/** Where a copy starts or ends on a device. A remote one is bound to the connection it was read through. */
+internal fun ConsoleDevice.location(path: String): JSONObject = jsonOf("source" to storageSource, "path" to path,
+    "connection" to connection.takeIf { !local })
+
+/** A file or folder picked on a device, in the form a copy takes. */
+internal class PickedEntry(val name: String, val directory: Boolean, val location: JSONObject)
+
+/**
+ * Walk the folders of one device and return the path that device itself uses.
+ * With [entry] the files are listed too, and a file or a whole folder is returned instead.
+ */
+internal class FolderPicker(private val page: ConsoleActivity, private val device: ConsoleDevice,
+    private val entry: ((PickedEntry) -> Unit)? = null, private val done: (String) -> Unit = {}) {
     private val ui = page.ui
     private val body = ui.column()
     private var dialog: Dialog? = null
@@ -134,8 +145,7 @@ internal class FolderPicker(private val page: ConsoleActivity, private val devic
         val mine = ++ticket
         if (after == null) { body.removeAllViews(); body.addView(ui.note("正在读取…")) }
         page.call("storage.directory.browse", jsonOf("project_directory" to true, "after" to after,
-            "location" to jsonOf("source" to device.storageSource, "path" to path,
-                "connection" to device.connection.takeIf { !device.local }))) { reply ->
+            "location" to device.location(path))) { reply ->
             if (mine != ticket || dialog?.isShowing != true) return@call
             if (reply.ok) draw(reply.result, before + reply.result.rows("entries")) else {
                 body.removeAllViews()
@@ -151,7 +161,10 @@ internal class FolderPicker(private val page: ConsoleActivity, private val devic
         val native = data.text("native_path")
         val path = data.text("path")
         body.addView(ui.note(native.ifEmpty { "选择一个磁盘或文件夹" }))
-        if (native.isNotEmpty()) body.addView(ui.button("使用这个文件夹", primary = true) { dialog?.dismiss(); done(native) }, fill(ui.dp(10)))
+        if (native.isNotEmpty()) body.addView(ui.button(if (entry == null) "使用这个文件夹" else "复制整个文件夹", primary = entry == null) {
+            dialog?.dismiss()
+            entry?.invoke(PickedEntry(folderName(native), true, device.location(path))) ?: done(native)
+        }, fill(ui.dp(10)))
         val parent = data.text("parent")
         if (parent.isNotEmpty() && parent != path) body.addView(ui.actionRow("上一层", null, "back") { load(parent, null, emptyList()) }.view)
         val folders = entries.filter { it.optBoolean("directory") }
@@ -159,8 +172,16 @@ internal class FolderPicker(private val page: ConsoleActivity, private val devic
             body.addView(ui.divider())
             body.addView(ui.actionRow(row.text("name"), null, "folder") { load(row.text("path"), null, emptyList()) }.view)
         }
+        val files = if (entry == null) emptyList() else entries.filter { !it.optBoolean("directory") }
+        for (row in files) {
+            val broken = row.text("path_error")
+            body.addView(ui.divider())
+            body.addView(ui.actionRow(row.text("name"), broken.ifEmpty { byteSize(row.optLong("size", -1)) }, "file", null,
+                if (broken.isNotEmpty()) null else ({ dialog?.dismiss(); entry?.invoke(PickedEntry(row.text("name"), false, device.location(row.text("path")))) })).view)
+        }
         val next = data.opt("next").takeUnless { it == null || it == JSONObject.NULL }
-        if (folders.isEmpty()) body.addView(ui.note(if (next == null) "里面没有文件夹。" else "这一页没有文件夹。"), fill(ui.dp(10)))
+        val kind = if (entry == null) "文件夹" else "内容"
+        if (folders.isEmpty() && files.isEmpty()) body.addView(ui.note(if (next == null) "里面没有$kind。" else "这一页没有$kind。"), fill(ui.dp(10)))
         if (next != null) body.addView(ui.button("继续加载") { load(path, next, entries) }, fill(ui.dp(10)))
     }
 }

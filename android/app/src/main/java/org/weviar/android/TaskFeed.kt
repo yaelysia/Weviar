@@ -275,7 +275,7 @@ internal class TaskSheet(private val page: ConsoleActivity, private val device: 
     private fun cancel() = ui.confirm("停止这个任务？", if (reference.text("kind") == "transfer") "已经复制的文件会保留。" else "正在运行的命令会被结束。",
         "停止任务", true) {
         page.call("task.record.cancel", jsonOf("task" to reference, "connection" to ConsoleHub.device(device.id)?.connection?.ifEmpty { null })) { reply ->
-            ui.toast(when { reply.ok -> "已请求停止"; reply.unknown -> "没有收到结果，正在查询原任务"; else -> reply.message })
+            if (reply.ok || reply.unknown) ui.toast(if (reply.ok) "已请求停止" else "没有收到结果，正在查询原任务") else ui.tell("没有停止", reply.message)
             state.removeCallbacks(clock)
             poll()
         }

@@ -130,8 +130,8 @@ internal abstract class DevicePanel(protected val page: DeviceActivity) {
         page.call(id, target.args(*arguments), 28_000) { reply ->
             when {
                 reply.ok -> ui.toast(reply.result.text("message").ifEmpty { "已请求$label" })
-                reply.unknown -> ui.confirm("没有收到结果", "${label}可能已经执行。请先看现在的状态，再决定要不要重做。", "知道了") {}
-                else -> ui.confirm("没有完成$label", reply.message, "知道了") {}
+                reply.unknown -> ui.tell("没有收到结果", "${label}可能已经执行。请先看现在的状态，再决定要不要重做。")
+                else -> ui.tell("没有完成$label", reply.message)
             }
             done(reply)
         }

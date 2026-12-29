@@ -137,6 +137,17 @@ internal class UiKit(val activity: Activity) {
         }
     }
 
+    /** A quiet text link with a full-size touch target. */
+    fun link(label: String, action: () -> Unit) = text(label, 14f, colors.accent, true).apply {
+        minHeight = dp(48)
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, 0, dp(16), 0)
+        isFocusable = true
+        background = RippleDrawable(ColorStateList.valueOf(withAlpha(colors.accent, 24)), null, rounded(Color.WHITE, 8))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        setOnClickListener { action() }
+    }
+
     fun divider() = View(activity).apply {
         setBackgroundColor(colors.line)
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))

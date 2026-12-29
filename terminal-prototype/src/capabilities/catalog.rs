@@ -680,6 +680,20 @@ mod tests {
         dispatch(&mut Fake, name, &args).unwrap()
     }
     #[test]
+    fn the_phone_leaves_the_connection_out_of_exactly_the_reads_that_refuse_it() {
+        // The phone adds the current connection for every further device. Only a
+        // remote device shows a mismatch, so compare both lists here.
+        let source = include_str!("../../../android/app/src/main/java/org/weviar/android/ConsolePolicy.kt");
+        let list = source.split_once("readsWithoutConnection = setOf(").unwrap().1.split_once("\n)").unwrap().0;
+        let phone = list.split('"').skip(1).step_by(2).collect::<std::collections::BTreeSet<_>>();
+        let refused = operations().iter().filter(|op| {
+            let fields = &op.schema["properties"];
+            fields["device"].is_object() && !fields["connection"].is_object()
+        }).map(|op| op.id.as_str()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(phone, refused);
+    }
+
+    #[test]
     fn codex_panel_and_mcp_accept_same_account_bound_queries() {
         for (id, args) in [
             ("agent.codex.sessions", json!({"device":"local","owner_account":"fixture","query":"reply"})),

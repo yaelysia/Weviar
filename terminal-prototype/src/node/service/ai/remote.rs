@@ -349,11 +349,36 @@ fn wait_is_stale(wait: &Value, current: Option<(&str, &Value)>) -> bool {
     wait["revision"].as_str() != Some(revision) || wait["authority"] != *authority
 }
 
+/// The Codex task behind a receipt or a wait, reduced to what the phone needs to open it.
+fn codex_ref(task: &Value) -> Option<Value> {
+    let (id, device) = (task["id"].as_str()?, task["owner_device"].as_str()?);
+    (task["kind"] == "codex").then(|| json!({"provider":"codex","device":device,"task":id}))
+}
+
+/// The Agent session a wait refers to. Account and authority fields stay on the computer.
+fn wait_session(condition: &Value) -> Option<Value> {
+    match condition["kind"].as_str()? {
+        "task" => codex_ref(&condition["task"]),
+        "session" => {
+            let claude = &condition["target"]["session_ref"];
+            let Some(session) = claude["session"].as_str() else {
+                return codex_ref(&condition["target"]["task"]);
+            };
+            let device = condition["device"].as_str().or(claude["device"].as_str())?;
+            Some(json!({"provider":"claude","device":device,"id":session,"project":claude["id"].as_str()?}))
+        }
+        _ => None,
+    }
+}
+
 fn clip_wait(wait: &Value, current: Option<(&str, &Value)>) -> Value {
     let mut row = json!({
         "ticket": wait["ticket"],
         "detail": wait["detail"],
     });
+    if let Some(session) = wait_session(&wait["condition"]) {
+        row["session"] = session;
+    }
     for field in ["problem", "notice"] {
         if !wait[field].is_null() {
             row[field] = wait[field].clone();
@@ -393,6 +418,9 @@ fn phone_event(event: &Value) -> Value {
                 out.insert(key.into(), value.clone());
             }
         }
+    }
+    if let Some(session) = codex_ref(&event["receipt"]["task"]) {
+        out.insert("session".into(), session);
     }
     let mut truncated = event["truncated"] == true;
     for key in ["text", "note"] {
@@ -1184,6 +1212,28 @@ mod tests {
         let out = phone_view(&rows, &session, 0, current, view).unwrap();
         assert_eq!(out["approval"]["too_large"], true);
         assert!(out["approval"].get("params").is_none());
+    }
+
+    #[test]
+    fn events_and_waits_point_to_their_agent_session_without_account_fields() {
+        let (desk, peer) = ("a".repeat(64), "b".repeat(64));
+        let codex = json!({"kind":"codex","id":"codex_1","owner_device":desk,"owner_account":"demo"});
+        let event = phone_event(&json!({"seq":1,"kind":"tool","text":"已返回","receipt":{"ticket":"t","call_id":"c","task":codex}}));
+        assert_eq!(event["session"], json!({"provider":"codex","device":desk,"task":"codex_1"}));
+        assert!(event.get("receipt").is_none());
+        // Only Agent sessions can be opened. A command task has no conversation page.
+        for task in [Value::Null, json!({"kind":"terminal","id":"x","owner_device":desk})] {
+            assert!(phone_event(&json!({"seq":1,"receipt":{"task":task}})).get("session").is_none());
+        }
+
+        let view = |condition: Value| clip_wait(&json!({"ticket":"w","detail":"跟踪","condition":condition}), None);
+        assert_eq!(view(json!({"kind":"task","task":codex}))["session"], event["session"]);
+        assert_eq!(view(json!({"kind":"session","device":desk,"target":{"task":codex}}))["session"], event["session"]);
+        let claude = json!({"device":peer,"id":"native","session":"session-1","owner_account":"demo"});
+        let row = view(json!({"kind":"session","device":peer,"identity":[peer,"demo"],"target":{"session_ref":claude}}));
+        assert_eq!(row["session"], json!({"provider":"claude","device":peer,"id":"session-1","project":"native"}));
+        assert!(row.get("condition").is_none());
+        assert!(view(json!({"kind":"delay","until":1})).get("session").is_none());
     }
 
     #[test]

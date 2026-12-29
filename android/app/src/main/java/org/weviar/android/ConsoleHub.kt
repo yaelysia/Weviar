@@ -218,6 +218,7 @@ internal object ConsoleHub {
         val computer = entry
             ?: return done(ConsoleReply(JSONObject(), "connection_closed", "还没有选择电脑。", "not_started"))
         val ticket = generation
+        if (id in readsWithoutConnection) arguments.remove("connection")
         ask(computer, id, arguments, timeoutMs) { reply ->
             if (ticket == generation && reply.ok && status.state == ConsoleState.Offline) refresh(force = true)
             // A permission change shows up in whichever call runs first.
@@ -253,3 +254,28 @@ internal object ConsoleHub {
 /** Address one device through the chosen computer. */
 internal fun ConsoleDevice.args(vararg pairs: Pair<String, Any?>): JSONObject =
     jsonOf(*pairs).put("device", if (local) "local" else id).apply { if (!local) put("connection", connection) }
+
+/** Which hub conversation started an Agent task. Known while the app keeps running. */
+internal object HubOrigins {
+    data class Origin(val computer: AssistantComputer, val session: String)
+    private val tasks = LinkedHashMap<String, Origin>()
+
+    fun remember(task: String, origin: Origin) {
+        tasks.remove(task)
+        tasks[task] = origin
+        if (tasks.size > 200) tasks.remove(tasks.keys.first())
+    }
+    fun of(task: String): Origin? = tasks[task]
+}
+
+/** The Agent session behind a hub event or wait, or null when it has no conversation page. */
+internal fun hubSession(ref: JSONObject?): AgentSession? {
+    val device = ref?.text("device").orEmpty()
+    if (ref == null || device.isEmpty()) return null
+    val task = ref.text("task")
+    return when (ref.text("provider")) {
+        "codex" -> if (task.isEmpty()) null else AgentSession(device, "codex", task = AgentTask(task, ""))
+        "claude" -> if (ref.text("id").isEmpty()) null else AgentSession(device, "claude", id = ref.text("id"), project = ref.text("project"))
+        else -> null
+    }
+}

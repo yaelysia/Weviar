@@ -23,6 +23,7 @@ class SessionActivity : ConsoleActivity() {
     private var talk: SessionTalk? = null
     private lateinit var screen: UiScreen
     private lateinit var entryBox: LinearLayout
+    private lateinit var originBox: LinearLayout
     private lateinit var freshBox: LinearLayout
     private lateinit var older: Button
     private lateinit var items: LinearLayout
@@ -64,6 +65,7 @@ class SessionActivity : ConsoleActivity() {
         screen.title.apply { textSize = 18f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
         (screen.root.getChildAt(0) as LinearLayout).addView(ui.iconButton("more", "更多操作") { menu() })
         entryBox = ui.column()
+        originBox = ui.column()
         freshBox = ui.column()
         older = ui.button("查看更早的内容") { talk?.older() }
         items = ui.column()
@@ -71,7 +73,7 @@ class SessionActivity : ConsoleActivity() {
         liveBox = ui.column()
         askBox = ui.column()
         noteBox = ui.column()
-        listOf(entryBox, freshBox, older, items, tailBox, liveBox, askBox, noteBox).forEach { screen.body.addView(it) }
+        listOf(entryBox, originBox, freshBox, older, items, tailBox, liveBox, askBox, noteBox).forEach { screen.body.addView(it) }
         buildComposer()
         AndroidNavigation.setDetailContent(this, screen.root)
         val source = state?.getBundle("talk") ?: intent.extras ?: Bundle()
@@ -205,14 +207,28 @@ class SessionActivity : ConsoleActivity() {
         begin(place, if (canStartAgent(place.device, now)) now else if (now == "codex") "claude" else "codex")
     }.open()
 
+    /** A task the hub handed out links back to the conversation it came from. */
+    private fun drawOrigin(talk: SessionTalk?) {
+        val origin = talk?.task?.let(HubOrigins::of)
+        originBox.redraw(origin ?: "") {
+            if (origin == null) return@redraw
+            addView(ui.link("由中控发起") {
+                startActivity(AssistantNotifier.target(this@SessionActivity, origin.computer.endpoint, origin.computer.member,
+                    origin.computer.incarnation, origin.session))
+            })
+        }
+    }
+
     private fun drawFresh(talk: SessionTalk?) {
         val recents = store.json("recents").rows("rows").filter { row ->
             ConsoleHub.device(row.text("device"))?.let { canStartAgent(it, row.text("provider")) } == true
         }.take(5)
         val show = talk == null && pendingOpen == null || talk?.fresh == true && !talk.sending
-        val stamp = if (!show) "" else listOf(talk?.device?.name, talk?.dir, talk?.provider, talk?.projectName, talk?.git?.text("branch"),
+        val lost = talk == null && pendingOpen != null && ConsoleHub.ready
+        val stamp = if (lost) "lost" else if (!show) "" else listOf(talk?.device?.name, talk?.dir, talk?.provider, talk?.projectName, talk?.git?.text("branch"),
             talk?.bare, recents.map { it.toString() }, ConsoleHub.devices.map { it.id to it.online })
         freshBox.redraw(stamp) {
+            if (lost) addView(ui.note("${ConsoleHub.entryName} 的设备列表里没有这台设备，暂时打不开这个会话。", "warning"), fill(ui.dp(12)))
             if (!show) return@redraw
             if (talk == null) {
                 addView(ui.note(if (ConsoleHub.ready) "现在没有能运行 Codex 或 Claude Code 的在线设备。" else "连上电脑后可以新建会话。"), fill(ui.dp(12)))
@@ -307,6 +323,7 @@ class SessionActivity : ConsoleActivity() {
         }
         screen.subtitle?.text = if (talk == null) entryLine() else listOfNotNull(talk.device.name, agentName(talk.provider),
             talk.projectName.ifEmpty { folderName(talk.dir) }.ifEmpty { null }, talk.git?.text("branch")?.ifEmpty { null }, state?.label).joinToString(" · ")
+        drawOrigin(talk)
         drawFresh(talk)
         older.visibility = if (talk?.before != null) View.VISIBLE else View.GONE
         older.isEnabled = talk?.reading == false
@@ -723,7 +740,7 @@ class SessionActivity : ConsoleActivity() {
             if (known && talk.claude) UiChoice("重命名", icon = "edit") { rename() } else null,
             if (known && talk.claude && talk.managed) UiChoice("结束进程", "会话记录保留，之后还可以继续", "power", danger = true) {
                 ui.confirm("结束这个会话的 Claude Code 进程？", "正在做的事会中断，会话记录保留，之后还可以继续。", "结束进程", true) {
-                    talk.act("agent.claude.stop", talk.device.args("id" to talk.project, "session" to talk.id)) { ui.toast(it ?: "已结束进程") }
+                    talk.act("agent.claude.stop", talk.device.args("id" to talk.project, "session" to talk.id)) { if (it == null) ui.toast("已结束进程") else ui.tell("没有结束进程", it) }
                 }
             } else null,
         ))
@@ -733,7 +750,7 @@ class SessionActivity : ConsoleActivity() {
         val talk = talk ?: return
         ui.ask("重命名会话", "名称", talk.title, "重命名") { name ->
             talk.act("agent.claude.rename", talk.device.args("id" to talk.project, "session" to talk.id, "title" to name)) { failure ->
-                if (failure == null) { talk.title = name; SessionFeed.stale(talk.device.id); draw() } else ui.toast(failure)
+                if (failure == null) { talk.title = name; SessionFeed.stale(talk.device.id); draw() } else ui.tell("没有完成重命名", failure)
             }
         }
     }
@@ -852,7 +869,7 @@ class SessionActivity : ConsoleActivity() {
                 box.addView(ui.actionRow(row.text("name"), label).view)
                 if (status == "failed") box.addView(ui.button("重新连接") {
                     call("agent.claude.mcp_reconnect", talk.device.args(*args, "server" to row.text("name"))) { again ->
-                        if (!again.ok) ui.toast(again.message)
+                        if (!again.ok) ui.tell("没有重新连接", again.message)
                         if (dialog.isShowing) readTools(talk, box, dialog)
                     }
                 })
