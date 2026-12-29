@@ -269,6 +269,31 @@ class AssistantTest(unittest.TestCase):
         event = next(e for e in result["events"] if e["kind"] == "tool")
         self.assertEqual(event["text"], "terminal.command.run · 已返回")
 
+    def test_auto_command_confirmation_is_single_use_for_direct_and_generic_calls(self):
+        self.local(grants={"terminal.command.run": "allow"})
+        # The command only prints a verb. Its output file witnesses every execution.
+        marker = self.a.home / "confirmed.txt"
+        command = ("Add-Content -LiteralPath confirmed.txt -Value taskkill"
+                   if sys.platform == "win32" else "echo taskkill >> confirmed.txt")
+        args = dict(device="local", cwd=str(self.a.home), command=command)
+        self.outputs = [
+            tool("run_command", **args),
+            tool("call_capability", id="terminal.command.run", arguments=args),
+            {"content": "完成"},
+        ]
+        sid = self.ai("start", text="确认一次，拒绝第二次")["id"]
+        first = self.wait(sid, "WaitingUser")["approval"]
+        self.assertEqual(first["operation"], "terminal.command.run")
+        self.assertFalse(marker.exists())
+        self.ai("approve", session=sid, ticket=first["ticket"])
+        second = self.wait(sid, "WaitingUser")["approval"]
+        self.assertEqual(second["call"]["function"]["name"], "call_capability")
+        self.assertNotEqual(first["ticket"], second["ticket"])
+        self.ai("approve", session=sid, ticket=first["ticket"], status=400)
+        self.ai("deny", session=sid, ticket=second["ticket"])
+        self.wait(sid)
+        self.assertEqual(marker.read_text().splitlines(), ["taskkill"])
+
     def test_environment_lists_real_devices_and_caches_external_tools(self):
         self.boot()
         local_id = self.a.mcp("get_device_status", {"device": "local"})["id"]
