@@ -474,8 +474,9 @@ mod tests{
         fs::create_dir_all(&root)?;
         let shell = |script: &str| -> Result<()> {
             let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile","-NonInteractive","-Command",script]).env("TEST_INCOMING",&root);
-            let result = cmd.output()?;
+            let script = format!("$PSModuleAutoLoadingPreference='None'\n{script}");
+            cmd.args(["-NoProfile","-NonInteractive","-Command",&script]).env("TEST_INCOMING",&root);
+            let result = cmd.output().context("启动暂存目录权限测试脚本")?;
             ensure!(result.status.success(), "{}",String::from_utf8_lossy(&result.stderr));
             Ok(())
         };
@@ -483,35 +484,40 @@ mod tests{
         shell(r#"
 $ErrorActionPreference='Stop'
 $user=[Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl=Get-Acl -LiteralPath $env:TEST_INCOMING
-$acl.SetOwner($user)
-$acl.SetAccessRuleProtection($true,$false)
+$legacy=[Security.AccessControl.DirectorySecurity]::new()
+$legacy.SetOwner($user)
+$legacy.SetAccessRuleProtection($true,$false)
 foreach ($id in 'S-1-3-4','S-1-5-18','S-1-5-32-544') {
     $sid=[Security.Principal.SecurityIdentifier]::new($id)
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    $legacy.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
 }
-Set-Acl -LiteralPath $env:TEST_INCOMING -AclObject $acl
+# Assign owners first. Setting an owner after inheriting OWNER RIGHTS can strip that ACE.
 foreach ($name in ('a'*32),('b'*32)) {
-    $slot=New-Item -ItemType Directory -Path (Join-Path $env:TEST_INCOMING $name)
-    $acl=Get-Acl -LiteralPath $slot.FullName
+    $slot=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:TEST_INCOMING,$name))
+    $acl=$slot.GetAccessControl()
     $acl.SetOwner($user)
-    if ($name -eq 'b'*32) { $acl.SetAccessRuleProtection($true,$true) }
-    Set-Acl -LiteralPath $slot.FullName -AclObject $acl
+    $slot.SetAccessControl($acl)
 }
+[IO.Directory]::SetAccessControl($env:TEST_INCOMING,$legacy)
+# The second slot has a custom protected ACL and must be left unchanged.
+$acl=$slot.GetAccessControl()
+$acl.SetAccessRuleProtection($true,$true)
+$slot.SetAccessControl($acl)
 "#)?;
         for letter in ["a","b"] {
             let slot = root.join(letter.repeat(32));
             allow_staged_upload(&slot)?;
-            fs::write(slot.join("upload.zip"), b"fixture")?;
+            fs::write(slot.join("upload.zip"), b"fixture")
+                .with_context(|| format!("写入测试暂存包 {letter}"))?;
         }
         shell(r#"
 $ErrorActionPreference='Stop'
 $user=[Security.Principal.WindowsIdentity]::GetCurrent().User
 foreach ($name in ('a'*32),('b'*32)) {
-    $acl=Get-Acl -LiteralPath (Join-Path $env:TEST_INCOMING "$name\upload.zip")
+    $acl=[IO.File]::GetAccessControl([IO.Path]::Combine($env:TEST_INCOMING,$name,'upload.zip'))
     $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference -eq $user })
     if ($name -eq 'a'*32) {
-        if ($rules.Count -ne 1 -or !$rules[0].IsInherited -or $rules[0].FileSystemRights -ne 'Read, Synchronize') { throw "Incorrect inherited permission: $($acl.AccessToString)" }
+        if ($rules.Count -ne 1 -or !$rules[0].IsInherited -or $rules[0].FileSystemRights -ne 'Read, Synchronize') { throw 'Incorrect inherited read permission' }
     } elseif ($rules.Count) { throw 'Custom ACL was changed' }
 }
 "#)
