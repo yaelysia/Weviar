@@ -550,7 +550,7 @@ internal class SessionTalk(
         if (session.isEmpty() && bound != null) {
             val opened = consoleGet("agent.claude.project_open", device.args("project_id" to bound.text("project_id"),
                 "main_directory" to bound.text("directory_id"), "working_directory" to bound.text("working_directory"),
-                "member" to bound.text("member"), "incarnation" to bound.text("incarnation"), "request_id" to receipt(key, "open/$text", 32)))
+                "member" to bound.text("member"), "incarnation" to bound.text("incarnation"), "request_id" to receipt(key, "open/$text")))
             folder = opened.text("id")
             session = opened.text("session")
         } else if (folder.isEmpty() || (session.isEmpty() && projectPath != dir)) {
@@ -636,7 +636,7 @@ internal class SessionTalk(
         if (id.isNotEmpty()) args.put("session", jsonOf("thread_id" to id, "action" to if (fork) "fork" else "resume"))
         if (model.isNotEmpty()) args.put("model", model)
         effortNow.let { if (it.isNotEmpty()) args.put("reasoning_effort", it) }
-        val request = receipt(key, args.toString(), 24)
+        val request = receipt(key, args.toString())
         mark(key, text)
         val sent = consoleGet("agent.codex.submit", device.args().apply { for (name in args.keys()) put(name, args.get(name)) }
             .put("request_id", request))
@@ -673,7 +673,7 @@ internal class SessionTalk(
         val target = inputTarget ?: throw IllegalStateException("当前轮次已变化，请核对后再发送。")
         val intent = jsonOf("id" to task, "thread_id" to target.text("thread_id"), "turn_id" to target.text("turn_id"),
             "mode" to if (steer) "steer" else "queue", "message" to text)
-        val request = receipt(key, intent.toString(), 24)
+        val request = receipt(key, intent.toString())
         mark(key, text)
         var reply = consoleAsk("agent.codex.task_input", device.args().apply { for (name in intent.keys()) put(name, intent.get(name)) }
             .put("inline_images", JSONArray()).put("request_id", request))
@@ -688,11 +688,11 @@ internal class SessionTalk(
         if (state == "queued") queued++
     }
 
-    private fun receipt(key: String, intent: String, length: Int): String {
+    private fun receipt(key: String, intent: String): String {
         val all = store.json("receipts")
         val old = all.optJSONObject(key)?.let { AgentReceipt(it.text("intent"), it.text("id")) }
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(intent.toByteArray()).joinToString("") { "%02x".format(it) }
-        val next = agentReceipt(old?.takeIf { it.id.length == length }, digest) { hexId(length) }
+        val next = agentReceipt(old, digest) { hexId(24) }
         store.save("receipts", all.put(key, jsonOf("intent" to next.intent, "id" to next.id)))
         return next.id
     }

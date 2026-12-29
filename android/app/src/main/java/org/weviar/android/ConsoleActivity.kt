@@ -137,7 +137,7 @@ abstract class ConsoleActivity : Activity() {
     internal fun drawEntry(box: LinearLayout) {
         val entry = ConsoleHub.entry
         val status = ConsoleHub.status
-        val stamp = listOf(entry, status, ConsoleHub.computers.size)
+        val stamp = listOf(entry, ConsoleHub.entryName, status, ConsoleHub.computers.size)
         box.redraw(stamp) {
             if (entry == null) {
                 addView(ui.card(4).apply {
@@ -148,8 +148,8 @@ abstract class ConsoleActivity : Activity() {
             }
             if (status.state == ConsoleState.Ready) return@redraw
             addView(ui.card(4).apply {
-                addView(ui.actionRow(entry.name, consoleStateShort(status.state), "computer") { chooseEntry() }.view)
-                addView(ui.note(consoleStateText(status.state, entry.name, status.message),
+                addView(ui.actionRow(ConsoleHub.entryName, consoleStateShort(status.state), "computer") { chooseEntry() }.view)
+                addView(ui.note(consoleStateText(status.state, ConsoleHub.entryName, status.message),
                     if (status.state == ConsoleState.Unknown) "muted" else "warning").apply {
                     setPadding(ui.dp(14), 0, ui.dp(14), ui.dp(14))
                 })
@@ -159,18 +159,19 @@ abstract class ConsoleActivity : Activity() {
     }
 
     protected fun entryLine(): String {
-        val entry = ConsoleHub.entry ?: return "还没有选择电脑"
+        if (ConsoleHub.entry == null) return "还没有选择电脑"
+        val name = ConsoleHub.entryName
         return when (ConsoleHub.status.state) {
-            ConsoleState.Ready -> "通过 ${entry.name}"
-            ConsoleState.Offline -> if (ConsoleHub.devices.isEmpty()) "连不上 ${entry.name}" else "连接中断，正在重试"
-            else -> "${entry.name} · ${consoleStateShort(ConsoleHub.status.state)}"
+            ConsoleState.Ready -> "通过 $name"
+            ConsoleState.Offline -> if (ConsoleHub.devices.isEmpty()) "连不上 $name" else "连接中断，正在重试"
+            else -> "$name · ${consoleStateShort(ConsoleHub.status.state)}"
         }
     }
 
     internal fun chooseEntry() {
         val body = ui.column()
         val dialog = ui.sheet("通过哪台电脑", body)
-        fun draw() = body.redraw(listOf(ConsoleHub.computers, ConsoleHub.statuses, ConsoleHub.entry)) {
+        fun draw() = body.redraw(listOf(ConsoleHub.computers, ConsoleHub.statuses, ConsoleHub.entry, ConsoleHub.entryName)) {
             addView(ui.note("手机把操作交给这台电脑执行，它能连接的其他设备也可以操作。"))
             for (computer in ConsoleHub.computers) {
                 val status = if (computer.native) ConsoleHub.statuses[computer.key] ?: ConsoleHub.Status()
@@ -182,7 +183,7 @@ abstract class ConsoleActivity : Activity() {
                 }
                 val current = computer.key == ConsoleHub.entry?.key
                 addView(ui.divider())
-                addView(ui.actionRow(computer.name, detail, "computer", if (current) "当前" else null) {
+                addView(ui.actionRow(if (current) ConsoleHub.entryName else computer.name, detail, "computer", if (current) "当前" else null) {
                     if (computer.native) { dialog.dismiss(); ConsoleHub.choose(computer) }
                 }.view)
             }

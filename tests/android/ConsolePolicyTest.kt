@@ -21,8 +21,12 @@ fun main() {
     check(consoleWriteUnknown("result_unknown", "unknown"))
     check(consoleWriteUnknown("connection_closed", ""))
 
-    check(consoleRetry("connection_closed", "not_started") && !consoleRetry("connection_closed", "unknown"))
-    check(!consoleRetry("connection_closed", "") && !consoleRetry("permission_denied", "not_started") && !consoleRetry("", ""))
+    val write = "terminal.command.run"
+    check(consoleRetry(write, "connection_closed", "not_started") && !consoleRetry(write, "connection_closed", "unknown"))
+    check(!consoleRetry(write, "connection_closed", "") && !consoleRetry(write, "permission_denied", "not_started") && !consoleRetry(write, "", ""))
+    // Reading twice changes nothing, whatever happened to the first request.
+    check(consoleRetry("project.workspace.list", "connection_closed", "unknown") && consoleRetry("agent.claude.live", "connection_closed", ""))
+    check(!consoleRetry("project.workspace.list", "deadline_exceeded", "unknown") && !consoleRetry("agent.claude.send", "connection_closed", "unknown"))
 
     // Device colours stay with their device.
     val first = consoleThreads(emptyMap(), listOf("b", "a", ""))

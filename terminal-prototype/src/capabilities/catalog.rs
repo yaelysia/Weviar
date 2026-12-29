@@ -694,6 +694,18 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_repeats_only_operations_that_read() {
+        // After a broken connection the phone sends these again by their last word.
+        let source = include_str!("../../../android/app/src/main/java/org/weviar/android/ConsolePolicy.kt");
+        let list = source.split_once("readWords = setOf(").unwrap().1.split_once("\n)").unwrap().0;
+        let words = list.split('"').skip(1).step_by(2).collect::<Vec<_>>();
+        assert!(words.len() > 10);
+        let writes = operations().iter().map(|op| op.id.as_str()).chain(PANEL_CLAUDE.iter().copied())
+            .filter(|id| words.contains(&id.rsplit('.').next().unwrap()) && panel_mutates(id)).collect::<Vec<_>>();
+        assert!(writes.is_empty(), "{writes:?}");
+    }
+
+    #[test]
     fn codex_panel_and_mcp_accept_same_account_bound_queries() {
         for (id, args) in [
             ("agent.codex.sessions", json!({"device":"local","owner_account":"fixture","query":"reply"})),

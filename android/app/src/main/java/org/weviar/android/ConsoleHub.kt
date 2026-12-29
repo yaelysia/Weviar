@@ -69,7 +69,8 @@ internal object ConsoleHub {
 
     val status: Status get() = entry?.let { statuses[it.key] } ?: Status()
     val ready: Boolean get() = entry != null && status.state == ConsoleState.Ready
-    val entryName: String get() = entry?.name.orEmpty()
+    /** The roster keeps the name a computer enrolled with; its own device list knows a later rename. */
+    val entryName: String get() = devices.firstOrNull { it.local }?.name?.takeIf { it.isNotEmpty() } ?: entry?.name.orEmpty()
 
     fun open(context: Context) {
         if (store != null) return
@@ -230,7 +231,7 @@ internal object ConsoleHub {
         }
     }
 
-    /** A connection that broke before the computer got the request is set up once more. Nothing can run twice. */
+    /** After a broken connection the request goes out once more, unless it could then run twice. */
     private fun ask(computer: AssistantComputer, id: String, arguments: JSONObject, timeoutMs: Long, again: Boolean = true,
         done: (ConsoleReply) -> Unit) {
         val owner = service
@@ -240,7 +241,7 @@ internal object ConsoleHub {
         owner.consoleCall(target, id, arguments, timeoutMs) { raw ->
             val response = raw.optJSONObject("response") ?: raw
             val error = response.optJSONObject("error")
-            if (again && consoleRetry(error?.text("code").orEmpty(), error?.text("execution").orEmpty()))
+            if (again && consoleRetry(id, error?.text("code").orEmpty(), error?.text("execution").orEmpty()))
                 return@consoleCall ask(computer, id, arguments, timeoutMs, false, done)
             done(when {
                 response.text("status") == "ok" -> ConsoleReply(response.child("result"), "", "", "")

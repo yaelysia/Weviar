@@ -69,9 +69,16 @@ internal val readsWithoutConnection = setOf(
 internal fun consoleWriteUnknown(code: String, execution: String): Boolean =
     code.isNotEmpty() && execution != "not_started"
 
-/** Only when it is certain that the computer never received the request. */
-internal fun consoleRetry(code: String, execution: String): Boolean =
-    execution == "not_started" && code == "connection_closed"
+/** The last word of every operation that only reads. The catalogue test checks each one. */
+internal val readWords = setOf(
+    "get", "list", "read", "browse", "summary", "status", "state", "sessions", "history", "messages",
+    "live", "options", "limits", "models", "projects", "extensions", "output",
+)
+internal fun consoleReads(id: String): Boolean = id.substringAfterLast('.') in readWords
+
+/** A read can be asked again. Anything else only when the computer certainly never received it. */
+internal fun consoleRetry(id: String, code: String, execution: String): Boolean =
+    code == "connection_closed" && (execution == "not_started" || consoleReads(id))
 
 /** Existing assignments never move; a new device takes the first free of eight colours. */
 internal fun consoleThreads(assigned: Map<String, Int>, ids: Collection<String>): Map<String, Int> {
