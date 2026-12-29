@@ -6,8 +6,10 @@ import org.json.JSONObject
 
 internal data class ProjectDirectory(
     val id: String, val device: String, val deviceName: String, val member: String, val incarnation: String,
-    val path: String, val available: Boolean,
-)
+    val path: String, val problem: String,
+) {
+    val available: Boolean get() = problem.isEmpty()
+}
 internal data class ConsoleProject(val id: String, val name: String, val directories: List<ProjectDirectory>)
 
 /** Registered projects as the chosen computer knows them. */
@@ -28,17 +30,76 @@ internal object ProjectCatalog {
             if (reply.ok) projects = reply.result.rows("projects").map { row ->
                 ConsoleProject(row.text("id"), row.text("name"), row.rows("directories").map { dir ->
                     ProjectDirectory(dir.text("id"), dir.text("device_id"), dir.text("device_name"), dir.text("member"),
-                        dir.text("incarnation"), dir.text("path"), dir.optBoolean("available") && dir.optBoolean("active", true))
+                        dir.text("incarnation"), dir.text("path"), directoryProblem(dir.optBoolean("available"),
+                            dir.optBoolean("active", true), dir.optBoolean("device_online", true),
+                            if (dir.isNull("path_available")) null else dir.optBoolean("path_available")))
                 })
             }
             done()
         }
     }
 
+    fun find(id: String): ConsoleProject? = projects.find { it.id == id }
+
     /** The exact directory a project session runs in. Codex and Claude Code check it before starting. */
     fun binding(project: ConsoleProject, directory: ProjectDirectory): JSONObject = jsonOf("project_id" to project.id,
         "directory_id" to directory.id, "working_directory" to directory.path, "member" to directory.member,
         "incarnation" to directory.incarnation)
+}
+
+/**
+ * Registrations are kept by the chosen computer and shared from there. The same request id never
+ * registers twice, so an unanswered new entry can be sent again unchanged.
+ */
+internal fun ConsoleActivity.changeProject(label: String, id: String, arguments: JSONObject, done: (Boolean) -> Unit) {
+    val own = ConsoleHub.devices.find { it.local }?.incarnation.orEmpty()
+    if (!ConsoleHub.ready) return ui.toast("电脑恢复连接后再试")
+    if (own.isEmpty()) return ui.toast("${ConsoleHub.entryName} 还没有加入织域，不能登记项目")
+    call(id, arguments.put("local_incarnation", own)) { reply ->
+        if (reply.ok) ui.toast("已$label")
+        else if (reply.unknown && arguments.has("request_id")) ui.confirm("没有收到结果", "可以再试一次，不会重复登记。", "再试一次") {
+            changeProject(label, id, arguments, done)
+        } else ui.confirm(if (reply.unknown) "没有收到结果" else "没有完成$label",
+            if (reply.unknown) "登记已经重新读取，请核对现在的内容。" else reply.message, "知道了") {}
+        ProjectCatalog.read(force = true) { if (!isDestroyed) done(reply.ok) }
+    }
+}
+
+/** Pick a folder on a device for a registration. Offline devices take a typed path. */
+internal fun ConsoleActivity.pickDirectory(device: ConsoleDevice, start: String = "", done: (String) -> Unit) {
+    val windows = device.platform == "windows"
+    fun typed() = ui.ask("${device.name} 上的完整路径", if (windows) "例如 C:\\code\\demo" else "例如 /home/me/demo", start) { path ->
+        if (absolutePath(path, windows)) done(path) else ui.toast("请填写完整路径")
+    }
+    if (!device.online) return typed()
+    ui.choose(device.name, listOf(
+        UiChoice("浏览文件夹", icon = "folder") { FolderPicker(this, device, done).open() },
+        UiChoice("输入完整路径", icon = "edit") { typed() },
+    ))
+}
+
+/** A folder that is already covered does not need another registration. */
+internal fun ConsoleActivity.checkOverlap(device: ConsoleDevice, path: String, except: String = "", done: () -> Unit) {
+    val hits = ProjectCatalog.projects.flatMap { project -> project.directories
+        .filter { it.device == device.id && it.id != except }
+        .map { Triple(project, it, pathRelation(path, it.path, device.platform == "windows")) } }
+        .filter { it.third != PathRelation.None }
+    val hit = hits.minByOrNull { it.third.ordinal } ?: return done()
+    val (project, directory, relation) = hit
+    when (relation) {
+        PathRelation.Same -> ui.confirm("已经登记过", "项目「${project.name}」已经登记了 ${directory.path}。仍然再登记一次？", "仍然登记", onConfirm = done)
+        PathRelation.Inside -> ui.confirm("上层目录已登记", "项目「${project.name}」登记的 ${directory.path} 已经包含这个文件夹，通常不用再登记。", "仍然登记", onConfirm = done)
+        else -> ui.confirm("会包含已登记的目录", "这个文件夹里有项目「${project.name}」登记的 ${directory.path}。", "仍然登记", onConfirm = done)
+    }
+}
+
+internal fun ConsoleActivity.createProject(device: ConsoleDevice, done: () -> Unit) = pickDirectory(device) { path ->
+    checkOverlap(device, path) {
+        ui.ask("项目名称", "其他设备也会看到这个名称", folderName(path), "新建") { name ->
+            changeProject("新建项目", "project.workspace.create", jsonOf("name" to name, "path" to path, "device_id" to device.id,
+                "member" to device.member, "incarnation" to device.incarnation, "request_id" to hexId(32))) { done() }
+        }
+    }
 }
 
 internal data class ConsolePlace(val device: ConsoleDevice, val path: String, val binding: JSONObject? = null, val name: String = "")

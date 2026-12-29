@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -159,6 +160,9 @@ internal class UiKit(val activity: Activity) {
             if (subtitleView != null) addView(subtitleView)
         }
         header.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (onBack == null) header.addView(iconButton("tasks", "后台活动") {
+            activity.startActivity(Intent(activity, ActivitiesActivity::class.java))
+        })
         onRefresh?.let { header.addView(iconButton("refresh", "刷新", it)) }
         root.addView(header)
         val body = column().apply { setPadding(dp(20), dp(4), dp(20), dp(24)) }

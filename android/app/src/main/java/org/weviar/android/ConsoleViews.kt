@@ -251,3 +251,27 @@ internal fun LinearLayout.redraw(stamp: Any?, build: LinearLayout.() -> Unit) {
     removeAllViews()
     build()
 }
+
+/** One session in a list. It shows the state when something is going on and the time otherwise. */
+internal fun ConsoleActivity.sessionLine(row: AgentSession, state: SessionState?, now: Long): View = ui.row().apply {
+    val device = ConsoleHub.device(row.device)
+    val title = row.title.ifEmpty { "没有标题的会话" }
+    minimumHeight = ui.dp(66)
+    setPadding(ui.dp(12), ui.dp(11), ui.dp(12), ui.dp(11))
+    val labels = ui.column()
+    labels.addView(ui.text(title, 15f).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+    val detail = ui.row()
+    if (device != null) detail.addView(ui.deviceTag(device))
+    detail.addView(ui.note(listOf(agentName(row.provider), folderName(row.workspace)).filter { it.isNotEmpty() }.joinToString(" · ")).apply {
+        maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+    }, grow(ui.dp(8)))
+    labels.addView(detail, fill(ui.dp(6)))
+    addView(labels, grow())
+    if (state != null) addView(ui.badge(state), wrap(ui.dp(8)))
+    else addView(ui.note(if (row.offline) "离线" else consoleWhen(row.time, now)), wrap(ui.dp(8)))
+    contentDescription = listOf(title, device?.name.orEmpty(), agentName(row.provider), state?.label ?: consoleWhen(row.time, now))
+        .filter { it.isNotEmpty() }.joinToString("，")
+    isFocusable = true
+    background = RippleDrawable(ColorStateList.valueOf(UiKit.withAlpha(ui.colors.accent, 24)), null, ui.rounded(Color.WHITE, 12))
+    setOnClickListener { startActivity(SessionActivity.intent(this@sessionLine, row)) }
+}

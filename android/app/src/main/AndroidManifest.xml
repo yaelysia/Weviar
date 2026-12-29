@@ -21,6 +21,10 @@
         <activity android:name=".AssistantActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".SessionsActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".SessionActivity" android:exported="false" />
+        <activity android:name=".DeviceActivity" android:exported="false" />
+        <activity android:name=".ProjectActivity" android:exported="false" />
+        <activity android:name=".TerminalActivity" android:exported="false" />
+        <activity android:name=".ActivitiesActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".StorageActivity" android:exported="false" android:launchMode="singleTop" />
         <provider android:name=".ExchangeProvider" android:authorities="${applicationId}.exchange"
             android:exported="false" android:grantUriPermissions="true" />

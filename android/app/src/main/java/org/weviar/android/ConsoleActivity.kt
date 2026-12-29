@@ -29,7 +29,11 @@ abstract class ConsoleActivity : Activity() {
     private var bound = false
     private var dark = false
     private var backCallback: OnBackInvokedCallback? = null
-    private val snapshots: (JSONObject) -> Unit = { ConsoleHub.roster(it) }
+    private val snapshots: (JSONObject) -> Unit = {
+        ConsoleHub.roster(it)
+        AndroidNavigation.unread(this, ExchangeRepository.unread(it))
+        phoneChanged(it)
+    }
     private val hub: () -> Unit = { if (!isDestroyed) consoleChanged() }
     private val clock = object : Runnable {
         override fun run() {
@@ -42,22 +46,30 @@ abstract class ConsoleActivity : Activity() {
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val service = (binder as CoreService.LocalBinder).service
+            node = service
             ConsoleHub.attach(service)
             service.observe(snapshots)
-            bindings = service
             consoleChanged()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            bindings = null
+            node = null
             ConsoleHub.attach(null)
             consoleChanged()
         }
     }
-    private var bindings: CoreService? = null
+    /** The node service of this phone while the page is bound to it. */
+    protected var node: CoreService? = null
+        private set
 
     /** The chosen computer, its device list or the permission changed. */
     protected abstract fun consoleChanged()
+
+    /** The phone's own node, its members or its transfers changed. */
+    protected open fun phoneChanged(snapshot: JSONObject) {}
+
+    /** The home page leaves going back to the system, so the app stays in the background. */
+    protected open val ownsBack: Boolean get() = true
 
     /** Runs about every three seconds while the page is visible. */
     protected open fun tick() {}
@@ -71,7 +83,7 @@ abstract class ConsoleActivity : Activity() {
         ConsoleHub.open(this)
         ui = UiKit(this)
         dark = UiKit.isDark(this)
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33 && ownsBack) {
             backCallback = OnBackInvokedCallback { goBack() }
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback!!)
         }
@@ -79,7 +91,7 @@ abstract class ConsoleActivity : Activity() {
 
     protected fun goBack() { if (!back()) finish() }
     @Deprecated("Used before Android 13")
-    override fun onBackPressed() { goBack() }
+    override fun onBackPressed() { if (ownsBack) goBack() else super.onBackPressed() }
 
     override fun onStart() {
         super.onStart()
@@ -104,8 +116,8 @@ abstract class ConsoleActivity : Activity() {
 
     override fun onStop() {
         ConsoleHub.removeObserver(hub)
-        bindings?.removeObserver(snapshots)
-        bindings = null
+        node?.removeObserver(snapshots)
+        node = null
         if (bound) unbindService(connection)
         bound = false
         super.onStop()

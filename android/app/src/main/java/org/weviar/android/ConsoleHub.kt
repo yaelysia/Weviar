@@ -47,6 +47,8 @@ internal class ConsoleStore(context: Context) {
  */
 internal object ConsoleHub {
     data class Status(val state: ConsoleState = ConsoleState.Unknown, val message: String = "")
+    /** A device in this phone's own member roster. It is known even when no computer answers. */
+    data class Member(val endpoint: String, val name: String, val computer: Boolean, val native: Boolean)
 
     private var service: CoreService? = null
     private var store: ConsoleStore? = null
@@ -59,6 +61,9 @@ internal object ConsoleHub {
     var statuses: Map<String, Status> = emptyMap(); private set
     var entry: AssistantComputer? = null; private set
     var devices: List<ConsoleDevice> = emptyList(); private set
+    var members: List<Member> = emptyList(); private set
+    var self: String = ""; private set
+    private var details: Map<String, JSONObject> = emptyMap()
     var readAt = 0L; private set
     var reading = false; private set
 
@@ -91,6 +96,11 @@ internal object ConsoleHub {
     /** Follow the member roster of this phone: only enrolled computers can be chosen. */
     fun roster(snapshot: JSONObject) {
         val own = snapshot.child("profile").text("endpoint")
+        val listed = if (snapshot.text("membership") != "active") emptyList() else snapshot.rows("members").mapNotNull { row ->
+            val endpoint = row.text("endpoint")
+            if (endpoint.isEmpty() || endpoint == own) null
+            else Member(endpoint, row.text("name").ifEmpty { "未命名设备" }, !row.isNull("ssh_access"), !row.isNull("native_access"))
+        }
         val next = snapshot.rows("members").mapNotNull { row ->
             val endpoint = row.text("endpoint")
             if (endpoint.isEmpty() || endpoint == own || row.isNull("ssh_access")) return@mapNotNull null
@@ -99,9 +109,11 @@ internal object ConsoleHub {
                 .takeIf { it.member.isNotEmpty() && it.incarnation.isNotEmpty() }
         }
         val active = snapshot.text("membership") == "active"
-        val signature = "$active|${snapshot.optBoolean("running")}|${snapshot.child("android_runtime").text("phase")}|$next"
+        val signature = "$active|${snapshot.optBoolean("running")}|${snapshot.child("android_runtime").text("phase")}|$own|$listed|$next"
         if (signature == roster) return
         roster = signature
+        self = own
+        members = listed
         computers = next
         statuses = statuses.filterKeys { key -> next.any { it.key == key } }
         val current = entry
@@ -126,8 +138,10 @@ internal object ConsoleHub {
         reading = false
         entry = computer
         devices = emptyList()
+        details = emptyMap()
         readAt = 0
         SessionFeed.reset()
+        TaskFeed.reset()
         store?.save("entry", computer?.let {
             jsonOf("endpoint" to it.endpoint, "member" to it.member, "incarnation" to it.incarnation, "name" to it.name)
         })
@@ -148,7 +162,7 @@ internal object ConsoleHub {
         val next = queue.firstOrNull() ?: return
         if (choose) reading = true
         val ticket = generation
-        ask(next, "device.directory.list", jsonOf("detail" to "full"), 10_000) { reply ->
+        ask(next, "device.directory.list", jsonOf("detail" to "full", "include" to JSONArray(listOf("resources"))), 10_000) { reply ->
             if (ticket != generation) return@ask
             note(next, reply)
             if (choose) reading = false
@@ -164,7 +178,7 @@ internal object ConsoleHub {
     private fun read(computer: AssistantComputer, done: () -> Unit) {
         reading = true
         val ticket = generation
-        ask(computer, "device.directory.list", jsonOf("detail" to "full"), 15_000) { reply ->
+        ask(computer, "device.directory.list", jsonOf("detail" to "full", "include" to JSONArray(listOf("resources"))), 15_000) { reply ->
             if (ticket != generation) return@ask
             reading = false
             readAt = System.currentTimeMillis()
@@ -181,6 +195,7 @@ internal object ConsoleHub {
     }
 
     private fun apply(result: JSONObject) {
+        details = result.rows("devices").associateBy { it.text("id") }
         devices = result.rows("devices").map { row ->
             ConsoleDevice(row.text("id"), row.text("name").ifEmpty { row.text("id").take(10) }, row.text("platform"),
                 row.optBoolean("local"), row.text("connection"), row.text("connection_state"),
@@ -195,6 +210,8 @@ internal object ConsoleHub {
     }
 
     fun device(id: String): ConsoleDevice? = devices.find { it.id == id || (it.local && id == "local") }
+    /** The complete last entry, including the cached resource sample. */
+    fun detail(id: String): JSONObject = details[id] ?: JSONObject()
     fun thread(id: String): Int = threads[id] ?: 0
 
     fun call(id: String, arguments: JSONObject, timeoutMs: Long = 25_000, done: (ConsoleReply) -> Unit) {
@@ -202,6 +219,7 @@ internal object ConsoleHub {
             ?: return done(ConsoleReply(JSONObject(), "connection_closed", "还没有选择电脑。", "not_started"))
         val ticket = generation
         ask(computer, id, arguments, timeoutMs) { reply ->
+            if (ticket == generation && reply.ok && status.state == ConsoleState.Offline) refresh(force = true)
             // A permission change shows up in whichever call runs first.
             if (ticket == generation && (reply.code == "permission_denied" || reply.code == "grant_revoked")) {
                 note(computer, reply)

@@ -1,8 +1,6 @@
 package org.weviar.android
 
 import android.os.Bundle
-import android.text.TextUtils
-import android.view.View
 import android.widget.LinearLayout
 import java.util.Calendar
 
@@ -110,7 +108,7 @@ class SessionsActivity : ConsoleActivity() {
                 addView(ui.card(4).apply {
                     items.forEachIndexed { index, row ->
                         if (index > 0) addView(ui.divider())
-                        addView(line(row, states[row.key], names[row.device], now))
+                        addView(sessionLine(row, states[row.key], now))
                     }
                 })
             }
@@ -120,30 +118,6 @@ class SessionsActivity : ConsoleActivity() {
                 SessionFeed.more()
             }.apply { isEnabled = SessionFeed.loading.isEmpty() }, fill(ui.dp(12)))
         }
-    }
-
-    private fun line(row: AgentSession, state: SessionState?, device: ConsoleDevice?, now: Long): View = ui.row().apply {
-        minimumHeight = ui.dp(66)
-        setPadding(ui.dp(12), ui.dp(11), ui.dp(12), ui.dp(11))
-        val labels = ui.column()
-        labels.addView(ui.text(row.title.ifEmpty { "没有标题的会话" }, 15f).apply {
-            maxLines = 2; ellipsize = TextUtils.TruncateAt.END
-        })
-        val detail = ui.row()
-        if (device != null) detail.addView(ui.deviceTag(device))
-        detail.addView(ui.note(listOf(agentName(row.provider), folderName(row.workspace)).filter { it.isNotEmpty() }.joinToString(" · ")).apply {
-            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-        }, grow(ui.dp(8)))
-        labels.addView(detail, fill(ui.dp(6)))
-        addView(labels, grow())
-        if (state != null) addView(ui.badge(state), wrap(ui.dp(8)))
-        else addView(ui.note(if (row.offline) "离线" else consoleWhen(row.time, now)), wrap(ui.dp(8)))
-        contentDescription = listOf(row.title.ifEmpty { "没有标题的会话" }, device?.name.orEmpty(), agentName(row.provider),
-            state?.label ?: consoleWhen(row.time, now)).filter { it.isNotEmpty() }.joinToString("，")
-        isFocusable = true
-        background = android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(
-            UiKit.withAlpha(ui.colors.accent, 24)), null, ui.rounded(android.graphics.Color.WHITE, 12))
-        setOnClickListener { startActivity(SessionActivity.intent(this@SessionsActivity, row)) }
     }
 
     private fun drawFilters(waiting: Int, busy: Int) {
