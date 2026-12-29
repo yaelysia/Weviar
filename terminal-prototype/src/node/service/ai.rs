@@ -6,6 +6,7 @@ mod delegate;
 mod diagnostics;
 mod notify;
 mod remote;
+mod safety;
 mod sessions;
 mod settings;
 mod sharing;
@@ -756,11 +757,21 @@ impl Host for PanelHost {
     fn tools(&self) -> Vec<Value> {
         self.policy.tools()
     }
-    fn access(&self, id: &str, _params: &Value) -> Access {
+    fn access(&self, id: &str, params: &Value) -> Access {
         if self.can_inspect(id) || (id == "find_sessions" && self.can_find()) {
             return Access::Read;
         }
-        lookup(id).map_or(Access::Deny, |row| self.mode(row))
+        lookup(id).map_or(Access::Deny, |row| {
+            let mode = self.mode(row);
+            // A broad grant still pauses for one confirmation when this specific
+            // call is irreversible or disturbs something in active use. Never the
+            // other way round: ask and deny are left untouched.
+            if mode == Access::Write && safety::guarded(&row.id, params) {
+                Access::Ask
+            } else {
+                mode
+            }
+        })
     }
     fn call(&self, id: &str, params: Value) -> Result<Value> {
         self.validate()?;
