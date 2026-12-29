@@ -44,6 +44,13 @@ internal object ProjectCatalog {
 
     fun find(id: String): ConsoleProject? = projects.find { it.id == id }
 
+    /** A remembered directory as it is registered now, or null once that registration is gone. */
+    fun current(saved: JSONObject): JSONObject? {
+        if (at == 0L || error.isNotEmpty() || owner != ConsoleHub.entry?.key) return saved
+        val project = find(saved.text("project_id")) ?: return null
+        return project.directories.find { it.id == saved.text("directory_id") }?.let { binding(project, it) }
+    }
+
     /** The exact directory a project session runs in. Codex and Claude Code check it before starting. */
     fun binding(project: ConsoleProject, directory: ProjectDirectory): JSONObject = jsonOf("project_id" to project.id,
         "directory_id" to directory.id, "working_directory" to directory.path, "member" to directory.member,

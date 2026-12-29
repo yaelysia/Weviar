@@ -127,11 +127,32 @@ class SessionActivity : ConsoleActivity() {
         items.removeAllViews()
         listOf(tailBox, liveBox, askBox, noteBox, freshBox).forEach { it.tag = null; it.removeAllViews() }
         loadDraft()
+        if (next.fresh) screen.scroll.scrollTo(0, 0)
         next.loadModels()
         next.inspect()
         if (visible) next.resume()
+        if (next.fresh && next.binding != null) ProjectCatalog.read { if (!isDestroyed && talk === next) checkProject(next) }
         draw()
     }
+
+    /** The project can have been changed or removed since this directory was last used. */
+    private fun checkProject(talk: SessionTalk) {
+        val saved = talk.binding ?: return
+        if (!talk.fresh || talk.sending) return
+        val now = ProjectCatalog.current(saved)
+        if (now?.toString() == saved.toString()) return
+        begin(ConsolePlace(talk.device, now?.text("working_directory") ?: talk.dir, now, if (now == null) "" else talk.projectName), talk.provider) {
+            model = talk.model; effort = talk.effort; permission = talk.permission
+        }
+    }
+
+    /** Directories used before. A removed project leaves its directory behind. */
+    private fun recents(): List<JSONObject> = store.json("recents").rows("rows").filter { row ->
+        ConsoleHub.device(row.text("device"))?.let { canStartAgent(it, row.text("provider")) } == true
+    }.map { row ->
+        val gone = row.optJSONObject("binding")?.let { ProjectCatalog.current(it) == null } == true
+        if (gone) JSONObject(row.toString()).apply { remove("binding"); put("name", "") } else row
+    }.distinctBy { listOf(it.text("device"), it.text("path"), it.text("provider"), it.child("binding").text("project_id")) }
 
     override fun onResume() { super.onResume(); talk?.resume() }
     override fun onPause() { talk?.pause(); saveDraft(); super.onPause() }
@@ -169,10 +190,7 @@ class SessionActivity : ConsoleActivity() {
     /* ---- 新建 ---- */
 
     private fun startFresh(wanted: ConsoleDevice?) {
-        val recent = store.json("recents").rows("rows").firstOrNull { row ->
-            val device = ConsoleHub.device(row.text("device"))
-            device != null && canStartAgent(device, row.text("provider")) && (wanted == null || wanted.id == device.id)
-        }
+        val recent = recents().firstOrNull { wanted == null || ConsoleHub.device(it.text("device"))?.id == wanted.id }
         if (recent != null) return use(recent)
         val hosts = listOfNotNull(wanted) + ConsoleHub.devices
         val device = hosts.firstOrNull { canStartAgent(it, "claude") || canStartAgent(it, "codex") } ?: return draw()
@@ -220,9 +238,7 @@ class SessionActivity : ConsoleActivity() {
     }
 
     private fun drawFresh(talk: SessionTalk?) {
-        val recents = store.json("recents").rows("rows").filter { row ->
-            ConsoleHub.device(row.text("device"))?.let { canStartAgent(it, row.text("provider")) } == true
-        }.take(5)
+        val recents = recents().take(5)
         val show = talk == null && pendingOpen == null || talk?.fresh == true && !talk.sending
         val lost = talk == null && pendingOpen != null && ConsoleHub.ready
         val stamp = if (lost) "lost" else if (!show) "" else listOf(talk?.device?.name, talk?.dir, talk?.provider, talk?.projectName, talk?.git?.text("branch"),
@@ -297,9 +313,10 @@ class SessionActivity : ConsoleActivity() {
         }, wrap().apply { gravity = Gravity.END })
     }
 
-    /** Follow the end only when the reader is already there. */
+    /** Follow the end only when the reader is already there. A new session starts at its choices. */
     private fun stick(force: Boolean = false, change: () -> Unit) {
-        val end = force || !screen.scroll.canScrollVertically(1)
+        val choosing = talk?.let { it.fresh && !it.sending && it.error.isEmpty() } == true
+        val end = force || !choosing && !screen.scroll.canScrollVertically(1)
         change()
         if (end) screen.scroll.post { screen.scroll.scrollTo(0, screen.body.height) }
     }
@@ -555,12 +572,8 @@ class SessionActivity : ConsoleActivity() {
     }
 
     private fun drawNotes(talk: SessionTalk?) {
-        noteBox.redraw(listOf(talk?.syncError, talk?.error, talk?.unconfirmed, talk?.sending, talk?.running, talk?.active, talk?.outcome,
-            pendingOpen != null && ConsoleHub.ready)) {
-            if (talk == null) {
-                if (pendingOpen != null && ConsoleHub.ready) addView(ui.note("${ConsoleHub.entryName} 的设备列表里没有这台设备，暂时打不开这个会话。", "warning"), fill(ui.dp(12)))
-                return@redraw
-            }
+        noteBox.redraw(listOf(talk?.syncError, talk?.error, talk?.unconfirmed, talk?.sending, talk?.running, talk?.active, talk?.outcome)) {
+            if (talk == null) return@redraw
             if (talk.syncError.isNotEmpty()) addView(ui.note(talk.syncError, "warning"), fill(ui.dp(12)))
             if (talk.error.isNotEmpty()) addView(ui.note(talk.error, "danger"), fill(ui.dp(12)))
             if (talk.unconfirmed.isNotEmpty()) addView(ui.card(14, ui.colors.warningSoft).apply {

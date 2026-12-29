@@ -21,6 +21,7 @@ class ProjectActivity : ConsoleActivity() {
     private val failed = LinkedHashMap<String, String>()
     private val reading = HashSet<String>()
     private var at = 0L
+    private val feed = { if (::sessions.isInitialized) draw() }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -45,7 +46,15 @@ class ProjectActivity : ConsoleActivity() {
         draw()
     }
 
-    override fun tick() { if (System.currentTimeMillis() - at > 30_000) reload(false) }
+    override fun onStart() { super.onStart(); SessionFeed.observe(feed) }
+    override fun onStop() { SessionFeed.removeObserver(feed); super.onStop() }
+
+    override fun tick() {
+        if (System.currentTimeMillis() - at > 30_000) reload(false)
+        hosts().forEach { SessionFeed.refresh(device = it.id) }
+    }
+
+    private fun hosts() = known?.directories?.mapNotNull { ConsoleHub.device(it.device) }?.distinctBy { it.id }.orEmpty()
 
     private fun reload(force: Boolean) {
         if (!ConsoleHub.ready) return
@@ -62,7 +71,7 @@ class ProjectActivity : ConsoleActivity() {
     private fun readSessions() {
         at = System.currentTimeMillis()
         val project = known ?: return
-        val hosts = project.directories.mapNotNull { ConsoleHub.device(it.device) }.distinctBy { it.id }
+        val hosts = hosts()
         rows.keys.retainAll(hosts.flatMap { listOf("${it.id}/codex", "${it.id}/claude") }.toSet())
         for (device in hosts) {
             if (!device.online || !device.has("project.agent.mcp.v1")) continue
@@ -74,8 +83,9 @@ class ProjectActivity : ConsoleActivity() {
                     if (reply.ok) {
                         failed -= key
                         rows[key] = reply.result.rows("sessions").map { row ->
-                            val found = SessionFeed.rows().find { it.device == device.id && it.provider == agent && it.id == row.text("id") }
-                            found ?: AgentSession(device.id, agent, row.text("id"), row.text("label").takeIf { it != row.text("id") }.orEmpty(),
+                            // A Codex row is a task; the session it ran in has its own id.
+                            val session = row.text("native_session_id").ifEmpty { row.text("id") }
+                            AgentSession(device.id, agent, session, row.text("label").takeIf { it != session }.orEmpty(),
                                 row.text("path"), parseTime(row.text("updated_at").ifEmpty { row.text("created_at") }), row.text("phase"),
                                 true, row.text("native_project_id"), row.text("path"))
                         }
@@ -107,9 +117,8 @@ class ProjectActivity : ConsoleActivity() {
             })
             if (!missing) addView(ui.button("添加目录") { addDirectory(project) }.apply { isEnabled = ConsoleHub.ready }, fill(ui.dp(12)))
         }
-        val shown = rows.values.flatten().distinctBy { it.key }.sortedByDescending { it.time }
-        val blocked = project?.directories?.mapNotNull { ConsoleHub.device(it.device) }?.distinctBy { it.id }
-            ?.filter { it.online && agentSources(it).isNotEmpty() && !it.has("project.agent.mcp.v1") }.orEmpty()
+        val shown = shown()
+        val blocked = hosts().filter { it.online && agentSources(it).isNotEmpty() && !it.has("project.agent.mcp.v1") }
         val now = System.currentTimeMillis()
         sessions.redraw(listOf(shown, failed.values.toList(), reading.isEmpty(), blocked, consoleWhen(shown.firstOrNull()?.time ?: 0, now))) {
             if (project == null) return@redraw
@@ -124,6 +133,18 @@ class ProjectActivity : ConsoleActivity() {
             if (failed.isNotEmpty()) addView(ui.note("没有读到下面这些会话，过一会儿会再读一次。\n${failed.values.joinToString("\n")}", "warning"), fill(ui.dp(10)))
             if (blocked.isNotEmpty()) addView(ui.note("${blocked.joinToString("、") { it.name }} 的织域版本较旧，不能按项目列出会话。可以在「会话」页按目录查看。"), fill(ui.dp(10)))
         }
+    }
+
+    /** The project lists its finished sessions. The session list knows titles, states and what is still running. */
+    private fun shown(): List<AgentSession> {
+        val listed = SessionFeed.rows()
+        val byKey = listed.associateBy { it.key }
+        val own = rows.values.flatten().map { row ->
+            byKey[row.key]?.let { if (it.title.isEmpty()) it.copy(title = row.title) else it } ?: row
+        }
+        val places = known?.directories?.mapNotNull { dir -> ConsoleHub.device(dir.device)?.let { it.id to dir.path } }.orEmpty()
+        val running = listed.filter { row -> (row.device to row.workspace) in places && sessionState(row)?.let { it.busy || it.waiting } == true }
+        return (own + running).distinctBy { it.key }.sortedByDescending { it.time }
     }
 
     private fun folder(project: ConsoleProject, directory: ProjectDirectory): View {
