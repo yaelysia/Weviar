@@ -3914,7 +3914,7 @@ fn desktop_prompt_and_default_inference_tools_are_unchanged() {
     let tools = inference_tools(&json!({"events":false}), vec![]);
     let prompt = fnv(SYSTEM.as_bytes());
     let list = fnv(&serde_json::to_vec(&tools).unwrap());
-    assert_eq!(prompt, "21ef8a29759f780b");
+    assert_eq!(prompt, "cb89929988bd1eb0");
     assert_eq!(list, "a63fa6a9c4b33b5d");
 }
 
