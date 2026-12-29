@@ -341,7 +341,7 @@ impl NativeNode {
     }
 
     pub fn call(&self, target_json: &str, request_json: &str) -> Result<String> {
-        if target_json.len() > 16 * 1024 || request_json.len() > rpc::MAX_REQUEST_BYTES {
+        if target_json.len() > 16 * 1024 || request_json.len() > rpc::MAX_ATTACHMENT_REQUEST_BYTES {
             return failed_call("", RpcError::before(ErrorCode::PayloadTooLarge, "原生调用参数超过大小限制。"), None);
         }
         let request: RpcRequest = match serde_json::from_str(request_json) {

@@ -23,6 +23,8 @@ internal suspend fun consoleGet(id: String, arguments: JSONObject, timeoutMs: Lo
 
 /** A sent message continues to be tracked after its page is closed, so the draft is not sent twice. */
 private val sends: CoroutineScope = MainScope()
+/** The longest the computer allows, because pictures first have to arrive. */
+private const val UPLOAD_MS = 30_000L
 
 internal interface TalkView {
     /** Rows from this index on are replaced. Zero redraws the conversation. */
@@ -511,7 +513,7 @@ internal class SessionTalk(
         store.save("sends", all)
     }
 
-    fun send(text: String, steer: Boolean, allowBare: Boolean = false) {
+    fun send(text: String, files: List<AgentFile>, steer: Boolean, allowBare: Boolean = false) {
         if (sending) return
         sending = true
         sendFailed = false
@@ -522,11 +524,12 @@ internal class SessionTalk(
         view.changed()
         sends.launch {
             try {
-                if (claude) sendClaude(text, steer, key)
-                else if (active && inputTarget != null) guideCodex(text, steer, key)
-                else sendCodex(text, allowBare, key)
+                if (claude) sendClaude(text, files, steer, key)
+                else if (active && inputTarget != null) guideCodex(text, files, steer, key)
+                else sendCodex(text, files, allowBare, key)
                 mark(key, null)
                 if (store.draft(key).trim() == text.trim()) store.saveDraft(key, "")
+                if (SessionFiles.of(key) === files) SessionFiles.set(key, emptyList())
             } catch (failure: ConsoleError) {
                 sendFailed = true
                 if (!failure.reply.unknown && !again) mark(key, null)
@@ -542,7 +545,7 @@ internal class SessionTalk(
         }
     }
 
-    private suspend fun sendClaude(text: String, steer: Boolean, key: String) {
+    private suspend fun sendClaude(text: String, files: List<AgentFile>, steer: Boolean, key: String) {
         val wasFresh = fresh
         val bound = binding
         var session = id
@@ -576,8 +579,10 @@ internal class SessionTalk(
                 throw IllegalStateException("那台设备没有确认模型或权限设置，消息没有发送。")
         }
         mark(key, text)
-        val sent = consoleGet("agent.claude.send", device.args("id" to folder, "session" to session, "text" to text,
-            "message_mode" to if (steer) "steer" else "queue"))
+        val message = device.args("id" to folder, "session" to session, "text" to text,
+            "message_mode" to if (steer) "steer" else "queue")
+        val sent = if (files.isEmpty()) consoleGet("agent.claude.send", message) else consoleGet("agent.claude.attach",
+            message.put("files", JSONArray(files.map { jsonOf("name" to it.name, "data" to it.encoded()) })), UPLOAD_MS)
         if (sent.text("session_id") != session || sent.text("id").isEmpty()) throw IllegalStateException("没有收到发送结果，请先看会话内容再决定是否重发。")
         clearReceipt(key)
         remember()
@@ -604,7 +609,7 @@ internal class SessionTalk(
         }
         // The first read after a write must not wait for the revision that was current before it.
         tail = tail?.let { Tail(it.source, it.after, null) }
-        echoes += Echo(sent.text("id"), text, label, "muted")
+        echoes += Echo(sent.text("id"), text + attached(files), label, "muted")
         SessionFeed.stale(device.id)
     }
 
@@ -621,7 +626,10 @@ internal class SessionTalk(
         return out
     }
 
-    private suspend fun sendCodex(text: String, allowBare: Boolean, key: String) {
+    private fun attached(files: List<AgentFile>) = if (files.isEmpty()) "" else "\n附件：" + files.joinToString("、") { it.name }
+    private fun pictures(files: List<AgentFile>) = JSONArray(files.map { it.url() })
+
+    private suspend fun sendCodex(text: String, files: List<AgentFile>, allowBare: Boolean, key: String) {
         val permission = permissionNow?.native ?: "auto_review"
         val args = jsonOf("task" to text, "write" to (permission != "read_only"),
             "approvals_reviewer" to permission.takeIf { it != "read_only" })
@@ -636,10 +644,11 @@ internal class SessionTalk(
         if (id.isNotEmpty()) args.put("session", jsonOf("thread_id" to id, "action" to if (fork) "fork" else "resume"))
         if (model.isNotEmpty()) args.put("model", model)
         effortNow.let { if (it.isNotEmpty()) args.put("reasoning_effort", it) }
+        if (files.isNotEmpty()) args.put("inline_images", pictures(files))
         val request = receipt(key, args.toString())
         mark(key, text)
         val sent = consoleGet("agent.codex.submit", device.args().apply { for (name in args.keys()) put(name, args.get(name)) }
-            .put("request_id", request))
+            .put("request_id", request), if (files.isEmpty()) 25_000 else UPLOAD_MS)
         val number = "codex_$request"
         if (sent.child("task").text("id") != number) throw IllegalStateException("收到的任务编号对不上，请在列表里核对后再发送。")
         clearReceipt(key)
@@ -663,20 +672,20 @@ internal class SessionTalk(
         inputTurn = ""
         inputTarget = null
         echoes.clear()
-        echoes += Echo(number, text, if (sent.text("phase") == "queued") "已排队" else "已提交", "muted")
+        echoes += Echo(number, text + attached(files), if (sent.text("phase") == "queued") "已排队" else "已提交", "muted")
         error = sent.child("record").text("submission_warning")
         SessionFeed.stale(device.id)
     }
 
     /** Queue behind the running Codex turn, or correct it right away. */
-    private suspend fun guideCodex(text: String, steer: Boolean, key: String) {
+    private suspend fun guideCodex(text: String, files: List<AgentFile>, steer: Boolean, key: String) {
         val target = inputTarget ?: throw IllegalStateException("当前轮次已变化，请核对后再发送。")
         val intent = jsonOf("id" to task, "thread_id" to target.text("thread_id"), "turn_id" to target.text("turn_id"),
-            "mode" to if (steer) "steer" else "queue", "message" to text)
+            "mode" to if (steer) "steer" else "queue", "message" to text, "inline_images" to pictures(files))
         val request = receipt(key, intent.toString())
         mark(key, text)
         var reply = consoleAsk("agent.codex.task_input", device.args().apply { for (name in intent.keys()) put(name, intent.get(name)) }
-            .put("inline_images", JSONArray()).put("request_id", request))
+            .put("request_id", request), if (files.isEmpty()) 25_000 else UPLOAD_MS)
         if (!reply.ok && !reply.unknown) throw ConsoleError(reply)
         if (!reply.ok || reply.result.text("state") == "unknown") reply = consoleAsk("agent.codex.task_input_status",
             device.args("id" to task, "thread_id" to target.text("thread_id"), "request_id" to request))
@@ -684,7 +693,7 @@ internal class SessionTalk(
         if (state !in setOf("queued", "steered", "rejected")) throw IllegalStateException("未收到 Codex 的确认，请核对会话内容后再决定是否重发。")
         clearReceipt(key)
         if (state == "rejected") { mark(key, null); throw IllegalStateException(reply.result.text("error").ifEmpty { "Codex 没有接受这条消息。" }) }
-        echoes += Echo(request, text, if (state == "queued") "已排队" else "引导已提交", "muted")
+        echoes += Echo(request, text + attached(files), if (state == "queued") "已排队" else "引导已提交", "muted")
         if (state == "queued") queued++
     }
 

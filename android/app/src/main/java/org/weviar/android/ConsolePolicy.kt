@@ -271,6 +271,23 @@ internal fun alignHistory(previous: List<AgentMessage>, next: List<AgentMessage>
 private val wrappedMessage = Regex("""^\s*<([a-zA-Z][\w-]*(?: [\w-]+)?)>[\s\S]*</\1>\s*$""")
 
 /** Some agents store environment details as a user message. Name it instead of showing it as speech. */
+/** Attachments of one message, with the limits every console uses. */
+internal const val AGENT_FILES_LIMIT = 2 * 1024 * 1024
+internal val agentPictures = setOf("image/jpeg", "image/png", "image/webp")
+internal fun agentFilesProblem(files: List<Pair<String, Int>>, claude: Boolean): String = when {
+    !claude && files.any { it.first !in agentPictures } -> "Codex 只接受图片。其他文件先在「存储」里复制到那台设备，再在消息里写明路径。"
+    files.size > 8 || files.sumOf { it.second.toLong() } > AGENT_FILES_LIMIT ->
+        "一次最多 8 个附件，共 2 MB。大文件先在「存储」里复制到那台设备，再在消息里写明路径。"
+    else -> ""
+}
+
+/** The size of a picture whose longer side is at most the limit. */
+internal fun fitPicture(width: Int, height: Int, limit: Int): Pair<Int, Int> {
+    val edge = maxOf(width, height)
+    if (edge <= limit) return width to height
+    return maxOf(1, (width.toLong() * limit / edge).toInt()) to maxOf(1, (height.toLong() * limit / edge).toInt())
+}
+
 internal fun attachedContext(message: AgentMessage): String? =
     if (message.role == "user") wrappedMessage.find(message.text)?.groupValues?.get(1) else null
 

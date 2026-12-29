@@ -28,6 +28,15 @@ fun main() {
     check(consoleRetry("project.workspace.list", "connection_closed", "unknown") && consoleRetry("agent.claude.live", "connection_closed", ""))
     check(!consoleRetry("project.workspace.list", "deadline_exceeded", "unknown") && !consoleRetry("agent.claude.send", "connection_closed", "unknown"))
 
+    // Attachments follow the limits of the console on the computer.
+    val photo = "image/jpeg" to 300_000
+    check(agentFilesProblem(List(6) { photo }, false).isEmpty() && agentFilesProblem(emptyList(), true).isEmpty())
+    check(agentFilesProblem(listOf("application/pdf" to 10), false).startsWith("Codex") && agentFilesProblem(listOf("application/pdf" to 10), true).isEmpty())
+    check(agentFilesProblem(List(9) { "image/png" to 1 }, true).contains("8 个") && agentFilesProblem(List(8) { photo }, true).contains("2 MB"))
+    check(agentFilesProblem(listOf("image/png" to AGENT_FILES_LIMIT), false).isEmpty() && agentFilesProblem(listOf("image/gif" to 1), false).isNotEmpty())
+    check(fitPicture(4000, 3000, 1568) == (1568 to 1176) && fitPicture(1080, 2376, 1568) == (712 to 1568))
+    check(fitPicture(800, 600, 1568) == (800 to 600) && fitPicture(20_000, 3, 1568) == (1568 to 1))
+
     // Device colours stay with their device.
     val first = consoleThreads(emptyMap(), listOf("b", "a", ""))
     check(first == mapOf("a" to 0, "b" to 1))

@@ -24,6 +24,10 @@ use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::{timeout, timeo
 pub const RPC_PROTOCOL: u8 = 1;
 pub const RPC_PATH: &str = "/native/v1/rpc";
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// A `capabilities.call` can carry the pictures of a session message. The caller
+/// announces such a body in a header, so every other request keeps the small limit.
+pub const MAX_ATTACHMENT_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const ATTACHMENT_HEADER: &str = "x-weviar-attachments";
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,6 +54,12 @@ pub enum RpcOperation {
     Android { operation: AndroidOperation },
     #[serde(rename = "assistant")]
     Assistant { operation: AssistantOperation },
+}
+
+impl RpcOperation {
+    fn request_limit(&self) -> usize {
+        if matches!(self, Self::CallCapability { .. }) { MAX_ATTACHMENT_REQUEST_BYTES } else { MAX_REQUEST_BYTES }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -396,7 +406,10 @@ impl Dispatcher {
         if !trust.is_current(session) {
             return reject(RpcError::before(ErrorCode::MemberRevoked, "调用成员已撤权。"));
         }
-        let bytes = match timeout(READ_TIMEOUT, Limited::new(request.into_body(), MAX_REQUEST_BYTES).collect()).await {
+        let (limit, wait) = if request.headers().contains_key(ATTACHMENT_HEADER) {
+            (MAX_ATTACHMENT_REQUEST_BYTES, MAX_CALL_TIME)
+        } else { (MAX_REQUEST_BYTES, READ_TIMEOUT) };
+        let bytes = match timeout(wait, Limited::new(request.into_body(), limit).collect()).await {
             Ok(Ok(body)) => body.to_bytes(),
             Ok(Err(error)) => return reject(if error.is::<http_body_util::LengthLimitError>() {
                 RpcError::before(ErrorCode::PayloadTooLarge, "请求正文超过限制。")
@@ -409,6 +422,9 @@ impl Dispatcher {
             Ok(request) => request,
             Err(_) => return reject(RpcError::before(ErrorCode::InvalidRequest, "请求格式、操作或字段不受支持。")),
         };
+        if bytes.len() > request.operation.request_limit() {
+            return reject(RpcError::before(ErrorCode::PayloadTooLarge, "请求正文超过限制。"));
+        }
         reply(self.dispatch(session, trust, request).await, false)
     }
 }
@@ -597,10 +613,12 @@ impl RpcClient {
         self.check_ready()?;
         let budget = request.validate()?;
         let deadline = Instant::now() + budget;
-        let bytes = serialize_limited(&request, MAX_REQUEST_BYTES)
+        let bytes = serialize_limited(&request, request.operation.request_limit())
             .map_err(|_| RpcError::before(ErrorCode::PayloadTooLarge, "请求超过原生控制面大小限制。"))?;
-        let message = Request::builder().method(Method::POST).uri(RPC_PATH)
-            .header("Host", "weviar.native").header("Content-Type", "application/json")
+        let mut message = Request::builder().method(Method::POST).uri(RPC_PATH)
+            .header("Host", "weviar.native").header("Content-Type", "application/json");
+        if bytes.len() > MAX_REQUEST_BYTES { message = message.header(ATTACHMENT_HEADER, "1"); }
+        let message = message
             .body(Full::new(Bytes::from(bytes)))
             .map_err(|_| RpcError::before(ErrorCode::InvalidRequest, "无法构造原生请求。"))?;
         timeout_at(deadline, self.ready()).await

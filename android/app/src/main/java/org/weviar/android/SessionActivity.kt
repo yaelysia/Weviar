@@ -11,9 +11,11 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -34,6 +36,7 @@ class SessionActivity : ConsoleActivity() {
     private lateinit var composer: LinearLayout
     private lateinit var options: LinearLayout
     private lateinit var hint: TextView
+    private lateinit var fileBox: LinearLayout
     private lateinit var input: EditText
     private lateinit var actions: LinearLayout
     private var draftKey = ""
@@ -208,6 +211,8 @@ class SessionActivity : ConsoleActivity() {
     private fun begin(place: ConsolePlace, provider: String, set: SessionTalk.() -> Unit = {}) {
         // Text already typed belongs to its author, not to the directory chosen before it.
         val typed = if (talk?.fresh == true) input.text.toString() else ""
+        val files = if (talk?.fresh == true) SessionFiles.of(draftKey) else emptyList()
+        if (files.isNotEmpty()) SessionFiles.set(draftKey, emptyList())
         if (typed.isNotEmpty()) { store.saveDraft(draftKey, ""); draftKey = "" }
         enter(SessionTalk(place.device, provider, store, scope, view).apply {
             dir = place.path
@@ -218,6 +223,7 @@ class SessionActivity : ConsoleActivity() {
             set()
         })
         if (typed.isNotEmpty()) input.setText(typed)
+        if (files.isNotEmpty()) addFiles(files)
     }
 
     private fun choosePlace() = PlacePicker(this) { place ->
@@ -602,7 +608,10 @@ class SessionActivity : ConsoleActivity() {
         actions = ui.row()
         composer.addView(options)
         composer.addView(hint, fill(ui.dp(8)))
+        fileBox = ui.column()
+        composer.addView(fileBox)
         val line = ui.row().apply { gravity = Gravity.BOTTOM }
+        line.addView(ui.iconButton("add", "添加图片或文件") { pickFiles() })
         line.addView(input, grow())
         line.addView(actions, wrap(ui.dp(8)))
         composer.addView(line, fill(ui.dp(8)))
@@ -639,14 +648,65 @@ class SessionActivity : ConsoleActivity() {
             if (used >= 0) chips += ui.chip("上下文 $used%") { openUsage() }
             if (chips.isNotEmpty()) addView(ui.chips(*chips.toTypedArray()))
         }
+        drawFiles()
         drawActions(talk)
     }
 
     private var sentText = ""
+    private var readingFiles = false
+
+    private fun drawFiles() {
+        val files = SessionFiles.of(draftKey)
+        val sending = talk?.sending == true
+        fileBox.redraw(listOf(files, readingFiles, sending)) {
+            if (readingFiles) addView(ui.note("正在准备附件…"), fill(ui.dp(8)))
+            if (files.isNotEmpty()) addView(ui.chips(*files.map { file ->
+                val label = "${file.name} · ${byteSize(file.data.size.toLong())}"
+                ui.chip(if (sending) label else "$label ×", icon = if (file.type in agentPictures) "image" else "file") {
+                    if (talk?.sending != true) { SessionFiles.set(draftKey, SessionFiles.of(draftKey) - file); draw() }
+                }
+            }.toTypedArray()), fill(ui.dp(8)))
+        }
+    }
+
+    private fun addFiles(more: List<AgentFile>) {
+        val talk = talk ?: return
+        val files = SessionFiles.of(draftKey) + more
+        val problem = agentFilesProblem(files.map { it.type to it.data.size }, talk.claude)
+        if (problem.isEmpty()) SessionFiles.set(draftKey, files) else ui.tell("没有添加附件", problem)
+        draw()
+    }
+
+    private fun pickFiles() {
+        val talk = talk ?: return
+        if (talk.sending || readingFiles) return ui.toast("请等上一步完成")
+        try {
+            startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType(if (talk.claude) "*/*" else "image/*")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK)
+        } catch (_: android.content.ActivityNotFoundException) { ui.toast("手机上没有可以选择文件的应用") }
+    }
+
+    @Deprecated("The platform picker still answers here")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK || resultCode != RESULT_OK || data == null) return
+        val picked = data.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } } ?: listOfNotNull(data.data)
+        if (picked.isEmpty()) return
+        val key = draftKey
+        readingFiles = true
+        draw()
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { picked.take(9).map { SessionFiles.read(applicationContext, it) } } }
+            readingFiles = false
+            // Another conversation can have been opened while a large photo was scaled.
+            if (key == draftKey) result.onSuccess { addFiles(it) }.onFailure { ui.tell("没有添加附件", it.message ?: "读不到选择的文件。") }
+            draw()
+        }
+    }
 
     private fun drawActions(talk: SessionTalk?) {
         if (talk == null) return
-        val typed = input.text.toString().isNotBlank()
+        val typed = input.text.toString().isNotBlank() || SessionFiles.of(draftKey).isNotEmpty()
         val can = canStartAgent(talk.device, talk.provider)
         val busy = talk.active && (talk.claude || talk.task.isNotEmpty())
         val waitTurn = !talk.claude && !talk.guides && (talk.active || talk.running || talk.provisional.isNotEmpty())
@@ -684,15 +744,16 @@ class SessionActivity : ConsoleActivity() {
 
     private fun submit(steer: Boolean, allowBare: Boolean = false) {
         val talk = talk ?: return
-        val text = input.text.toString().trim()
-        if (text.isEmpty() || talk.sending) return
+        val typed = input.text.toString().trim()
+        val files = SessionFiles.of(draftKey)
+        if (typed.isEmpty() && files.isEmpty() || talk.sending || readingFiles) return
         if (talk.bare && talk.fresh && !allowBare) return ui.confirm("在没有 Git 记录的目录里工作？",
             "${talk.dir} 没有 Git 记录，Codex 改动后无法用版本记录撤回。", "继续", true) { submit(steer, true) }
         main.removeCallbacks(draftSaver)
-        store.saveDraft(draftKey, text)
-        sentText = text
+        store.saveDraft(draftKey, typed)
+        sentText = typed
         toolsOpen = false
-        talk.send(text, steer, allowBare)
+        talk.send(typed.ifEmpty { "请查看附件。" }, files, steer, allowBare)
         stick(true) {}
     }
 
@@ -892,6 +953,7 @@ class SessionActivity : ConsoleActivity() {
 
     companion object {
         private const val OWN = "\u0000"
+        private const val PICK = 41
 
         internal fun intent(activity: Activity, row: AgentSession): Intent =
             Intent(activity, SessionActivity::class.java).putExtras(bundle(row, null))
