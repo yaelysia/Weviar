@@ -1643,29 +1643,32 @@ for line in sys.stdin:
   print(json.dumps({'type':'control_request','request_id':tool,'request':{'subtype':'can_use_tool','tool_name':tool,'input':{'questions':[{'question':'Choose?','options':[{'label':'A'},{'label':'B'}]}]} if tool=='AskUserQuestion' else {'plan':'Plan text'} if tool=='ExitPlanMode' else {'command':'echo 42'}}}),flush=True)
  else:print(json.dumps({'type':'result','result':e['response']['response']}),flush=True)
 """
-        def wait_for(predicate):
-            poll(predicate, seconds=6, interval=.03, what='native protocol event')
+        def wait_state(ready):
+            # Windows can briefly deny a read during replacement. Assert on
+            # the snapshot that satisfied the predicate, without a second read.
+            return poll(lambda: wb.read(control/'session.json', {}), ready,
+                        seconds=6, interval=.03, what='native protocol event')
 
         with patch.object(rs, 'root_paths', return_value=(self.base, project, control)), \
                 patch.object(rs, 'alive', return_value=True), running_worker(control, program) as (_, calls):
-            wait_for(lambda:wb.read(control/'session.json',{}).get('initialized'))
-            initial=wb.read(control/'session.json');pid=initial['cli_pid']
+            initial = wait_state(lambda state: state.get('initialized'))
+            pid = initial['cli_pid']
             self.assertNotIn('--append-system-prompt-file',calls.call_args.args[0])
             self.assertEqual((control/'system.md').read_text(),'')
             self.assertEqual(initial['commands'][0]['name'],'compact')
             for tool in ('AskUserQuestion','ExitPlanMode','Bash'):
                 identifier=str(__import__('uuid').uuid4())
                 rs.dispatch({'root':'fixture','op':'message','message':{'id':identifier,'text':tool}})
-                wait_for(lambda:rs.native_request_path(control,tool).exists())
+                wait_state(lambda state: state.get('phase') == 'waiting_input'
+                           and tool in state.get('pending_requests', {}))
                 response={'behavior':'allow','updatedInput':{'answers':{'Choose?':'B'}}} if tool=='AskUserQuestion' else {'behavior':'allow','updatedInput':{'plan':'Plan text'}} if tool=='ExitPlanMode' else {'behavior':'deny','message':'User declined'}
                 rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':tool,'response':response})
-                wait_for(lambda:wb.read(control/'session.json').get('phase')=='idle')
-                self.assertEqual(rs.native_status(control,wb.read(control/'session.json'))['requests'],[])
+                state = wait_state(lambda state: state.get('phase') == 'idle')
+                self.assertEqual(rs.native_status(control,state)['requests'],[])
             for request in ({'subtype':'set_permission_mode','mode':'plan'},{'subtype':'interrupt'}):
                 identifier=str(__import__('uuid').uuid4())
                 rs.dispatch({'root':'fixture','op':'native_control','id':identifier,'request':request})
-                wait_for(lambda:wb.read(control/'session.json').get('last_control_result',{}).get('id')==identifier)
-            state=wb.read(control/'session.json')
+                state = wait_state(lambda state: state.get('last_control_result',{}).get('id') == identifier)
             self.assertEqual(state['cli_pid'],pid);self.assertEqual(state['permission_mode'],'plan')
             log=(control/'stream.jsonl').read_text()
             self.assertIn('"Choose?": "B"',log);self.assertIn('User declined',log)
