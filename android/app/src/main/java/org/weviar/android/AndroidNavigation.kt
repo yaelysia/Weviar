@@ -18,6 +18,7 @@ internal object AndroidNavigation {
     private val pages = listOf(
         Page("device", "设备", MainActivity::class.java),
         Page("assistant", "中控", AssistantActivity::class.java),
+        Page("sessions", "会话", SessionsActivity::class.java),
         Page("storage", "存储", StorageActivity::class.java),
         Page("exchange", "消息", ExchangeActivity::class.java),
         Page("settings", "设置", SettingsActivity::class.java),
@@ -30,7 +31,7 @@ internal object AndroidNavigation {
         root.addView(ui.divider())
         val navigation = ui.row().apply {
             setBackgroundColor(ui.colors.surface)
-            setPadding(ui.dp(8), ui.dp(4), ui.dp(8), ui.dp(4))
+            setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(4))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         pages.forEach { page ->
@@ -39,7 +40,7 @@ internal object AndroidNavigation {
             val button = ui.column().apply {
                 gravity = Gravity.CENTER
                 minimumHeight = ui.dp(60)
-                setPadding(ui.dp(4), ui.dp(7), ui.dp(4), ui.dp(7))
+                setPadding(ui.dp(2), ui.dp(7), ui.dp(2), ui.dp(7))
                 background = RippleDrawable(ColorStateList.valueOf(UiKit.withAlpha(ui.colors.accent, 24)),
                     ui.rounded(if (active) ui.colors.soft else ui.colors.surface, 12), null)
                 val header = ui.row().apply {

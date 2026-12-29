@@ -1,0 +1,233 @@
+package org.weviar.android
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal class ConsoleReply(val result: JSONObject, val code: String, val message: String, execution: String) {
+    val ok: Boolean = code.isEmpty()
+    /** The computer may have acted on it. Look at the current state instead of sending it again. */
+    val unknown: Boolean = consoleWriteUnknown(code, execution)
+}
+
+internal fun JSONObject.text(key: String): String = if (isNull(key)) "" else optString(key)
+internal fun JSONObject?.child(key: String): JSONObject = this?.optJSONObject(key) ?: JSONObject()
+internal fun JSONObject?.rows(key: String): List<JSONObject> = this?.optJSONArray(key).objects()
+internal fun JSONArray?.objects(): List<JSONObject> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+internal fun JSONObject?.strings(key: String): List<String> =
+    this?.optJSONArray(key)?.let { list -> (0 until list.length()).mapNotNull { i -> list.optString(i).takeIf { it.isNotEmpty() } } }.orEmpty()
+internal fun jsonOf(vararg pairs: Pair<String, Any?>): JSONObject =
+    JSONObject().apply { for ((key, value) in pairs) if (value != null) put(key, value) }
+internal fun hexId(length: Int): String = java.util.UUID.randomUUID().toString().replace("-", "").take(length)
+
+/** Small durable choices of the console pages. Session content is never stored on the phone. */
+internal class ConsoleStore(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences("weviar_console", Context.MODE_PRIVATE)
+
+    fun json(key: String): JSONObject = runCatching { JSONObject(prefs.getString(key, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    fun save(key: String, value: JSONObject?) {
+        prefs.edit().apply { if (value == null) remove(key) else putString(key, value.toString()) }.apply()
+    }
+
+    fun draft(key: String): String = json("drafts").optJSONObject(key)?.text("text").orEmpty()
+    fun saveDraft(key: String, text: String) {
+        val drafts = json("drafts")
+        if (text.isBlank()) drafts.remove(key)
+        else drafts.put(key, jsonOf("text" to text, "at" to System.currentTimeMillis()))
+        val old = drafts.keys().asSequence().toList().sortedByDescending { drafts.child(it).optLong("at") }.drop(40)
+        old.forEach { drafts.remove(it) }
+        save("drafts", drafts)
+    }
+}
+
+/**
+ * The phone runs no console itself. One approved computer lists the devices and carries out
+ * every operation, on itself or on a device it can reach. All state lives on the main thread.
+ */
+internal object ConsoleHub {
+    data class Status(val state: ConsoleState = ConsoleState.Unknown, val message: String = "")
+
+    private var service: CoreService? = null
+    private var store: ConsoleStore? = null
+    private val listeners = LinkedHashSet<() -> Unit>()
+    private var generation = 0
+    private var roster = ""
+    private var threads: Map<String, Int> = emptyMap()
+
+    var computers: List<AssistantComputer> = emptyList(); private set
+    var statuses: Map<String, Status> = emptyMap(); private set
+    var entry: AssistantComputer? = null; private set
+    var devices: List<ConsoleDevice> = emptyList(); private set
+    var readAt = 0L; private set
+    var reading = false; private set
+
+    val status: Status get() = entry?.let { statuses[it.key] } ?: Status()
+    val ready: Boolean get() = entry != null && status.state == ConsoleState.Ready
+    val entryName: String get() = entry?.name.orEmpty()
+
+    fun open(context: Context) {
+        if (store != null) return
+        val opened = ConsoleStore(context)
+        store = opened
+        val saved = opened.json("entry").let {
+            AssistantComputer(it.text("endpoint"), it.text("member"), it.text("incarnation"), it.text("name"))
+        }.takeIf { it.endpoint.isNotEmpty() }
+        entry = saved ?: AssistantStore(context).selected()
+        threads = opened.json("threads").let { value -> value.keys().asSequence().associateWith { value.optInt(it) } }
+    }
+
+    fun attach(service: CoreService?) {
+        if (this.service === service) return
+        this.service = service
+        generation++
+        reading = false
+    }
+
+    fun observe(listener: () -> Unit) { listeners.add(listener) }
+    fun removeObserver(listener: () -> Unit) { listeners.remove(listener) }
+    private fun changed() = listeners.toList().forEach { it() }
+
+    /** Follow the member roster of this phone: only enrolled computers can be chosen. */
+    fun roster(snapshot: JSONObject) {
+        val own = snapshot.child("profile").text("endpoint")
+        val next = snapshot.rows("members").mapNotNull { row ->
+            val endpoint = row.text("endpoint")
+            if (endpoint.isEmpty() || endpoint == own || row.isNull("ssh_access")) return@mapNotNull null
+            AssistantComputer(endpoint, row.text("member"), row.text("incarnation"),
+                row.text("name").ifEmpty { endpoint.take(10) }, !row.isNull("native_access"))
+                .takeIf { it.member.isNotEmpty() && it.incarnation.isNotEmpty() }
+        }
+        val active = snapshot.text("membership") == "active"
+        val signature = "$active|${snapshot.optBoolean("running")}|${snapshot.child("android_runtime").text("phase")}|$next"
+        if (signature == roster) return
+        roster = signature
+        computers = next
+        statuses = statuses.filterKeys { key -> next.any { it.key == key } }
+        val current = entry
+        if (current != null && active) {
+            // The same computer can rejoin under a new member identity.
+            val same = next.find { it.key == current.key } ?: next.find { it.endpoint == current.endpoint }
+            if (same?.key != current.key) select(same) else entry = same
+        }
+        refresh(force = true)
+        changed()
+    }
+
+    fun choose(computer: AssistantComputer) {
+        if (entry?.key == computer.key) return refresh(force = true)
+        select(computer)
+        refresh(force = true)
+        changed()
+    }
+
+    private fun select(computer: AssistantComputer?) {
+        generation++
+        reading = false
+        entry = computer
+        devices = emptyList()
+        readAt = 0
+        SessionFeed.reset()
+        store?.save("entry", computer?.let {
+            jsonOf("endpoint" to it.endpoint, "member" to it.member, "incarnation" to it.incarnation, "name" to it.name)
+        })
+    }
+
+    /** Without a chosen computer, take the first one that allows this phone. */
+    fun refresh(force: Boolean = false) {
+        if (service == null || reading) return
+        if (!force && System.currentTimeMillis() - readAt < (if (ready) 30_000 else 12_000)) return
+        val current = entry
+        if (current == null) probe(computers.filter { it.native }, choose = true) else read(current) {}
+    }
+
+    /** Check every computer so the chooser can say why one is not usable. */
+    fun probeAll() = probe(computers.filter { it.native && it.key != entry?.key }, choose = false)
+
+    private fun probe(queue: List<AssistantComputer>, choose: Boolean) {
+        val next = queue.firstOrNull() ?: return
+        if (choose) reading = true
+        val ticket = generation
+        ask(next, "device.directory.list", jsonOf("detail" to "full"), 10_000) { reply ->
+            if (ticket != generation) return@ask
+            note(next, reply)
+            if (choose) reading = false
+            if (choose && entry == null && reply.ok) {
+                select(next)
+                apply(reply.result)
+            } else probe(queue.drop(1), choose)
+            readAt = System.currentTimeMillis()
+            changed()
+        }
+    }
+
+    private fun read(computer: AssistantComputer, done: () -> Unit) {
+        reading = true
+        val ticket = generation
+        ask(computer, "device.directory.list", jsonOf("detail" to "full"), 15_000) { reply ->
+            if (ticket != generation) return@ask
+            reading = false
+            readAt = System.currentTimeMillis()
+            note(computer, reply)
+            // Keep the last list while the computer is away; pages mark it as not current.
+            if (reply.ok) apply(reply.result)
+            done()
+            changed()
+        }
+    }
+
+    private fun note(computer: AssistantComputer, reply: ConsoleReply) {
+        statuses = statuses + (computer.key to Status(consoleState(reply.code), reply.message))
+    }
+
+    private fun apply(result: JSONObject) {
+        devices = result.rows("devices").map { row ->
+            ConsoleDevice(row.text("id"), row.text("name").ifEmpty { row.text("id").take(10) }, row.text("platform"),
+                row.optBoolean("local"), row.text("connection"), row.text("connection_state"),
+                row.strings("capabilities").toSet(), row.text("member"), row.text("incarnation"),
+                row.text("ssh_account"), row.text("version"), row.text("last_seen"))
+        }.sortedWith(compareByDescending<ConsoleDevice> { it.local }.thenByDescending { it.online }.thenBy { it.name.lowercase() })
+        val next = consoleThreads(threads, devices.map { it.id })
+        if (next != threads) {
+            threads = next
+            store?.save("threads", JSONObject(next))
+        }
+    }
+
+    fun device(id: String): ConsoleDevice? = devices.find { it.id == id || (it.local && id == "local") }
+    fun thread(id: String): Int = threads[id] ?: 0
+
+    fun call(id: String, arguments: JSONObject, timeoutMs: Long = 25_000, done: (ConsoleReply) -> Unit) {
+        val computer = entry
+            ?: return done(ConsoleReply(JSONObject(), "connection_closed", "还没有选择电脑。", "not_started"))
+        val ticket = generation
+        ask(computer, id, arguments, timeoutMs) { reply ->
+            // A permission change shows up in whichever call runs first.
+            if (ticket == generation && (reply.code == "permission_denied" || reply.code == "grant_revoked")) {
+                note(computer, reply)
+                changed()
+            }
+            done(reply)
+        }
+    }
+
+    private fun ask(computer: AssistantComputer, id: String, arguments: JSONObject, timeoutMs: Long, done: (ConsoleReply) -> Unit) {
+        val owner = service
+            ?: return done(ConsoleReply(JSONObject(), "connection_closed", "手机的织域服务还没有启动。", "not_started"))
+        val target = jsonOf("member" to jsonOf("endpoint" to computer.endpoint, "member" to computer.member,
+            "incarnation" to computer.incarnation))
+        owner.consoleCall(target, id, arguments, timeoutMs) { raw ->
+            val response = raw.optJSONObject("response") ?: raw
+            val error = response.optJSONObject("error")
+            done(when {
+                response.text("status") == "ok" -> ConsoleReply(response.child("result"), "", "", "")
+                else -> ConsoleReply(JSONObject(), error?.text("code").orEmpty().ifEmpty { "internal" },
+                    error?.text("message").orEmpty().ifEmpty { "请求没有完成。" }, error?.text("execution").orEmpty())
+            })
+        }
+    }
+}
+
+/** Address one device through the chosen computer. */
+internal fun ConsoleDevice.args(vararg pairs: Pair<String, Any?>): JSONObject =
+    jsonOf(*pairs).put("device", if (local) "local" else id).apply { if (!local) put("connection", connection) }

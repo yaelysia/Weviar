@@ -21,6 +21,8 @@ import android.os.PowerManager
 import org.json.JSONObject
 import org.weviar.core.NativeCore
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
@@ -35,6 +37,7 @@ class CoreService : Service() {
         private const val ENABLE = "org.weviar.android.ENABLE_CONTINUOUS"
         private const val STOP = "org.weviar.android.STOP_CONNECTION"
         private const val STOP_CONTROL = "org.weviar.android.STOP_CONTROL"
+        private const val CONSOLE_THREADS = 3
         // Service generations must finish releasing the prior core before opening another.
         private val coreWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-core") }
         @Volatile internal var instance: CoreService? = null
@@ -75,6 +78,7 @@ class CoreService : Service() {
     private val worker = coreWorker
     private val networkWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-network") }
     private val assistantWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-assistant") }
+    private val consoleWorkers = Executors.newFixedThreadPool(CONSOLE_THREADS) { Thread(it, "weviar-console") }
     private val closed = AtomicBoolean(false)
     private var sampling = false
     private var samplePending = false
@@ -273,32 +277,19 @@ class CoreService : Service() {
         return result
     }
 
-    private fun drainNetworkWorker() {
-        val pending = try { networkWorker.submit(Runnable {}) }
-            catch (_: RejectedExecutionException) { null }
+    /** Returns after every call already queued on this executor has let go of the core. */
+    private fun drain(executor: ExecutorService, threads: Int = 1) {
+        // Holding all threads at once proves that none is still in an earlier call.
+        val gate = CountDownLatch(threads)
+        val pending = try {
+            List(threads) { executor.submit { gate.countDown(); gate.await() } }
+        } catch (_: RejectedExecutionException) { null }
         var interrupted = false
         try {
             while (true) {
                 try {
-                    if (pending != null) pending.get()
-                    else if (!networkWorker.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) continue
-                    return
-                } catch (_: InterruptedException) { interrupted = true }
-            }
-        } finally {
-            if (interrupted) Thread.currentThread().interrupt()
-        }
-    }
-
-    private fun drainAssistantWorker() {
-        val pending = try { assistantWorker.submit(Runnable {}) }
-            catch (_: RejectedExecutionException) { null }
-        var interrupted = false
-        try {
-            while (true) {
-                try {
-                    if (pending != null) pending.get()
-                    else if (!assistantWorker.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) continue
+                    if (pending != null) pending.forEach { it.get() }
+                    else if (!executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) continue
                     return
                 } catch (_: InterruptedException) { interrupted = true }
             }
@@ -311,39 +302,51 @@ class CoreService : Service() {
     internal fun assistantCall(
         target: JSONObject, operation: JSONObject, requestId: String, timeoutMs: Long,
         done: (JSONObject) -> Unit,
+    ) = borrowCall(assistantWorker, target, JSONObject().put("method", "assistant").put("operation", operation),
+        requestId, timeoutMs, done)
+
+    /** Console pages run catalogue operations on the chosen computer. Slow reads do not hold up a click. */
+    internal fun consoleCall(target: JSONObject, id: String, arguments: JSONObject, timeoutMs: Long, done: (JSONObject) -> Unit) =
+        borrowCall(consoleWorkers, target, JSONObject().put("method", "capabilities.call").put("id", id).put("arguments", arguments),
+            java.util.UUID.randomUUID().toString().replace("-", ""), timeoutMs, done)
+
+    private fun borrowCall(
+        executor: ExecutorService, target: JSONObject, operation: JSONObject, requestId: String, timeoutMs: Long,
+        done: (JSONObject) -> Unit,
     ) {
         val current = core
         if (closed.get() || stopRequested.get() || current == null) {
-            val reply = assistantFailure("connection_closed", "节点尚未启动或正在停止。")
+            val reply = callFailure("connection_closed", "节点尚未启动或正在停止。")
             main.post { done(reply) }
             return
         }
-        val request = JSONObject().put("protocol", 1).put("request_id", requestId)
-            .put("deadline_unix_ms", System.currentTimeMillis() + timeoutMs.coerceIn(1000L, 30_000L))
-            .put("operation", JSONObject().put("method", "assistant").put("operation", operation))
         try {
-            assistantWorker.execute {
+            executor.execute {
                 if (closed.get() || stopRequested.get() || core !== current) {
-                    val reply = assistantFailure("connection_closed", "连接已变化，请重试。")
+                    val reply = callFailure("connection_closed", "连接已变化，请重试。")
                     main.post { if (!closed.get()) done(reply) }
                     return@execute
                 }
                 val reply = try {
+                    // Waiting for a free thread is not part of the time given to the computer.
+                    val request = JSONObject().put("protocol", 1).put("request_id", requestId)
+                        .put("deadline_unix_ms", System.currentTimeMillis() + timeoutMs.coerceIn(1000L, 30_000L))
+                        .put("operation", operation)
                     JSONObject(current.call(target.toString(), request.toString()))
                 } catch (error: Exception) {
-                    assistantFailure("internal", error.message ?: error.javaClass.simpleName)
+                    callFailure("internal", error.message ?: error.javaClass.simpleName, "unknown")
                 }
                 main.post { if (!closed.get()) done(reply) }
             }
         } catch (_: RejectedExecutionException) {
-            val reply = assistantFailure("connection_closed", "连接正在停止。")
+            val reply = callFailure("connection_closed", "连接正在停止。")
             main.post { done(reply) }
         }
     }
 
-    private fun assistantFailure(code: String, message: String): JSONObject =
+    private fun callFailure(code: String, message: String, execution: String = "not_started"): JSONObject =
         JSONObject().put("response", JSONObject().put("status", "error")
-            .put("error", JSONObject().put("code", code).put("message", message).put("execution", "not_started")))
+            .put("error", JSONObject().put("code", code).put("message", message).put("execution", execution)))
 
     private fun release(): JSONObject {
         val current = core ?: return JSONObject(lastCore.toString()).put("running", false)
@@ -360,10 +363,11 @@ class CoreService : Service() {
             stopError = error
         }
         try {
-            drainAssistantWorker()
+            drain(assistantWorker)
+            drain(consoleWorkers, CONSOLE_THREADS)
         } finally {
             try {
-                drainNetworkWorker()
+                drain(networkWorker)
             } finally {
                 try {
                     receiver.drain()
@@ -841,7 +845,7 @@ class CoreService : Service() {
         runCatching { unregisterReceiver(systemState) }
         listeners.clear()
         controlListeners.clear()
-        worker.execute { try { release() } finally { networkWorker.shutdown(); assistantWorker.shutdown() } }
+        worker.execute { try { release() } finally { networkWorker.shutdown(); assistantWorker.shutdown(); consoleWorkers.shutdown() } }
         super.onDestroy()
     }
 }

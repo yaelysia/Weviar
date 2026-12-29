@@ -59,6 +59,19 @@ internal class UiIcon(private val name: String, color: Int) : Drawable() {
             "copy" -> { rect(8f, 8f, 21f, 21f); line(16f, 8f, 16f, 3f, 3f, 3f, 3f, 16f, 8f, 16f) }
             "add" -> { line(12f, 4f, 12f, 20f); line(4f, 12f, 20f, 12f) }
             "more" -> { circle(5f, 12f, 1f); circle(12f, 12f, 1f); circle(19f, 12f, 1f) }
+            "sessions" -> { line(3f, 4f, 21f, 4f, 21f, 16f, 11f, 16f, 6f, 21f, 6f, 16f, 3f, 16f, 3f, 4f); line(8f, 8f, 16f, 8f); line(8f, 12f, 13f, 12f) }
+            "terminal" -> { rect(2.5f, 4f, 21.5f, 20f); line(7f, 9f, 10f, 12f, 7f, 15f); line(12.5f, 15.5f, 17f, 15.5f) }
+            "project" -> { rect(3f, 7f, 21f, 20f); line(9f, 7f, 9f, 4f, 15f, 4f, 15f, 7f); line(3f, 13f, 21f, 13f) }
+            "branch" -> { circle(6f, 5f, 2f); circle(6f, 19f, 2f); circle(18f, 8f, 2f); line(6f, 7f, 6f, 17f); line(18f, 10f, 17f, 13f, 6f, 15f) }
+            "search" -> { circle(10.5f, 10.5f, 6.5f); line(15.5f, 15.5f, 21f, 21f) }
+            "filter" -> { line(3f, 6f, 21f, 6f); line(6f, 12f, 18f, 12f); line(10f, 18f, 14f, 18f) }
+            "stop" -> rect(6f, 6f, 18f, 18f)
+            "send" -> { line(12f, 20f, 12f, 4f, 5f, 11f); line(12f, 4f, 19f, 11f) }
+            "edit" -> { line(4f, 20f, 4f, 16f, 16f, 4f, 20f, 8f, 8f, 20f, 4f, 20f); line(13f, 7f, 17f, 11f) }
+            "tool" -> { circle(16f, 8f, 4.5f); line(13f, 11f, 4f, 20f); line(16f, 8f, 20f, 4f) }
+            "log" -> { line(4f, 5f, 20f, 5f); line(4f, 10f, 20f, 10f); line(4f, 15f, 14f, 15f); line(4f, 20f, 17f, 20f) }
+            "cloud" -> line(7f, 18f, 4f, 17f, 3f, 14f, 5f, 11f, 8f, 10.5f, 10f, 7f, 14f, 6f, 17f, 8f, 17.5f, 11f, 20f, 12f, 21f, 15f, 19f, 18f, 7f, 18f)
+            "power" -> { canvas.drawArc(RectF(4f, 5f, 20f, 21f), -55f, 290f, false, ink); line(12f, 2.5f, 12f, 11f) }
             "assistant", "activity" -> line(2f, 12f, 6f, 12f, 9f, 4f, 14f, 20f, 17f, 12f, 22f, 12f)
             "globe" -> { circle(12f, 12f, 9f); canvas.drawOval(RectF(8f, 3f, 16f, 21f), ink); line(3f, 12f, 21f, 12f) }
             "palette" -> { circle(12f, 12f, 9f); circle(8f, 8f, 1f); circle(15f, 7f, 1f); circle(7f, 14f, 1f); circle(15f, 15f, 2f) }

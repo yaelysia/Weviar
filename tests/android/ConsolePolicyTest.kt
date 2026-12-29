@@ -1,0 +1,129 @@
+package org.weviar.android
+
+private fun device(id: String, vararg caps: String, local: Boolean = false, connection: String = "c", state: String = "online", platform: String = "linux") =
+    ConsoleDevice(id, id, platform, local, if (local) "" else connection, state, caps.toSet(), "m", "i", "me")
+
+private fun session(id: String, time: Long, provider: String = "codex", managed: Boolean = false, path: String = "/a", project: String = "/a") =
+    AgentSession("pc", provider, id, "标题 $id", path, time, managed = managed, project = "p", projectPath = project)
+
+fun main() {
+    // Which kind of computer answered.
+    check(consoleState("") == ConsoleState.Ready)
+    check(consoleState("permission_denied") == ConsoleState.Denied)
+    check(consoleState("invalid_request") == ConsoleState.Outdated)
+    check(consoleState("unsupported_capability") == ConsoleState.Outdated)
+    check(consoleState("deadline_exceeded") == ConsoleState.Offline)
+    check(consoleState("internal") == ConsoleState.Failed)
+    check(consoleStateText(ConsoleState.Denied, "HY").contains("直接操作设备"))
+    check(ConsoleState.entries.all { consoleStateText(it, "HY").isNotBlank() && consoleStateShort(it).isNotBlank() })
+    check(!consoleWriteUnknown("", ""))
+    check(!consoleWriteUnknown("internal", "not_started"))
+    check(consoleWriteUnknown("result_unknown", "unknown"))
+    check(consoleWriteUnknown("connection_closed", ""))
+
+    // Device colours stay with their device.
+    val first = consoleThreads(emptyMap(), listOf("b", "a", ""))
+    check(first == mapOf("a" to 0, "b" to 1))
+    check(consoleThreads(first, listOf("0", "a", "b")) == mapOf("a" to 0, "b" to 1, "0" to 2))
+    check(consoleThreads(mapOf("b" to 1), listOf("a", "b"))["a"] == 0)
+    val many = consoleThreads(emptyMap(), (10..19).map { "d$it" })
+    check(many.size == 10 && many.values.all { it in 0..7 } && many.values.take(8).toSet().size == 8)
+
+    check(consoleWhen(0, 10) == "" && consoleWhen(1_000, 2_000) == "刚刚")
+    check(consoleWhen(1, 5 * 60_000L) == "4 分钟前" && consoleWhen(1, 3 * 3_600_000L + 1) == "3 小时前")
+    check(consoleUntil(90 * 60_000L, 1) == "1 小时后" && consoleUntil(5, 10) == "即将")
+    check(folderName("/home/me/demo/") == "demo" && folderName("C:\\code\\demo") == "demo" && folderName("/") == "/")
+
+    // What a device can do.
+    val pc = device("pc", "agent.codex.history.v1", "agent.codex.owned.v1", "agent.claude-code.console", "agent.codex.delegate", "terminal.background.v1")
+    check(agentSources(pc) == listOf("codex" to false, "claude" to false))
+    check(agentSources(device("old", "agent.codex.owned.v1")) == listOf("codex" to true))
+    check(agentSources(pc.copy(state = "offline")).isEmpty() && agentSources(pc.copy(connection = "")).isEmpty())
+    check(agentSources(pc.copy(platform = "android")).isEmpty())
+    check(pc.copy(local = true, connection = "", state = "local").online)
+    check(canStartAgent(pc, "codex") && canStartAgent(pc, "claude"))
+    check(!canStartAgent(device("x", "agent.codex.delegate"), "codex") && !canStartAgent(pc.copy(state = "offline"), "claude"))
+
+    // One state for the list, the title and the filters.
+    val idle = session("1", 10)
+    check(sessionState(idle) == null)
+    check(sessionState(idle.copy(phase = "waiting_input"))!!.waiting)
+    check(sessionState(idle.copy(phase = "working"))!!.busy)
+    check(sessionState(idle.copy(phase = "completed", task = AgentTask("t", "waiting_input")))!!.waiting)
+    check(sessionState(idle.copy(task = AgentTask("t", "error"))) == null)
+    check(sessionState(idle.copy(id = "", task = AgentTask("t", "error")))!!.label == "失败")
+    check(idle.key == "pc/codex/1" && idle.copy(id = "", task = AgentTask("t", "")).key == "pc/codex/task/t")
+
+    // Tasks join their thread; an old finished one waits for its page.
+    val merged = mergeSessions(listOf(session("1", 100), session("2", 50)), listOf(
+        AgentTask("a", "running", "1", time = 100), AgentTask("b", "complete", "1", time = 90),
+        AgentTask("c", "complete", "9", time = 10), AgentTask("d", "running", "", "新任务", "/x", 5)), "pc", true)
+    check(merged.find { it.id == "1" }!!.task!!.id == "a")
+    check(merged.none { it.id == "9" } && merged.any { it.title == "新任务" })
+    check(mergeSessions(emptyList(), listOf(AgentTask("c", "complete", "9", path = "/x/demo", time = 10)), "pc", false).single().title == "demo 里的任务")
+    val copy = session("1", 10, "claude", managed = true)
+    check(preferSession(session("1", 99, "claude"), copy) === copy && preferSession(copy, session("1", 99, "claude")) === copy)
+    check(sessionMatches(idle, "PC", "pc") && sessionMatches(idle, "标题", "x") && !sessionMatches(idle, "没有", "x"))
+    check(dayGroup(100, 50) == "今天" && dayGroup(49, 50) == "昨天" && dayGroup(0, 40 * 86_400_000L) == "更早")
+
+    // History pages overlap by turn number, or by content where there is none.
+    fun rows(vararg text: String) = text.map { AgentMessage("user", it, "k$it") }
+    check(alignHistory(rows("1", "2", "3"), rows("2", "3", "4")) == HistoryAlign(1, 2))
+    check(alignHistory(rows("1", "2"), rows("3")) == null && alignHistory(emptyList(), rows("1")) == null)
+    val grown = alignHistory(listOf(AgentMessage("assistant", "a", "t/0")), listOf(AgentMessage("assistant", "ab", "t/0")))
+    check(grown == HistoryAlign(0, 0))
+    val plain = listOf(AgentMessage("user", "a"), AgentMessage("assistant", "b"))
+    check(alignHistory(plain, plain.drop(1) + AgentMessage("user", "c")) == HistoryAlign(1, 1))
+    check(attachedContext(AgentMessage("user", "<environment_context>\nx\n</environment_context>")) == "environment_context")
+    check(attachedContext(AgentMessage("user", "看 <b>这里</b> 吧")) == null)
+    check(attachedContext(AgentMessage("assistant", "<a>x</a>")) == null)
+
+    check(agentToolName("mcp__wevia__run_command") == "run_command" && agentToolName("Bash") == "运行命令" && agentToolName("") == "使用工具")
+    check(agentPermissions("claude").map { it.native } == listOf("default", "acceptEdits", "plan", "auto"))
+    check(agentPermissions("codex").map { it.native } == listOf("read_only", "user", "auto_review"))
+
+    // A model name always says which version runs.
+    check(modelTitle("Opus", "claude-opus-5-6") == ("Opus 5.6" to ""))
+    check(modelTitle("Sonnet 5", "claude-sonnet-5-20260101").first == "Sonnet 5")
+    check(modelTitle("Opus (1M context)", "claude-opus-5-6[1m]").first == "Opus 5.6 1M")
+    check(modelTitle("", "claude-3-5-haiku-20241022").first == "Haiku 3.5")
+    check(modelTitle("opus", "vendor/big-model") == ("big-model" to "opus"))
+    check(modelTitle("GPT-6.3 Astra") == ("GPT-6.3 Astra" to ""))
+    val models = mergeModels(listOf(AgentModel("default", "Opus 5.6", "claude-opus-5-6"), AgentModel("opus", "Opus 5.6", "claude-opus-5-6"),
+        AgentModel("haiku", "Haiku 5.5", "claude-haiku-5-5")))
+    check(models.size == 2 && models[0].preset && models[0].matches("default") && models[0].matches("claude-opus-5-6"))
+
+    // A retry of the same message reuses its number; another message does not.
+    val receipt = agentReceipt(null, "a") { "1" }
+    check(agentReceipt(receipt, "a") { "2" }.id == "1" && agentReceipt(receipt, "b") { "2" }.id == "2")
+
+    val files = diffFiles(listOf(" M a.txt", "?? new file.txt", "R  after.txt"), """
+diff --git a/a.txt b/a.txt
+index 1..2 100644
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,2 @@
+-old
++new
+ same
+diff --git a/before.txt b/after.txt
+similarity index 90%
+rename from before.txt
+rename to after.txt
+--- a/before.txt
++++ b/after.txt
+@@ -1 +1,2 @@
+ x
++y
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-z
+""".trimStart('\n')).associateBy { it.name }
+    check(files.keys == setOf("a.txt", "new file.txt", "after.txt", "gone.txt")) { files.keys.toString() }
+    check(files["a.txt"]!!.plus == 1 && files["a.txt"]!!.minus == 1 && files["a.txt"]!!.text.startsWith("@@"))
+    check(files["new file.txt"]!!.fresh && files["after.txt"]!!.plus == 1 && files["gone.txt"]!!.minus == 1)
+    println("ConsolePolicyTest: ok")
+}
