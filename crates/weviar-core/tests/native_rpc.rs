@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::Notify, time::timeout};
 use weviar_core::{identity::{MemberRef, NativeAccess, Profile, SigningIdentity},
     ledger::{Change, Instance}, rpc::{self, Dispatcher, ErrorCode, ExecutionState,
-        ReadContext, ReadFuture, ReadOnlyHandler, ReadOnlySnapshot, RpcClient, RpcOperation,
+        CallContext, CallFuture, NodeHandler, ReadOnlySnapshot, RpcClient, RpcOperation,
         RpcRequest, RpcResponse, SnapshotHandler},
     tls::{NativeCredentials, NativeTls, NativeTrust, validate_native_access},
     tunnel::{self, NativeTunnel, RelayChallenge, RelayRoute}};
@@ -212,8 +212,8 @@ async fn retirement_closes_existing_idle_rpc_and_rejects_the_old_identity() {
 }
 
 struct CountingHandler { calls: Arc<AtomicUsize>, started: Arc<Notify>, block: bool }
-impl ReadOnlyHandler for CountingHandler {
-    fn call(&self, context: ReadContext, _: RpcOperation) -> ReadFuture {
+impl NodeHandler for CountingHandler {
+    fn call(&self, context: CallContext, _: RpcOperation) -> CallFuture {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         if self.block { Box::pin(std::future::pending()) }
@@ -221,7 +221,7 @@ impl ReadOnlyHandler for CountingHandler {
     }
 }
 
-async fn raw_request(fixture: &Fixture, handler: Arc<dyn ReadOnlyHandler>, path: &str, body: Vec<u8>) -> RpcResponse {
+async fn raw_request(fixture: &Fixture, handler: Arc<dyn NodeHandler>, path: &str, body: Vec<u8>) -> RpcResponse {
     let trust = fixture.trust();
     let (client, server) = fixture.pair(trust.clone()).await;
     let dispatcher = Arc::new(Dispatcher::new("fixed-account".into(), handler).unwrap());
@@ -242,7 +242,7 @@ async fn raw_request(fixture: &Fixture, handler: Arc<dyn ReadOnlyHandler>, path:
 async fn rpc_rejects_account_injection_arbitrary_routes_deadlines_and_oversized_requests() {
     let fixture = Fixture::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    let handler: Arc<dyn ReadOnlyHandler> = Arc::new(CountingHandler {
+    let handler: Arc<dyn NodeHandler> = Arc::new(CountingHandler {
         calls: calls.clone(), started: Arc::new(Notify::new()), block: false });
     let request = RpcRequest::new("boundaries".into(), RpcOperation::DeviceStatus, Duration::from_secs(10));
     let mut injected = serde_json::to_value(&request).unwrap();

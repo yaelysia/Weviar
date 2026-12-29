@@ -50,6 +50,25 @@ fn shared_deadline_preserves_control_cap_and_data_budget() {
     }
 }
 
+#[tokio::test]
+async fn capability_calls_are_bounded_and_refused_where_no_catalogue_is_served() {
+    let call = |id: &str| RpcRequest::new("call".into(),
+        RpcOperation::CallCapability { id: id.into(), arguments: Map::new() }, Duration::from_secs(3));
+    call("agent.codex.sessions").validate().unwrap();
+    for id in ["", "../manage", "a b", &"x".repeat(129)] {
+        assert_eq!(call(id).validate().unwrap_err().code, ErrorCode::InvalidRequest, "{id}");
+    }
+    let parse = |operation| serde_json::from_value::<RpcOperation>(operation);
+    assert!(parse(json!({"method":"capabilities.call","id":"system.resources.get"})).is_ok());
+    assert!(parse(json!({"method":"capabilities.call","id":"system.resources.get","account":"other"})).is_err());
+    assert!(parse(json!({"method":"capabilities.call","id":"system.resources.get","arguments":[]})).is_err());
+    let context = CallContext { member: MemberRef { endpoint: "a".repeat(64), member: "b".repeat(64),
+        incarnation: "c".repeat(32) }, owner_account: "phone".into() };
+    let error = SnapshotHandler::new(ReadOnlySnapshot::default())
+        .call(context, call("system.resources.get").operation).await.unwrap_err();
+    assert_eq!((error.code, error.execution), (ErrorCode::UnsupportedCapability, ExecutionState::NotStarted));
+}
+
 fn wire(request: &RpcRequest) -> Request<Full<Bytes>> {
     Request::builder().method(Method::POST).uri(RPC_PATH)
         .header("Host", "weviar.native").header("Content-Type", "application/json")
@@ -57,8 +76,8 @@ fn wire(request: &RpcRequest) -> Request<Full<Bytes>> {
 }
 
 struct Counting { calls: Arc<AtomicUsize>, block_second: bool }
-impl ReadOnlyHandler for Counting {
-    fn call(&self, _: ReadContext, _: RpcOperation) -> ReadFuture {
+impl NodeHandler for Counting {
+    fn call(&self, _: CallContext, _: RpcOperation) -> CallFuture {
         let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let block = self.block_second && count == 2;
         Box::pin(async move {

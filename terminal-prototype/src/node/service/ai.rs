@@ -1058,6 +1058,13 @@ pub(super) fn assistant_provider(
     remote::provider(node)
 }
 
+pub(super) fn authorize_console(
+    state: &Path,
+    member: &mesh::MemberRef,
+) -> std::result::Result<(), weviar_core::rpc::RpcError> {
+    remote::authorize(state, member, remote::PhoneAccess::Console).map(|_| ())
+}
+
 fn authorized_phones(node: &Node, settings: &settings::Settings) -> Vec<String> {
     if settings.phones.is_empty() {
         return Vec::new();

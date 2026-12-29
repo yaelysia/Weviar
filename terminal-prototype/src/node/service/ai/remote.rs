@@ -16,7 +16,7 @@ const RECENT_EVENTS: usize = 100;
 const EVENT_TEXT_LIMIT: usize = 32 * 1024;
 const PHONE_RESPONSE_LIMIT: usize = 1024 * 1024;
 
-struct Phone {
+pub(super) struct Phone {
     name: String,
     key: String,
 }
@@ -25,7 +25,19 @@ fn permission(message: &str) -> RpcError {
     RpcError::before(ErrorCode::PermissionDenied, message)
 }
 
-fn authorize(state: &std::path::Path, member: &MemberRef) -> std::result::Result<Phone, RpcError> {
+// Separate grants on this computer. Driving the assistant stays inside its own
+// tool permissions, direct operation reaches everything the local panel can do.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PhoneAccess {
+    Assistant,
+    Console,
+}
+
+pub(super) fn authorize(
+    state: &std::path::Path,
+    member: &MemberRef,
+    access: PhoneAccess,
+) -> std::result::Result<Phone, RpcError> {
     let active = crate::node::mesh::active(state)
         .map_err(|_| permission("无法核验织域成员名册。"))?;
     let profile = active
@@ -33,13 +45,17 @@ fn authorize(state: &std::path::Path, member: &MemberRef) -> std::result::Result
         .find(|profile| MemberRef::from(*profile) == *member)
         .ok_or_else(|| permission("手机不在织域名册内或入域代次已变化。"))?;
     if profile.native_access.is_none() || profile.ssh_access.is_some() {
-        return Err(permission("只有启用原生接入且没有 SSH 账户的手机可以使用中控。"));
+        return Err(permission("只有启用原生接入且没有 SSH 账户的手机可以使用本机。"));
     }
     let settings = settings::Settings::load(&state.join("ai/settings.json"))
-        .map_err(|_| permission("无法核验手机是否获准使用中控。"))?;
+        .map_err(|_| permission("无法核验手机的使用权限。"))?;
     let key = super::delegate::identity(profile);
-    if !settings.phones.iter().any(|value| value == &key) {
-        return Err(permission("此手机尚未获准使用本机中控。"));
+    let (allowed, refusal) = match access {
+        PhoneAccess::Assistant => (&settings.phones, "此手机尚未获准使用本机中控。"),
+        PhoneAccess::Console => (&settings.console_phones, "此手机尚未获准直接操作设备。"),
+    };
+    if !allowed.contains(&key) {
+        return Err(permission(refusal));
     }
     let name = profile.name.trim();
     Ok(Phone {
@@ -681,7 +697,7 @@ fn handle(
     context: AssistantContext,
     operation: AssistantOperation,
 ) -> std::result::Result<Value, RpcError> {
-    let phone = authorize(&node.state, &context.member)?;
+    let phone = authorize(&node.state, &context.member, PhoneAccess::Assistant)?;
     if context.deadline_unix_ms <= weviar_core::clock::unix_ms() {
         return Err(RpcError::before(ErrorCode::DeadlineExceeded, "请求到达时已经过期。"));
     }
@@ -779,7 +795,8 @@ pub(super) fn phone_choices(node: &Node) -> Value {
                     "known": notify.is_some(),
                     "notify": notify,
                     "notice_reason": reasons.get(&key).cloned().unwrap_or(Value::Null),
-                    "allowed": settings.phones.iter().any(|allowed| allowed == &key),
+                    "allowed": settings.phones.contains(&key),
+                    "console": settings.console_phones.contains(&key),
                 })
             })
             .collect(),
@@ -1021,6 +1038,45 @@ mod tests {
         assert!(!super::super::authorized_phones(&fixture.node, &settings).is_empty());
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&local));
         assert_ne!(rows[0]["key"], super::super::delegate::identity(&both));
+    }
+
+    #[test]
+    fn phone_runs_catalogue_operations_only_with_its_own_grant() {
+        use crate::node::service::native::call_capability;
+        let (temp, local, phone, both) = mesh_with_phone();
+        let key = super::super::delegate::identity(&phone);
+        write_settings(temp.path(), vec![key.clone()]);
+        let fixture = open_node(temp);
+        let member = MemberRef::from(&phone);
+        let call = |id: &str, arguments| call_capability(&fixture.node, &member, id, arguments);
+        let grant = |allow: bool| fixture.node
+            .ai_request(&json!({"op":"phones","access":"console","member":key,"allow":allow})).unwrap();
+
+        let refused = call("project.workspace.list", json!({})).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::PermissionDenied, "the assistant grant is not enough");
+        let settings = grant(true);
+        assert_eq!(settings["phone_members"][0]["console"], true);
+
+        let folder = fixture.node.state.join("phone-project");
+        std::fs::create_dir(&folder).unwrap();
+        call("project.workspace.create", json!({"name":"Phone project","path":folder,
+            "request_id":"ab".repeat(16),"local_incarnation":local.incarnation,
+            "device_id":local.endpoint,"member":local.member,"incarnation":local.incarnation})).unwrap();
+        let listed = call("project.workspace.list", json!({})).unwrap();
+        assert!(listed.to_string().contains("Phone project"), "{listed}");
+
+        for (id, arguments, code) in [
+            ("panel.local.mesh-leave", json!({}), ErrorCode::UnsupportedCapability),
+            ("shell.execute", json!({}), ErrorCode::UnsupportedCapability),
+            ("project.workspace.list", json!({"owner_account":"other"}), ErrorCode::InvalidRequest),
+        ] {
+            let error = call(id, arguments).unwrap_err();
+            assert_eq!((error.code, error.execution), (code, weviar_core::rpc::ExecutionState::NotStarted), "{id}");
+        }
+        let desktop = call_capability(&fixture.node, &MemberRef::from(&both), "project.workspace.list", json!({}));
+        assert_eq!(desktop.unwrap_err().code, ErrorCode::PermissionDenied);
+        grant(false);
+        assert_eq!(call("project.workspace.list", json!({})).unwrap_err().code, ErrorCode::PermissionDenied);
     }
 
     #[test]

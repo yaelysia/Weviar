@@ -1,12 +1,13 @@
 //! Native-only members enter the same node, under its fixed process account.
-//! No request is forwarded to the general localhost management API.
+//! A phone allowed in the node's settings can run catalogue operations. They use
+//! the same checks as the local panel and MCP; no localhost URL is forwarded.
 use super::Node;
-use crate::node::{self, mesh};
+use crate::{capabilities, node::{self, mesh}};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{net::TcpStream, path::PathBuf, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
 use weviar_core::{identity::MemberRef,
-    rpc::{self, Dispatcher, ErrorCode, ReadContext, ReadFuture, ReadOnlyHandler, RpcError, RpcOperation},
+    rpc::{self, CallContext, CallFuture, Dispatcher, ErrorCode, NodeHandler, RpcError, RpcOperation},
     tls::{validate_native_access, NativeCredentials, NativeTls, NativeTrust}, tunnel::NativeTunnel};
 
 struct ContextState {
@@ -124,7 +125,7 @@ impl Node {
         let (tls, trust, local) = self.native_context()?;
         ensure!(header.target == local, "原生通道目标身份已变化。");
         ensure!(mesh::member_active(&self.state, &header.source)?, "原生来源已退出织域。");
-        let dispatcher = Arc::new(Dispatcher::new(self.owner.clone(), Arc::new(NodeHandler { node: self.this.clone() }))?);
+        let dispatcher = Arc::new(Dispatcher::new(self.owner.clone(), Arc::new(MemberHandler { node: self.this.clone() }))?);
         dispatcher.set_storage(self.storage_dispatcher(&local)?)?;
         dispatcher.set_assistant(Arc::new(weviar_core::assistant::AssistantDispatcher::new(
             super::ai::assistant_provider(self.this.clone()),
@@ -166,10 +167,28 @@ fn native_probe_result(target: &MemberRef, mut status: Value, elapsed: Duration)
         "message":"","route":"native","elapsed_ms":elapsed.as_millis() as u64,"directory":[]}))
 }
 
-struct NodeHandler { node: Weak<Node> }
+/// Runs one catalogue operation for an allowed phone. The answer keeps the
+/// operation's own JSON. A lost reply from a further device stays unknown.
+pub(super) fn call_capability(node: &Node, member: &MemberRef, id: &str, arguments: Value) -> std::result::Result<Value, RpcError> {
+    super::ai::authorize_console(&node.state, member)?;
+    let operation = capabilities::ai_find(id)
+        .map_err(|message|RpcError::before(ErrorCode::UnsupportedCapability, message))?;
+    operation.validate(&arguments)
+        .map_err(|message|RpcError::before(ErrorCode::InvalidRequest, message))?;
+    super::operations::invoke(node, id, &arguments).map_err(|error| {
+        let message = format!("{error:#}");
+        match error.downcast_ref::<RpcError>() {
+            Some(original) => RpcError { message, ..original.clone() },
+            None if error.is::<node::peers::Lost>() => RpcError::unknown(ErrorCode::ResultUnknown, message),
+            None => RpcError::before(ErrorCode::Internal, message),
+        }
+    })
+}
 
-impl ReadOnlyHandler for NodeHandler {
-    fn call(&self, context: ReadContext, operation: RpcOperation) -> ReadFuture {
+struct MemberHandler { node: Weak<Node> }
+
+impl NodeHandler for MemberHandler {
+    fn call(&self, context: CallContext, operation: RpcOperation) -> CallFuture {
         let node = self.node.clone();
         Box::pin(async move {
             let node = node.upgrade().ok_or_else(||RpcError::before(ErrorCode::ConnectionClosed, "节点已关闭。"))?;
@@ -183,6 +202,9 @@ impl ReadOnlyHandler for NodeHandler {
                 RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. }
                     | RpcOperation::Assistant { .. } =>
                     Err(RpcError::before(ErrorCode::UnsupportedCapability,"该能力由登记的专用平台入口处理。")),
+                RpcOperation::CallCapability { id, arguments } => tokio::task::spawn_blocking(move ||
+                    call_capability(&node, &context.member, &id, Value::Object(arguments))).await
+                    .map_err(|_|RpcError::unknown(ErrorCode::Internal,"能力处理线程异常。"))?,
                 RpcOperation::DeviceStatus => node.local().map(|mut status| {
                     status["member"] = json!(local);
                     status["resources"] = node.resources(false);
@@ -209,6 +231,7 @@ fn capabilities() -> Vec<Value> {
     let mut list = vec![json!({"id":"device.status","description":"读取所属节点基础状态","read_only":true}),
         json!({"id":"capabilities.list","description":"查询原生入口能力","read_only":true}),
         json!({"id":"capabilities.describe","description":"读取原生能力说明","read_only":true}),
+        json!({"id":"capabilities.call","description":"获准的手机执行能力目录操作","read_only":false}),
         json!({"id":"storage.android_release","description":"为手机提供官方正式版或指定 Alpha APK","read_only":true}),
         json!({"id":"storage.roots","description":"读取本机授权存储来源","read_only":true}),
         json!({"id":"storage.list","description":"浏览原生存储对象","read_only":true}),

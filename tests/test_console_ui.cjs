@@ -2395,7 +2395,7 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
     const phone='b'.repeat(64), phoneKey='b'.repeat(96);
     let phoneRevision=0;
     let settings={active:'',profiles:[],revision:'',catalog,members,phones:[],phone_members:[
-        {key:phoneKey,name:'随身机',device:phone,online:true,known:true,notify:false,allowed:false,notice_reason:'系统通知已关闭'},
+        {key:phoneKey,name:'随身机',device:phone,online:true,known:true,notify:false,allowed:false,console:false,notice_reason:'系统通知已关闭'},
         {key:'c'.repeat(96),name:'能力未知机',device:'c'.repeat(64),online:true,known:false,notify:null,allowed:false},
         {key:'d'.repeat(96),name:'离线机',device:'d'.repeat(64),online:false,known:false,notify:null,allowed:false}
     ]};
@@ -2459,9 +2459,10 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
                     phones:settings.phones,phone_members:settings.phone_members};
             }
             if(p.op==='phones') {
-                if (p.member!==phoneKey || typeof p.allow!=='boolean') throw Error('手机授权参数无效');
-                settings=result={...settings,revision:'phones-'+(++phoneRevision),phones:p.allow?[phoneKey]:[],
-                    phone_members:settings.phone_members.map(row=>({...row,allowed:p.allow}))};
+                const field={assistant:'allowed',console:'console'}[p.access];
+                if (p.member!==phoneKey || !field || typeof p.allow!=='boolean') throw Error('手机授权参数无效');
+                settings=result={...settings,revision:'phones-'+(++phoneRevision),
+                    phone_members:settings.phone_members.map(row=>row.key===p.member?{...row,[field]:p.allow}:row)};
             }
         }
         return result;
@@ -2501,14 +2502,14 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
     input('key').value='fixture-key';
     press(config,'获取模型');
     await until(()=>input('model').value==='fixture-v1','没有选中唯一的模型');
-    const phoneRow=()=>config.querySelector('.ai-phone-list .row'), phoneSwitch=()=>config.querySelector('.ai-phone-list .switch');
+    const phoneRow=()=>config.querySelector('.ai-phone-list .row'), phoneSwitch=(access='assistant')=>config.querySelector('.ai-phone-list .switch[data-access='+access+']');
     check(phoneRow()?.textContent.includes('随身机') && phoneRow().textContent.includes('在线') && phoneRow().textContent.includes('手机应用需要更新'),'手机列表缺少在线或通知状态');
     check(phoneRow()?.textContent.includes('系统通知已关闭'),'手机通知失败原因未显示');
     const phoneRows=config.querySelectorAll('.ai-phone-list .row');
     check(phoneRows[1]?.textContent.includes('状态未知') && !phoneRows[1].textContent.includes('手机应用需要更新'),'能力未知的手机被误报为需要更新');
     check(phoneRows[2]?.textContent.includes('离线') && !phoneRows[2].textContent.includes('手机应用需要更新'),'离线且能力未知的手机误报或未显示离线');
     check([...config.querySelectorAll('section h2')].some(h=>h.textContent==='手机'),'缺少手机设置节');
-    check(config.textContent.includes('打开开关后，这台手机可以给中控下指令并确认操作'),'手机授权说明缺失');
+    check(config.textContent.includes('允许手机以本机运行账户查看会话、运行命令'),'手机授权说明缺失');
     const beforeUrl=input('url').value;
     phoneSwitch().click();
     await until(()=>calls.some(c=>c.op==='phones'&&c.member===phoneKey&&c.allow===true),'未能开启手机授权');
@@ -2520,6 +2521,10 @@ async function exerciseAiRuntime({id: $id, shown, press, check, tick, wait, load
     await until(()=>phoneSwitch()?.getAttribute('aria-checked')==='false','手机授权撤销开关没有更新');
     phoneSwitch().click();
     await until(()=>calls.filter(c=>c.op==='phones').length===3 && phoneSwitch()?.getAttribute('aria-checked')==='true','重新开启手机授权失败');
+    phoneSwitch('console').click();
+    await until(()=>phoneSwitch('console')?.getAttribute('aria-checked')==='true','未能允许手机直接操作设备');
+    check(calls.at(-1).access==='console' && phoneSwitch()?.getAttribute('aria-checked')==='true','两项手机权限互相影响');
+    check(config.textContent.includes('已允许这台手机直接操作设备'),'没有显示直接操作的授权结果');
     check(document.documentElement.scrollWidth<=innerWidth,'手机设置横向溢出');
     press(config,'测试连接');
     await until(()=>config.textContent.includes('连接成功'),'连接测试未通过');

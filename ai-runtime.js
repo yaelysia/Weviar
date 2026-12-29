@@ -1183,7 +1183,7 @@ const weviarAiSettings = (() => {
                 row('记住我的偏好', '你保存的内容可跨模型使用。中控记下的内容只在读取、操作和图片权限一致时使用。', btn('查看记忆', () => weviarHome.memory(), 'plain'), toggle('memory', '记住我的偏好')),
                 row('把图片交给模型', '允许粘贴或选择图片，也包括已授权的工具图片和手机截图。每条消息最多两张，需要模型支持图片。', toggle('vision', '把图片交给模型'))),
             make('section', 'sect', create('h2', '手机'),
-                create('p', '打开开关后，这台手机可以给中控下指令并确认操作。授权即时生效，不影响已有会话、待确认操作和等待。', 'sub'),
+                create('p', '「使用中控」允许手机给中控下指令并确认操作。「直接操作设备」允许手机以本机运行账户查看会话、运行命令、管理项目和设备，也包括本机能操作的其他设备。开关立即生效。', 'sub'),
                 make('div', 'ai-roles ai-phone-list'),
                 Object.assign(create('p', '', 'sub ai-phone-note'), {role: 'status'})),
             make('details', 'fold sect', create('summary', '推理设备'), create('p', '可以让其他设备代为调用模型。对方会收到对话内容，用它自己的密钥，允许对方用本机的模型后，对方可以直接使用当前服务，不会收到密钥。若要为本机已有配置选择代推理设备，双方的地址、模型和思考强度须一致。', 'sub'),
@@ -1239,17 +1239,23 @@ const weviarAiSettings = (() => {
             return name + (missing.length ? ' 跟踪还需始终允许「' + missing.join('」「') + '」' : ' 可以跟踪');
         }).join('。') + '。';
     }
+    const PHONE_ACCESS = {assistant: {field: 'allowed', name: '使用中控'}, console: {field: 'console', name: '直接操作设备'}};
     let phoneBusy = false;
     function drawPhones() {
         const list = find('.ai-phone-list'), rows = config.phone_members || [];
         if (!list) return;
         list.replaceChildren(...(rows.length ? rows.map(member => {
-            const label = member.name || '未命名手机', control = make('button', 'switch');
-            control.type = 'button';
-            control.setAttribute('role', 'switch');
-            control.setAttribute('aria-checked', String(Boolean(member.allowed)));
-            control.setAttribute('aria-label', '允许「' + label + '」使用中控');
-            control.addEventListener('click', () => togglePhone(member, control));
+            const label = member.name || '未命名手机';
+            const grants = Object.entries(PHONE_ACCESS).map(([access, item]) => {
+                const control = make('button', 'switch');
+                control.type = 'button';
+                control.dataset.access = access;
+                control.setAttribute('role', 'switch');
+                control.setAttribute('aria-checked', String(Boolean(member[item.field])));
+                control.setAttribute('aria-label', '允许「' + label + '」' + item.name);
+                control.addEventListener('click', () => togglePhone(member, access, control));
+                return make('label', 'line', create('span', item.name, 'sub'), control);
+            });
             const states = [
                 WeviarUI.state(member.online ? '在线' : '离线', member.online ? 'good' : 'none'),
                 member.notify === true ? WeviarUI.state('支持通知', 'good')
@@ -1257,25 +1263,25 @@ const weviarAiSettings = (() => {
                         : member.online ? WeviarUI.state('状态未知', 'none') : null,
                 member.notice_reason ? WeviarUI.state(member.notice_reason, 'warn') : null,
             ].filter(Boolean);
-            return make('div', 'row', make('div', 'grow', WeviarUI.dev(member.device, label)), ...states, control);
+            return make('div', 'row', make('div', 'grow', WeviarUI.dev(member.device, label)), ...states, ...grants);
         }) : [create('p', '没有可授权的手机。先在「织域成员」里加入启用原生接入的手机。', 'sub')]));
     }
-    async function togglePhone(member, control) {
+    async function togglePhone(member, access, control) {
         if (phoneBusy || form.hasAttribute('inert')) return;
         phoneBusy = true;
-        const status = find('.ai-phone-note'), allow = !member.allowed;
+        const item = PHONE_ACCESS[access], status = find('.ai-phone-note'), allow = !member[item.field];
         control.disabled = true;
         status.classList.remove('near');
-        status.textContent = allow ? '正在允许这台手机…' : '正在撤销这台手机…';
+        status.textContent = (allow ? '正在允许这台手机' : '正在撤销这台手机') + item.name + '…';
         try {
-            const data = await weviarHome.request('phones', {member: member.key, allow});
+            const data = await weviarHome.request('phones', {member: member.key, access, allow});
             config = {...config, ...data, phone_members: data.phone_members || [], phones: data.phones || []};
             weviarHome.apply(data, false);
             drawPhones();
-            status.textContent = allow ? '已允许这台手机使用中控。' : '已撤销这台手机的中控权限。';
+            status.textContent = (allow ? '已允许这台手机' : '已撤销这台手机') + item.name + '。';
         } catch (error) {
             control.disabled = false;
-            control.setAttribute('aria-checked', String(member.allowed));
+            control.setAttribute('aria-checked', String(Boolean(member[item.field])));
             status.textContent = error.message;
             status.classList.add('near');
         } finally { phoneBusy = false; }

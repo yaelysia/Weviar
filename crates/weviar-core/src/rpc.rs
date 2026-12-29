@@ -1,7 +1,9 @@
 //! Bounded HTTP/1 control RPC on member-authenticated streams.
 //! Registered storage/content operations share the same authenticated dispatcher.
-//! There is no URL proxy, account selector,
-//! shell operation, automatic reconnect, or replay of an uncertain request.
+//! `capabilities.call` names one operation of the serving node's catalogue. The
+//! node checks the calling member's grant and runs it under its own account.
+//! There is no URL proxy, account selector, automatic reconnect, or replay of an
+//! uncertain request.
 use crate::clock::bounded_ms as unix_ms;
 use crate::{content::ContentOperation, identity::MemberRef,
     android_control::{AndroidOperation, AndroidControlContext, AndroidControlDispatcher},
@@ -14,7 +16,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, client::conn::http1::SendRequest, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{convert::Infallible, future::Future, io::{self, Write}, pin::Pin,
     sync::{Arc, RwLock}, time::Duration};
 use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::{timeout, timeout_at, Instant}};
@@ -38,6 +40,8 @@ pub enum RpcOperation {
     ListCapabilities { #[serde(default)] query: Option<String> },
     #[serde(rename = "capabilities.describe")]
     DescribeCapability { id: String },
+    #[serde(rename = "capabilities.call")]
+    CallCapability { id: String, #[serde(default)] arguments: Map<String, Value> },
     #[serde(rename = "storage")]
     Storage { operation: StorageOperation },
     #[serde(rename = "content")]
@@ -85,7 +89,7 @@ impl RpcRequest {
                 if query.len() > 256 || query.chars().any(char::is_control) => {
                 return Err(RpcError::before(ErrorCode::InvalidRequest, "能力查询条件无效。"));
             }
-            RpcOperation::DescribeCapability { id }
+            RpcOperation::DescribeCapability { id } | RpcOperation::CallCapability { id, .. }
                 if id.is_empty() || id.len() > 128 || !id.bytes().all(|b|
                     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) => {
                 return Err(RpcError::before(ErrorCode::InvalidRequest, "能力标识无效。"));
@@ -183,17 +187,17 @@ impl RpcResponse {
 }
 
 #[derive(Clone, Debug)]
-pub struct ReadContext {
+pub struct CallContext {
     pub member: MemberRef,
     pub owner_account: String,
 }
 
-pub type ReadFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send + 'static>>;
+pub type CallFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send + 'static>>;
 
-/// The original platform sampling interface stays read-only. Storage/content
-/// are dispatched through the separately registered StorageProvider.
-pub trait ReadOnlyHandler: Send + Sync + 'static {
-    fn call(&self, context: ReadContext, operation: RpcOperation) -> ReadFuture;
+/// Node status, discovery and catalogue calls. Storage, content, Android control
+/// and the assistant use their separately registered providers.
+pub trait NodeHandler: Send + Sync + 'static {
+    fn call(&self, context: CallContext, operation: RpcOperation) -> CallFuture;
 }
 
 /// Small adapter for FFI/platform sampling. Updating this local snapshot does
@@ -241,8 +245,8 @@ impl SnapshotHandler {
     }
 }
 
-impl ReadOnlyHandler for SnapshotHandler {
-    fn call(&self, _: ReadContext, operation: RpcOperation) -> ReadFuture {
+impl NodeHandler for SnapshotHandler {
+    fn call(&self, _: CallContext, operation: RpcOperation) -> CallFuture {
         let snapshot = self.snapshot.read().map(|v| v.clone())
             .map_err(|_| RpcError::before(ErrorCode::Internal, "本机状态快照不可用。"));
         Box::pin(async move {
@@ -262,6 +266,8 @@ impl ReadOnlyHandler for SnapshotHandler {
                 RpcOperation::DescribeCapability { id } => snapshot.capabilities.into_iter()
                     .find(|value| value.get("id").and_then(Value::as_str) == Some(id.as_str()))
                     .ok_or_else(|| RpcError::before(ErrorCode::UnsupportedCapability, "该能力未登记。")),
+                RpcOperation::CallCapability { .. } =>
+                    Err(RpcError::before(ErrorCode::UnsupportedCapability, "此设备不提供能力目录调用。")),
                 RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. }
                     | RpcOperation::Assistant { .. } =>
                     Err(RpcError::before(ErrorCode::UnsupportedCapability, "存储能力未登记。")),
@@ -272,14 +278,14 @@ impl ReadOnlyHandler for SnapshotHandler {
 
 pub struct Dispatcher {
     owner_account: String,
-    handler: Arc<dyn ReadOnlyHandler>,
+    handler: Arc<dyn NodeHandler>,
     storage: RwLock<Option<Arc<StorageDispatcher>>>,
     android_control: RwLock<Option<Arc<AndroidControlDispatcher>>>,
     assistant: RwLock<Option<Arc<AssistantDispatcher>>>,
 }
 
 impl Dispatcher {
-    pub fn new(owner_account: String, handler: Arc<dyn ReadOnlyHandler>) -> Result<Self> {
+    pub fn new(owner_account: String, handler: Arc<dyn NodeHandler>) -> Result<Self> {
         ensure!(!owner_account.is_empty() && owner_account.len() <= 256
             && !owner_account.chars().any(char::is_control), "缺少本机执行账户。");
         Ok(Self { owner_account, handler, storage: RwLock::new(None), android_control: RwLock::new(None), assistant: RwLock::new(None) })
@@ -324,7 +330,7 @@ impl Dispatcher {
             return failure(RpcError::before(ErrorCode::MemberRevoked, "调用成员已撤权。"));
         }
         let budget = match request.validate() { Ok(budget) => budget, Err(error) => return failure(error) };
-        let context = ReadContext { member: session.peer().clone(), owner_account: self.owner_account.clone() };
+        let context = CallContext { member: session.peer().clone(), owner_account: self.owner_account.clone() };
         let storage_context = StorageContext { member: context.member.clone(),
             owner_account: context.owner_account.clone(), request_id: request.request_id.clone(),
             deadline_unix_ms: request.deadline_unix_ms };

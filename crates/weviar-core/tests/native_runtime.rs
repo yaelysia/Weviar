@@ -357,6 +357,47 @@ fn android_close_reaches_peer_while_input_or_inspect_waits_on_another_stream() {
     left.stop().unwrap();right.stop().unwrap();
 }
 
+#[test]
+fn capability_call_does_not_queue_behind_a_slow_answer() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use weviar_core::assistant::{AssistantContext, AssistantFuture, AssistantOperation, AssistantProvider};
+    struct Slow { started: Mutex<mpsc::Sender<()>>, release: Arc<tokio::sync::Notify> }
+    impl AssistantProvider for Slow {
+        fn call(&self, _: AssistantContext, _: AssistantOperation) -> AssistantFuture {
+            self.started.lock().unwrap().send(()).unwrap();
+            let release = self.release.clone();
+            Box::pin(async move { release.notified().await; Ok(json!({"done":true})) })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right, target) = direct_pair(&dir);
+    let (tx, started) = mpsc::channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    right.set_assistant_provider(Arc::new(Slow { started: Mutex::new(tx), release: release.clone() })).unwrap();
+    assert_direct_status(&call(&left, &target, "warm"), &target.member);
+    let send = |node: &NativeNode, id: &str, operation| -> Value {
+        let request = RpcRequest::new(id.into(), operation, Duration::from_secs(5));
+        serde_json::from_str(&node.call(&serde_json::to_string(&target).unwrap(),
+            &serde_json::to_string(&request).unwrap()).unwrap()).unwrap()
+    };
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| send(&left, "slow", RpcOperation::Assistant { operation: AssistantOperation::Status {} }));
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        let answered = send(&left, "act", RpcOperation::CallCapability {
+            id: "system.resources.get".into(), arguments: Default::default() });
+        release.notify_one();
+        // The peer answered while the first request was still open.
+        assert_eq!(answered["response"]["error"]["code"], "unsupported_capability", "{answered}");
+        assert_eq!(waiting.join().unwrap()["response"]["result"]["done"], true);
+    });
+    // The shared connection survives and serves the next call.
+    let after = send(&left, "after", RpcOperation::DeviceStatus);
+    assert!(after["transport"]["attempt"]["steps"].as_array().unwrap().iter()
+        .any(|step| step["phase"] == "rpc_reused"), "{after}");
+    left.stop().unwrap();
+    right.stop().unwrap();
+}
+
 fn direct_pair(dir: &tempfile::TempDir) -> (std::sync::Arc<NativeNode>, std::sync::Arc<NativeNode>, CallTarget) {
     let state = dir.path().join("sender");
     let left = NativeNode::open(state.to_str().unwrap(), "sender").unwrap();
