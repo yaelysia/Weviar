@@ -537,9 +537,20 @@ pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Resul
     find(id)?.execute(host, args)
 }
 
-// The panel can only use these fixed Claude routes. Reuse the MCP contract
-// for project/session identity. cc-messages is the existing console's tail reader.
+// The panel and approved phones share these fixed Claude routes and their
+// trimmed results. An operation outside this list has no session view.
+const PANEL_CLAUDE: &[&str] = &["agent.claude.projects","agent.claude.sessions","agent.claude.state",
+    "agent.claude.messages","agent.claude.live","agent.claude.tool","agent.claude.options","agent.claude.limits",
+    "agent.claude.register_project","agent.claude.create","agent.claude.resume","agent.claude.send","agent.claude.attach",
+    "agent.claude.configure","agent.claude.interrupt","agent.claude.respond","agent.claude.rename","agent.claude.fork",
+    "agent.claude.stop","agent.claude.extensions","agent.claude.mcp_reconnect"];
+
+pub(crate) fn is_panel_claude(id: &str) -> bool { PANEL_CLAUDE.contains(&id) }
+
+// Reuse the MCP contract for project/session identity. cc-messages is the
+// existing console's tail reader.
 pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String> {
+    if !is_panel_claude(id) { return Err("未知 Claude Code 操作".into()); }
     // The panel can neither select a URL nor forward arbitrary CLI controls.
     let extra = match id {
         "agent.claude.options" => Some(("POST","/api/agent-options")),
@@ -587,13 +598,6 @@ pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String
         return Ok(json!({"method":method,"path":path}));
     }
     let chat = id == "agent.claude.messages";
-    if !chat && !matches!(id, "agent.claude.projects" | "agent.claude.sessions" |
-        "agent.claude.state" | "agent.claude.register_project" | "agent.claude.create" |
-        "agent.claude.resume" | "agent.claude.send" | "agent.claude.interrupt" | "agent.claude.respond" |
-        "agent.claude.rename" | "agent.claude.fork" | "agent.claude.stop" |
-        "agent.claude.extensions" | "agent.claude.mcp_reconnect") {
-        return Err("未知 Claude Code 操作".into());
-    }
     let op = find(if chat { "agent.claude.state" } else { id })?;
     if chat {
         let mut schema = op.schema.clone();

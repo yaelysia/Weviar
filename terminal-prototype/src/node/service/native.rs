@@ -171,11 +171,21 @@ fn native_probe_result(target: &MemberRef, mut status: Value, elapsed: Duration)
 /// operation's own JSON. A lost reply from a further device stays unknown.
 pub(super) fn call_capability(node: &Node, member: &MemberRef, id: &str, arguments: Value) -> std::result::Result<Value, RpcError> {
     super::ai::authorize_console(&node.state, member)?;
-    let operation = capabilities::ai_find(id)
-        .map_err(|message|RpcError::before(ErrorCode::UnsupportedCapability, message))?;
-    operation.validate(&arguments)
-        .map_err(|message|RpcError::before(ErrorCode::InvalidRequest, message))?;
-    super::operations::invoke(node, id, &arguments).map_err(|error| {
+    let invalid = |message: String| RpcError::before(ErrorCode::InvalidRequest, message);
+    // Session pages use the panel's trimmed and incremental views. The raw
+    // catalogue result for the same session is too large to poll from a phone.
+    let result = if super::operations::is_session_route(id) {
+        if capabilities::is_panel_claude(id) {
+            capabilities::panel_claude_action(id, &arguments).map_err(invalid)?;
+        }
+        super::operations::session_route(node, id, &arguments)
+    } else {
+        let operation = capabilities::ai_find(id)
+            .map_err(|message|RpcError::before(ErrorCode::UnsupportedCapability, message))?;
+        operation.validate(&arguments).map_err(invalid)?;
+        super::operations::invoke(node, id, &arguments)
+    };
+    result.map_err(|error| {
         let message = format!("{error:#}");
         match error.downcast_ref::<RpcError>() {
             Some(original) => RpcError { message, ..original.clone() },

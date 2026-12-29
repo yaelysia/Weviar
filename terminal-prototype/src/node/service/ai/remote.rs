@@ -1065,8 +1065,14 @@ mod tests {
         let listed = call("project.workspace.list", json!({})).unwrap();
         assert!(listed.to_string().contains("Phone project"), "{listed}");
 
+        // Session pages also reach the panel's own reads, never its local controls.
+        let workspace = call("agent.workspace.view", json!({"device":"local","workspace":folder,"view":"summary"})).unwrap();
+        assert_eq!((&workspace["git"], &workspace["device"]), (&json!(false), &json!(local.endpoint)), "{workspace}");
+
         for (id, arguments, code) in [
             ("panel.local.mesh-leave", json!({}), ErrorCode::UnsupportedCapability),
+            ("agent.claude.live", json!({"device":"local","id":"project"}), ErrorCode::InvalidRequest),
+            ("agent.codex.task_delete", json!({"device":"local"}), ErrorCode::UnsupportedCapability),
             ("shell.execute", json!({}), ErrorCode::UnsupportedCapability),
             ("project.workspace.list", json!({"owner_account":"other"}), ErrorCode::InvalidRequest),
         ] {

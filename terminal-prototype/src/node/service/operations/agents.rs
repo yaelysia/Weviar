@@ -19,6 +19,29 @@ pub(in crate::node::service) fn panel_claude(node: &Node, id: &str, args: &Value
     Ok(page)
 }
 
+/// Session reads and replies the panel sends straight to the owner node. They
+/// are not catalogue operations, so an approved phone gets exactly this list.
+const SESSION_ROUTES: &[(&str, &str, bool)] = &[
+    ("agent.codex.task_progress", "codex-task-progress", false),
+    ("agent.codex.task_input", "codex-task-input", true),
+    ("agent.codex.task_input_status", "codex-task-input-status", false),
+    ("agent.workspace.view", "agent-workspace", false),
+];
+
+pub(in crate::node::service) fn is_session_route(id: &str) -> bool {
+    crate::capabilities::is_panel_claude(id) || SESSION_ROUTES.iter().any(|route| route.0 == id)
+}
+
+pub(in crate::node::service) fn session_route(node: &Node, id: &str, args: &Value) -> Result<Value> {
+    let Some((_, operation, write)) = SESSION_ROUTES.iter().find(|route| route.0 == id) else {
+        return panel_claude(node, id, args);
+    };
+    let target = select(node, args, "device", *write)?;
+    let mut result = target.management(node, operation, &payload(args))?;
+    target.stamp(&mut result);
+    Ok(result)
+}
+
 // Do not copy component configuration, tool payloads or inline media into
 // the device panel's short-lived conversation cache.
 fn claude_page(id:&str, mut data:Value) -> Value {
