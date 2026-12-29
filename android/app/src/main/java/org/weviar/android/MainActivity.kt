@@ -453,11 +453,11 @@ class MainActivity : ConsoleActivity() {
             DeviceLine(member.endpoint, member.name, DeviceState("未确认", "muted"),
                 if (!ConsoleHub.ready) "" else "${ConsoleHub.entryName} 还没有列出它")
         }
-        memberList.redraw(lines) {
+        memberList.redraw(lines to entryBox.visibility) {
             addView(ui.card(4).apply {
                 addView(ui.actionRow("本机", "这部手机的电量、内存和存储", "phone") { showLocalDetails() }.view)
                 lines.forEach { addView(ui.divider()); addView(deviceLine(it)) }
-            })
+            }, fill(if (entryBox.visibility == View.VISIBLE) ui.dp(12) else 0))
         }
     }
 

@@ -21,6 +21,9 @@ fun main() {
     check(consoleWriteUnknown("result_unknown", "unknown"))
     check(consoleWriteUnknown("connection_closed", ""))
 
+    check(consoleRetry("connection_closed", "not_started") && !consoleRetry("connection_closed", "unknown"))
+    check(!consoleRetry("connection_closed", "") && !consoleRetry("permission_denied", "not_started") && !consoleRetry("", ""))
+
     // Device colours stay with their device.
     val first = consoleThreads(emptyMap(), listOf("b", "a", ""))
     check(first == mapOf("a" to 0, "b" to 1))
@@ -125,5 +128,6 @@ deleted file mode 100644
     check(files.keys == setOf("a.txt", "new file.txt", "after.txt", "gone.txt")) { files.keys.toString() }
     check(files["a.txt"]!!.plus == 1 && files["a.txt"]!!.minus == 1 && files["a.txt"]!!.text.startsWith("@@"))
     check(files["new file.txt"]!!.fresh && files["after.txt"]!!.plus == 1 && files["gone.txt"]!!.minus == 1)
+    check(taskFailure("") == "Codex 没有完成这个任务。" && taskFailure("\n \u001b[31mbad key\u001b[0m\nmore") == "Codex 没有完成这个任务：bad key")
     println("ConsolePolicyTest: ok")
 }

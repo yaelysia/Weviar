@@ -362,7 +362,7 @@ class SessionActivity : ConsoleActivity() {
         addView(ui.text(name, 13f).apply { layoutParams = wrap() })
         addView(ui.note(tool.text("detail")).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, grow(ui.dp(8)))
         addView(ui.text(state.label, 12f, if (state.tone == "danger") ui.colors.danger else ui.colors.secondary), wrap(ui.dp(8)))
-        contentDescription = "$name，${tool.text("detail")}，${state.label}"
+        contentDescription = listOf(name, tool.text("detail"), state.label).filter { it.isNotEmpty() }.joinToString("，")
         if (talk.claude) { isFocusable = true; setOnClickListener { openTool(tool, talk) } }
         else if (tool.text("detail").isNotEmpty()) setOnClickListener { ui.sheet(name, ui.code(tool.text("detail"))) }
     }
@@ -384,8 +384,8 @@ class SessionActivity : ConsoleActivity() {
     }
 
     private fun compare(before: String, after: String): String =
-        ((if (before.isEmpty()) emptyList() else before.split('\n').map { "-$it" }) +
-            (if (after.isEmpty()) emptyList() else after.split('\n').map { "+$it" })).joinToString("\n")
+        ((if (before.isEmpty()) emptyList() else before.removeSuffix("\n").split('\n').map { "-$it" }) +
+            (if (after.isEmpty()) emptyList() else after.removeSuffix("\n").split('\n').map { "+$it" })).joinToString("\n")
 
     /* ---- 等你确认 ---- */
 
@@ -448,7 +448,7 @@ class SessionActivity : ConsoleActivity() {
         }
         val subject = listOf("command", "file_path", "url", "path").map { input.text(it) }.firstOrNull { it.isNotEmpty() }.orEmpty()
         return askCard("Claude Code 想${agentToolName(name)}") {
-            if (subject.isNotEmpty()) addView(ui.code(subject), fill(ui.dp(8)))
+            if (subject.isNotEmpty()) addView(ui.code(subject, wrap = true), fill(ui.dp(8)))
             val change = compare(input.text("old_string"), input.text("new_string").ifEmpty { input.text("content") })
             if (change.isNotEmpty()) addView(ui.diff(change), fill(ui.dp(8)))
             if (input.text("description").isNotEmpty()) addView(ui.note(input.text("description")), fill(ui.dp(8)))
@@ -490,7 +490,7 @@ class SessionActivity : ConsoleActivity() {
         val labels = questions.firstOrNull().rows("options").map { it.text("label") }.ifEmpty { listOf("允许本次", "拒绝") }
         val key = questions.firstOrNull()?.text("id").orEmpty().ifEmpty { "decision" }
         return askCard(if (command.isNotEmpty()) "Codex 想运行命令" else if (change.isNotEmpty()) "Codex 想修改文件" else "Codex 需要你批准") {
-            if (command.isNotEmpty()) addView(ui.code(command), fill(ui.dp(8)))
+            if (command.isNotEmpty()) addView(ui.code(command, wrap = true), fill(ui.dp(8)))
             if (change.isNotEmpty()) addView(ui.diff(change), fill(ui.dp(8)))
             if (info.text("reason").isNotEmpty()) addView(ui.note(info.text("reason")), fill(ui.dp(8)))
             if (info.text("cwd").isNotEmpty()) addView(ui.note("目录 ${info.text("cwd")}"), fill(ui.dp(4)))

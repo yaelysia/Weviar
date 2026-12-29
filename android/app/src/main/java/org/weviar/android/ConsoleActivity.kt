@@ -140,17 +140,19 @@ abstract class ConsoleActivity : Activity() {
         val stamp = listOf(entry, status, ConsoleHub.computers.size)
         box.redraw(stamp) {
             if (entry == null) {
-                addView(ui.card(14).apply {
-                    addView(ui.actionRow("选择电脑", "手机通过一台电脑查看和操作其他设备", "computer") { chooseEntry() }.view)
-                    if (ConsoleHub.computers.isEmpty()) addView(ui.note("加入织域后，可以在这里选择已允许这部手机的电脑。"), fill(ui.dp(6)))
+                addView(ui.card(4).apply {
+                    addView(ui.actionRow("选择电脑", if (ConsoleHub.computers.isEmpty()) "加入织域后，可以选择已允许这部手机的电脑"
+                        else "手机通过一台电脑查看和操作其他设备", "computer") { chooseEntry() }.view)
                 }, fill(ui.dp(4)))
                 return@redraw
             }
             if (status.state == ConsoleState.Ready) return@redraw
-            addView(ui.card(14).apply {
+            addView(ui.card(4).apply {
                 addView(ui.actionRow(entry.name, consoleStateShort(status.state), "computer") { chooseEntry() }.view)
                 addView(ui.note(consoleStateText(status.state, entry.name, status.message),
-                    if (status.state == ConsoleState.Unknown) "muted" else "warning"), fill(ui.dp(6)))
+                    if (status.state == ConsoleState.Unknown) "muted" else "warning").apply {
+                    setPadding(ui.dp(14), 0, ui.dp(14), ui.dp(14))
+                })
             }, fill(ui.dp(4)))
         }
         box.visibility = if (box.childCount == 0) View.GONE else View.VISIBLE

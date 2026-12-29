@@ -38,7 +38,8 @@ internal class UiIcon(private val name: String, color: Int) : Drawable() {
             "camera" -> { rect(2f, 6f, 22f, 20f); circle(12f, 13f, 4f); line(8f, 6f, 10f, 3f, 14f, 3f, 16f, 6f) }
             "audio" -> { line(9f, 17f, 9f, 6f, 20f, 3f, 20f, 15f); circle(6f, 17f, 3f); circle(17f, 15f, 3f) }
             "text" -> { line(4f, 8f, 4f, 5f, 20f, 5f, 20f, 8f); line(12f, 5f, 12f, 20f); line(8f, 20f, 16f, 20f) }
-            "tasks", "exchange" -> { line(3f, 7f, 20f, 7f, 16f, 3f); line(21f, 17f, 4f, 17f, 8f, 21f) }
+            "tasks" -> { for (y in listOf(6f, 12f, 18f)) { circle(4.5f, y, 1.2f); line(9f, y, if (y == 18f) 15f else 20f, y) } }
+            "exchange" -> { line(3f, 7f, 20f, 7f, 16f, 3f); line(21f, 17f, 4f, 17f, 8f, 21f) }
             "settings" -> { line(4f, 6f, 20f, 6f); line(4f, 12f, 20f, 12f); line(4f, 18f, 20f, 18f); rect(7f, 3f, 10f, 9f, 1f); rect(14f, 9f, 17f, 15f, 1f); rect(7f, 15f, 10f, 21f, 1f) }
             "refresh" -> { canvas.drawArc(RectF(4f, 4f, 20f, 20f), 35f, 285f, false, ink); line(15f, 3f, 20f, 3f, 20f, 8f) }
             "back" -> { line(20f, 12f, 4f, 12f, 10f, 6f); line(4f, 12f, 10f, 18f) }

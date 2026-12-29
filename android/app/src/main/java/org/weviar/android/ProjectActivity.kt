@@ -79,7 +79,7 @@ class ProjectActivity : ConsoleActivity() {
                                 row.text("path"), parseTime(row.text("updated_at").ifEmpty { row.text("created_at") }), row.text("phase"),
                                 true, row.text("native_project_id"), row.text("path"))
                         }
-                    } else failed[key] = "${device.name} 的 ${agentName(agent)}"
+                    } else failed[key] = "${device.name} 的 ${agentName(agent)}：${reply.message}"
                     draw()
                 }
             }
@@ -121,7 +121,7 @@ class ProjectActivity : ConsoleActivity() {
                 }
             }) else if (reading.isNotEmpty()) addView(ui.note("正在读取…"))
             else if (failed.isEmpty()) addView(ui.note("还没有会话。点一个目录可以在里面新建。"))
-            if (failed.isNotEmpty()) addView(ui.note("没有读到 ${failed.values.joinToString("、")}。", "warning"), fill(ui.dp(10)))
+            if (failed.isNotEmpty()) addView(ui.note("没有读到下面这些会话，过一会儿会再读一次。\n${failed.values.joinToString("\n")}", "warning"), fill(ui.dp(10)))
             if (blocked.isNotEmpty()) addView(ui.note("${blocked.joinToString("、") { it.name }} 的织域版本较旧，不能按项目列出会话。可以在「会话」页按目录查看。"), fill(ui.dp(10)))
         }
     }

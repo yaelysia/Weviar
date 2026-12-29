@@ -112,14 +112,19 @@ internal fun UiKit.field(hint: String, value: String = "", lines: Int = 1, secre
         })
     }
 
-/** Commands, paths and diffs scroll sideways so a long line stays readable. */
-internal fun UiKit.code(value: CharSequence, maxLines: Int = 0): View {
+/** Commands, paths and diffs scroll sideways so a long line stays readable. What asks for approval wraps. */
+internal fun UiKit.code(value: CharSequence, maxLines: Int = 0, wrap: Boolean = false): View {
     val body = text("", 12.5f, colors.text).apply {
         text = value
         typeface = Typeface.MONOSPACE
         setTextIsSelectable(true)
         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         if (maxLines > 0) this.maxLines = maxLines
+    }
+    if (wrap) return body.apply {
+        background = rounded(this@code.colors.background, 10, this@code.colors.line)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        layoutParams = fill()
     }
     return HorizontalScrollView(activity).apply {
         isHorizontalScrollBarEnabled = false

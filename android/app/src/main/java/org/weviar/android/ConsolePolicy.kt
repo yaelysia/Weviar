@@ -59,6 +59,10 @@ internal fun consoleStateShort(state: ConsoleState): String = when (state) {
 internal fun consoleWriteUnknown(code: String, execution: String): Boolean =
     code.isNotEmpty() && execution != "not_started"
 
+/** Only when it is certain that the computer never received the request. */
+internal fun consoleRetry(code: String, execution: String): Boolean =
+    execution == "not_started" && code == "connection_closed"
+
 /** Existing assignments never move; a new device takes the first free of eight colours. */
 internal fun consoleThreads(assigned: Map<String, Int>, ids: Collection<String>): Map<String, Int> {
     val out = LinkedHashMap(assigned)
@@ -383,4 +387,10 @@ internal fun diffFiles(entries: List<String>, diff: String): List<DiffFile> {
             plus = body.count { it.startsWith("+") }, minus = body.count { it.startsWith("-") })
     }
     return out.values.toList()
+}
+
+/** Why a Codex task failed, in one line. The program prints colours and timestamps for terminals. */
+internal fun taskFailure(raw: String): String {
+    val reason = raw.replace(Regex("\u001b\\[[0-9;]*[A-Za-z]"), "").lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+    return if (reason.isEmpty()) "Codex 没有完成这个任务。" else "Codex 没有完成这个任务：${reason.take(300)}"
 }

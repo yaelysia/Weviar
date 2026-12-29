@@ -34,7 +34,8 @@ class DeviceActivity : ConsoleActivity() {
         entryBox = ui.column()
         tabs = ui.column()
         content = ui.column()
-        screen.body.addView(tabs)
+        // The tabs stay in reach while a long page scrolls.
+        screen.root.addView(tabs.apply { setPadding(ui.dp(20), 0, ui.dp(20), ui.dp(8)) }, 1)
         screen.body.addView(entryBox, fill(ui.dp(8)))
         screen.body.addView(content, fill(ui.dp(4)))
         AndroidNavigation.setDetailContent(this, screen.root)

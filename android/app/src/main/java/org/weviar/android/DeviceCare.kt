@@ -259,16 +259,21 @@ internal class CarePanel(page: DeviceActivity) : DevicePanel(page) {
 /** A part of the maintenance tab in its own sheet. It reads when opened and again while open. */
 internal abstract class CareSheet(protected val page: DeviceActivity, private val title: String) {
     protected val ui = page.ui
+    /** Fields live outside the part that is rebuilt, so a refresh does not take away what is being typed. */
+    protected val head = ui.column()
     protected val body = ui.column()
+    protected val foot = ui.column()
     private var dialog: Dialog? = null
     protected val shown: Boolean get() = dialog?.isShowing == true
     protected var data: JSONObject? = null
     protected var error = ""
     private var reading = false
+    private var ticket = 0
     private var at = 0L
 
     fun open(closed: () -> Unit) {
-        dialog = ui.sheet(title, body).apply { setOnDismissListener { closed() } }
+        val content = ui.column().apply { listOf(head, body, foot).forEach { addView(it) } }
+        dialog = ui.sheet(title, content).apply { setOnDismissListener { closed() } }
         draw()
         load()
     }
@@ -278,13 +283,16 @@ internal abstract class CareSheet(protected val page: DeviceActivity, private va
     protected open val every: Long get() = 0
     protected abstract fun LinearLayout.build(value: JSONObject)
 
-    fun tick() { if (shown && every > 0 && System.currentTimeMillis() - at > every) load() }
+    fun tick() { if (shown && !reading && every > 0 && System.currentTimeMillis() - at > every) load() }
 
+    /** A new request replaces the one under way, for example another search. */
     protected fun load(done: () -> Unit = {}) {
         val target = page.device
-        if (reading || target == null || !page.usable) { if (!page.usable) error = "设备恢复连接后再读取。"; draw(); return }
+        if (target == null || !page.usable) { error = "设备恢复连接后再读取。"; draw(); return }
         reading = true
+        val mine = ++ticket
         page.call(operation, target.args(*arguments())) { reply ->
+            if (mine != ticket) return@call
             reading = false
             at = System.currentTimeMillis()
             if (!shown) return@call
@@ -370,17 +378,22 @@ internal class ConnectionSheet(page: DeviceActivity) : CareSheet(page, "连接")
 
 internal class ProcessSheet(page: DeviceActivity) : CareSheet(page, "进程") {
     override val operation = "system.process.list"
-    override val every = 6_000L
+    /** The first answer only starts a sample. */
+    private val sampling: Boolean get() = data?.optBoolean("refreshing") == true && data.rows("processes").isEmpty()
+    override val every: Long get() = if (sampling) 1_000 else 6_000
     private var query = ""
-    private val search = ui.field("名称或编号", "") { query = it.trim() }
-    override fun arguments() = arrayOf<Pair<String, Any?>>("query" to query, "refresh" to true)
+    private var asked = ""
+    override fun arguments() = arrayOf<Pair<String, Any?>>("query" to asked, "refresh" to true)
+
+    init {
+        head.addView(ui.row().apply {
+            addView(ui.field("名称或编号", "") { query = it.trim() }, grow())
+            addView(ui.button("搜索") { asked = query; load() }, wrap(ui.dp(8)))
+        })
+    }
 
     override fun LinearLayout.build(value: JSONObject) {
-        (search.parent as? LinearLayout)?.removeView(search)
-        addView(ui.row().apply {
-            addView(search, grow())
-            addView(ui.button("搜索") { load() }, wrap(ui.dp(8)))
-        })
+        if (sampling && asked.isEmpty()) { addView(ui.note("正在读取进程…"), fill(ui.dp(10))); return }
         val rows = value.rows("processes")
         val total = value.optInt("total", rows.size)
         addView(ui.note(if (rows.size < total) "共 $total 个，显示前 ${rows.size} 个。可以搜索名称缩小范围。" else "共 $total 个"), fill(ui.dp(10)))
@@ -395,7 +408,7 @@ internal class ProcessSheet(page: DeviceActivity) : CareSheet(page, "进程") {
                 }
             })).view)
         }
-        value.text("cpu_note").takeIf { it.isNotEmpty() }?.let { addView(ui.note(it), fill(ui.dp(10))) }
+        if (page.device?.platform != "windows") addView(ui.note("CPU 按单个核心计算，用到多个核心的程序会超过 100%。"), fill(ui.dp(10)))
     }
 }
 
@@ -460,17 +473,20 @@ internal class PowerSheet(page: DeviceActivity) : CareSheet(page, "电源") {
             row.title.setTextColor(ui.colors.danger)
             addView(row.view)
         }
-        addView(ui.sectionTitle("唤醒另一台设备"))
-        addView(ui.note("从 ${page.deviceName} 向同一网络发送唤醒包。对方要支持并开启这项功能。"))
+    }
+
+    init {
+        foot.addView(ui.sectionTitle("唤醒另一台设备"))
+        foot.addView(ui.note("从 ${page.deviceName} 向同一网络发送唤醒包。对方要支持并开启这项功能。"))
         val saved = page.store.json("wake")
         val mac = ui.field("MAC 地址，例如 3C:52:82:00:00:00", saved.text("mac"))
         val broadcast = ui.field("广播地址", saved.text("broadcast").ifEmpty { "255.255.255.255" }).apply { inputType = InputType.TYPE_CLASS_PHONE }
-        addView(mac, fill(ui.dp(8)))
-        addView(broadcast, fill(ui.dp(8)))
-        addView(ui.button("发送唤醒包") {
+        foot.addView(mac, fill(ui.dp(8)))
+        foot.addView(broadcast, fill(ui.dp(8)))
+        foot.addView(ui.button("发送唤醒包") {
             if (!validMac(mac.text.toString())) return@button ui.toast("MAC 地址应该是 12 位十六进制")
             page.store.save("wake", jsonOf("mac" to mac.text.toString().trim(), "broadcast" to broadcast.text.toString().trim()))
             change("发送唤醒包", "system.power.wake", "mac" to mac.text.toString().trim(), "broadcast" to broadcast.text.toString().trim())
-        }.apply { isEnabled = page.usable }, fill(ui.dp(10)))
+        }, fill(ui.dp(10)))
     }
 }

@@ -18,13 +18,16 @@ internal object ProjectCatalog {
     var error = ""; private set
     var at = 0L; private set
     private var owner = ""
+    private var ticket = 0
 
     fun read(force: Boolean = false, done: () -> Unit) {
         val entry = ConsoleHub.entry?.key ?: return done()
         if (entry != owner) { projects = emptyList(); error = ""; at = 0; owner = entry }
         if (!force && System.currentTimeMillis() - at < 30_000) return done()
+        val mine = ++ticket
         ConsoleHub.call("project.workspace.list", JSONObject()) { reply ->
-            if (entry != ConsoleHub.entry?.key) return@call
+            // A slow answer from before a change must not replace the newer list.
+            if (entry != ConsoleHub.entry?.key || mine != ticket) return@call done()
             at = System.currentTimeMillis()
             error = if (reply.ok) "" else reply.message
             if (reply.ok) projects = reply.result.rows("projects").map { row ->
@@ -55,6 +58,7 @@ internal fun ConsoleActivity.changeProject(label: String, id: String, arguments:
     val own = ConsoleHub.devices.find { it.local }?.incarnation.orEmpty()
     if (!ConsoleHub.ready) return ui.toast("电脑恢复连接后再试")
     if (own.isEmpty()) return ui.toast("${ConsoleHub.entryName} 还没有加入织域，不能登记项目")
+    ui.toast("正在$label…")
     call(id, arguments.put("local_incarnation", own)) { reply ->
         if (reply.ok) ui.toast("已$label")
         else if (reply.unknown && arguments.has("request_id")) ui.confirm("没有收到结果", "可以再试一次，不会重复登记。", "再试一次") {
@@ -112,10 +116,18 @@ internal class FolderPicker(private val page: ConsoleActivity, private val devic
     private val body = ui.column()
     private var dialog: Dialog? = null
     private var ticket = 0
+    private var home = ""
 
-    fun open(start: String = "") {
+    /** Start in the account's home folder. The top level is one step away when that is unknown. */
+    fun open() {
         dialog = ui.sheet("${device.name} 的文件夹", body)
-        load(start.ifEmpty { "/" }, null, emptyList())
+        body.addView(ui.note("正在读取…"))
+        page.call("storage.source.list", JSONObject()) { reply ->
+            if (dialog?.isShowing != true) return@call
+            val source = reply.result.rows("sources").find { it.text("id") == device.storageSource }
+            home = source.rows("shortcuts").find { it.text("id") == "home" }?.text("path").orEmpty()
+            load(home.ifEmpty { "/" }, null, emptyList())
+        }
     }
 
     private fun load(path: String, after: Any?, before: List<JSONObject>) {

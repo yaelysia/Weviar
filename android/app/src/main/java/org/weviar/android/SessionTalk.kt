@@ -239,8 +239,10 @@ internal class SessionTalk(
             // The native log can lag behind the task. Do not drop an answer that is already here.
             if (provisional.isNotEmpty() && page.rows == latest && receiptReads++ < 12) return
             val changed = provisional.isNotEmpty() || page.rows != latest || !loaded || page.reset
+            val answered = provisional.isNotEmpty()
             provisional = ""
             if (changed) show(page, background)
+            if (answered) echoes.clear()
             latest = page.rows
             loaded = true
         } finally {
@@ -384,13 +386,19 @@ internal class SessionTalk(
             for (echo in echoes) if (echo.id !in waiting) { echo.label = "已送达"; echo.tone = "good" }
         } else if (!active) {
             queued = 0
-            if (phase != "complete") echoes.forEach { it.label = "未确认送达"; it.tone = "warning" }
+            if (phase != "complete") echoes.filter { it.tone != "good" }.forEach { it.label = "未确认送达"; it.tone = "warning" }
         }
         live = data.child("progress")
         outcome = phaseState(phase).takeIf { !active }
-        error = if (phase == "error" || phase == "failed") data.text("error").ifEmpty { "Codex 没有完成这个任务。" } else error.takeIf { sendFailed }.orEmpty()
+        // The first part is a receipt for programs, the second the answer or why there is none.
+        val parts = data.child("result").rows("content").map { it.text("text") }
+        error = if (phase == "error" || phase == "failed") taskFailure(data.text("error").ifEmpty { parts.getOrNull(1).orEmpty() })
+            else error.takeIf { sendFailed }.orEmpty()
         val thread = data.text("codex_session_id")
-        if (id.isEmpty() && thread.isNotEmpty() && (input != null && turn.isNotEmpty() && turn != inputTurn || phase == "complete")) id = thread
+        // A failed or stopped task leaves a session that can go on. Without it the next message would start another one.
+        val resumable = !active && runCatching { JSONObject(parts.firstOrNull() ?: "{}") }.getOrNull()?.optBoolean("resumable") == true
+        if (id.isEmpty() && thread.isNotEmpty() &&
+            (input != null && turn.isNotEmpty() && turn != inputTurn || phase == "complete" || resumable)) id = thread
         if (input != null && turn.isNotEmpty() && turn != inputTurn) {
             // A queued message started another turn, so the previous answer is now in the history.
             echoes.removeAll { it.id !in input.strings("queued") }
@@ -399,10 +407,10 @@ internal class SessionTalk(
         if (!active) {
             inputTurn = ""
             inputTarget = null
-            val answer = data.child("result").rows("content").map { it.text("text") }.filter { it.isNotEmpty() }
-            provisional = if (phase == "complete") answer.getOrNull(1) ?: answer.firstOrNull().orEmpty() else answer.joinToString("\n\n")
+            provisional = if (phase == "complete") parts.getOrNull(1) ?: parts.firstOrNull().orEmpty() else ""
             receiptReads = 0
-            if (phase == "complete") echoes.clear()
+            // Keep the sent message until the history has it, or it would vanish for a moment.
+            if (phase == "complete") echoes.forEach { it.label = "" }
             git = null
             SessionFeed.stale(device.id)
         }

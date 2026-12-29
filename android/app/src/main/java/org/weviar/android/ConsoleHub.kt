@@ -229,7 +229,9 @@ internal object ConsoleHub {
         }
     }
 
-    private fun ask(computer: AssistantComputer, id: String, arguments: JSONObject, timeoutMs: Long, done: (ConsoleReply) -> Unit) {
+    /** A connection that broke before the computer got the request is set up once more. Nothing can run twice. */
+    private fun ask(computer: AssistantComputer, id: String, arguments: JSONObject, timeoutMs: Long, again: Boolean = true,
+        done: (ConsoleReply) -> Unit) {
         val owner = service
             ?: return done(ConsoleReply(JSONObject(), "connection_closed", "手机的织域服务还没有启动。", "not_started"))
         val target = jsonOf("member" to jsonOf("endpoint" to computer.endpoint, "member" to computer.member,
@@ -237,6 +239,8 @@ internal object ConsoleHub {
         owner.consoleCall(target, id, arguments, timeoutMs) { raw ->
             val response = raw.optJSONObject("response") ?: raw
             val error = response.optJSONObject("error")
+            if (again && consoleRetry(error?.text("code").orEmpty(), error?.text("execution").orEmpty()))
+                return@consoleCall ask(computer, id, arguments, timeoutMs, false, done)
             done(when {
                 response.text("status") == "ok" -> ConsoleReply(response.child("result"), "", "", "")
                 else -> ConsoleReply(JSONObject(), error?.text("code").orEmpty().ifEmpty { "internal" },
