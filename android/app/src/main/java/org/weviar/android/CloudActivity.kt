@@ -11,26 +11,28 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import org.json.JSONObject
 
-/** One cloud drive. The device that holds its Rclone account does every read and copy. */
-internal class CloudDrive(row: JSONObject, sample: JSONObject, entry: ConsoleDevice?) {
-    val name = row.text("name")
-    private val shared = name.startsWith("cloud/")
-    val source = if (shared) name else "remote/$name"
-    val title: String = if (shared) row.text("remote_name").ifEmpty { row.text("label") } else name
+/**
+ * One cloud drive as the chosen computer lists it. The device that holds the Rclone account does
+ * every read and copy, and counts the traffic. [record] is its own report and may arrive later.
+ */
+internal class CloudDrive(row: JSONObject, private val record: JSONObject?, entry: ConsoleDevice?) {
+    val source = row.text("id")
+    private val shared = source.startsWith("cloud/")
+    private val remote = row.text("remote_name").ifEmpty { source.removePrefix("remote/") }
+    val title: String = remote
     val device: ConsoleDevice? = if (shared) ConsoleHub.device(row.text("owner_device")) else entry
     val owner: String = device?.name ?: row.text("owner_name")
-    val connection = row.text("connection")
-    val stale = row.optBoolean("stale")
-    val policy: JSONObject = row.child("policy")
-    val usage: JSONObject = row.child("usage")
-    val history: List<JSONObject> = row.rows("history")
-    val legacy = row.optLong("legacy_unallocated") > 0
-    val capacity: JSONObject = sample.child("value")
-    val fresh = sample.optLong("ttl_ms") > 0
+    private val connection = row.text("connection")
+    val stale = row.text("status") == "offline"
+    val known: Boolean get() = record != null
+    val policy: JSONObject = record.child("policy")
+    val usage: JSONObject = record.child("usage")
+    val history: List<JSONObject> = record.rows("history")
+    val legacy = (record?.optLong("legacy_unallocated") ?: 0) > 0
 
     /** Writes and capacity reads name the account's own device and the connection they were read through. */
-    fun args(vararg extra: Pair<String, Any?>): JSONObject =
-        jsonOf("device" to if (shared) device?.id else "local", "connection" to connection.takeIf { shared }, "remote" to name, *extra)
+    fun args(vararg extra: Pair<String, Any?>): JSONObject = jsonOf("device" to if (shared) device?.id else "local",
+        "connection" to connection.takeIf { shared }, "remote" to if (shared) source else remote, *extra)
     fun location(path: String, entry: JSONObject? = null): JSONObject = jsonOf("source" to source, "path" to path,
         "connection" to connection.takeIf { shared }, "object_id" to entry?.text("object_id")?.ifEmpty { null })
 
@@ -43,7 +45,7 @@ internal class CloudDrive(row: JSONObject, sample: JSONObject, entry: ConsoleDev
     }
     val running: Boolean get() = listOf("upload", "download").any { usage.child(it).optBoolean("running") }
 
-    fun space(value: JSONObject = capacity): String {
+    fun space(value: JSONObject): String {
         val quota = value.child("quota")
         return cloudSpace(quota.number("free"), quota.optBoolean("free_estimated"), quota.number("total"), quota.number("used"))
     }
@@ -58,7 +60,10 @@ class CloudActivity : ConsoleActivity() {
     private lateinit var listBox: LinearLayout
     private lateinit var factBox: LinearLayout
     private lateinit var fileBox: LinearLayout
+    private var sources: List<JSONObject>? = null
     private var drives: List<CloudDrive>? = null
+    /** Each device's own report by device ID, with the traffic, limits and last capacity of its drives. */
+    private val reports = HashMap<String, JSONObject>()
     private val samples = HashMap<String, JSONObject>()
     private var error = ""
     private var warning = ""
@@ -74,7 +79,7 @@ class CloudActivity : ConsoleActivity() {
     private var fileError = ""
     private var browsing = false
     private var ticket = 0
-    private val drive: CloudDrive? get() = drives?.find { it.name == opened }
+    private val drive: CloudDrive? get() = drives?.find { it.source == opened }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -106,7 +111,9 @@ class CloudActivity : ConsoleActivity() {
             // Another computer sees other drives, or the same ones under other names.
             if (entry.isNotEmpty()) close()
             entry = now
+            sources = null
             drives = null
+            reports.clear()
             samples.clear()
             error = ""
             at = 0
@@ -142,22 +149,42 @@ class CloudActivity : ConsoleActivity() {
         if (reading || !ConsoleHub.ready) return
         reading = true
         val asked = entry
-        call("storage.cloud.summary", jsonOf("device" to "local")) { reply ->
+        call("storage.source.list", jsonOf("refresh" to refresh)) { reply ->
             reading = false
             at = System.currentTimeMillis()
             if (asked != entry) { read(); return@call }
             error = if (reply.ok) "" else reply.message
             if (reply.ok) {
                 warning = reply.result.text("warning")
-                val capacities = reply.result.child("capacities")
-                val local = ConsoleHub.devices.find { it.local }
-                drives = reply.result.rows("remotes").map { row ->
-                    val sample = capacities.optJSONObject(row.text("name"))
-                    if (sample != null) samples[row.text("name")] = sample
-                    CloudDrive(row, samples[row.text("name")] ?: JSONObject(), local)
-                }
-                measure(drives.orEmpty().filter { !it.stale && (refresh || !it.fresh) }.map { it.name }, refresh)
+                sources = reply.result.rows("sources").filter { it.text("kind") == "remote" }
+                build()
+                for (owner in drives.orEmpty().filter { !it.stale }.mapNotNull { it.device }.distinctBy { it.id }) report(owner, refresh)
                 if (opened.isNotEmpty() && entries == null && !browsing && fileError.isEmpty()) browse()
+            }
+            draw()
+        }
+    }
+
+    private fun build() {
+        val local = ConsoleHub.devices.find { it.local }
+        drives = sources?.map { row ->
+            val name = row.text("remote_name").ifEmpty { row.text("id").removePrefix("remote/") }
+            val owner = row.text("owner_device").ifEmpty { local?.id.orEmpty() }
+            CloudDrive(row, reports[owner].rows("remotes").find { it.text("name") == name }, local)
+        }
+    }
+
+    private fun report(owner: ConsoleDevice, refresh: Boolean) {
+        val asked = entry
+        call("storage.cloud.summary", owner.args()) { reply ->
+            if (asked != entry) return@call
+            if (reply.ok) {
+                reports[owner.id] = reply.result
+                build()
+                val capacities = reply.result.child("capacities")
+                val own = drives.orEmpty().filter { it.device?.id == owner.id && !it.stale }
+                for (one in own) capacities.optJSONObject(one.title)?.let { samples[one.source] = it }
+                measure(own.filter { refresh || (samples[it.source]?.optLong("ttl_ms") ?: 0) <= 0 }.map { it.source }, refresh)
             }
             draw()
         }
@@ -165,20 +192,20 @@ class CloudActivity : ConsoleActivity() {
 
     /** One provider at a time. A slow one does not hold up the numbers that are already known. */
     private fun measure(names: List<String>, refresh: Boolean) {
-        val one = drives?.find { it.name == names.firstOrNull() } ?: return
+        val one = drives?.find { it.source == names.firstOrNull() } ?: return
         val asked = entry
         call("storage.cloud.capacity", one.args("refresh" to refresh)) { reply ->
             if (asked != entry) return@call
             // A failure is shown for a while before it is tried again.
-            val value = if (reply.ok) reply.result else (samples[one.name]?.child("value") ?: JSONObject()).put("warning", reply.message).put("stale", true)
-            samples[one.name] = jsonOf("value" to value, "ttl_ms" to 60_000)
+            val value = if (reply.ok) reply.result else (samples[one.source]?.child("value") ?: JSONObject()).put("warning", reply.message).put("stale", true)
+            samples[one.source] = jsonOf("value" to value, "ttl_ms" to 60_000)
             draw()
             measure(names.drop(1), refresh)
         }
     }
 
     private fun spaceLine(drive: CloudDrive): String {
-        val value = samples[drive.name]?.child("value") ?: return if (drive.stale) "设备离线" else "正在读取容量…"
+        val value = samples[drive.source]?.child("value") ?: return if (drive.stale) "设备离线" else "正在读取容量…"
         val seen = consoleWhen((value.optDouble("sampled_at", 0.0) * 1000).toLong(), System.currentTimeMillis())
         return drive.space(value) + if (value.optBoolean("stale") && seen.isNotEmpty()) "。$seen" else ""
     }
@@ -198,7 +225,7 @@ class CloudActivity : ConsoleActivity() {
 
     private fun drawList() {
         val rows = drives
-        listBox.redraw(listOf(opened, ConsoleHub.ready, error, warning, rows?.map { listOf(it.name, spaceLine(it), it.near, it.stale, it.device) })) {
+        listBox.redraw(listOf(opened, ConsoleHub.ready, error, warning, rows?.map { listOf(it.source, spaceLine(it), it.near, it.stale, it.device) })) {
             if (opened.isNotEmpty() && (drive != null || rows == null)) return@redraw
             if (error.isNotEmpty() && ConsoleHub.ready) addView(ui.note((if (rows == null) "没有读到云盘。" else "没有读到最新内容，下面是上次的结果。") + error, "warning"), fill(ui.dp(12)))
             if (warning.isNotEmpty()) addView(ui.note(warning, "warning"), fill(ui.dp(12)))
@@ -222,16 +249,16 @@ class CloudActivity : ConsoleActivity() {
 
     private fun open(item: CloudDrive) {
         close()
-        opened = item.name
+        opened = item.source
         screen.scroll.scrollTo(0, 0)
         browse()
         draw()
     }
 
     private fun drawFacts(drive: CloudDrive?) {
-        factBox.redraw(if (drive == null || path.isNotEmpty()) "" else listOf(drive.name, spaceLine(drive), samples[drive.name]?.toString(), drive.usage.toString(), drive.policy.toString(), drive.stale)) {
+        factBox.redraw(if (drive == null || path.isNotEmpty()) "" else listOf(drive.source, spaceLine(drive), samples[drive.source]?.toString(), drive.usage.toString(), drive.policy.toString(), drive.stale, drive.known)) {
             if (drive == null || path.isNotEmpty()) return@redraw
-            val value = samples[drive.name].child("value")
+            val value = samples[drive.source].child("value")
             val quota = value.child("quota")
             addView(ui.card(4).apply {
                 addView(ui.column().apply {
@@ -244,7 +271,8 @@ class CloudActivity : ConsoleActivity() {
                     if (drive.stale) addView(ui.note("这个云盘所在的设备现在连不上，下面是上次的结果。", "warning"), fill(ui.dp(8)))
                 })
                 addView(ui.divider())
-                addView(ui.actionRow("流量和限额", trafficLine(drive), "activity") { TrafficSheet(drive).open() }.view)
+                addView(ui.actionRow("流量和限额", if (drive.known) trafficLine(drive) else "正在读取…", "activity", null,
+                    if (drive.known) ({ TrafficSheet(drive).open() }) else null).view)
             }, fill(ui.dp(12)))
         }
     }
@@ -282,7 +310,7 @@ class CloudActivity : ConsoleActivity() {
 
     private fun drawFiles(drive: CloudDrive?) {
         val rows = entries
-        fileBox.redraw(if (drive == null) "" else listOf(drive.name, path, rows?.map { it.toString() }, next?.toString(), fileError, browsing, drive.stale)) {
+        fileBox.redraw(if (drive == null) "" else listOf(drive.source, path, rows?.map { it.toString() }, next?.toString(), fileError, browsing, drive.stale)) {
             if (drive == null) return@redraw
             addView(ui.sectionTitle(if (path.isEmpty()) "文件" else "内容"))
             addView(ui.button("复制文件到这里") { copyIn(drive) }.apply { isEnabled = !drive.stale })

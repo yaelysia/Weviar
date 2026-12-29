@@ -167,7 +167,8 @@ internal class FolderPicker(private val page: ConsoleActivity, private val devic
         }, fill(ui.dp(10)))
         val parent = data.text("parent")
         if (parent.isNotEmpty() && parent != path) body.addView(ui.actionRow("上一层", null, "back") { load(parent, null, emptyList()) }.view)
-        val folders = entries.filter { it.optBoolean("directory") }
+        // Hidden folders come last: on a phone they would otherwise fill the first screen.
+        val folders = entries.filter { it.optBoolean("directory") }.sortedBy { it.text("name").startsWith(".") }
         for (row in folders) {
             body.addView(ui.divider())
             body.addView(ui.actionRow(row.text("name"), null, "folder") { load(row.text("path"), null, emptyList()) }.view)
