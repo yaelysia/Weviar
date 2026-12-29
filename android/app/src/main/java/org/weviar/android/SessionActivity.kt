@@ -131,7 +131,7 @@ class SessionActivity : ConsoleActivity() {
         next.loadModels()
         next.inspect()
         if (visible) next.resume()
-        if (next.fresh && next.binding != null) ProjectCatalog.read { if (!isDestroyed && talk === next) checkProject(next) }
+        if (next.fresh) ProjectCatalog.read { if (!isDestroyed && talk === next) { checkProject(next); draw() } }
         draw()
     }
 
