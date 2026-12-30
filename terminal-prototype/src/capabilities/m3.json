@@ -239,6 +239,11 @@
             "live"
           ]
         },
+        "prompt_suggestions": {
+          "type": "boolean",
+          "description": "在交互会话最后一轮成功结束后请求 Codex 原生下一句建议。",
+          "default": false
+        },
         "skip_git_repo_check": {
           "type": "boolean",
           "default": false

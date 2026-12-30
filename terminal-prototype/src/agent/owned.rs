@@ -150,7 +150,7 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
             }
         }
     }
-    if !pending.is_empty() {phase="waiting_input";}
+    if pending.iter().any(super::live::blocking) {phase="waiting_input";}
     v["phase"]=phase.into();
     v["pending"]=Value::Array(pending);
     v["cancel_requested"]=dir.join("cancel").is_file().into();
@@ -159,7 +159,7 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
     Ok(v)
 }
 const SUBMISSION_FIELDS: &[&str] = &["request_id","task","workspace","worktree","cwd","write","approvals_reviewer","model","reasoning_effort","session",
-    "review","images","inline_images","output_schema","ephemeral","web_search","skip_git_repo_check","expect_head","project"];
+    "review","images","inline_images","output_schema","ephemeral","web_search","skip_git_repo_check","expect_head","project","prompt_suggestions"];
 
 fn submission_fields(v:&Value)->Result<()> {
     let args=v.as_object().context("派单参数必须是对象")?;
@@ -196,9 +196,13 @@ pub(crate) fn panel_input(v:&Value)->Result<Value> {
     let thread = text(v,"thread_id")?;
     ensure!(row["codex_session_id"]==thread, "会话已变化，请核对原任务");
     if v.get("mode").is_none() { return super::live::receipt(&dir, request, None); }
-    ensure!(matches!(text(v,"mode")?, "steer" | "queue"),"未知发送方式");
-    ensure!(text(v,"message")?.len()<=128*1024,"补充消息过长");
-    validate_images(v)?;
+    if v.get("question_id").is_some() {
+        ensure!(text(v,"mode")?=="answer" && text(v,"question_id")?.len()<=128, "无效的提问");
+    } else {
+        ensure!(matches!(text(v,"mode")?, "steer" | "queue"),"未知发送方式");
+        ensure!(text(v,"message")?.len()<=128*1024,"补充消息过长");
+        validate_images(v)?;
+    }
     let digest = weviar_core::identity::hash(&serde_json::to_vec(v)?);
     let prior = super::live::receipt(&dir,request,Some(&digest))?;
     if prior["state"] != "unknown" { return Ok(prior); }
@@ -215,7 +219,7 @@ pub(crate) fn panel_input(v:&Value)->Result<Value> {
 fn normalize(base:&Path,v:&Value)->Result<Value> {
     submission_fields(v)?;
     validate_images(v)?;
-    for k in ["write","ephemeral","skip_git_repo_check"] {
+    for k in ["write","ephemeral","skip_git_repo_check","prompt_suggestions"] {
         ensure!(v.get(k).is_none_or(Value::is_boolean),"参数 {k} 必须是布尔值");
     }
     for k in ["task","workspace","worktree","cwd","model","reasoning_effort","expect_head","project","web_search"] {
@@ -1068,6 +1072,15 @@ mod project_tests {
         )
         .unwrap();
         let _lock = store::lock(&dir.join("runner.lock"), true).unwrap();
+        let questions=dir.join("questions.json");
+        let mut rows=store::read(&questions).unwrap();
+        rows[0]["blocking"]=false.into();
+        store::save(&questions,&rows).unwrap();
+        let optional=snapshot(base.path(),key).unwrap();
+        assert_eq!(optional["phase"],"running");
+        assert_eq!(optional["pending"][0]["id"],question_id);
+        rows[0]["blocking"]=true.into();
+        store::save(&questions,&rows).unwrap();
         assert_eq!(snapshot(base.path(), key).unwrap()["phase"], "waiting_input");
         tasks::owner_answer(base.path(), key, &json!(question_id), &json!({"q1":"A"})).unwrap();
         let after = snapshot(base.path(), key).unwrap();

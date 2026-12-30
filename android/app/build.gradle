@@ -46,8 +46,8 @@ android {
         applicationId providers.gradleProperty('weviarApplicationId').getOrElse('org.weviar.android')
         minSdk 30
         targetSdk 36
-        versionCode 15
-        versionName '1.2.3-alpha.2'
+        versionCode 16
+        versionName '1.2.3-alpha.3'
         ndk { abiFilters nativeAbi }
     }
     compileOptions {

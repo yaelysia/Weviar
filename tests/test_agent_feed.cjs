@@ -8,6 +8,19 @@ const context={deviceRows:()=>[{id:'local'}],deviceName:id=>id,WeviarUI:{prefs:{
     setTimeout:callback=>{callback();return 1},LOCAL:'local',page:null};
 const run=loadScripts(context,'agents.js');
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
+checkAsync('同文引导只在对应轮次和输入到达时对齐，上一段流式回答不重复显示',async()=>{
+    const guide={turn:'t',request:'request2',count:3,text:'问题',itemId:'question'};
+    const user={role:'user',text:'同文'};
+    const seen=messages=>context.codexGuideRecorded(guide,[{id:'old',messages:[user,user,user]},{id:'t',messages}]);
+    assert.equal(seen([user,user]),false);
+    assert.equal(seen([user,user,user]),true);
+    assert.equal(seen([user,{...user,input_id:'request2'}]),true);
+    const visible=(text,id,recent=[])=>context.codexStreamText({partial:text,partial_id:id},recent,guide);
+    assert.equal(visible('问题','question'),'');
+    assert.equal(visible('问题','new'),'问题');
+    assert.equal(visible('后续','next',[{message:{role:'assistant',text:'后续',item_id:'next'}}]),'');
+    assert.equal(visible('后续',null,[{message:{role:'assistant',text:'后续'}}]),'');
+});
 checkAsync('会话增量只接受对应版本，支持顺序变化、删除和局部更新',async()=>{
     const base={revision:'v1',data:{turns:[{id:'gone'},{id:'last'}]}};
     const delta={base:'v1',revision:'v2',field:'turns',data:{turns:[1,{id:'new'}]}};

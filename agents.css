@@ -1,5 +1,10 @@
 /* 会话：列表、输入区的弹出面板和工作区侧栏。对话的公共部件在 wevia-ui.css。 */
-.composer-wrap { position: relative }
+.composer-wrap, .prompt-entry { position: relative }
+.prompt-suggestion { position: absolute; top: var(--space-1); left: var(--space-3); max-width: calc(100% - 2 * var(--space-3)); min-height: 40px; display: flex; gap: var(--space-2); align-items: center; padding: 0 var(--space-1); text-align: left; color: var(--ink-muted); border-radius: var(--radius-sm) }
+.prompt-suggestion:hover, .prompt-suggestion:focus-visible { color: var(--ink); background: var(--hover) }
+.prompt-suggestion .meta, .prompt-suggestion kbd { flex: none }
+.prompt-entry:has(.prompt-suggestion:not([hidden])) textarea::placeholder { color: transparent }
+@media (pointer: coarse), (max-width: 600px) { .prompt-suggestion kbd { display: none } }
 #agents-who { flex-shrink: 1; min-width: 0 }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; padding: var(--space-3) var(--space-3) 0 }
 .composer .note { margin: var(--space-3) var(--space-3) 0 }

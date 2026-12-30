@@ -198,6 +198,11 @@ internal data class SessionState(val label: String, val tone: String) {
 private val waitingPhases = setOf("waiting_input", "waiting", "attention")
 private val workingPhases = setOf("running", "working", "starting", "stopping", "active", "inProgress")
 
+internal fun blocksGuide(claude: Boolean, approval: Boolean, blocking: Boolean) = claude || approval || blocking
+
+internal fun allowCustomAnswer(claude: Boolean, hasOptions: Boolean, isOther: Boolean) =
+    claude || !hasOptions || isOther
+
 internal fun agentWaiting(phase: String): Boolean = phase in waitingPhases
 internal fun agentWorking(phase: String): Boolean = phase in workingPhases
 internal fun taskOpen(phase: String): Boolean = phase in setOf("queued", "running", "waiting_input", "unknown")
@@ -290,7 +295,32 @@ internal fun dayGroup(time: Long, startOfToday: Long): String {
 
 /* ---- 会话内容 ---- */
 
-internal data class AgentMessage(val role: String, val text: String, val key: String = "", val input: String = "")
+/** The predicted text stays outside the editable draft until the user accepts it. */
+internal data class PromptSuggestion(val turn: String, val text: String) {
+    fun available(current: String, dismissed: String, draft: CharSequence, attachments: Boolean, busy: Boolean): Boolean =
+        turn.isNotEmpty() && turn == current && turn != dismissed && text.isNotBlank() && text.length <= 4096 &&
+            draft.isEmpty() && !attachments && !busy
+}
+
+internal data class AgentMessage(val role: String, val text: String, val key: String = "", val input: String = "", val item: String = "")
+
+/** A steer adds a user item to the current turn. Older CLIs can omit clientId.
+ * Count inputs in this turn only, since consecutive guides can have identical text. */
+internal data class CodexGuide(val turn: String, val request: String, val count: Int, val text: String, val item: String) {
+    fun recorded(rows: List<AgentMessage>): Boolean {
+        val users = rows.filter { it.role == "user" && it.key.startsWith("$turn/") }
+        return users.any { it.input == request } || users.size >= count
+    }
+}
+
+internal fun codexStreamText(text: String, item: String, rows: List<AgentMessage>, guide: CodexGuide?): String {
+    if (text.isEmpty()) return ""
+    if (guide != null && (if (item.isNotEmpty() && guide.item.isNotEmpty()) item == guide.item else text == guide.text)) return ""
+    if (item.isNotEmpty() && rows.any { it.item == item }) return ""
+    val last = rows.lastOrNull()
+    if (last?.role == "assistant" && last.text == text && (item.isEmpty() || last.item.isEmpty())) return ""
+    return text
+}
 
 /** A completion receipt and a final native message can arrive in either order. */
 internal fun showsReceipt(rows: List<AgentMessage>, answer: String): Boolean =

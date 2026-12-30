@@ -265,7 +265,7 @@ fn turn(
         } else {
             1
         },
-        json!({"codex_session_id":thread,"usage":usage(&summary["usage"]),
+        json!({"codex_session_id":thread,"turn_id":complete["id"],"usage":usage(&summary["usage"]),
         "thread_usage":usage(&summary["thread_usage"]),"error":complete["error"]["message"]}),
     ))
 }
@@ -483,6 +483,10 @@ fn remember_thread(jobs: &Path, target: &Path, request: &Value, status: &mut Val
     if request["project_binding"].is_object() {
         store::save(&dir.join("project.json"), &request["project_binding"])?;
     }
+    // Invalidate a late prediction from the previous task before resuming.
+    if let Ok(_lock) = store::lock(&dir.join("prediction.lock"), true) {
+        let _ = store::remove(&dir.join("prediction.json"));
+    }
     status["codex_session_id"] = json!(thread);
     store_status(target, status)?;
     Ok(lock)
@@ -593,6 +597,7 @@ pub fn run(
     if status["status"] != "working" {
         return Ok(());
     }
+    let mut prediction = None;
     let result = (|| {
         let jobs = target.parent().ok_or_else(|| error("任务目录无效"))?;
         let _source = if let Some(s) = req["source_thread"].as_str() {
@@ -752,7 +757,21 @@ pub fn run(
                 Ok(())
             },
         );
-        let closed = client.close();
+        let closed = match &result {
+            Ok((0, native)) if req["prompt_suggestions"] == true && req["keep_thread"] == true
+                && req["ephemeral"] != true && req.get("review").is_none()
+                && req.get("output_schema").is_none() && archive.is_empty() => {
+                let thread = string(native, "codex_session_id")?;
+                let turn = string(native, "turn_id")?;
+                let dir = jobs.join("threads").join(thread);
+                let marker = json!({"turn_id":turn,"pending":true});
+                if store::save(&dir.join("prediction.json"), &marker).is_ok() {
+                    prediction = Some((client,dir,thread.to_owned(),turn.to_owned()));
+                    Ok(())
+                } else { client.close() }
+            }
+            _ => client.close(),
+        };
         let mut warnings = vec![];
         for id in archive {
             let result = (|| {
@@ -826,5 +845,22 @@ pub fn run(
         }
     }
     status["stage"] = "结束".into();
-    store_status(target, &mut status)
+    store_status(target, &mut status)?;
+    // Both thread leases have been released. Never hold up the task receipt
+    // or the next submission while waiting for this optional notification.
+    if let Some((mut client,dir,thread,turn)) = prediction {
+        let text = client.prediction(&thread, &turn);
+        let path = dir.join("prediction.json");
+        if let Ok(_lock) = store::lock(&dir.join("prediction.lock"), true) {
+            if store::read(&path).is_ok_and(|p| p["turn_id"] == turn && p["pending"] == true) {
+                if let Some(text) = text {
+                    let _ = store::save(&path, &json!({"turn_id":turn,"text":text}));
+                } else {
+                    let _ = store::remove(&path);
+                }
+            }
+        }
+        let _ = client.close();
+    }
+    Ok(())
 }

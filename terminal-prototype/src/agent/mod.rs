@@ -34,6 +34,7 @@ pub struct Session {
     thread: Option<String>,
     items: HashMap<String, Value>,
     messages: HashMap<String, String>,
+    async_prompts: Vec<(String, Value)>,
     queued_turns: HashMap<String, Option<String>>,
     total: Map<String, Value>,
     baseline: Option<Map<String, Value>>,
@@ -117,6 +118,11 @@ impl Session {
             return Ok(Event::Ignore);
         }
         let turn = params["turnId"].as_str();
+        if matches!(method, "item/started" | "item/completed") {
+            if let (Some(turn), Some(prompt)) = (turn, live::prompt(&params["item"])) {
+                self.async_prompts.push((turn.to_owned(), prompt));
+            }
+        }
         if matches!(method, "item/started" | "item/completed") && params["item"]["type"] == "userMessage" {
             if let (Some(turn), Some(id)) = (turn, params["item"]["clientId"].as_str()) {
                 if let Some(slot) = self.queued_turns.get_mut(id) {

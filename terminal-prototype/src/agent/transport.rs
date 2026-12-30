@@ -393,6 +393,36 @@ impl Transport {
         }
     }
 
+    /// After the user turn has committed, consume only the native prediction.
+    /// No tool dispatch, transcript logging or retries on this optional path.
+    pub fn prediction(&mut self, thread: &str, turn: &str) -> Option<String> {
+        self.sequence += 1;
+        let id = self.sequence;
+        self.send(&json!({"id":id,"method":"thread/prediction/request",
+            "params":{"threadId":thread,"sourceTurnId":turn}})).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut accepted = false;
+        let mut suggestion = None;
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let line = self.events.recv_timeout(left).ok()?.ok()?;
+            let event: Value = serde_json::from_slice(&line).ok()?;
+            if event["id"] == id && event.get("method").is_none() {
+                if !event["result"].is_object() || event.get("error").is_some() { return None; }
+                accepted = true;
+            } else if event["method"] == "thread/prediction/updated" && event.get("id").is_none() {
+                let params = &event["params"];
+                if params["threadId"] != thread || params["sourceTurnId"] != turn { continue; }
+                let result = &params["result"];
+                if result["type"] != "completed" { return None; }
+                let text = result["text"].as_str()?.trim();
+                if text.is_empty() || text.chars().count() > 2048 { return None; }
+                suggestion = Some(text.to_owned());
+            }
+            if accepted && suggestion.is_some() { return suggestion; }
+        }
+    }
+
     pub fn close(mut self) -> io::Result<()> {
         let result = self.questions.close();
         drop(self.input.take());

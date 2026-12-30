@@ -45,6 +45,13 @@ for line in sys.stdin:
             assert re.fullmatch(r'[a-z][a-z0-9_]{0,63}', context['name']), context
         turn = str(uuid.uuid4())
         emit({'id':request['id'],'result':{'turn':{'id':turn}}})
+        if request['params'].get('input',[{}])[0].get('text') == 'async question':
+            queued = None
+            question = {'type':'agentMessage','delivery':'async','id':'prompt','text':'Pick?',
+                        'questions':[{'title':'Pick?', 'options':['A','B']},{'title':'Why?','options':None}]}
+            for method in ('item/started','item/completed'):
+                emit({'method':method, 'params':{'threadId':thread,'turnId':turn,'item':question}})
+            continue
         if request['params'].get('input',[{}])[0].get('text') == 'hold turn':
             queued = None
             continue
@@ -53,6 +60,13 @@ for line in sys.stdin:
         emit({'method':'turn/completed','params':{'threadId':thread,'turnId':turn,
               'turn':{'id':turn,'status':'completed'}}})
         continue
+    elif method == 'thread/prediction/request':
+        params = request['params']
+        assert params == {'threadId':thread,'sourceTurnId':turn}
+        for source, text in [('old','wrong'),(turn,'下一步验证')]:
+            emit({'method':'thread/prediction/updated','params':{'threadId':thread,'sourceTurnId':source,
+                  'result':{'type':'completed','text':text}}})
+        result = {}
     elif method == 'thread/queue/add':
         params = request['params']
         assert params['threadId'] == thread and queued is None
@@ -65,6 +79,9 @@ for line in sys.stdin:
             emit({'id':request['id'],'error':{'code':-32602,'message':'fixture rejected'}})
             continue
         emit({'id':request['id'],'result':{'turnId':turn}})
+        if params['input'][0]['text'].startswith('Pick?'):
+            emit({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':question}})
+            continue
         emit({'method':'item/completed','params':{'threadId':thread,'turnId':turn,
               'item':{'type':'agentMessage','text':params['input'][0]['text']}}})
         emit({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
@@ -108,6 +125,64 @@ class ProjectAgentMcpTest(unittest.TestCase):
                     'working_directory':directory['path'],
                     **{key:directory[key] for key in ('member','incarnation')}}
         return node, selected, directory
+
+    def test_next_prompt_uses_the_last_queued_turn_and_never_submits_an_input(self):
+        node, selected, _ = self.project_node()
+        task = node.mcp('delegate_to_codex',dict(device='local',request_id=uuid.uuid4().hex[:24],
+            task='hold turn',weviar_project=selected,skip_git_repo_check=True,prompt_suggestions=True))['task']
+        self.addCleanup(node.mcp,'cancel_task',{'task':task})
+        def manage(op,**params):
+            return node.op('node-manage',endpoint='local',connection=None,
+                           operation='codex-task-'+op,params={'id':task['id'],**params})
+        def live(previous=None):
+            return wait_for(lambda:manage('progress').get('live_input'),
+                            lambda s:s and s['turn_id']!=previous,what='等待当前轮')
+        def submit(turn,mode,text):
+            return manage('input',thread_id=turn['thread_id'],turn_id=turn['turn_id'],
+                          request_id=uuid.uuid4().hex[:24],mode=mode,message=text,inline_images=[])
+        first = live()
+        submit(first,'queue','later')
+        submit(first,'steer','finish')
+        second = live(first['turn_id'])
+        submit(second,'steer','done')
+        record = node.await_task(task,interval=.05,terminal=('error','cancelled','unknown'))['record']
+        self.assertEqual(record['result']['content'][1]['text'],'done')
+        def prediction():
+            for path in node.home.rglob('prediction.json'):
+                return json.loads(path.read_text())
+        value = wait_for(prediction,lambda row:row and row.get('text'),what='收到原生建议')
+        self.assertEqual(value,{'turn_id':second['turn_id'],'text':'下一步验证'})
+        calls = [json.loads(line) for line in (node.home/'requests.jsonl').read_text().splitlines()]
+        self.assertEqual([r['method'] for r in calls if r.get('method','').startswith(('turn/','thread/queue/','thread/prediction/'))],
+                         ['turn/start','thread/queue/add','turn/steer','turn/steer','thread/prediction/request'])
+
+    def test_async_question_steers_once_without_blocking_or_reopening(self):
+        node, selected, _ = self.project_node()
+        task = node.mcp('delegate_to_codex',dict(device='local',request_id=uuid.uuid4().hex[:24],
+            task='async question',weviar_project=selected,skip_git_repo_check=True))['task']
+        self.addCleanup(node.mcp,'cancel_task',{'task':task})
+        def manage(op,**params):
+            return node.op('node-manage',endpoint='local',connection=None,
+                           operation='codex-task-'+op,params={'id':task['id'],**params})
+        row = wait_for(lambda:manage('progress'),lambda r:r.get('live_input',{}).get('prompts'),
+                       what='可选提问显示')
+        self.assertEqual((row['phase'],row['pending']),('running',[]))
+        live = row['live_input']
+        group, = live['prompts']
+        self.assertEqual(group['questions'][0]['options'],['A','B'])
+        target = dict(thread_id=live['thread_id'],turn_id=live['turn_id'])
+        answer = dict(**target,request_id=uuid.uuid4().hex[:24],mode='answer',question_id=group['id'],answers=['B','custom'])
+        reply = manage('input',**answer)
+        self.assertEqual(reply['state'],'steered')
+        self.assertEqual(manage('input',**answer),reply)
+        self.assertEqual(manage('progress')['live_input']['prompts'],[])
+        code,_ = node.raw_action(dict(action='node-manage',endpoint='local',connection=None,
+            operation='codex-task-input',params=dict(answer,id=task['id'],request_id=uuid.uuid4().hex[:24])),node.csrf)
+        self.assertNotEqual(code,200)
+        manage('input',**target,mode='steer',request_id=uuid.uuid4().hex[:24],message='finish',inline_images=[])
+        calls = [json.loads(line) for line in (node.home/'requests.jsonl').read_text().splitlines()]
+        self.assertEqual([r['params']['input'][0]['text'] for r in calls if r.get('method')=='turn/steer'],
+                         ['Pick?\nB\n\nWhy?\ncustom','finish'])
 
     def test_running_codex_uses_native_queue_and_steers_only_the_expected_turn(self):
         node, selected, _ = self.project_node()

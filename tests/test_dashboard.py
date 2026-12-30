@@ -1626,6 +1626,32 @@ os.execv(provider, [provider, *command[2:]])
             for option in ('--restricted','--tools','--allowedTools','--disallowedTools','--strict-mcp-config'):
                 self.assertNotIn(option,args)
 
+    def test_prompt_suggestion_comes_from_supported_cli_and_expires_on_new_input(self):
+        with patch.object(rs.shutil,'which',return_value='claude'), patch.object(rs.subprocess,'run') as probe:
+            probe.return_value=SimpleNamespace(returncode=0,stdout=b'  --prompt-suggestions    Suggest next prompt')
+            self.assertTrue(rs._prompt_suggestions_supported('claude',{}))
+            self.assertFalse(rs._prompt_suggestions_supported('claude',{'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION':'false'}))
+            probe.return_value.stdout=b'--print'
+            self.assertFalse(rs._prompt_suggestions_supported('claude',{}))
+            probe.side_effect=subprocess.TimeoutExpired('claude',4)
+            self.assertFalse(rs._prompt_suggestions_supported('claude',{}))
+        control=self.base/'suggestion'
+        control.mkdir()
+        state={'control_offset':0,'phase':'working','session_id':'s','generation':'g','pending_requests':{}}
+        def emit(**event):
+            with (control/'stream.jsonl').open('a',encoding='utf8') as stream:
+                print(json.dumps(event),file=stream)
+            rs.read_native_output(control,state)
+            return rs.native_status(control,state)['suggestion']
+        self.assertIsNone(emit(type='prompt_suggestion',session_id='s',suggestion='early'))
+        emit(type='result',uuid='first',session_id='s',is_error=False)
+        self.assertIsNone(emit(type='prompt_suggestion',session_id='another',suggestion='private'))
+        self.assertEqual(emit(type='prompt_suggestion',session_id='s',suggestion='  next  '),
+                         {'turn_id':'first','text':'next'})
+        self.assertIsNone(emit(type='stream_event',event={'type':'message_start'}))
+        emit(type='result',uuid='failed',is_error=True)
+        self.assertIsNone(emit(type='prompt_suggestion',session_id='s',suggestion='wrong'))
+
     def test_native_questions_plan_permissions_and_interrupt_use_control_protocol(self):
         project=self.base/'native-project';control=self.base/'native-control'
         project.mkdir();control.mkdir();(control/'inbox').mkdir()
@@ -1662,7 +1688,11 @@ for line in sys.stdin:
                 wait_state(lambda state: state.get('phase') == 'waiting_input'
                            and tool in state.get('pending_requests', {}))
                 response={'behavior':'allow','updatedInput':{'answers':{'Choose?':'B'}}} if tool=='AskUserQuestion' else {'behavior':'allow','updatedInput':{'plan':'Plan text'}} if tool=='ExitPlanMode' else {'behavior':'deny','message':'User declined'}
-                rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),'request_id':tool,'response':response})
+                with self.assertRaisesRegex(ValueError,'已重启'):
+                    rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),
+                                 'expected_generation':'expired','request_id':tool,'response':response})
+                rs.dispatch({'root':'fixture','op':'native_response','id':str(__import__('uuid').uuid4()),
+                             'expected_generation':initial['generation'],'request_id':tool,'response':response})
                 state = wait_state(lambda state: state.get('phase') == 'idle')
                 self.assertEqual(rs.native_status(control,state)['requests'],[])
             for request in ({'subtype':'set_permission_mode','mode':'plan'},{'subtype':'interrupt'}):

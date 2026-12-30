@@ -163,13 +163,27 @@ fn messages(page: &Value) -> Result<Option<Vec<Value>>> {
                         "image" | "localImage" => Some("[图片]"),
                         _ => None,
                     }).collect::<Vec<_>>().join("\n")),
-                Some("agentMessage") => ("assistant", item["text"].as_str().unwrap_or("").to_owned()),
+                Some("agentMessage") => ("assistant", super::live::display_text(item)),
                 _ => continue,
             };
             if text.is_empty() { continue; }
             let Some(left) = budget.checked_sub(text.len() + 64) else { return Ok(None); };
             budget = left;
-            messages.push(json!({"role":role,"text":text}));
+            let mut message = json!({"role":role,"text":text});
+            // Correlate the public message with its stream or the acknowledged steer.
+            // Do not forward the original item, which may include attachments.
+            let (key, field) = if role == "user" { ("clientId","input_id") } else { ("id","item_id") };
+            if let Some(id) = item[key].as_str().filter(|s| !s.is_empty() && s.len() <= 128) {
+                let Some(left) = budget.checked_sub(id.len()) else { return Ok(None); };
+                budget = left;
+                message[field] = json!(id);
+            }
+            if let Some(group) = super::live::prompt(item) {
+                let Some(left) = budget.checked_sub(serde_json::to_vec(&group)?.len()) else { return Ok(None); };
+                budget = left;
+                message["questions"] = group["questions"].clone();
+            }
+            messages.push(message);
         }
         rows.push(json!({"id":turn["id"],"status":turn["status"],"messages":messages}));
     }
@@ -227,6 +241,7 @@ fn start(mut cmd: Command) -> Result<Session> {
 }
 
 fn query((child,mut reader):Session,args:&Value,history:bool) -> Result<(Value,Session)> {
+    let latest = history && args.get("cursor").is_none();
     let args=args.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -237,7 +252,32 @@ fn query((child,mut reader):Session,args:&Value,history:bool) -> Result<(Value,S
     if let Some(rows)=page.get_mut("sessions").and_then(Value::as_array_mut) {
         mark_bound(rows,&crate::terminal_client::home()?.join("codex-tasks"))?;
     }
+    if latest {
+        if let Ok(home) = crate::terminal_client::home() {
+            attach_prediction(&mut page, &home.join("codex-tasks"));
+        }
+    }
     Ok((page,(child,reader)))
+}
+
+// History reads never start inference. Only the completion of the latest
+// matching turn on this account can contribute a suggestion.
+fn attach_prediction(page: &mut Value, base: &std::path::Path) {
+    if page["thread"]["status"] == "active" || page["partial_history"] == true { return; }
+    let Some(turn) = page["turns"].as_array().and_then(|t| t.last()) else { return };
+    if turn["status"] != "completed" || !turn["id"].is_string() { return; }
+    let Some(id) = page["thread"]["thread_id"].as_str().and_then(|s| uuid(s).ok()) else { return };
+    let path = base.join("threads").join(id).join("prediction.json");
+    let Ok(prediction) = super::store::read(&path) else { return };
+    if prediction["turn_id"] != turn["id"] { return; }
+    if prediction["pending"] == true {
+        if path.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(15)) {
+            page["prediction_pending"] = Value::Bool(true);
+        }
+    } else if let Some(text) = prediction["text"].as_str().filter(|s| !s.is_empty() && s.chars().count() <= 2048) {
+        page["suggestion"] = json!({"turn_id":turn["id"],"text":text});
+    }
 }
 
 // The same cwd can host unrelated CLI threads and several Weviar projects.
@@ -454,11 +494,49 @@ mod tests {
     }
 
     #[test]
+    fn predictions_are_only_attached_to_the_latest_completed_turn() {
+        let root=tempfile::tempdir().unwrap();
+        let dir=root.path().join("threads").join(ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("prediction.json");
+        let mut page=json!({"thread":{"thread_id":ID,"status":"idle"},"turns":[{"id":"now","status":"completed"}]});
+        super::super::store::save(&path,&json!({"turn_id":"prior","text":"old"})).unwrap();
+        attach_prediction(&mut page,root.path());
+        assert!(page["suggestion"].is_null());
+        super::super::store::save(&path,&json!({"turn_id":"now","text":"next"})).unwrap();
+        page["thread"]["status"]=json!("active");
+        attach_prediction(&mut page,root.path());
+        assert!(page["suggestion"].is_null());
+        page["thread"]["status"]=json!("idle");
+        attach_prediction(&mut page,root.path());
+        assert_eq!(page["suggestion"]["text"],"next");
+    }
+
+    #[test]
     fn old_cli_returns_an_actionable_error_without_resuming() {
         let mut reader = Reader { input:Vec::new(), output:&b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"error\":{\"code\":-32601}}\n"[..], seq:0 };
         let err=reader.page(&json!({"query":"keyword"}),false).unwrap_err();
         assert!(err.to_string().contains("不支持 thread/search"));
         assert_eq!(reader.input.lines().count(),3);
+    }
+
+    #[test]
+    fn same_turn_steer_preserves_intermediate_answers_and_correlates_the_input() {
+        let (page, _) = exchange(json!({"thread_id":ID}), true, vec![
+            json!({"thread":{"id":ID}}),
+            json!({"data":[{"id":"turn","items":[
+                {"type":"userMessage","content":[{"type":"text","text":"first"}]},
+                {"type":"agentMessage","id":"note","text":"update"},
+                {"type":"agentMessage","id":"ask","text":"question","questions":["private"]},
+                {"type":"userMessage","clientId":"steer-id","content":[{"type":"text","text":"steer"}]},
+                {"type":"agentMessage","id":"next","text":"reply"}
+            ]}]})]);
+        let messages = page["turns"][0]["messages"].as_array().unwrap();
+        assert_eq!(messages.iter().map(|m| m["text"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["first","update","question","steer","reply"]);
+        assert_eq!(messages[2]["item_id"], "ask");
+        assert_eq!(messages[3]["input_id"], "steer-id");
+        assert!(!page.to_string().contains("private"));
     }
 
     #[test]

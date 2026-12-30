@@ -131,6 +131,33 @@ fun main() {
     check(sessionMatches(idle, "PC", "pc") && sessionMatches(idle, "标题", "x") && !sessionMatches(idle, "没有", "x"))
     check(dayGroup(100, 50) == "今天" && dayGroup(49, 50) == "昨天" && dayGroup(0, 40 * 86_400_000L) == "更早")
 
+    // Steering while a question is on screen must not move it below the reply.
+    val beforeGuide = listOf(AgentMessage("user", "同文", "turn/0"),
+        AgentMessage("assistant", "问题", "turn/1", item = "ask"))
+    // Optional questions keep steering available. Legacy Codex choices default to a closed list.
+    check(!blocksGuide(false, false, false))
+    check(blocksGuide(false, false, true) && blocksGuide(false, true, false) && blocksGuide(true, false, false))
+    check(!allowCustomAnswer(false, true, false))
+    check(allowCustomAnswer(true, true, false) && allowCustomAnswer(false, true, true) && allowCustomAnswer(false, false, false))
+
+    val suggestion = PromptSuggestion("turn", "再检查一次")
+    check(suggestion.available("turn", "", "", false, false))
+    check(!suggestion.available("old", "", "", false, false))
+    check(!suggestion.available("turn", "turn", "", false, false))
+    check(!suggestion.available("turn", "", " ", false, false))
+    check(!suggestion.available("turn", "", "", true, false))
+    check(!suggestion.available("turn", "", "", false, true))
+
+    val guide = CodexGuide("turn", "input", 2, "问题", "ask")
+    check(!guide.recorded(beforeGuide + AgentMessage("user", "同文", "other/0")))
+    check(codexStreamText("问题", "ask", emptyList(), guide).isEmpty())
+    val afterGuide = beforeGuide + AgentMessage("user", "同文", "turn/2")
+    check(guide.recorded(afterGuide))
+    check(!guide.copy(count = 3).recorded(afterGuide))
+    check(guide.copy(count = 3).recorded(afterGuide + AgentMessage("user", "同文", "turn/3", "input")))
+    check(codexStreamText("回答", "reply", afterGuide, guide) == "回答")
+    check(codexStreamText("回答", "reply", afterGuide + AgentMessage("assistant", "回答", "turn/3", item = "reply"), guide).isEmpty())
+
     // History pages overlap by turn number, or by content where there is none.
     fun rows(vararg text: String) = text.map { AgentMessage("user", it, "k$it") }
     check(alignHistory(rows("1", "2", "3"), rows("2", "3", "4")) == HistoryAlign(1, 2))

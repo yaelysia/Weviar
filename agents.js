@@ -67,6 +67,23 @@ function applySessionPage(previous,packet) {
     return {revision:packet.revision,at:packet.at,data:{...data,[field]:restored}};
 }
 
+// A steer adds another user item to the same native turn. Older CLIs do
+// not always retain clientId, so distinguish repeated text by its position.
+function codexGuideRecorded(guide,turns){
+    const users=turns.find(t=>t.id===guide.turn)?.messages.filter(m=>m.role==='user')||[];
+    return users.some(m=>m.input_id===guide.request) || users.length>=guide.count;
+}
+
+function codexStreamText(progress,recent,guide){
+    const text=progress.partial||'', id=progress.partial_id;
+    if(!text)return '';
+    if(guide && (id && guide.itemId?id===guide.itemId:guide.text===text))return '';
+    if(id && recent?.some(row=>row.message.item_id===id))return '';
+    const last=recent?.at(-1)?.message;
+    if(last?.role==='assistant' && last.text===text && !(id && last.item_id))return '';
+    return text;
+}
+
 function agentSessionClient(request) {
     const cache=agentReadCache();
     const pages=new Map();
@@ -763,7 +780,7 @@ function createAgentPage(request){
         if(!p.thread || p.invalidated || p.offline || p.sending || p.unsure || p.unconfirmed)return;
         const input=ui('prompt'), log=ui('log'), items=ui('items');
         const mark={selection:[input.selectionStart,input.selectionEnd,input.selectionDirection],top:log.scrollTop};
-        if(p.loaded && !p.echoes.length &&
+        if(p.loaded && !p.echoes.length && !p.submission && !p.waitingGuide &&
             items.childElementCount<=400 && items.textContent.length<=512000){
             mark.nodes=[...items.childNodes];
             const {latest,recent,before,tail,paged,running,lastAssistant}=p;
@@ -1088,7 +1105,40 @@ function createAgentPage(request){
         historyHint(p);
     }
     // 正在做事又没写内容时，发送的位置换成停止。
+    function nextPrompt(p){
+        const s=p?.suggestion;
+        if(!s?.turn_id || typeof s.text!=='string' || !s.text.trim() || s.text.length>4096 ||
+           p.dismissedSuggestion===s.turn_id || !p.loaded || !p.thread || !p.ready || !p.canSend ||
+           p.previewAt || p.offline || p.syncError || p.historyError || p.sendError || p.unconfirmed ||
+           p.unsure || p.active || p.running || p.sending || p.pending || p.queued || p.fork ||
+           p.cancelling || p.receipt || p.files.length || p.otherDraft || p.composing ||
+           ui('prompt').value || ui('send').disabled)return null;
+        return s;
+    }
+    function drawSuggestion(p){
+        const node=ui('suggestion'), s=nextPrompt(p);
+        node.hidden=!s;
+        if(node.firstElementChild.textContent!==(s?.text||'')){
+            node.firstElementChild.textContent=s?.text||'';
+            node.title=s?'填入建议，编辑后再发送 · '+s.text:'';
+        }
+    }
+    function useSuggestion(dismiss=false){
+        const p=page, s=nextPrompt(p), input=ui('prompt');
+        if(!s || ui('suggestion').hidden || !ui('chooser').hidden)return false;
+        p.dismissedSuggestion=s.turn_id;
+        if(!dismiss){
+            input.value=s.text;
+            input.dispatchEvent(new Event('input',{bubbles:true}));
+            input.focus({preventScroll:true});
+            input.setSelectionRange(input.value.length,input.value.length);
+            remember();
+        }
+        drawSuggestion(p);
+        return true;
+    }
     function drawSend(p){
+        drawSuggestion(p);
         const empty=!ui('prompt').value.trim() && !p.files.length, busy=p.active && (p.cc||!!p.task);
         ui('stop').hidden=!busy;
         const canGuide=p.cc || !!codexInput(p);
@@ -1331,7 +1381,10 @@ function createAgentPage(request){
     }
     // The bubble is local until the write returns. Keep the draft intact until
     // that point, including on blur or navigation during attachment encoding.
-    function beginSend(p,text){
+    function beginSend(p,text,steering){
+        if(p.suggestion)p.dismissedSuggestion=p.suggestion.turn_id;
+        p.suggestion=null;
+        p.predictionPending=false;
         const input=ui('prompt'), items=ui('items'), status=make('div','said-status');
         status.setAttribute('role','status');
         const node=make('div','said',text?create('div',text,'said-text'):null,
@@ -1360,6 +1413,10 @@ function createAgentPage(request){
         note('');
         progress(phase);
         items.querySelector(':scope>.sub:not(.said)')?.remove();
+        // Keep the already visible reply above the tentative bubble. On rejection
+        // return it to the stream, where the next delta can still extend it.
+        const previous=steering && p.partial && ui('partial').firstElementChild;
+        if(previous)items.append(previous);
         items.append(node);
         layoutPage();
         ui('files').hidden=true;
@@ -1397,11 +1454,17 @@ function createAgentPage(request){
             clearDraft(key);
             p.files=[];
             show(label,'none');
+            if(previous){
+                previous.dataset.codexBefore='';
+                p.stream=null;
+                p.partial='';
+            }
             return {node,show,text};
         },rollback(){
             clearInterval(timer);
             if(!current(p) || !p.sending)return;
             p.sending=null;
+            if(previous)ui('partial').append(previous);
             node.remove();
             if(input.value && input.value!==draft){
                 // 发送失败时，下一条可能已经写到一半。两份内容各自保留，附件跟随原文。
@@ -1441,7 +1504,7 @@ function createAgentPage(request){
         const nodes=messageNodes(p,next.slice(keep).map(entry=>entry.message),next[keep-1]?.message.role);
         nodes.forEach((node,i)=>next[keep+i].node=node);
         if(p.cc && p.echoes.length)for(const entry of next.slice(keep))reconcile(p,entry.message);
-        if(!p.cc)items.querySelectorAll('[data-codex-input]').forEach(node=>node.remove());
+        if(!p.cc)items.querySelectorAll('[data-codex-input],[data-codex-before]').forEach(node=>node.remove());
         items.append(...nodes,...p.echoes.map(e=>e.node));
         p.recent=next;
         if(p.cc){
@@ -1476,6 +1539,12 @@ function createAgentPage(request){
             if(result.thread.thread_id!==thread.thread_id || (p.account && result.owner_account!==p.account) ||
                 (thread.workspace && result.thread.workspace!==thread.workspace))throw Error('运行账户或工作目录已经变化，请从列表里重新打开。');
             const prepend=older && !result.reset, turns=JSON.stringify(result.turns);
+            if(!prepend && !p.cc && p.task && p.active){
+                // thread/turns/list can lag behind the accepted input. A stale page
+                // must not remove the submission, the reply or the guide itself.
+                if(p.submission && p.inputTurn && !result.turns.some(t=>t.id===p.inputTurn && t.messages.some(m=>m.role==='user')))return;
+                if(p.waitingGuide && !codexGuideRecorded(p.waitingGuide,result.turns))return;
+            }
             p.historyError='';
             p.historyPermanent=false;
             if(!prepend){
@@ -1487,6 +1556,12 @@ function createAgentPage(request){
                 note('任务已完成，正在等待原生会话记录。');
                 return;
             }
+            if(!prepend && !p.cc){
+                const last=result.turns.at(-1);
+                p.suggestion=last?.status==='completed' && last.id===result.suggestion?.turn_id ? result.suggestion : null;
+                p.predictionPending=result.prediction_pending===true;
+                drawSuggestion(p);
+            }
             if(background && p.loaded && !p.previewAt && !result.reset && p.latest===turns && !p.echoes.length &&
                 result.thread.status===thread.status && result.thread.title===thread.title &&
                 (!p.cc || p.tail?.source===result.tail?.source && p.tail?.after===result.tail?.after))return true;
@@ -1496,7 +1571,7 @@ function createAgentPage(request){
             const known=p.dir;
             p.dir=p.thread.workspace||p.dir;
             const items=ui('items'), log=ui('log'), height=log.scrollHeight, top=log.scrollTop, end=nearEnd();
-            const keepPosition=background || !!p.receipt || !!p.previewAt;
+            const keepPosition=background || !!p.receipt || !!p.previewAt || !!p.task && !!p.recent?.length;
             if(!prepend){
                 if(p.previewAt && !p.loaded)p.before=result.next_cursor;
                 p.previewAt=null;
@@ -1508,6 +1583,8 @@ function createAgentPage(request){
                 p.paged=true;
             }else{
                 added=historyRows(p,result,keepPosition);
+                p.waitingGuide=null;
+                if(!p.cc && p.active && p.progress)renderCodexProgress(p);
                 p.receipt?.node.remove();
                 p.submission?.node.remove();
                 p.submission=p.receipt=null;
@@ -1534,7 +1611,11 @@ function createAgentPage(request){
             if(!p.sendError && !background)note('');
             if(background && !p.historyPermanent)throw error;
         }finally{
-            if(valid()){if(!background)p.reading=false;controls();}
+            if(valid()){
+                if(!background)p.reading=false;
+                if(!older)p.retryHistoryAt=Date.now();
+                controls();
+            }
         }
     }
 
@@ -1598,7 +1679,7 @@ function createAgentPage(request){
         if(!p.thread)return;
         const live=p.cc && p.thread.managed && p.enhanced;
         const ref=p.cc?{id:p.project?.id,session:p.thread.thread_id}:null;
-        const historyDelay=()=>p.running || p.active?1800:p.cc?5000:10000;
+        const historyDelay=()=>p.predictionPending?1400:p.running || p.active?1800:p.cc?5000:10000;
         let idle=0, previous, initial=!live && !sent && p.reading, lastHistory=0;
         if(sent){p.loaded=true;p.active=true;controls();}
         watch(p,async valid=>{
@@ -1645,6 +1726,8 @@ function createAgentPage(request){
                 phase==='queued' || !!result.pending?.length || (phase==='idle' && result.queued>0);
             p.active=active;
             p.queued=result.queued||0;
+            p.suggestion=phase==='idle' && !active && !p.queued && !result.failed_input ? result.suggestion : null;
+            drawSuggestion(p);
             if(phase)feed.updateClaude(p,result.pending?.length?'waiting_input':phase,!!cursor && !tail?.reset && !!tail?.messages?.length);
             for(const echo of p.echoes){
                 if(result.delivered_id===echo.id)echo.show('已送达','good');
@@ -1719,6 +1802,22 @@ function createAgentPage(request){
     }
 
     /* Codex：按任务编号跟随。结果未知时只查询原任务。 */
+    function renderCodexProgress(p){
+        const value=p.progress;
+        const partial=codexStreamText(value,p.recent,p.lastGuide);
+        tools.render(p,{...value,partial},p.active);
+    }
+    function syncTaskHistory(p){
+        if(!p.active || !p.thread || p.reading || p.historyPermanent || p.sending || p.pollingHistory)return;
+        if(p.submission && !p.inputTurn)return;
+        const delay=!p.loaded || p.previewAt || p.waitingGuide || p.historyError || p.partial?5000:15000;
+        if(!p.needHistory && Date.now()-(p.retryHistoryAt||0)<delay)return;
+        p.needHistory=false;
+        const ticket=p.pollingHistory={};
+        read(p,{force:true,background:!!p.loaded})
+            .catch(()=>{ /* read reports the failure independently of task progress. */ })
+            .finally(()=>{if(p.pollingHistory===ticket)p.pollingHistory=null;});
+    }
     function followTask(p,id,initial){
         const checking=p.unsure;
         p.active=true;
@@ -1754,27 +1853,35 @@ function createAgentPage(request){
                         p.echoes=[];
                     }
                 }
-                tools.render(p,{...task.progress,pending:task.pending,cancel_requested:task.cancel_requested},p.active);
-                if(previous && p.inputTurn!==previous && p.inputTarget){
+                if(p.active && task.codex_session_id && p.thread?.thread_id!==task.codex_session_id){
                     const key=draftKey(p);
-                    p.thread={thread_id:live.thread_id,workspace:p.dir,title:p.title||''};
+                    p.thread={thread_id:task.codex_session_id,workspace:p.dir,title:p.title||''};
+                    p.before=null;
+                    p.loaded=false;
+                    p.needHistory=true;
                     if(key!==draftKey(p)){clearDraft(key);remember();}
+                }
+                // Only the current worker may supply actionable prompts. History and
+                // saved snapshots can contain the same questions long after expiry.
+                const prompts=p.inputTarget ? (live.prompts||[]).map(group=>({
+                    id:group.id, async:true, blocking:false, target:p.inputTarget,
+                    questions:group.questions.map((q,i)=>({id:String(i),question:q.title,
+                        options:q.options.map(label=>({label})),isOther:true}))
+                })) : [];
+                p.progress={...task.progress,pending:task.cancel_requested?[]:[...(task.pending||[]),...prompts],cancel_requested:task.cancel_requested};
+                renderCodexProgress(p);
+                if(previous && p.inputTurn!==previous && p.inputTarget){
+                    p.waitingGuide=p.lastGuide=null;
                     p.echoes=p.echoes.filter(e=>{
                         if(live.queued.includes(e.id))return true;
                         e.node.remove();
                         return false;
                     });
                     client.clear();
-                    read(p,{force:true});
+                    p.needHistory=true;
                 }
                 if(task.phase==='complete' && task.codex_session_id)return finish(p,task,!!initial);
-                if(p.active && !p.thread && !p.submission && task.codex_session_id)
-                    p.thread={thread_id:task.codex_session_id,workspace:p.dir,title:p.title||''};
-                if(p.active && p.thread && (!p.loaded || p.previewAt) && !p.reading && !p.historyPermanent &&
-                    Date.now()-(p.retryHistoryAt||0)>5000){
-                    p.retryHistoryAt=Date.now();
-                    read(p,{force:true});
-                }
+                syncTaskHistory(p);
                 const output=task.result?.content?.map(part=>part.text).filter(Boolean).join('\n\n')||task.error;
                 if(output && !p.thread){
                     ui('items').querySelectorAll('[data-output]').forEach(node=>node.remove());
@@ -1821,9 +1928,11 @@ function createAgentPage(request){
         p.git=null;
         client.clear();
         const answer=task.result?.content?.[1];
-        if((submitted || !p.latest) && answer?.type==='text' && answer.text && !task.result.isError){
+        const last=p.recent?.at(-1)?.message;
+        const displayed=!p.submission && !p.waitingGuide && last?.role==='assistant' && last.text===answer?.text;
+        if(!displayed && (submitted || !p.latest || p.waitingGuide) && answer?.type==='text' && answer.text && !task.result.isError){
             const end=nearEnd(), [node]=messageNodes(p,[{role:'assistant',text:answer.text}]);
-            p.receipt={node,previous:submitted?p.latest:null};
+            p.receipt={node,previous:submitted||p.waitingGuide?p.latest:null};
             ui('items').append(node);
             if(end)toEnd();else markEnd(true);
         }
@@ -1845,6 +1954,7 @@ function createAgentPage(request){
     }
     function codexArgs(p,text){
         const args={workspace:p.dir,task:text,...codexPermissions(nativePerm(p.perm||'auto',false)),skip_git_repo_check:bareAccepted.has(bareKey(p))};
+        if(p.target.caps.includes('agent.codex.prediction.v1'))args.prompt_suggestions=true;
         if(p.binding){
             args.weviar_project=p.binding.project;
             args.skip_git_repo_check=true;
@@ -1920,14 +2030,7 @@ function createAgentPage(request){
         note(p.sendError || 'Codex 已接收这条消息。',!!p.sendError);
         controls();
     }
-    async function sendCodexInput(p,target,text,mode,outgoing,valid){
-        const inline_images=await tools.encode(p);
-        const intent={...target,mode,message:text,inline_images};
-        const receipt=await agentReceipt(p.owner,intent);
-        if(!valid())return;
-        const query={id:target.id,thread_id:target.thread_id,request_id:receipt.id};
-        p.unconfirmed={query,receipt,attempt:p.sending};
-        outgoing.progress(mode==='steer'?'正在发送引导':'正在排队');
+    async function submitCodexInput(p,intent,receipt,query){
         let reply, failure;
         try{
             reply=await client.manage(p,'codex-task-input',{...intent,request_id:receipt.id});
@@ -1936,13 +2039,64 @@ function createAgentPage(request){
             // A dropped write reply is never a reason to issue another RPC.
             reply=await client.manage(p,'codex-task-input-status',query).catch(()=>null);
         }
-        if(reply?.request_id!==receipt.id || !['queued','steered','rejected'].includes(reply.state))
+        const expected=intent.mode==='queue'?'queued':'steered';
+        if(reply?.request_id!==receipt.id || ![expected,'rejected'].includes(reply.state))
             throw Error((failure||'未收到 Codex 的确认。')+'请核对原会话，勿重复发送。');
-        p.unconfirmed=null;
         clearAgentReceipt(receipt);
+        return reply;
+    }
+    function rememberGuide(p,turn,request){
+        const seen=p.recent?.filter(r=>r.key?.startsWith(turn+'/') && r.message.role==='user').length||0;
+        const prior=p.waitingGuide?.turn===turn?p.waitingGuide.count:0;
+        p.waitingGuide=p.lastGuide={request,turn,count:Math.max(1,seen,prior)+1,
+            text:p.progress?.partial,itemId:p.progress?.partial_id};
+        p.needHistory=true;
+    }
+    async function answerPrompt(p,request,answers){
+        const target=request.target;
+        const intent={...target,mode:'answer',question_id:request.id,answers};
+        const receipt=await agentReceipt(p.owner,intent);
+        const live=codexInput(p);
+        if(!current(p) || p.pending || p.offline || p.syncError || live?.id!==target.id ||
+           live.thread_id!==target.thread_id || live.turn_id!==target.turn_id ||
+           !p.progress.pending.some(q=>q.async && q.id===request.id))
+            throw Error('提问状态已变化，请核对当前任务。');
+        const query={id:target.id,thread_id:target.thread_id,request_id:receipt.id};
+        const result=await submitCodexInput(p,intent,receipt,query);
+        if(result.state==='rejected')throw Error(result.error||'Codex 未接受回答。');
+        if(!current(p) || p.task!==target.id || p.inputTurn!==target.turn_id ||
+           p.recent?.some(row=>row.message.input_id===receipt.id))return;
+        // Preserve the visible reply while history catches up. The composer and
+        // its attachments belong to a separate draft.
+        const items=ui('items'), previous=p.partial && ui('partial').firstElementChild;
+        if(previous){
+            previous.dataset.codexBefore='';
+            items.append(previous);
+            p.stream=null;
+            p.partial='';
+        }
+        rememberGuide(p,target.turn_id,receipt.id);
+        const text=request.questions.map((q,i)=>q.question+'\n'+answers[i].trim()).join('\n\n');
+        const [node]=messageNodes(p,[{role:'user',text}]);
+        node.dataset.codexInput=receipt.id;
+        node.append(make('div','said-status',badge('回答已提交','good')));
+        items.append(node);
+        client.clear();
+    }
+    async function sendCodexInput(p,target,text,mode,outgoing,valid){
+        const inline_images=await tools.encode(p);
+        const intent={...target,mode,message:text,inline_images};
+        const receipt=await agentReceipt(p.owner,intent);
+        if(!valid())return;
+        const query={id:target.id,thread_id:target.thread_id,request_id:receipt.id};
+        p.unconfirmed={query,receipt,attempt:p.sending};
+        outgoing.progress(mode==='steer'?'正在发送引导':'正在排队');
+        const reply=await submitCodexInput(p,intent,receipt,query);
+        p.unconfirmed=null;
         if(reply.state==='rejected')throw Error(reply.error||'Codex 未接受这条消息。');
         if(!current(p))return outgoing.acceptAway();
         const queued=reply.state==='queued';
+        if(!queued)rememberGuide(p,target.turn_id,receipt.id);
         const echo=outgoing.accept(queued?'已排队':'引导已提交');
         echo.node.dataset.codexInput=receipt.id;
         if(queued){
@@ -1969,10 +2123,11 @@ function createAgentPage(request){
         if(!p.cc)p.unconfirmed=null;
         p.readSeq++;
         p.historyRead?.abort();
+        p.pollingHistory=null;
         p.reading=false;
         stopFollowing();
         const text=p.cc||draft.trim()?draft:'请查看所附图片。';
-        const valid=()=>current(p) && !p.invalidated, outgoing=beginSend(p,text);
+        const valid=()=>current(p) && !p.invalidated, outgoing=beginSend(p,text,!!target && delivery==='steer');
         let submitted=false;
         try{
             if(target)return await sendCodexInput(p,target,text,delivery,outgoing,valid);
@@ -2002,6 +2157,8 @@ function createAgentPage(request){
                 if(!record.submission_warning)outgoing.acceptAway();
                 return;
             }
+            p.progress=p.lastGuide=p.waitingGuide=null;
+            p.needHistory=true;
             p.submission=outgoing.accept(record.submission_warning?'待核对':record.phase==='queued'?'已排队':'已提交');
             remember();
             p.unsure=false;
@@ -2069,7 +2226,8 @@ function createAgentPage(request){
     }
 
     const tools=agentTools({ui,client,feed,page:()=>page,current,controls,note,places,choosePlace,loadModels,modelNow,effortNow,shared,nearEnd,toEnd,markEnd,
-        refresh(p){if(!current(p))return;if(p.cc)follow(p,true);else if(p.task)followTask(p,p.task);},
+        answerPrompt,
+        refresh(p){if(!current(p))return;if(p.cc)follow(p);else if(p.task)followTask(p,p.task);},
         acceptBare(p){bareAccepted.add(bareKey(p));controls();},start,submitting:()=>!!page?.sending});
 
     /* 操作 */
@@ -2077,9 +2235,19 @@ function createAgentPage(request){
     ui('steer').addEventListener('click',()=>submit('steer'));
     ui('bare-ok').addEventListener('click',()=>{bareAccepted.add(bareKey(page));controls();ui('prompt').focus();});
     ui('prompt').addEventListener('input',()=>{if(page){if(!page.sending)delete drafts.get(draftKey(page))?.attempt;page.recall=0;drawSend(page);}});
+    ui('suggestion').addEventListener('click',()=>useSuggestion());
+    for(const name of ['compositionstart','compositionend'])ui('prompt').addEventListener(name,()=>{
+        if(page){page.composing=name==='compositionstart';drawSuggestion(page);}
+    });
     ui('prompt').addEventListener('blur',remember);
     ui('prompt').addEventListener('keydown',event=>{
         if(page?.sending || event.isComposing || event.keyCode===229)return;
+        if(!event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+           (event.key==='Tab' || event.key==='Escape') && useSuggestion(event.key==='Escape')){
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
         if((event.ctrlKey||event.metaKey) && ['ArrowUp','ArrowDown'].includes(event.key)){
             const said=[...ui('items').querySelectorAll('.said[data-me]>.said-text')].reverse(), p=page;
             if(!said.length)return;

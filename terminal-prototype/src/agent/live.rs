@@ -17,6 +17,69 @@ const LIVE: &str = "live-input.json";
 const SLOT: &str = "input-request.json";
 const LOCK: &str = "input.lock";
 
+pub(super) fn blocking(q: &Value) -> bool {
+    q.get("approval").is_some() || q["blocking"] != false
+}
+
+fn waiting(dir: &Path) -> bool {
+    match store::read(&dir.join("questions.json")) {
+        Ok(rows) => rows.as_array().is_none_or(|rows| rows.iter().any(blocking)),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+// An async agentMessage is a notification. Only project public fields. Never
+// treat prose or a replayed thread page as an App Server request.
+pub(super) fn prompt(item: &Value) -> Option<Value> {
+    if item["type"] != "agentMessage" || item["delivery"] != "async" {
+        return None;
+    }
+    let id = item["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 128)?;
+    let mut questions = Vec::new();
+    for q in item["questions"].as_array()? {
+        let title = q["title"].as_str().filter(|s| !s.trim().is_empty())?;
+        let choices = match &q["options"] {
+            Value::Null => vec![],
+            Value::Array(options) => options.iter().map(|o| o.as_str().filter(|s| !s.trim().is_empty()))
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        questions.push(json!({"title":title,"options":choices}));
+    }
+    let result = json!({"id":id,"questions":questions});
+    (!questions.is_empty() && serde_json::to_vec(&result).ok()?.len() <= 64 * 1024).then_some(result)
+}
+
+pub(super) fn display_text(item: &Value) -> String {
+    let mut text = item["text"].as_str().unwrap_or_default().to_owned();
+    if let Some(group) = prompt(item) {
+        for q in group["questions"].as_array().unwrap() {
+            let title = q["title"].as_str().unwrap();
+            let options: Vec<_> = q["options"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            if text.contains(title) && options.iter().all(|s| text.contains(s)) { continue; }
+            if !text.is_empty() { text.push_str("\n\n"); }
+            text.push_str(title);
+            for label in options { text.push_str("\n- "); text.push_str(label); }
+        }
+    }
+    text
+}
+
+fn answer_text(prompts: &[Value], p: &Value) -> Result<String> {
+    let group = prompts.iter().find(|q| q["id"] == p["question_id"]).context("提问已失效或已回答")?;
+    let questions = group["questions"].as_array().context("提问无效")?;
+    let values = p["answers"].as_array().context("请回答本组问题")?;
+    ensure!(questions.len() == values.len(), "请回答本组每个问题");
+    let mut parts = vec![];
+    for (q, value) in questions.iter().zip(values) {
+        let answer = value.as_str().filter(|s| !s.trim().is_empty()).context("请回答本组每个问题")?;
+        parts.push(format!("{}\n{}", q["title"].as_str().context("问题无效")?, answer.trim()));
+    }
+    let text = parts.join("\n\n");
+    ensure!(text.len() <= 128 * 1024, "回答过长");
+    Ok(text)
+}
+
 pub(super) fn state(dir: &Path, thread: &str) -> Result<Value> {
     let state = store::read(&dir.join(LIVE))?;
     ensure!(state["thread_id"] == thread, "原生会话已变化");
@@ -66,9 +129,12 @@ pub(super) fn submit(dir: &Path, params: &Value, digest: &str) -> Result<Value> 
                 "这一轮已经结束，请核对后再发送"
             );
             ensure!(
-                params["mode"] != "steer" || !dir.join("questions.json").exists(),
+                params["mode"] == "queue" || !waiting(dir),
                 "请先回答当前问题"
             );
+            if params["mode"] == "answer" {
+                answer_text(live["prompts"].as_array().context("提问已失效")?, params)?;
+            }
             store::save(&slot, &json!({"params":params,"digest":digest}))?;
         }
     }
@@ -85,6 +151,8 @@ pub(super) struct Channel {
     turn: String,
     // Only correlate acknowledged native queue entries with item/started.
     queued: Vec<String>,
+    prompts: Vec<Value>,
+    seen: std::collections::HashSet<String>,
 }
 
 impl Channel {
@@ -94,11 +162,15 @@ impl Channel {
             thread: thread.into(),
             turn: String::new(),
             queued: vec![],
+            prompts: vec![],
+            seen: Default::default(),
         }
     }
 
     pub fn open(&mut self, turn: &str) -> io::Result<()> {
         self.turn = turn.into();
+        self.prompts.clear();
+        self.seen.clear();
         self.publish()
     }
 
@@ -106,7 +178,7 @@ impl Channel {
         store::save(
             &self.dir.join(LIVE),
             &json!({
-                "thread_id":self.thread,"turn_id":self.turn,"queued":self.queued
+                "thread_id":self.thread,"turn_id":self.turn,"queued":self.queued,"prompts":self.prompts
             }),
         )
     }
@@ -138,27 +210,46 @@ impl Channel {
         Ok(())
     }
 
+    fn collect(&mut self, session: &mut super::Session) -> io::Result<()> {
+        let count = self.prompts.len();
+        for (turn, group) in session.async_prompts.drain(..) {
+            if turn == self.turn && self.seen.insert(group["id"].as_str().unwrap().into()) {
+                self.prompts.push(group);
+            }
+        }
+        if count != self.prompts.len() { self.publish()?; }
+        Ok(())
+    }
+
     pub fn poll(&mut self, client: &mut Transport) -> io::Result<()> {
+        self.collect(&mut client.session)?;
         let slot = self.dir.join(SLOT);
         if !slot.try_exists()? {
             return Ok(());
         }
         let request = store::read(&slot)?;
         let p = &request["params"];
-        let steer = p["mode"] == "steer";
+        let answering = p["mode"] == "answer";
+        let steer = answering || p["mode"] == "steer";
         if p["thread_id"] != self.thread
             || p["turn_id"] != self.turn
             || self.dir.join("cancel").exists()
         {
             return self.finish(&request, "rejected", "当前轮次已变化，消息未发送");
         }
-        if steer && self.dir.join("questions.json").exists() {
+        if steer && waiting(&self.dir) {
             return self.finish(&request, "rejected", "请先回答当前问题");
         }
         let id = p["request_id"]
             .as_str()
             .ok_or_else(|| error("缺少输入编号"))?;
-        let mut input = vec![json!({"type":"text","text":p["message"]})];
+        let text = if answering {
+            match answer_text(&self.prompts, p) {
+                Ok(text) => Value::String(text),
+                Err(e) => return self.finish(&request, "rejected", &e.to_string()),
+            }
+        } else { p["message"].clone() };
+        let mut input = vec![json!({"type":"text","text":text})];
         for image in p["inline_images"].as_array().into_iter().flatten() {
             input.push(json!({"type":"image","url":image}));
         }
@@ -182,6 +273,11 @@ impl Channel {
             client.session.queued_turns.remove(id);
         }
         let _lock = store::lock(&self.dir.join(LOCK), true)?;
+        // A lost acknowledgement must not leave a replayable answer button.
+        if answering && !reply.as_ref().is_ok_and(|v| v.get("error").is_some()) {
+            self.prompts.retain(|q| q["id"] != p["question_id"]);
+            self.publish()?;
+        }
         match reply {
             Ok(v) if v.get("error").is_some() => self.finish(
                 &request,
@@ -217,6 +313,38 @@ impl Channel {
         let id = self.queued.remove(index);
         session.queued_turns.remove(&id)?
     }
+}
+
+#[test]
+fn only_live_async_questions_can_steer_the_current_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut channel = Channel::new(dir.path(), "thread");
+    let mut session = super::Session::default();
+    session.bind("thread", true);
+    channel.open("now").unwrap();
+    for (thread, turn, delivery, id) in [
+        ("other", "now", "async", "foreign"),
+        ("thread", "old", "async", "expired"),
+        ("thread", "now", "normal", "ordinary"),
+        ("thread", "now", "async", "live"),
+    ] {
+        let item = json!({"type":"agentMessage","delivery":delivery,"id":id,"text":"Pick?",
+            "questions":[{"title":"Pick?", "options":["one","two"],"extra":"private"}]});
+        let event = json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item}});
+        session.ingest(&serde_json::to_vec(&event).unwrap()).unwrap();
+    }
+    channel.collect(&mut session).unwrap();
+    let live = state(dir.path(), "thread").unwrap();
+    assert_eq!(live["prompts"],json!([{"id":"live","questions":[{"title":"Pick?","options":["one","two"]}]}]));
+    let reply = json!({"question_id":"live","answers":["one"]});
+    assert_eq!(answer_text(&channel.prompts, &reply).unwrap(), "Pick?\none");
+    channel.open("next").unwrap();
+    assert!(answer_text(&channel.prompts, &reply).is_err());
+    let path = dir.path().join("questions.json");
+    store::save(&path, &json!([{"blocking":false}])).unwrap();
+    assert!(!waiting(dir.path()));
+    store::save(&path, &json!([{"blocking":false},{"approval":true}])).unwrap();
+    assert!(waiting(dir.path()));
 }
 
 #[test]

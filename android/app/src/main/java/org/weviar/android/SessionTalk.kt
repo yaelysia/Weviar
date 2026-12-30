@@ -44,7 +44,7 @@ internal class SessionTalk(
     var device: ConsoleDevice, val provider: String, private val store: ConsoleStore,
     private val scope: CoroutineScope, private val view: TalkView,
 ) {
-    class Echo(val id: String, val text: String, var label: String, var tone: String)
+    class Echo(val id: String, val text: String, var label: String, var tone: String, val guide: CodexGuide? = null)
     private class Tail(val source: String, val after: Long, val revision: Long?)
 
     val claude = provider == "claude"
@@ -73,9 +73,27 @@ internal class SessionTalk(
     var syncError = ""; private set
     var outcome: SessionState? = null; private set
     var queued = 0; private set
+    private var suggestion: PromptSuggestion? = null
+    private var dismissedTurn = ""
+    private var predictionPending = false
+
+    fun nextPrompt(draft: CharSequence, attachments: Boolean): PromptSuggestion? {
+        val value = suggestion ?: return null
+        val turn = if (claude) value.turn else latest.lastOrNull()?.key?.substringBefore('/').orEmpty()
+        val busy = active || running || sending || cancelling || pending.isNotEmpty() || queued > 0 || fork || unsure
+        if (!value.available(turn, dismissedTurn, draft, attachments, busy)) return null
+        return value.takeIf { canAct && loaded && previewAt == 0L && provisional.isEmpty() && unconfirmed.isEmpty() &&
+            error.isEmpty() && syncError.isEmpty() && historyError.isEmpty() }
+    }
+    fun dismissPrompt(value: PromptSuggestion) { dismissedTurn = value.turn }
+    private fun prediction(data: JSONObject) = data.optJSONObject("suggestion")?.let {
+        PromptSuggestion(it.text("turn_id"), it.text("text"))
+    }
     var before: Any? = null; private set
     var live = JSONObject(); private set
     var pending: List<JSONObject> = emptyList(); private set
+    var pendingMore = 0; private set
+    val waitingForAnswer get() = pending.any { blocksGuide(claude, it.optBoolean("approval"), it.optBoolean("blocking", true)) }
     var provisional = ""; private set
     val echoes = mutableListOf<Echo>()
     val messages = mutableListOf<AgentMessage>()
@@ -114,6 +132,9 @@ internal class SessionTalk(
     private var inputTurn = ""
     private var inputTarget: JSONObject? = null
     private var receiptReads = 0
+    private var lastGuide: CodexGuide? = null
+    val partial: String get() = if (claude) live.text("partial") else
+        codexStreamText(live.text("partial"), live.text("partial_id"), latest, lastGuide)
 
     val fresh: Boolean get() = id.isEmpty() && task.isEmpty()
     val enhanced: Boolean get() = claude && device.has("agent.claude.panel.v1")
@@ -209,14 +230,15 @@ internal class SessionTalk(
             return if (following && loaded) 0 else if (loaded) 2_000 else 5_000
         }
         read(background = true)
-        if (provisional.isNotEmpty()) return 1_500
+        if (provisional.isNotEmpty() || predictionPending) return 1_500
         return if (running) 3_000 else if (claude) 6_000 else 12_000
     }
 
     /* ---- 历史 ---- */
 
     private class History(val rows: List<AgentMessage>, val cursor: Any?, val reset: Boolean, val running: Boolean,
-        val title: String, val path: String, val tail: Tail?)
+        val title: String, val path: String, val tail: Tail?, val suggestion: PromptSuggestion? = null,
+        val predictionPending: Boolean = false)
 
     private fun preview(data: JSONObject, at: Long) {
         if (loaded || messages.isNotEmpty() || echoes.isNotEmpty() || provisional.isNotEmpty()) return
@@ -269,11 +291,14 @@ internal class SessionTalk(
         val turns = data.rows("turns")
         return History(turns.flatMap { turn ->
             turn.rows("messages").mapIndexed { i, row ->
-                AgentMessage(row.text("role"), row.text("text"), turn.text("id").let { if (it.isEmpty()) "" else "$it/$i" })
+                AgentMessage(row.text("role"), row.text("text"), turn.text("id").let { if (it.isEmpty()) "" else "$it/$i" },
+                    row.text("input_id"), row.text("item_id"))
             }
         }, data.opt("next_cursor").takeUnless { it == null || it == JSONObject.NULL }, false,
             turns.lastOrNull()?.text("status") == "inProgress" || agentWorking(thread.text("status")),
-            thread.text("title"), thread.text("workspace"), null)
+            thread.text("title"), thread.text("workspace"), null,
+            prediction(data)?.takeIf { turns.lastOrNull()?.text("status") == "completed" && turns.last().text("id") == it.turn },
+            data.optBoolean("prediction_pending"))
     }
 
     private fun claudePage(data: JSONObject): History {
@@ -342,6 +367,11 @@ internal class SessionTalk(
         if (!background) view.changed()
         try {
             val page = history(null)
+            val waiting = echoes.lastOrNull { it.guide != null }?.guide
+            if (waiting != null) {
+                if (active && !waiting.recorded(page.rows)) return
+                echoes.removeAll { it.guide != null }
+            }
             val preview = previewAt > 0
             historyError = ""
             previewAt = 0L
@@ -361,6 +391,10 @@ internal class SessionTalk(
             } else if (changed) show(page, background || preview)
             if (answered) echoes.clear()
             latest = page.rows
+            if (!claude) {
+                suggestion = page.suggestion
+                predictionPending = page.predictionPending
+            }
             loaded = true
         } catch (failure: CancellationException) {
             throw failure
@@ -438,7 +472,9 @@ internal class SessionTalk(
         val phase = data.text("phase")
         val was = active
         queued = data.optInt("queued")
-        pending = data.rows("pending")
+        suggestion = if (phase == "idle" && data.isNull("failed_input")) prediction(data) else null
+        pendingMore = data.optInt("pending_more")
+        pending = data.rows("pending").onEach { it.put("generation", data.text("generation")) }
         active = agentWorking(phase) || agentWaiting(phase) || phase == "queued" || pending.isNotEmpty() || (phase == "idle" && queued > 0)
         val waiting = data.strings("queued_ids")
         val failed = data.optJSONObject("failed_input")
@@ -503,7 +539,6 @@ internal class SessionTalk(
         if (dir.isEmpty()) dir = data.text("cwd").ifEmpty { data.text("workspace") }
         val phase = data.text("phase")
         active = taskOpen(phase)
-        pending = data.rows("pending")
         cancelling = active && data.optBoolean("cancel_requested")
         val input = data.optJSONObject("live_input")?.takeIf {
             phase in setOf("running", "waiting_input") && !cancelling && it.text("turn_id").isNotEmpty() &&
@@ -511,6 +546,15 @@ internal class SessionTalk(
         }
         val turn = inputTurn
         inputTarget = input
+        pending = if (!active || cancelling) emptyList() else data.rows("pending") + input.rows("prompts").map { group ->
+            // This notification can only be answered by steering its original turn.
+            val questions = group.rows("questions").mapIndexed { index, q ->
+                jsonOf("id" to index.toString(), "question" to q.text("title"), "isOther" to true,
+                    "options" to JSONArray(q.strings("options").map { jsonOf("label" to it) }))
+            }
+            jsonOf("id" to group.text("id"), "async" to true, "blocking" to false, "questions" to JSONArray(questions),
+                "task" to task, "thread_id" to thread, "turn_id" to input?.text("turn_id"))
+        }
         if (input != null) {
             inputTurn = input.text("turn_id")
             val waiting = input.strings("queued")
@@ -535,6 +579,7 @@ internal class SessionTalk(
         }
         if (input != null && turn.isNotEmpty() && turn != inputTurn) {
             // A queued message started another turn, so the previous answer is now in the history.
+            lastGuide = null
             echoes.removeAll { it.id !in input.strings("queued") }
             syncHistory(true)
         }
@@ -650,7 +695,10 @@ internal class SessionTalk(
     }
 
     fun send(text: String, files: List<AgentFile>, steer: Boolean, allowBare: Boolean = false) {
-        if (sending || !canAct) return
+        if (sending || !canAct || (steer && (!active || !guides || waitingForAnswer || syncError.isNotEmpty()))) return
+        suggestion?.let(::dismissPrompt)
+        suggestion = null
+        predictionPending = false
         val again = unconfirmed == text
         sending = true
         sendFailed = false
@@ -769,6 +817,8 @@ internal class SessionTalk(
         val permission = permissionNow?.native ?: "auto_review"
         val args = jsonOf("task" to text, "write" to (permission != "read_only"),
             "approvals_reviewer" to permission.takeIf { it != "read_only" })
+        if (device.has("agent.codex.prediction.v1") && ConsoleHub.device("local")?.has("agent.codex.prediction.v1") == true)
+            args.put("prompt_suggestions", true)
         val bound = binding
         if (bound != null) {
             args.put("weviar_project", bound)
@@ -801,6 +851,8 @@ internal class SessionTalk(
         }
         fork = false
         task = number
+        lastGuide = null
+        live = JSONObject()
         taskSeen = false
         active = true
         outcome = null
@@ -820,17 +872,31 @@ internal class SessionTalk(
             "mode" to if (steer) "steer" else "queue", "message" to text, "inline_images" to pictures(files))
         val request = receipt(key, intent.toString())
         mark(key, text)
-        var reply = consoleAsk("agent.codex.task_input", device.args().apply { for (name in intent.keys()) put(name, intent.get(name)) }
-            .put("request_id", request), if (files.isEmpty()) 25_000 else UPLOAD_MS)
-        if (!reply.ok && !reply.unknown) throw ConsoleError(reply)
-        if (!reply.ok || reply.result.text("state") == "unknown") reply = consoleAsk("agent.codex.task_input_status",
-            device.args("id" to task, "thread_id" to target.text("thread_id"), "request_id" to request))
+        val reply = submitInput(intent, request, if (files.isEmpty()) 25_000 else UPLOAD_MS)
         val state = reply.result.text("state")
-        if (state !in setOf("queued", "steered", "rejected")) throw IllegalStateException("未收到 Codex 的确认，请核对会话内容后再决定是否重发。")
         clearReceipt(key)
         if (state == "rejected") { mark(key, null); throw IllegalStateException(reply.result.text("error").ifEmpty { "Codex 没有接受这条消息。" }) }
-        echoes += Echo(request, text + attached(files), if (state == "queued") "已排队" else "引导已提交", "muted")
+        val guide = if (state == "steered") rememberGuide(target.text("turn_id"), request) else null
+        echoes += Echo(request, text + attached(files), if (state == "queued") "已排队" else "引导已提交", "muted", guide)
         if (state == "queued") queued++
+    }
+
+    private fun rememberGuide(turn: String, request: String): CodexGuide {
+        val known = latest.count { it.role == "user" && it.key.startsWith("$turn/") }
+        val previous = lastGuide?.takeIf { it.turn == turn }?.count ?: 0
+        return CodexGuide(turn, request, maxOf(1, known, previous) + 1, partial, live.text("partial_id")).also { lastGuide = it }
+    }
+
+    private suspend fun submitInput(intent: JSONObject, request: String, timeout: Long): ConsoleReply {
+        var reply = consoleAsk("agent.codex.task_input", device.args().apply { for (name in intent.keys()) put(name, intent.get(name)) }
+            .put("request_id", request), timeout)
+        if (!reply.ok && !reply.unknown) throw ConsoleError(reply)
+        if (!reply.ok || reply.result.text("state") == "unknown") reply = consoleAsk("agent.codex.task_input_status",
+            device.args("id" to intent.text("id"), "thread_id" to intent.text("thread_id"), "request_id" to request))
+        val expected = if (intent.text("mode") == "queue") "queued" else "steered"
+        if (!reply.ok || reply.result.text("request_id") != request || reply.result.text("state") !in setOf(expected, "rejected"))
+            throw IllegalStateException("未收到 Codex 的确认，请核对原会话，勿重复发送。")
+        return reply
     }
 
     private fun receipt(key: String, intent: String): String {
@@ -886,10 +952,35 @@ internal class SessionTalk(
         else act("task.record.cancel", jsonOf("task" to taskRef, "connection" to device.connection.takeIf { !device.local }), done)
     }
 
-    fun respond(request: String, answer: JSONObject?, done: (String?) -> Unit) {
-        if (!canAct) return done("正在核对当前任务，请稍后再试。")
-        if (claude) act("agent.claude.respond", device.args(*ref(), "request_id" to request, "response" to answer), done)
-        else act("task.record.respond", jsonOf("task" to taskRef, "request_id" to request,
+    fun respond(question: JSONObject, answer: JSONObject?, done: (String?) -> Unit) {
+        if (!canAct || cancelling || syncError.isNotEmpty()) return done("正在核对当前任务，请稍后再试。")
+        if (pending.none { it.toString() == question.toString() }) return done("提问已变化，请重新核对。")
+        val request = question.text("id")
+        if (claude) return act("agent.claude.respond", device.args(*ref(), "request_id" to request, "response" to answer,
+            "expected_generation" to question.text("generation").takeIf { it.isNotEmpty() }), done)
+        if (!question.optBoolean("async")) return act("task.record.respond", jsonOf("task" to taskRef, "request_id" to request,
             "connection" to device.connection.takeIf { !device.local }).put("answers", answer ?: JSONObject.NULL), done)
+        if (waitingForAnswer) return done("请先处理需要确认的请求。")
+        if (answer == null || !active || !guides || task != question.text("task") || id != question.text("thread_id") ||
+            inputTurn != question.text("turn_id")) return done("这一轮已经结束，请核对当前任务。")
+        val intent = jsonOf("id" to task, "thread_id" to id, "turn_id" to inputTurn, "mode" to "answer",
+            "question_id" to request, "answers" to JSONArray(question.rows("questions").map { answer.text(it.text("id")) }))
+        val key = "$draftKey/answer/$task/$inputTurn/$request"
+        scope.launch {
+            try {
+                val input = receipt(key, intent.toString())
+                val result = submitInput(intent, input, 25_000).result
+                clearReceipt(key)
+                if (result.text("state") == "steered") {
+                    if (inputTurn == intent.text("turn_id") && latest.none { it.input == input }) {
+                        val text = question.rows("questions").joinToString("\n\n") { it.text("question") + "\n" + answer.text(it.text("id")).trim() }
+                        echoes += Echo(input, text, "回答已提交", "good", rememberGuide(inputTurn, input))
+                    }
+                    done(null)
+                } else done(result.text("error").ifEmpty { "Codex 没有接受回答。" })
+            } catch (failure: CancellationException) { throw failure
+            } catch (failure: Exception) { done(failure.message ?: "提交回答失败。") }
+            restart()
+        }
     }
 }

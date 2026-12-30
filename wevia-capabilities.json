@@ -34,6 +34,10 @@
         "type": "boolean",
         "description": "Refresh the native session catalog instead of reusing its cached result."
       },
+      "expected_generation": {
+        "type": "string",
+        "description": "Bind a reply to the Claude Code process that asked the question."
+      },
       "request_id": {
         "type": "string",
         "description": "Pending request ID in session_state."
@@ -82,7 +86,7 @@
       "send": {"method": "POST", "path": "/api/message", "description": "Send a message. Use session_state to follow the turn.", "required": ["id", "session", "text"], "optional": ["message_mode"]},
       "session_state": {"method": "GET", "path": "/api/project", "description": "Read delivery status, recent conversation, and pending native questions or permissions.", "required": ["id", "session"]},
       "history": {"method": "GET", "path": "/api/session-history", "description": "Read native conversation history on a node advertising agent.claude-code.history.", "required": ["id", "session"], "optional": ["offset"]},
-      "respond": {"method": "POST", "path": "/api/native-response", "description": "Return an authorized response to a pending native request.", "required": ["id", "session", "request_id", "response"]},
+      "respond": {"method": "POST", "path": "/api/native-response", "description": "Return an authorized response to a pending native request.", "required": ["id", "session", "request_id", "response"], "optional": ["expected_generation"]},
       "interrupt": {"method": "POST", "path": "/api/native-control", "description": "Interrupt the current turn without deleting the session.", "required": ["id", "session"], "defaults": {"request": {"subtype": "interrupt"}}}
     }
   }

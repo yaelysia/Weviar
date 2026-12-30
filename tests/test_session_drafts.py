@@ -38,6 +38,79 @@ class SessionDraftCheck(fixtures.ProjectCase):
                 sessions._catalog_refreshes[path][0].result(5)
             self.assertNotIn('refreshing', sessions.catalog(self.project))
 
+    def test_live_suggestion_is_not_a_message_and_waits_for_an_empty_queue(self):
+        import agent_panel
+        route = sessions.new_draft(self.project)
+        sid = wb.state(route)['session_id']
+        suggestion = {'turn_id':'first','text':'验证一下'}
+        wb.update_state(route,phase='idle',cli_alive=True,native={'suggestion':suggestion})
+        page = agent_panel.live(self.project,sid,after=0)
+        self.assertEqual(page['suggestion'],suggestion)
+        self.assertEqual(page['tail']['messages'],[])
+        outbox = wb.folder(route)/'outbox'
+        outbox.mkdir(exist_ok=True)
+        (outbox/'queued.json').write_text('{}')
+        self.assertIsNone(agent_panel.live(self.project,sid)['suggestion'])
+
+    def test_native_question_phase_tracks_only_outstanding_requests(self):
+        import agent_panel
+        route = sessions.new_draft(self.project)
+        sid = wb.state(route)['session_id']
+        ask = {'subtype':'can_use_tool','tool_name':'AskUserQuestion',
+               'input':{'questions':[{'question':'Q','options':[{'label':'A','description':'x'*9000}]}]}}
+        requests = [{'id':str(i),'request':ask} for i in range(35)]
+        chunk = (json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'ready'}]}})+'\n').encode()
+        def apply(data,pending):
+            wb.apply_frame(route,dict(chunk=data,offset=len(chunk),native=dict(requests=pending),
+                state=dict(phase='working'),stderr='',alive=True))
+            return agent_panel.live(self.project,sid)
+        wb.update_state(route,phase='working',parsed_offset=0,stream_offset=0)
+        page = apply(chunk,requests)
+        self.assertEqual(page['phase'],'waiting_input')
+        self.assertGreater(len(page['pending']),8)
+        self.assertEqual(len(page['pending'])+page['pending_more'],35)
+        self.assertFalse(page['pending'][0]['truncated'])
+        self.assertEqual(json.loads(page['pending'][0]['details']),ask['input'])
+        self.assertEqual(apply(b'',[])['phase'],'working')
+        apply(b'',requests[:2])
+        with patch.object(wb,'rpc',return_value={'queued':True}),patch.object(wb,'ensure_watch'):
+            wb.native_response(route,'0',{'behavior':'deny'})
+            self.assertEqual(wb.state(route)['phase'],'waiting_input')
+            wb.native_response(route,'1',{'behavior':'deny'})
+            self.assertEqual(wb.state(route)['phase'],'working')
+            self.assertFalse(agent_panel.live(self.project,sid)['pending'])
+            # A status frame already in flight cannot reopen the same requests.
+            self.assertFalse(apply(b'',requests[:2])['pending'])
+
+    def test_question_history_and_incremental_reply_exclude_other_tool_outputs(self):
+        import agent_panel
+        import cc_terminal
+        route = sessions.new_draft(self.project)
+        sid = wb.state(route)['session_id']
+        log = self.fixture.workspace/'questions.jsonl'
+        def append(kind,blocks,**more):
+            with log.open('a',encoding='utf8') as f:
+                print(json.dumps(dict(type=kind,sessionId=sid,uuid=str(uuid.uuid4()),message={'content':blocks},**more)),file=f)
+        def result(key,text):
+            return {'type':'tool_result','tool_use_id':key,'content':text}
+        ask = {'type':'tool_use','name':'AskUserQuestion','id':'q','input':{
+            'questions':[{'question':'Pick one','options':[{'label':'A'},{'label':'B'}]}]}}
+        append('assistant',[ask,{'type':'tool_use','name':'Read','id':'file'}])
+        append('assistant',[dict(ask,id='other')],isSidechain=True)
+        with patch.object(cc_terminal,'transcript',return_value=log):
+            page = agent_panel.live(self.project,sid,after=0)['tail']
+            self.assertEqual(page['messages'],[{'role':'assistant','text':'Pick one\n- A\n- B'}])
+            append('user',[result('file','private file'),result('other','sidechain'),result('q','Pick one: B')])
+            cursor = {k:page[k] for k in ('after','source')}
+            tail = agent_panel.live(self.project,sid,**cursor)['tail']
+            self.assertEqual(tail['messages'],[{'role':'user','text':'Pick one: B'}])
+            self.assertFalse(cc_terminal.input_confirmed(route,sid,cursor,'Pick one: B'))
+            all_rows = cc_terminal.chat_page(self.project,sid)['messages']
+            self.assertEqual([r['text'] for r in all_rows if r['kind']=='user'],['Pick one: B'])
+            append('assistant',[dict(ask,id='second')])
+            append('user',[result('second','native details')], toolUseResult={'answers':{'Pick one':'A'}})
+            self.assertEqual(cc_terminal.chat_page(self.project,sid)['messages'][-1]['text'],'Pick one：A')
+
     def test_live_tail_follows_committed_native_text_during_tools(self):
         import agent_panel
         import cc_terminal
@@ -534,6 +607,9 @@ def emit(value):
 def record(value):
     with (ctrl/'observed.jsonl').open('a', encoding='utf-8') as out:
         print(json.dumps(value), file=out)
+if sys.argv[1:] == ['--help']:
+    print('  --prompt-suggestions   Enable native suggestions')
+    raise SystemExit
 record({'args':sys.argv[1:], 'system':(ctrl/'system.md').read_text(encoding='utf-8')})
 for line in sys.stdin.buffer:
     message = json.loads(line)
@@ -591,6 +667,7 @@ for line in sys.stdin.buffer:
             records = [json.loads(line) for line in (ctrl/'observed.jsonl').read_text(encoding='utf-8').splitlines()]
             launches = [row for row in records if 'args' in row]
             self.assertEqual(len(launches), 3, records)
+            self.assertTrue(all('--prompt-suggestions' in row['args'] for row in launches))
             for i, (start, mode) in enumerate(zip(launches, ('--session-id','--resume'))):
                 args = start['args']
                 self.assertEqual(args[args.index(mode)+1], native_id)

@@ -357,6 +357,18 @@ def read_native_output(control, state, lifecycle=None):
     with log.open('rb') as stream:
         for _, offset, event in records(stream, offset):
             kind = event.get('type')
+            if kind == 'prompt_suggestion':
+                # The suggestion is optional, never a prompt, receipt or question.
+                text = event.get('suggestion')
+                if (state.get('phase') == 'idle' and state.get('completed_prompt_turn')
+                        and event.get('session_id') == state.get('session_id') and not state.get('pending_requests')
+                        and isinstance(text,str) and 0 < len(text.strip()) <= 2048):
+                    state['suggestion'] = {'turn_id':state['completed_prompt_turn'], 'text':text.strip()}
+                continue
+            if kind in ('user','assistant','control_request','result') or (
+                    kind == 'stream_event' and event.get('event',{}).get('type')=='message_start'):
+                state.pop('suggestion',None)
+                state.pop('completed_prompt_turn',None)
             if kind == 'user':
                 confirm_input(control, event, offset)
             if event.get('session_id') and (kind != 'user' or not state.get('session_id') or event['session_id'] == state['session_id']):
@@ -397,8 +409,14 @@ def read_native_output(control, state, lifecycle=None):
                 state['phase']='working'
             elif kind == 'result':
                 state['phase']='idle'
+                if not event.get('is_error') and event.get('subtype','success') == 'success':
+                    state['completed_prompt_turn'] = event.get('uuid') or str(offset)
             if lifecycle:lifecycle(event)
     if offset != state['control_offset']:
+        if state.get('pending_requests') and state.get('phase') == 'working':
+            state['phase'] = 'waiting_input'
+        elif state.get('phase') == 'waiting_input' and state.get('pending_requests') == {}:
+            state['phase'] = 'working'
         state['control_offset']=offset
         save(control/'session.json',state)
 
@@ -423,6 +441,7 @@ def native_status(control, state):
                 pending.append(item)
     return {'api_version':state.get('api_version',1),'requests':pending,'generation':state.get('generation'),
             'input_delivery_version':state.get('input_delivery_version'),
+            'suggestion':state.get('suggestion') if state.get('phase') == 'idle' and not pending else None,
             **({'github_event_watch':True} if state.get('github_event_watch') else {}),
             'commands':state.get('commands',[]),'permission_mode':state.get('permission_mode','auto'),
             'last_control_result':state.get('last_control_result'),
@@ -618,6 +637,19 @@ def worker(config_path):
         config = _worker(config)
 
 
+def _prompt_suggestions_supported(cli, env):
+    # Older CLIs exit on unknown flags. Probe only the executable we will run.
+    if not shutil.which(cli) or env.get('CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION','').lower() in ('0','false'):
+        return False
+    try:
+        result = subprocess.run([cli,'--help'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=env, timeout=4,
+                                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and b'--prompt-suggestions' in result.stdout.split()
+
+
 def _worker(config):
     import sync_runtime
     root, project, control = session_paths(config)
@@ -677,6 +709,8 @@ def _worker(config):
                     'MCP_SDK_GENERATION', 'MCP_PROTOCOL_NEGOTIATION'):
             env.pop(key, None)
     env['CLAUDE_AUTO_BACKGROUND_TASKS'] = '1'
+    if _prompt_suggestions_supported(cli, env):
+        args.append('--prompt-suggestions')
     # --effort seeds the session and remains overridable by native controls.
     # The environment variable would pin every subsequent request to one level.
     state = {'phase': 'starting', 'worker_pid': os.getpid(), 'session_id': config.get('session_id') or config.get('new_session_id'),
@@ -797,6 +831,8 @@ def _worker(config):
                     if user:
                         if lease.acquire() and submit_input(control, message, state, write):
                             has_history = turn_active = True
+                            state.pop('suggestion',None)
+                            state.pop('completed_prompt_turn',None)
                             state['phase'] = 'working'
                             save(control/'session.json', state)
                         continue
@@ -810,6 +846,8 @@ def _worker(config):
                         write(wire)
                         if wire.get('type') == 'control_response':
                             state['pending_requests'].pop(wire['response']['request_id'], None)
+                            if not state['pending_requests'] and state['phase'] == 'waiting_input':
+                                state['phase'] = 'working'
                         if data.get('permission_mode'):
                             state.setdefault('pending_modes',{})[data['wire']['request_id']]=data['permission_mode']
                         save(control/'session.json',state)
@@ -1376,6 +1414,8 @@ def dispatch(x):
         identifier=x['id']
         if not re.fullmatch(r'[a-f0-9-]{36}',identifier):
             raise ValueError('Invalid command id')
+        if x.get('expected_generation') and x['expected_generation'] != state['generation']:
+            raise ValueError('Claude Code 已重启，请重新核对当前请求')
         queued={'generation':state['generation']}
         if op=='native_control':
             request=x['request']

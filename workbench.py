@@ -1130,14 +1130,20 @@ def native_control(project_id, request):
     return {**value,'message':'已发送给 Claude Code：'+str(request.get('subtype',''))}
 
 
-def native_response(project_id, identifier, response):
+def native_response(project_id, identifier, response, expected_generation=None):
     if not isinstance(identifier,str) or not isinstance(response,dict):
         raise ValueError('请提供原生请求 id 和响应对象')
-    value = rpc(project_id,'native_response',id=str(uuid.uuid4()),request_id=identifier,response=response)
+    generation = expected_generation or state(project_id).get('native',{}).get('generation')
+    value = rpc(project_id,'native_response',id=str(uuid.uuid4()),request_id=identifier,response=response,
+                expected_generation=generation)
     with LOCK:
-        native = state(project_id).get('native',{})
-        native['requests'] = [r for r in native.get('requests',[]) if r['id']!=identifier]
-        update_state(project_id,native=native)
+        current = state(project_id)
+        native = current.get('native',{})
+        if native.get('generation') == generation:
+            native['requests'] = [r for r in native.get('requests',[]) if r['id']!=identifier]
+            # An in-flight frame may still list the request we just answered.
+            native['answered'] = list(dict.fromkeys([*native.get('answered',[]), identifier]))
+            update_state(project_id,native=native, **_request_phase(current,native))
     append(project_id,'event','已将你的选择返回 Claude Code。')
     ensure_watch(project_id)
     return {**value,'message':'已返回原生会话'}
@@ -1399,6 +1405,18 @@ def _parse_stream(project_id):
     activity.scan(project_id)
 
 
+def _request_phase(current, native, remote=None):
+    """A reply or withdrawal may be the only change in a frame."""
+    phase = current.get('phase')
+    if current.get('quota_wait') or phase not in ('starting','idle','working','waiting_input','queued'):
+        return {}
+    if native.get('requests'):
+        return {} if phase == 'waiting_input' else {'phase':'waiting_input'}
+    if phase == 'waiting_input':
+        return {'phase':'idle' if (remote or {}).get('phase') == 'idle' else 'working'}
+    return {}
+
+
 def apply_frame(route, frame):
     """Publish status only after writing its log bytes. Ignore a replaced worker's status."""
     with LOCK:
@@ -1424,6 +1442,13 @@ def apply_frame(route, frame):
         if expected and native.get('generation') != expected:
             update_state(route, stream_offset=frame['offset'])
             return False
+        previous_native = previous.get('native') or {}
+        if native.get('requests') and native.get('generation') == previous_native.get('generation'):
+            answered = set(previous_native.get('answered',[])).intersection(r['id'] for r in native['requests'])
+            if answered:
+                native = dict(native,answered=sorted(answered),requests=[r for r in native['requests'] if r['id'] not in answered])
+        if not frame['alive'] and native.get('requests'):
+            native = dict(native,requests=[])
         update = dict(stream_offset=frame['offset'], connected=True, tmux_session=remote.get('tmux_session'),
                       cli_exit_code=remote.get('returncode'), stderr=frame['stderr'], connection_error=None,
                       last_poll_at=now(), cli_alive=frame['alive'], native=native,
@@ -1433,14 +1458,16 @@ def apply_frame(route, frame):
         recovery = previous.get('connection_recovery') or {}
         if recovery.get('status') in ('connecting', 'retrying'):
             update['connection_recovery'] = {**recovery, 'status':'recovered', 'recovered_at':now(), 'retry_at':None}
-        if native.get('requests') and not previous.get('quota_wait'):
-            update['phase'] = 'waiting_input'
-        elif previous.get('phase') == 'starting' and native.get('initialized'):
+        if previous.get('phase') == 'starting' and native.get('initialized'):
             update['phase'] = remote.get('phase', 'idle')
         if previous.get('phase') == 'error' and str(previous.get('error', '')).startswith('SSH '):
             update.update(phase=remote.get('phase', 'idle'), error=None)
         update_state(route, **update)
         _parse_stream(route)
+        if frame['alive'] and (native.get('requests') or previous.get('phase') in ('starting','waiting_input')):
+            changes = _request_phase(state(route), native, remote)
+            if changes:
+                update_state(route, **changes)
     return True
 
 

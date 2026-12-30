@@ -237,7 +237,10 @@
                 <form class="composer" id="agents-compose">
                   <div class="tags" id="agents-options" hidden></div><div class="tags" id="agents-files" hidden></div>
                   <div class="note" data-tone="warn" id="agents-bare" hidden><span class="grow">这个目录没有 Git 记录，改动不能用 Git 撤回。</span><button type="button" class="btn" id="agents-bare-ok">仍然在这里做</button></div>
-                  <label class="sr" for="agents-prompt">消息</label><textarea id="agents-prompt" rows="2"></textarea>
+                  <div class="prompt-entry">
+                    <label class="sr" for="agents-prompt">消息</label><textarea id="agents-prompt" rows="2"></textarea>
+                    <button type="button" class="prompt-suggestion" id="agents-suggestion" hidden><span class="cut"></span><kbd>Tab</kbd><span class="meta">填入</span></button>
+                  </div>
                   <div class="composer-foot"><input id="agents-file" type="file" multiple hidden>
                     <button type="button" class="tool" id="agents-add" title="添加文件、引用和命令" aria-label="添加" aria-haspopup="dialog" aria-expanded="false"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg></button><button type="button" class="tool" id="agents-can" aria-haspopup="dialog" aria-expanded="false"></button>
                     <span class="grow"></span><button type="button" class="tool" id="agents-meter" hidden></button><button type="button" class="tool" id="agents-who" aria-haspopup="dialog" aria-expanded="false"></button>

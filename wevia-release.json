@@ -1,9 +1,9 @@
 {
-  "version": "1.2.3-alpha.2",
+  "version": "1.2.3-alpha.3",
   "alpha_checks": [
     "ui"
   ],
-  "android_sha256": "3822f47abf8a8f685d5d3d262ba53980e4e2a35c85a38a08c6d1fcfb9b19021d",
+  "android_sha256": "ee2f7dc41bf5ac5e2f159099a01967ec2a5a50b73e8040fff73687d8d1ce71a2",
   "node_runtime": "rust",
   "repository": "yaelysia/Weviar",
   "archives": {

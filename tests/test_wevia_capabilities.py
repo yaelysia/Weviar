@@ -379,8 +379,10 @@ class WeviaDispatchTest(unittest.TestCase):
                 self.assertEqual([item['id'] for item in requests],['choose'],
                                  (lane / 'worker.log').read_text(encoding='utf-8', errors='replace'))
                 csrf = capabilities.component_json(base,'/api/projects')['csrf']
-                capabilities.component_json(base,'/api/native-response',
-                    {**params,'request_id':'choose','response':{'behavior':'allow','updatedInput':{}}},csrf)
+                reply = {**params,'request_id':'choose','response':{'behavior':'allow','updatedInput':{}}}
+                with self.assertRaisesRegex(ValueError,'已重启'):
+                    capabilities.component_json(base,'/api/native-response',{**reply,'expected_generation':'expired'},csrf)
+                call('respond',{**reply,'expected_generation':view['state']['native']['generation']})
                 for _ in range(80):
                     view = call('session_state',params)
                     if any(row['kind']=='assistant' for row in view['messages']): break

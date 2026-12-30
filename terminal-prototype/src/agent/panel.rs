@@ -122,8 +122,16 @@ pub(super) fn progress(dir:&Path, thread:&str) -> Result<Value> {
                     Some("fileChange")=>"文件变更",
                     Some("mcpToolCall")=>"MCP",
                     Some("webSearch")=>"搜索",
+                    Some("userMessage")=>{
+                        // A steer starts a new input in the same turn. The previous
+                        // assistant message belongs before this input, never after it.
+                        partial.clear();
+                        item_id=None;
+                        continue
+                    }
                     Some("agentMessage")=>{
-                        if let Some(text)=item["text"].as_str(){ partial=text.to_owned(); }
+                        item_id=Some(item["id"].clone());
+                        partial=super::live::display_text(item);
                         continue
                     }
                     _=>continue,
@@ -142,7 +150,8 @@ pub(super) fn progress(dir:&Path, thread:&str) -> Result<Value> {
             _=>{}
         }
     }
-    Ok(json!({"partial":partial.chars().take(24000).collect::<String>(),"tools":tools,"context":context}))
+    let partial_id=item_id.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty() && s.len()<=128);
+    Ok(json!({"partial":partial.chars().take(24000).collect::<String>(),"partial_id":partial_id,"tools":tools,"context":context}))
 }
 
 #[test]
@@ -165,6 +174,21 @@ fn panel_progress_workspace_reads_real_git_without_staging_changes(){
     assert!(text.contains("-original") && text.contains("+changed"));
     assert_eq!(worker::git(path,&["diff","--cached","--name-only"]).unwrap(),"");
     assert!(workspace(&json!({"workspace":path,"view":"commit"})).is_err());
+}
+
+#[test]
+fn same_turn_input_closes_the_previous_stream_before_the_next_answer() {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("events.jsonl");
+    let before=r#"{"method":"item/started","params":{"threadId":"one","item":{"type":"agentMessage","id":"a","text":"question"}}}
+{"method":"item/started","params":{"threadId":"one","item":{"type":"userMessage","id":"b"}}}
+"#;
+    fs::write(&path,before).unwrap();
+    assert_eq!(progress(dir.path(),"one").unwrap()["partial"],"");
+    fs::write(&path,format!("{before}{}\n",json!({"method":"item/agentMessage/delta","params":{"threadId":"one","itemId":"c","delta":"answer"}}))).unwrap();
+    let view=progress(dir.path(),"one").unwrap();
+    assert_eq!(view["partial_id"],"c");
+    assert_eq!(view["partial"],"answer");
 }
 
 #[test]

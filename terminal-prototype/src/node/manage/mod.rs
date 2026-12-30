@@ -127,6 +127,8 @@ fn contract(action: &str, params: &Value) -> Result<(&'static [&'static str], Pu
         "codex-task-list" => (&["limit", "cursor"], Quiet),
         "codex-task-progress" => (&["id"], Quiet),
         "session-read" => (&["id","arguments","base","refresh"], Quiet),
+        "codex-task-input" if params.get("question_id").is_some() =>
+            (&["id","thread_id","turn_id","request_id","mode","question_id","answers"], Refresh),
         "codex-task-input" => (&["id","thread_id","turn_id","request_id","mode","message","inline_images"], Refresh),
         "codex-task-input-status" => (&["id","thread_id","request_id"], Quiet),
         "agent-workspace" if params["view"]=="files" && params.get("query").is_some() =>

@@ -126,18 +126,28 @@ def live(project,sid,*,after=None,source=None,revision=None):
         ids = state.get('completed_tool_ids', [])
     info = activity.snapshot(route,sid,turn_start=ids[0] if ids else '')
     context = info.get('context') or {}
-    pending = []
+    pending, omitted, budget = [], 0, 256 * 1024
     for item in native.get('requests') or []:
         request = item.get('request') or {}
         if request.get('subtype') != 'can_use_tool':
             continue
-        body=json.dumps(request.get('input',{}),ensure_ascii=False)
-        pending.append({'id':item['id'],'name':request.get('tool_name'),'details':body[:8192],
-                        'truncated':len(body)>8192})
+        body = json.dumps(request.get('input',{}),ensure_ascii=False,separators=(',',':'))
+        limit = 48 * 1024 if request.get('tool_name') == 'AskUserQuestion' else 8192
+        details = body[:limit] if len(body) <= limit else body[:8192]
+        size = len(details.encode('utf-8'))
+        if len(pending) >= 32 or size > budget:
+            omitted += 1
+            continue
+        budget -= size
+        pending.append({'id':item['id'],'name':request.get('tool_name'),'details':details,
+                        'truncated':len(body)>limit})
     queued = [path.stem for path in (wb.folder(route)/'outbox').glob('*.json')]
+    suggest = (state.get('phase') == 'idle' and state.get('cli_alive') and not queued
+               and not native.get('requests') and not state.get('failed_input'))
     return {'session_id':state.get('session_id'),'phase':state.get('phase'),'revision':stamp,'tail':tail,
             'partial':(state.get('partial_text') or '')[-24000:],
-            'pending':pending[:8], 'queued':len(queued), 'queued_ids':queued[:80],
+            'suggestion':native.get('suggestion') if suggest else None,
+            'pending':pending, 'pending_more':omitted, 'generation':native.get('generation'), 'queued':len(queued), 'queued_ids':queued[:80],
             'delivered_id':state.get('last_delivered_message_id'),
             'failed_input':state.get('failed_input'),
             'error':state.get('error') if state.get('phase') == 'error' else None,

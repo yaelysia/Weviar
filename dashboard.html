@@ -202,11 +202,14 @@ function renderNative(){
  if(!nativeModePending)$('native-mode').value=native.permission_mode||'auto';
  const initializationError=native.initialize_error||'';
  if(initializationError&&initializationError!==lastNativeError){toast(initializationError);lastNativeError=initializationError}
- const stamp=projectId+':'+JSON.stringify(requests);if(stamp===nativeStamp)return;nativeStamp=stamp;
- panel.replaceChildren();panel.hidden=!requests.length;
- for(const item of requests){
+ const keys=requests.map(item=>JSON.stringify([scope,native.generation,item.id,item.request]));
+ const stamp=JSON.stringify(keys);if(stamp===nativeStamp)return;nativeStamp=stamp;
+ panel.hidden=!requests.length;
+ for(const child of [...panel.children])if(!keys.includes(child.requestKey))child.remove();
+ for(const [i,item] of requests.entries()){
+  if([...panel.children].some(child=>child.requestKey===keys[i]))continue;
   const request=item.request,tool=request.tool_name,input=request.input||{},isQuestion=tool==='AskUserQuestion';
-  const form=node('form','native-request');
+  const form=node('form','native-request');form.requestKey=keys[i];
   form.append(node('h3','',isQuestion?'Claude 想确认几个问题':tool==='ExitPlanMode'?'Claude 请求确认计划':tool?'Claude 请求使用 '+tool:'Claude 原生请求：'+request.subtype));
   if(request.description)form.append(messageBody(request.description,true));
   const fields=[];
@@ -219,6 +222,10 @@ function renderNative(){
      const text=node('span','',option.label);if(option.description)text.append(node('small','',option.description));label.append(control,text);field.append(label);choices.push(control);
     }
     const other=document.createElement('textarea');other.placeholder='也可以直接填写你的回答';other.setAttribute('aria-label',question.question+'：自定义回答');field.append(other);
+    if(!question.multiSelect){
+     other.addEventListener('input',()=>{if(other.value.trim())choices.forEach(c=>c.checked=false)});
+     choices.forEach(c=>c.addEventListener('change',()=>{if(c.checked)other.value=''}));
+    }
     fields.push({question:question.question,choices,other});form.append(field);
    }
   }else{
@@ -233,13 +240,13 @@ function renderNative(){
   if(!tool){raw=document.createElement('textarea');raw.value='{}';raw.setAttribute('aria-label','原生响应 JSON');form.append(raw)}
   const send=async(response)=>{
    [...actions.querySelectorAll('button')].forEach(b=>b.disabled=true);error.textContent='';
-   try{await operation('/api/native-response',{request_id:item.id,response})}catch(e){error.textContent=e.message;[...actions.querySelectorAll('button')].forEach(b=>b.disabled=false)}
+   try{await operation('/api/native-response',{request_id:item.id,response,expected_generation:native.generation||undefined})}catch(e){error.textContent=e.message;[...actions.querySelectorAll('button')].forEach(b=>b.disabled=false)}
   };
   if(tool){const deny=node('button','button',isQuestion?'取消':'拒绝');deny.type='button';deny.addEventListener('click',()=>send({behavior:'deny',message:'用户取消了本次请求'}));actions.append(deny)}
   form.addEventListener('submit',e=>{e.preventDefault();try{
    if(raw){send(JSON.parse(raw.value));return}
    const updatedInput={...input};
-   if(isQuestion){const answers={};for(const field of fields){const answer=field.other.value.trim()||field.choices.filter(c=>c.checked).map(c=>c.value).join(', ');if(!answer)throw Error('请回答：'+field.question);answers[field.question]=answer}updatedInput.answers=answers}
+   if(isQuestion){const answers=Object.create(null);for(const field of fields){const answer=field.choices.filter(c=>c.checked).map(c=>c.value).concat(field.other.value.trim()).filter(Boolean).join(', ');if(!answer)throw Error('请回答：'+field.question);answers[field.question]=answer}updatedInput.answers=answers}
    const response={behavior:'allow',updatedInput};if(suggestions?.checked)response.updatedPermissions=request.permission_suggestions;send(response);
   }catch(e){error.textContent=e.message}});
   form.append(actions,error);panel.append(form);
@@ -251,7 +258,7 @@ function renderCodexQuestions(){
  for(const item of items){
   if([...panel.children].some(child=>child.dataset.request===item.id))continue;
   const form=node('form','native-request');form.dataset.request=item.id;
-  const title=item.approval_details?'Codex 审批':'Codex 提问';
+  const title=item.approval_details?'Codex 审批':item.blocking===false?'Codex 可选提问，任务仍在继续':'Codex 提问';
   form.append(node('h3','',item.device?item.device+' · '+title:title));
   if(item.approval_details)form.append(node('pre','',JSON.stringify(item.approval_details,null,2)));
   const fields=item.questions.map((question,index)=>{
@@ -269,6 +276,8 @@ function renderCodexQuestions(){
     if(question.isSecret){other.type='password';other.autocomplete='off';other.className='input'}
     other.placeholder=options.length&&!question.isSecret?'填写其他回答':'填写回答';
     other.setAttribute('aria-label',question.question);field.append(other);
+    other.addEventListener('input',()=>{if(other.value.trim())choices.forEach(c=>c.checked=false)});
+    choices.forEach(c=>c.addEventListener('change',()=>{if(c.checked)other.value=''}));
    }
    form.append(field);return {question,choices,other};
   });

@@ -164,7 +164,46 @@ def last_settings(project, sid):
     return found
 
 
-def _chat_rows(raw, sid, position, inherited=()):
+def _question_blocks(row, part, position):
+    # Only project the public question fields and the matching native reply.
+    # The input receipt reader must never mistake a tool result for a prompt.
+    for block in row['message']['content']:
+        if not isinstance(block,dict):
+            yield block
+            continue
+        if (row['type'] == 'assistant' and block.get('type') == 'tool_use'
+                and block.get('name') == 'AskUserQuestion' and isinstance(block.get('input'),dict)):
+            questions = block['input'].get('questions')
+            lines = []
+            for q in questions if isinstance(questions,list) else []:
+                if not isinstance(q,dict) or not isinstance(q.get('question'),str):
+                    continue
+                lines.append(q['question'])
+                for opt in q['options'] if isinstance(q.get('options'),list) else []:
+                    if isinstance(opt,dict) and isinstance(opt.get('label'),str):
+                        desc = opt.get('description')
+                        lines.append('- ' + opt['label'] + (' · ' + desc if isinstance(desc,str) and desc else ''))
+            if lines:
+                yield {'type':'text','text':'\n'.join(lines)}
+                continue
+        if (row['type'] == 'user' and block.get('type') == 'tool_result'
+                and isinstance(block.get('tool_use_id'),str)
+                and part.questions.get(block['tool_use_id'], position) < position):
+            content = block.get('content')
+            if isinstance(content,list):
+                content = '\n'.join(b['text'] for b in content if isinstance(b,dict)
+                                    and b.get('type') == 'text' and isinstance(b.get('text'),str))
+            result = row.get('toolUseResult') or row.get('tool_use_result')
+            answers = result.get('answers') if isinstance(result,dict) else None
+            if isinstance(answers,dict) and answers:
+                content = '\n'.join(f'{key}：{value}' for key,value in answers.items() if isinstance(value,str))
+            if isinstance(content,str) and content.strip():
+                yield {'type':'text','text':content}
+                continue
+        yield block
+
+
+def _chat_rows(raw, sid, position, inherited=(), part=None):
     try:
         row = json.loads(raw)
     except (ValueError, RecursionError):
@@ -191,11 +230,18 @@ def _chat_rows(raw, sid, position, inherited=()):
         notice = native_features.native_notice(row,text if isinstance(text,str) else '')
         if notice is not None:
             return [{'id':row['uuid']+':notice','kind':'notice','text':notice}] if notice else []
+    replies = set()
+    if part and isinstance(content,list):
+        row['message']['content'] = list(_question_blocks(row,part,position))
+        replies = {f"{row['uuid']}:{i}" for i,b in enumerate(content) if isinstance(b,dict) and b.get('type')=='tool_result'}
     messages = sessions.message_rows([row])
     if isinstance(content,list) and any(not isinstance(block,dict) for block in content):
         print(f'跳过无效的消息块 {sid[:8]}@{position}',file=sys.stderr)
     for item in messages:
         if item['kind']=='user':
+            if item['id'] in replies:
+                item.pop('native_uuid',None)
+                continue
             item['position'] = position
             item['text'] = _PASTED_CONTENT.sub(r'\2',item['text'])
             if github_events.is_notification(item['text']):
@@ -220,6 +266,7 @@ class LogPart:
     base: int
     size: int
     inherited: frozenset
+    questions: dict
     start: int = 0
 
     def check(self, stream):
@@ -229,12 +276,13 @@ class LogPart:
 
 
 class _Links:
-    """Index committed handoffs incrementally. Metadata can grow at either end."""
+    """Index committed handoffs and question IDs in the same incremental pass."""
     def __init__(self):
         self.lock = threading.Lock()
         self.size = self.modified = self.offset = self.last_message = 0
         self.children = []
         self.parents = set()
+        self.questions = {}
 
     def read(self,path,sid,stat):
         with self.lock:
@@ -242,18 +290,26 @@ class _Links:
                 self.offset = self.last_message = 0
                 self.children.clear()
                 self.parents.clear()
+                self.questions.clear()
             if self.size!=stat.st_size or self.modified!=stat.st_mtime_ns:
                 with path.open('rb') as stream:
                     if log_source(os.fstat(stream.fileno()))!=log_source(stat):
                         raise ValueError('日志已变化，请重新读取')
                     for start,raw in _committed_lines(stream,self.offset,stat.st_size):
                         self.offset=start+len(raw)
-                        if b'"continued-in"' not in raw and b'"derived-from"' not in raw and not self.children:
+                        if (not self.children and b'"continued-in"' not in raw and b'"derived-from"' not in raw
+                                and b'"AskUserQuestion"' not in raw):
                             continue
                         try:
                             row=json.loads(raw)
                             if not isinstance(row,dict) or row.get('sessionId')!=sid or row.get('isSidechain'):
                                 continue
+                            if (row.get('type')=='assistant' and not row.get('isMeta') and isinstance(row.get('message'),dict)
+                                    and isinstance(row['message'].get('content'),list) and isinstance(row.get('uuid',''),str)):
+                                for block in row['message']['content']:
+                                    if (isinstance(block,dict) and block.get('type')=='tool_use' and block.get('name')=='AskUserQuestion'
+                                            and isinstance(block.get('id'),str) and block['id']):
+                                        self.questions[block['id']] = (start,row.get('uuid'))
                             if row.get('type')=='continued-in':
                                 self.children.append((self.offset,sessions.validate_id(row.get('continuedInSessionId'))))
                             elif row.get('type')=='derived-from' and isinstance(row.get('sessions'),list):
@@ -264,7 +320,7 @@ class _Links:
                         except (ValueError,RecursionError):
                             continue
                 self.size,self.modified=stat.st_size,stat.st_mtime_ns
-            return tuple(self.children),frozenset(self.parents),self.last_message
+            return tuple(self.children),frozenset(self.parents),self.last_message,self.questions.copy()
 
 
 @lru_cache(maxsize=128)
@@ -299,15 +355,16 @@ def log_parts(project,sid,*,history_only=False):
         return []
     parts = []
     visited=set()
-    def append(file,identifier,stat,start,end,inherited):
+    def append(file,identifier,stat,start,end,inherited,questions):
         last=parts[-1] if parts else None
         base=last.base+last.size if last else 0
         prefix=last.source+'@'+str(last.size)+'/' if last else ''
-        parts.append(LogPart(file,identifier,prefix+log_source(stat),base,end-start,inherited,start))
+        asks = {key:base+offset-start for key,(offset,uid) in questions.items() if start<=offset<end and uid not in inherited}
+        parts.append(LogPart(file,identifier,prefix+log_source(stat),base,end-start,inherited,asks,start))
     def visit(file,identifier,stat,links,inherited):
         visited.add(identifier)
         start=0
-        children,_,last_message=links
+        children,_,last_message,questions=links
         for end,child in children:
             if child in visited or len(visited)>=64:
                 continue
@@ -318,7 +375,7 @@ def log_parts(project,sid,*,history_only=False):
             linked=_links(target,child,log_source(snapshot)).read(target,child,snapshot)
             if identifier not in linked[1]:
                 continue
-            append(file,identifier,stat,start,end,inherited)
+            append(file,identifier,stat,start,end,inherited,questions)
             # Ownership checks need the two handoff links, not every message UUID.
             seen=inherited
             if not history_only:
@@ -326,7 +383,7 @@ def log_parts(project,sid,*,history_only=False):
             visit(target,child,snapshot,linked,seen)
             start=end
         if not start or last_message>start:
-            append(file,identifier,stat,start,stat.st_size,inherited)
+            append(file,identifier,stat,start,stat.st_size,inherited,questions)
     stat=path.stat()
     visit(path,sid,stat,_links(path,sid,log_source(stat)).read(path,sid,stat),frozenset())
     if not history_only and len(parts)>1:
@@ -338,7 +395,7 @@ def log_parts(project,sid,*,history_only=False):
     return parts
 
 
-def _forward_rows(parts, after):
+def _forward_rows(parts, after, *, chat=False):
     for part in parts:
         if part.base+part.size<=after:
             continue
@@ -346,7 +403,7 @@ def _forward_rows(parts, after):
             part.check(stream)
             for offset,raw in _committed_lines(stream,part.start+max(0,after-part.base),part.start+part.size):
                 position = part.base+offset-part.start
-                yield position+len(raw), _chat_rows(raw,part.sid,position,part.inherited)
+                yield position+len(raw), _chat_rows(raw,part.sid,position,part.inherited,part if chat else None)
 
 
 def input_cursor(info):
@@ -396,7 +453,7 @@ def chat_page(project, identifier, *, before=None, after=None, source=None):
     messages = []
     if after is not None:
         cursor = after
-        for cursor,rows in _forward_rows(parts,after):
+        for cursor,rows in _forward_rows(parts,after,chat=True):
             messages.extend(rows)
             if len(messages) >= 80:
                 break
@@ -415,7 +472,7 @@ def chat_page(project, identifier, *, before=None, after=None, source=None):
                 if raw is None or not raw.endswith(b'\n'):
                     end = cursor
                     continue
-                messages[0:0] = _chat_rows(raw,part.sid,cursor,part.inherited)
+                messages[0:0] = _chat_rows(raw,part.sid,cursor,part.inherited,part)
                 if len(messages) >= 80:
                     break
         if len(messages)>=80:

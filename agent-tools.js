@@ -34,7 +34,7 @@ function toolName(name) {
 }
 
 // 选择面板、附件、审批和工作区侧栏共用当前会话。异步结果都核对发起时的会话，切换后丢弃。
-function agentTools({ui, client, feed, page, current, controls, note, places, choosePlace, loadModels, modelNow, effortNow, shared, nearEnd, toEnd, markEnd, refresh, submitting}) {
+function agentTools({ui, client, feed, page, current, controls, note, places, choosePlace, loadModels, modelNow, effortNow, shared, nearEnd, toEnd, markEnd, refresh, answerPrompt, submitting}) {
     const {make, icon, state: badge} = WeviarUI;
     const ref = p => ({id: p.project.id, session: p.thread.thread_id});
     const error = message => { const node = create('p', message, 'note'); node.dataset.tone = 'error'; return node; };
@@ -456,15 +456,16 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     /* 等你确认和提问 */
     function questionFields(questions, answers) {
         return questions.map((question, index) => {
-            const key = question.id || question.question, options = question.options || [], free = Object.assign(make('input', 'input'), {type: question.isSecret ? 'password' : 'text', placeholder: '写下你的想法'});
-            free.setAttribute('aria-label', '你的回答');
+            const key = question.id, options = question.options || [], free = Object.assign(make('input', 'input'), {type: question.isSecret ? 'password' : 'text', placeholder: '写下你的想法'});
+            free.setAttribute('aria-label', question.question + ' · 你的回答');
+            if (question.isSecret) free.autocomplete = 'off';
             const group = make('div'), many = question.multiSelect === true, chosen = new Set();
-            const apply = () => { answers[key] = [...chosen].map(value => value === '\0' ? free.value.trim() : value).filter(Boolean).join(', '); };
+            const apply = () => { answers[key] = [...chosen].map(value => value === '\0' ? (question.isSecret ? free.value : free.value.trim()) : value).filter(Boolean).join(', '); };
             group.setAttribute('role', many ? 'group' : 'radiogroup');
             group.setAttribute('aria-label', question.question);
             free.addEventListener('input', () => { chosen.add('\0'); apply(); });
             // 最后一项是自填。没有选项的问题直接填写。
-            const other = !options.length || question.isOther !== false;
+            const other = !options.length || question.isOther === true;
             free.hidden = Boolean(options.length);
             group.append(...options.map(row => [row.label, row.description, row.label]).concat(options.length && other ? [['其他', '', '\0']] : []).map(([label, detail, value]) => {
                 const item = option('q' + index + '/' + value, lines(label, detail), () => {
@@ -482,28 +483,54 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         });
     }
     function card(p, request) {
-        const box = make('section', 'ask'), buttons = make('div', 'line'), failure = create('p', '', 'near sub');
-        box.setAttribute('aria-label', '等你确认');
+        const optional = !p.cc && !request.approval && request.blocking === false;
+        const box = make(optional ? 'details' : 'section', 'ask'), buttons = make('div', 'line'), failure = create('p', '', 'near sub');
+        box.setAttribute('aria-label', optional ? '可选回答' : '等你确认');
+        if (optional) {
+            box.open = true;
+            const summary = create('summary', '可选回答，任务仍在继续', 'sub');
+            box.append(summary);
+            box.addEventListener('toggle', () => {
+                summary.textContent = box.open ? '可选回答，任务仍在继续' : '可选回答 · ' + request.questions[0].question;
+            });
+        }
         failure.hidden = true;
         const send = (label, primary, work) => {
             const control = btn(label, async () => {
                 failure.hidden = true;
                 box.inert = true;
-                try { await work(); if (current(p)) refresh(p); }
-                catch (reason) { box.inert = false; failure.textContent = reason.message; failure.hidden = false; }
+                try {
+                    if (!current(p) || !box.isConnected || p.syncError || p.offline || p.cancelling)
+                        throw Error('正在核对会话状态，请稍后再试。');
+                    await work();
+                    if (current(p)) refresh(p);
+                } catch (reason) {
+                    box.inert = false;
+                    failure.textContent = reason.message;
+                    failure.hidden = false;
+                    if (!box.isConnected && current(p)) note(reason.message, true);
+                }
             }, primary ? 'primary' : '');
             buttons.append(control);
             return control;
         };
         if (p.cc) {
-            const input = parse(request.details), asks = request.name === 'AskUserQuestion' ? input?.questions : null, answers = {};
-            const reply = response => client.invoke(p, 'respond', {...ref(p), request_id: request.id, response});
+            const input = parse(request.details), asks = request.name === 'AskUserQuestion' ? input?.questions : null, answers = Object.create(null);
+            const generation = p.live.generation;
+            const reply = response => client.invoke(p, 'respond', {...ref(p), request_id: request.id, response, expected_generation: generation || undefined});
             if (request.truncated) {
-                box.append(make('p', '', create('b', '内容太长，在这里看不全')), create('p', '请在协作台里核对完整内容后再决定。', 'sub'), make('div', 'line', btn('打开协作台', () => ui('console').click())));
+                box.append(make('p', '', create('b', '内容太长，在这里看不全')), create('p', '请在协作台里核对完整内容后再决定。', 'sub'), buttons, failure);
+                buttons.append(btn('打开协作台', () => ui('console').click()));
+                send('拒绝', false, () => reply({behavior:'deny', message:'用户拒绝本次操作'}));
                 return box;
             }
-            if (asks) {
-                box.append(...questionFields(asks.map(question => ({...question, isOther: true})), answers), buttons, failure);
+            if (request.name === 'AskUserQuestion') {
+                if (!Array.isArray(asks) || !asks.length || asks.some(q => !q?.question || !Array.isArray(q.options ?? []))) {
+                    box.append(create('p','提问内容不完整，请在协作台核对。','sub'), buttons, failure);
+                    send('不回答', false, () => reply({behavior: 'deny', message: '用户没有回答'}));
+                    return box;
+                }
+                box.append(...questionFields(asks.map(question => ({...question, id: question.question, isOther: true})), answers), buttons, failure);
                 send('回答', true, () => {
                     if (asks.some(question => !answers[question.question])) throw Error('还有问题没有回答。');
                     return reply({behavior: 'allow', updatedInput: {...input, answers}});
@@ -529,12 +556,19 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
             labels.forEach((label, i) => send(label, i === 0, () => reply({[question?.id || 'decision']: label})));
             return box;
         }
-        const answers = {};
+        const answers = Object.create(null);
         box.append(...questionFields(questions, answers), buttons, failure);
-        send('回答', true, () => {
-            if (questions.some(question => !answers[question.id])) throw Error('还有问题没有回答。');
+        const submit = send(request.async ? '回答并引导' : '回答', true, () => {
+            if (!questions.length || questions.some(question => !answers[question.id]?.trim())) throw Error('还有问题没有回答。');
+            if (request.async) return answerPrompt(p, request, questions.map(q => answers[q.id]));
             return reply(answers);
         });
+        if (request.async) {
+            submit.dataset.guide = '';
+            const conflict = create('p', '请先处理需要确认的请求。', 'sub');
+            conflict.dataset.conflict = '';
+            box.append(conflict);
+        } else send('跳过', false, () => reply(null));
         return box;
     }
     const parse = text => { try { return JSON.parse(text); } catch { return null; } };
@@ -675,11 +709,29 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
                 updateStreamingBody(p.stream.body, p.stream, partial, prepareAgentBlocks);
             }
         }
-        const requests = value.pending || [], ids = JSON.stringify([requests, Boolean(p.unsure)]);
-        p.pending = requests.length;
+        const requests = active ? value.pending || [] : [];
+        p.pending = requests.filter(q => p.cc || q.approval || q.blocking !== false).length;
+        const keys = requests.map(q => JSON.stringify([p.owner, p.task, p.thread?.thread_id, value.generation, q]));
+        const ids = JSON.stringify([keys, value.pending_more, Boolean(p.unsure)]);
         if (ids !== p.questionKey) {
             p.questionKey = ids;
-            ui('questions').replaceChildren(...requests.map(row => card(p, row)), ...(p.unsure ? [unsure(p)] : []));
+            const host = ui('questions'), cards = new Map();
+            requests.forEach((row, i) => {
+                const key = keys[i], node = p.cards?.get(key) || card(p, row);
+                const guide = node.querySelector('[data-guide]');
+                if (guide) {
+                    guide.disabled = !!p.pending;
+                    node.querySelector('[data-conflict]').hidden = !p.pending;
+                }
+                cards.set(key, node);
+            });
+            // Remove expired siblings first so the focused field stays attached.
+            p.cards?.forEach((node, key) => { if (!cards.has(key)) node.remove(); });
+            p.cards = cards;
+            const nodes = [...cards.values()];
+            if (value.pending_more) nodes.push(create('p', '还有 ' + value.pending_more + ' 项，处理后会继续显示。', 'sub'));
+            if (p.unsure) nodes.push(unsure(p));
+            WeviarUI.placeChildren(host, nodes);
         }
         const hidden = !list.length && !partial && !requests.length && !p.unsure;
         if (ui('live').hidden !== hidden) ui('live').hidden = hidden;
@@ -694,7 +746,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     }
     function reset(p) {
         p.live = null;
-        p.toolRows = p.stepKey = p.questionKey = p.partial = p.stream = p.controlsKey = undefined;
+        p.cards = p.toolRows = p.stepKey = p.questionKey = p.partial = p.stream = p.controlsKey = undefined;
         p.pending = 0;
         for (const name of ['steps', 'partial', 'questions']) ui(name).replaceChildren();
         ui('live').hidden = true;

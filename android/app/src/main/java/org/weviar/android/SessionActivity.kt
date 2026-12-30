@@ -33,10 +33,14 @@ class SessionActivity : ConsoleActivity() {
     private lateinit var tailBox: LinearLayout
     private lateinit var liveBox: LinearLayout
     private lateinit var askBox: LinearLayout
+    private val askViews = mutableMapOf<String, View>()
+    private val guideButtons = mutableMapOf<View, Button>()
     private lateinit var noteBox: LinearLayout
     private lateinit var composer: LinearLayout
     private lateinit var options: LinearLayout
     private lateinit var hint: TextView
+    private lateinit var suggestion: LinearLayout
+    private lateinit var suggestedText: TextView
     private lateinit var fileBox: LinearLayout
     private lateinit var input: EditText
     private lateinit var actions: LinearLayout
@@ -160,6 +164,8 @@ class SessionActivity : ConsoleActivity() {
         talk?.pause()
         talk = next
         items.removeAllViews()
+        askViews.clear()
+        guideButtons.clear()
         newest.visibility = View.GONE
         listOf(tailBox, liveBox, askBox, noteBox, freshBox).forEach { it.tag = null; it.removeAllViews() }
         loadDraft()
@@ -386,7 +392,7 @@ class SessionActivity : ConsoleActivity() {
             talk == null -> null
             !talk.device.online -> SessionState("离线", "muted")
             talk.syncError.isNotEmpty() || talk.historyError.isNotEmpty() -> SessionState("同步中断", "warning")
-            talk.pending.isNotEmpty() -> SessionState("等你确认", "warning")
+            talk.waitingForAnswer -> SessionState("等你确认", "warning")
             talk.sending -> SessionState("正在发送", "accent")
             talk.active || talk.running -> SessionState("处理中", "accent")
             else -> talk.outcome
@@ -415,6 +421,7 @@ class SessionActivity : ConsoleActivity() {
             if (talk.messages.isEmpty() && talk.echoes.isEmpty() && talk.provisional.isEmpty() && talk.id.isNotEmpty() && talk.historyError.isEmpty() && talk.syncError.isEmpty())
                 addView(ui.note(if (talk.loaded) "这个会话还没有可以显示的内容。" else "正在读取…"), fill(ui.dp(12)))
             for (echo in talk.echoes) {
+                echo.guide?.text?.takeIf { it.isNotEmpty() }?.let { addView(ui.markdown(it), fill(ui.dp(14))) }
                 addView(bubble(echo.text))
                 addView(ui.badge(echo.label, echo.tone), wrap(0, ui.dp(6)).apply { gravity = Gravity.END })
             }
@@ -425,7 +432,7 @@ class SessionActivity : ConsoleActivity() {
     private fun drawLive(talk: SessionTalk?) {
         val live = talk?.live ?: JSONObject()
         val show = talk != null && talk.active
-        val partial = live.text("partial")
+        val partial = talk?.partial.orEmpty()
         val tools = live.rows("tools")
         val tasks = live.rows("tasks")
         liveBox.redraw(if (!show) "" else listOf(partial, tools.toString(), tasks.toString(), talk!!.queued, toolsOpen, talk.cancelling)) {
@@ -482,17 +489,54 @@ class SessionActivity : ConsoleActivity() {
     /* ---- 等你确认 ---- */
 
     private fun drawAsks(talk: SessionTalk?) {
-        val pending = talk?.pending.orEmpty()
-        // Rebuilding would lose half-written answers, so only a different set of requests does it.
-        askBox.redraw(pending.map { it.text("id") }) {
-            for (request in pending) addView(if (talk!!.claude) claudeAsk(talk, request) else codexAsk(talk, request), fill(ui.dp(14)))
+        val rows = talk?.pending.orEmpty().associateBy { it.toString() }
+        val more = talk?.pendingMore ?: 0
+        val extra = "more/$more"
+        for (key in askViews.keys.toList()) if (key !in rows && (key != extra || more == 0)) {
+            askViews.remove(key)?.let { guideButtons.remove(it); askBox.removeView(it) }
+        }
+        if (talk == null) return
+        // Do not detach unchanged forms, including the focused editor and its selection.
+        for ((key, request) in rows) {
+            val card = askViews.getOrPut(key) {
+                val view = if (talk.claude) claudeAsk(talk, request) else codexAsk(talk, request)
+                askBox.addView(view, if (extra in askViews) askBox.childCount - 1 else -1, fill(ui.dp(14)))
+                view
+            }
+            guideButtons[card]?.let { button ->
+                button.isEnabled = button.tag != true && !talk.waitingForAnswer && talk.canAct && talk.syncError.isEmpty()
+                button.text = if (talk.waitingForAnswer) "请先处理需要确认的请求" else "回答并引导"
+            }
+        }
+        if (more > 0) askViews.getOrPut(extra) {
+            ui.note("还有 $more 项，处理后会继续显示。").also { askBox.addView(it, fill(ui.dp(8))) }
         }
     }
 
-    private fun askCard(title: String, build: LinearLayout.() -> Unit): LinearLayout = ui.card(14, ui.colors.warningSoft).apply {
-        addView(ui.badge("等你确认", "warning"))
-        addView(ui.text(title, 16f, bold = true), fill(ui.dp(10)))
-        build()
+    private fun askCard(title: String, optional: Boolean = false, build: LinearLayout.() -> Unit): LinearLayout = ui.card(14, ui.colors.warningSoft).apply {
+        if (optional) {
+            val header = ui.row()
+            val body = ui.column()
+            val hint = ui.text("可选回答，任务仍在继续", 14f, ui.colors.secondary)
+            header.addView(hint, grow())
+            val toggle = ui.button("收起") {}
+            toggle.setOnClickListener {
+                val show = body.visibility != View.VISIBLE
+                body.visibility = if (show) View.VISIBLE else View.GONE
+                toggle.text = if (show) "收起" else "展开"
+                hint.text = if (show) "可选回答，任务仍在继续" else "可选回答 · $title"
+                hint.maxLines = 2
+            }
+            header.addView(toggle, wrap(ui.dp(8)))
+            addView(header)
+            body.build()
+            guideButtons.remove(body)?.let { guideButtons[this] = it }
+            addView(body)
+        } else {
+            addView(ui.badge("等你确认", "warning"))
+            addView(ui.text(title, 16f, bold = true), fill(ui.dp(10)))
+            build()
+        }
     }
 
     private fun LinearLayout.answers(talk: SessionTalk, request: JSONObject, vararg choices: Triple<String, Boolean, () -> JSONObject?>) {
@@ -504,16 +548,17 @@ class SessionActivity : ConsoleActivity() {
                     failure.text = missing.message; failure.visibility = View.VISIBLE
                     return@button
                 }
-                buttons.forEach { it.isEnabled = false }
+                buttons.forEach { it.tag = true; it.isEnabled = false }
                 failure.visibility = View.GONE
-                talk.respond(request.text("id"), value) { error ->
-                    if (error == null) { ui.toast("已回答"); return@respond }
-                    buttons.forEach { it.isEnabled = true }
+                talk.respond(request, value) { error ->
+                    if (error == null) { ui.toast(if (request.optBoolean("async")) "回答已通过立即引导提交" else "已提交"); return@respond }
+                    buttons.forEach { it.tag = null; it.isEnabled = true }
                     failure.text = error
                     failure.visibility = View.VISIBLE
                 }
             }
             buttons += button
+            if (request.optBoolean("async")) guideButtons[this] = button
             addView(button, fill(ui.dp(if (index == 0) 12 else 8)))
         }
         addView(failure, fill(ui.dp(8)))
@@ -530,7 +575,11 @@ class SessionActivity : ConsoleActivity() {
         }
         val input = runCatching { JSONObject(details) }.getOrDefault(JSONObject())
         val questions = input.rows("questions")
-        if (name == "AskUserQuestion" && questions.isNotEmpty()) return askCard("Claude Code 有问题问你") {
+        if (name == "AskUserQuestion" && (questions.isEmpty() || questions.any { it.text("question").isBlank() }))
+            return askCard("提问内容不完整，请在协作台核对") {
+                answers(talk, request, Triple("不回答", false, refuse("用户没有回答")))
+            }
+        if (name == "AskUserQuestion") return askCard("Claude Code 有问题问你") {
             val replies = questionFields(questions, { it.text("question") }, true)
             answers(talk, request, Triple("回答", true) {
                 val filled = replies()
@@ -566,13 +615,18 @@ class SessionActivity : ConsoleActivity() {
 
     private fun codexAsk(talk: SessionTalk, request: JSONObject): View {
         val questions = request.rows("questions")
-        if (!request.optBoolean("approval")) return askCard("Codex 有问题问你") {
+        val optional = !request.optBoolean("blocking", true)
+        val title = if (optional) questions.firstOrNull()?.text("question").orEmpty() else "Codex 有问题问你"
+        if (!request.optBoolean("approval")) return askCard(title, optional) {
             val replies = questionFields(questions, { it.text("id") }, false)
-            answers(talk, request, Triple("回答", true) {
+            val async = request.optBoolean("async")
+            val submit = Triple(if (async) "回答并引导" else "回答", true) {
                 val filled = replies()
-                require(questions.all { filled.text(it.text("id")).isNotEmpty() }) { "还有问题没有回答。" }
+                require(questions.isNotEmpty() && questions.all { filled.text(it.text("id")).isNotBlank() }) { "还有问题没有回答。" }
                 filled
-            }, Triple("跳过", false) { null })
+            }
+            if (async) answers(talk, request, submit)
+            else answers(talk, request, submit, Triple("跳过", false) { null })
         }
         val info = request.child("details")
         val item = info.child("item")
@@ -601,13 +655,15 @@ class SessionActivity : ConsoleActivity() {
             val chosen = LinkedHashSet<String>()
             var own = ""
             addView(ui.text(question.text("question"), 15f, bold = true), fill(ui.dp(12)))
-            val other = ui.field("写下你的想法", lines = 4, secret = question.optBoolean("isSecret")) { own = it.trim() }
+            val secret = question.optBoolean("isSecret")
+            val other = ui.field("写下你的想法", lines = 4, secret = secret) { own = if (secret) it else it.trim() }
+            other.isSaveEnabled = false
             if (options.isEmpty()) chosen += OWN
             val list = ui.column()
             fun build() {
                 list.removeAllViews()
                 val rows = options.map { it.text("label") to it.text("description") } +
-                    if (options.isNotEmpty() && (free || !question.has("isOther") || question.optBoolean("isOther"))) listOf(OWN to "") else emptyList()
+                    if (options.isNotEmpty() && allowCustomAnswer(free, options.isNotEmpty(), question.optBoolean("isOther"))) listOf(OWN to "") else emptyList()
                 for ((label, detail) in rows) list.addView(ui.actionRow((if (label in chosen) "● " else "○ ") + if (label == OWN) "其他" else label,
                     detail.ifEmpty { null }).view.apply {
                     background = ui.rounded(if (label in chosen) ui.colors.soft else ui.colors.surface, 12, ui.colors.line)
@@ -671,11 +727,29 @@ class SessionActivity : ConsoleActivity() {
         screen.scroll.setOnScrollChangeListener { _, _, _, _, _ ->
             if (!screen.scroll.canScrollVertically(1)) newest.visibility = View.GONE
         }
+        suggestedText = ui.text("", 15f, ui.colors.muted).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        suggestion = ui.row().apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = ui.dp(44)
+            isFocusable = true
+            addView(suggestedText, grow())
+            addView(ui.text("填入", 14f, ui.colors.secondary), wrap(ui.dp(8)))
+            setOnClickListener { useSuggestion() }
+        }
+        input.setOnKeyListener { _, key, event ->
+            key == android.view.KeyEvent.KEYCODE_TAB && event.hasNoModifiers() &&
+                event.action == android.view.KeyEvent.ACTION_DOWN && useSuggestion()
+        }
         composer.addView(newest)
         composer.addView(options)
         composer.addView(hint, fill(ui.dp(8)))
         fileBox = ui.column()
         composer.addView(fileBox)
+        composer.addView(suggestion)
         val line = ui.row().apply { gravity = Gravity.BOTTOM }
         line.addView(ui.iconButton("add", "添加图片或文件") { pickFiles() })
         line.addView(input, grow())
@@ -770,6 +844,20 @@ class SessionActivity : ConsoleActivity() {
         }
     }
 
+    private fun useSuggestion(): Boolean {
+        val current = talk ?: return false
+        val value = current.nextPrompt(input.text, SessionFiles.of(draftKey).isNotEmpty()) ?: return false
+        if (suggestion.visibility != View.VISIBLE || suggestion.tag != value || readingFiles) return false
+        current.dismissPrompt(value)
+        input.setText(value.text)
+        input.setSelection(input.length())
+        input.requestFocus()
+        saveDraft()
+        getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            .showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        return true
+    }
+
     private fun drawActions(talk: SessionTalk?) {
         if (talk == null) return
         val typed = input.text.toString().isNotBlank() || SessionFiles.of(draftKey).isNotEmpty()
@@ -786,13 +874,20 @@ class SessionActivity : ConsoleActivity() {
             talk.unconfirmed.isNotEmpty() && typed -> "请先核对上一条消息有没有送到。"
             else -> ""
         }
+        val proposed = if (reason.isEmpty() && !readingFiles) talk.nextPrompt(input.text, SessionFiles.of(draftKey).isNotEmpty()) else null
+        if (suggestion.tag != proposed) {
+            suggestion.tag = proposed
+            suggestedText.text = proposed?.text.orEmpty()
+            suggestion.visibility = if (proposed == null) View.GONE else View.VISIBLE
+        }
         if (hint.text.toString() != reason) hint.text = reason
         hint.visibility = if (reason.isEmpty()) View.GONE else View.VISIBLE
         val ready = reason.isEmpty() && typed && !talk.sending && (talk.fresh || talk.loaded || talk.task.isNotEmpty())
-        val guide = busy && talk.guides && typed
+        val guide = busy && talk.guides && typed && !talk.waitingForAnswer
         input.hint = when {
             talk.fresh -> "描述要做的事"
             talk.fork -> "新会话会带上到这里为止的内容"
+            busy && talk.waitingForAnswer -> "可以先排队，或回答上面的问题"
             busy && talk.guides -> "可以先排队，也可以立即引导"
             else -> "继续这个会话"
         }
@@ -804,13 +899,14 @@ class SessionActivity : ConsoleActivity() {
             if (busy && !typed) add(if (talk.cancelling) "停止中" else "停止", false, talk.canAct && !talk.cancelling) { talk.stop() }
             else {
                 add(if (talk.sending) "发送中" else if (busy) "排队" else "发送", true, ready) { submit(false) }
-                if (guide) add("引导", false, ready && talk.pending.isEmpty()) { submit(true) }
+                if (guide) add("引导", false, ready) { submit(true) }
             }
         }
     }
 
     private fun submit(steer: Boolean, allowBare: Boolean = false) {
         val talk = talk ?: return
+        if (steer && talk.waitingForAnswer) return
         val typed = input.text.toString().trim()
         val files = SessionFiles.of(draftKey)
         if (typed.isEmpty() && files.isEmpty() || talk.sending || readingFiles || !talk.canAct) return

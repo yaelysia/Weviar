@@ -953,7 +953,7 @@ class Handler(HTTPHandler):
             elif path == '/api/native-control':
                 result = wb.native_control(request_session(),value.get('request'))
             elif path == '/api/native-response':
-                result = wb.native_response(request_session(),value.get('request_id'),value.get('response'))
+                result = wb.native_response(request_session(),value.get('request_id'),value.get('response'),value.get('expected_generation'))
             elif path == '/api/context':
                 result = {'context':wb.sync_context(project),'message':'项目上下文已更新，现有云端文件保留'}
             elif path == '/api/quota-cancel':
