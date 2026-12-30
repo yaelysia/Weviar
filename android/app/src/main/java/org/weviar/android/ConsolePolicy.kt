@@ -2,6 +2,44 @@ package org.weviar.android
 
 /** Pure rules shared by the console pages. No Android or JSON types, so they run on a plain JVM. */
 
+/** Main-thread queue. Work that outlives a screen cannot release a new screen's slots. */
+internal class SessionReadQueue {
+    private val waiting = ArrayDeque<() -> Unit>()
+    private var running = 0
+    private var epoch = 0
+    private var draining = false
+
+    fun clear() {
+        epoch++
+        running = 0
+        waiting.clear()
+    }
+
+    fun enqueue(priority: Boolean, start: (finish: () -> Unit) -> Unit) {
+        val ticket = epoch
+        val launch = {
+            running++
+            var finished = false
+            start {
+                if (!finished && ticket == epoch) {
+                    finished = true
+                    running--
+                    drain()
+                }
+            }
+        }
+        if (priority) waiting.addFirst(launch) else waiting.addLast(launch)
+        drain()
+    }
+
+    private fun drain() {
+        if (draining) return
+        draining = true
+        try { while (running < 2 && waiting.isNotEmpty()) waiting.removeFirst()() }
+        finally { draining = false }
+    }
+}
+
 internal enum class ConsoleState { Unknown, Ready, Denied, Outdated, Offline, Failed }
 
 /** A device as seen by the chosen computer. Remote writes carry its current connection. */
@@ -18,6 +56,7 @@ internal data class ConsoleDevice(
     val account: String = "",
     val version: String = "",
     val lastSeen: String = "",
+    val sessionScope: String = "",
 ) {
     val phone: Boolean get() = platform == "android"
     val online: Boolean get() = local || (connection.isNotEmpty() && state != "offline" && state != "unpaired")
@@ -25,6 +64,7 @@ internal data class ConsoleDevice(
     val identity: String get() = "$id/$member/$incarnation/$account"
     /** A reconnect may replace the connection token, never the owner of an open page. */
     fun sameOwner(other: ConsoleDevice?): Boolean = identity == other?.identity
+    fun sessionOwner(provider: String) = if (provider == "codex") "$identity/$sessionScope" else identity
     fun has(capability: String): Boolean = capability in capabilities
 }
 
@@ -184,8 +224,9 @@ internal fun sessionState(row: AgentSession): SessionState? {
 }
 
 /** Which agents a device offers. "tasks" is an older node that runs Codex but cannot list its threads. */
-internal fun agentSources(device: ConsoleDevice): List<Pair<String, Boolean>> {
-    if (device.phone || !device.online) return emptyList()
+internal fun agentSources(device: ConsoleDevice, previews: Boolean = false): List<Pair<String, Boolean>> {
+    val pairedOffline = previews && device.state == "offline" && device.connection.isNotEmpty() && device.account.isNotEmpty()
+    if (device.phone || !device.online && !pairedOffline) return emptyList()
     val out = mutableListOf<Pair<String, Boolean>>()
     if (device.has("agent.codex.history.v1")) out += "codex" to false
     else if (device.has("agent.codex.owned.v1")) out += "codex" to true
@@ -250,6 +291,10 @@ internal fun dayGroup(time: Long, startOfToday: Long): String {
 /* ---- 会话内容 ---- */
 
 internal data class AgentMessage(val role: String, val text: String, val key: String = "", val input: String = "")
+
+/** A completion receipt and a final native message can arrive in either order. */
+internal fun showsReceipt(rows: List<AgentMessage>, answer: String): Boolean =
+    answer.isNotEmpty() && rows.lastOrNull()?.let { it.role == "assistant" && it.text == answer } == true
 
 /** Where a re-read latest page continues what is on screen: rows to leave, rows to reuse. */
 internal data class HistoryAlign(val start: Int, val keep: Int)

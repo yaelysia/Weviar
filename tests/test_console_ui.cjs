@@ -1204,6 +1204,7 @@ async function exerciseCodex({section, nav, agentItem: item, shown, check, wait,
     await until(()=>firstMessage.isConnected,'切回已翻页会话');
     check(log.scrollTop===readingAt && get('prompt').selectionStart===1 && get('prompt').selectionEnd===3,'切会话丢失了阅读位置或选区');
 
+    await until(()=>!get('send').disabled,'恢复正文后重新核对当前会话');
     // 断线重试沿用同一个编号；换了权限或分出新会话就是另一件事。
     get('prompt').value='合成续接请求';
     const sendDisconnected=async()=>{
@@ -1321,9 +1322,9 @@ async function exerciseCodex({section, nav, agentItem: item, shown, check, wait,
     check(!get('prompt').value,'上一轮的草稿流入了新会话');
     check(get('recent-list').textContent.includes('GPT-9.2 Fixture，低，自动审核')&&get('who').textContent.includes('GPT-9.2 Fixture'),'没有记住这个目录上次的选择');
 
-    // 再打开同一个会话用缓存；重新读取才会请求。
+    // 恢复正文后核对任务状态，手动重新读取还要再查一次。
     item(thread.title).click();
-    await until(()=>get('items').textContent.includes('提问'),'再次打开');
+    await until(()=>get('items').textContent.includes('提问') && !get('reload').disabled,'再次打开');
     const count=reads();
     get('reload').click();
     await until(()=>reads()>count,'重新读取');
@@ -1612,7 +1613,7 @@ async function exerciseAgents({section, nav, agentItem: item, shown, check, wait
     check(get('prompt').value==='接着写的内容','两份草稿被混在一起');
     press(get('options'),'取回上一条');
     const readsAfterFailure=made('live').length;
-    await until(()=>made('live').length>readsAfterFailure,'失败后原来的任务继续跟随');
+    await until(()=>made('live').length>readsAfterFailure && !get('stop').disabled,'失败后重新核实原来的任务才能停止');
     check(get('prompt').value==='保留这条草稿'&&!get('items').textContent.includes('保留这条草稿')&&get('status').textContent.includes('待核对'),'刷新把回执异常清掉了');
     rejectSend=false;
     get('stop').click();

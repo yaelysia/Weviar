@@ -1301,6 +1301,7 @@ function agentTarget(id) {
     return {device:id,connection:peer?.connection,name:local?info.name:member?.name,
         account:local?info.ssh_account:peer?.ssh_user,
         identity:[snapshot.mesh?.domain,member?.member,member?.incarnation,local?snapshot.directory_self:null],
+        sessionScope:info?.session_scope,
         caps:info?.capabilities||[],local};
 }
 const projectHistoryCache=agentReadCache();

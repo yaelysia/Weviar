@@ -125,6 +125,13 @@ pub(super) fn identity(provider: &Path) -> [Identity; 4] {
     ]
 }
 
+// No credentials leave this process. A sign-in or profile change invalidates cached history.
+pub(crate) fn history_scope() -> String {
+    let root = home();
+    let stamp = stamp(root.join("auth.json"));
+    weviar_core::identity::hash(format!("{:?}:{:?}:{}:{}", root, stamp.1, stamp.2, stamp.3).as_bytes())
+}
+
 pub fn account(provider: &Path, force: bool) -> Option<bool> {
     static CACHE: Mutex<Option<([Identity; 4], Instant, Option<bool>)>> = Mutex::new(None);
     let key = identity(provider);

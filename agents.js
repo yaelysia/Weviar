@@ -55,23 +55,80 @@ function clearAgentReceipt(receipt) {
 }
 
 // 两种 Agent 的差异都在这里处理，页面只看到列表、消息和游标。写入不进读取缓存。
+function applySessionPage(previous,packet) {
+    if(!packet?.revision)return null;
+    if(!packet.base)return packet.data ? packet : null;
+    if(previous?.revision!==packet.base)return null;
+    if(packet.revision===packet.base)return {...previous,at:packet.at};
+    const {field,data}=packet, rows=previous.data[field];
+    if(!['sessions','projects','turns','messages'].includes(field)||!Array.isArray(rows)||!Array.isArray(data?.[field]))return null;
+    const restored=data[field].map(row=>Number.isInteger(row)?rows[row]:row);
+    if(restored.some(row=>!row||typeof row!=='object'))return null;
+    return {revision:packet.revision,at:packet.at,data:{...data,[field]:restored}};
+}
+
 function agentSessionClient(request) {
     const cache=agentReadCache();
+    const pages=new Map();
+    const supports=()=>typeof snapshot!=='undefined' && snapshot?.local?.capabilities?.includes('agent.session.sync.v1');
+    const supported=(op,args)=>supports() && ['sessions','projects','messages','history'].includes(op) &&
+        !args.query && args.cursor==null && args.before==null;
+    const keyOf=(p,op,params)=>JSON.stringify([p.owner,p.provider,p.cc?null:p.target.sessionScope,op,params.thread_id,params.id,params.session,params.limit,!!params.archived]);
+    let epoch=0;
+    function forget(){epoch++;pages.clear();cache.clear();}
+    document.addEventListener('wevia-connections-invalidated',event=>{
+        epoch++;
+        for(const [key,row] of pages)if(event.detail.has(row.device))pages.delete(key);
+    });
+    async function sync(p,op,args,{cached=false,force=false,signal}={}){
+        const key=keyOf(p,op,args), previous=pages.get(key), ticket=epoch;
+        if(cached && previous && Date.now()>=previous.at && Date.now()-previous.at<86400000)return previous;
+        const body={action:'session-read',id:'agent.'+p.provider+'.'+op,arguments:args,cached,refresh:force};
+        const packet=await request({...body,base:previous?.revision},{signal});
+        let page=applySessionPage(previous,packet);
+        if(!cached && !page)page=applySessionPage(null,await request(body,{signal}));
+        if(!page)return null;
+        const {owner_account,device}=page.data;
+        if((p.account && p.account!==owner_account)||(!p.target.local && device!==p.target.device))
+            throw Error('设备或运行账户已变化，请重新打开这个会话。');
+        page.device=p.target.device;
+        if(cached && ticket!==epoch)return null;
+        const newer=pages.get(key);
+        if(ticket===epoch && (newer===previous || !cached && (!newer || newer.at<=page.at))){
+            pages.delete(key);
+            if(JSON.stringify(page.data).length<=512000)pages.set(key,page);
+            if(pages.size>40)pages.delete(pages.keys().next().value);
+        }
+        return page;
+    }
+    async function saved(p,op,params={}){
+        if(!supported(op,params))return null;
+        const {device,connection}=p.target;
+        try{
+            return await sync(p,op,{device,connection,owner_account:p.account,...params},
+                {cached:true,signal:AbortSignal.timeout(2200)});
+        }catch{return null;}
+    }
     function invoke(p,op,params={},force=false) {
         const {device,connection,local}=p.target;
         const provider=p.provider;
         const args={device,connection,owner_account:p.account,...params};
         const load=async()=>{
-            const signal=op==='live'?AbortSignal.any([p.liveRead.signal,AbortSignal.timeout(25000)]):
-                ['state','messages','history'].includes(op)?AbortSignal.timeout(30000):undefined;
-            const result=await request({action:'agent-'+provider,id:'agent.'+provider+'.'+op,arguments:args},{signal});
+            const history=['state','messages','history'].includes(op);
+            const controller=op==='live'?p.liveRead:history?p.historyRead:op==='sessions'&&params.query?p.searchRead:null;
+            const deadline=AbortSignal.timeout(op==='live'?25000:history?30000:op==='sessions'||op==='projects'?35000:45000);
+            const signal=controller?AbortSignal.any([controller.signal,deadline]):
+                ['projects','sessions','messages','history','state','options','models','limits','tool'].includes(op)?deadline:undefined;
+            const result=supported(op,args)?(await sync(p,op,args,{force,signal}))?.data:
+                await request({action:'agent-'+provider,id:'agent.'+provider+'.'+op,arguments:args},{signal});
+            if(!result)throw Error('未收到会话内容，请重试。');
             const owner=result.task || result;
             if ((owner.owner_account && p.account && p.account!==owner.owner_account) ||
                 (!local && result.device && result.device!==device))
                 throw Error('设备或运行账户已变化，请重新打开这个会话。');
             return result;
         };
-        if (['limits','live','tool'].includes(op)) return load();
+        if (['limits','live','tool','messages','history','state'].includes(op)||params.query||supported(op,args)) return load();
         if (!['projects','sessions','history','messages','state','models','options'].includes(op)) {
             cache.clear();
             return load().finally(cache.clear);
@@ -165,7 +222,7 @@ function agentSessionClient(request) {
         if (data.id!==id) throw Error('任务编号不匹配');
         return data;
     }
-    return {invoke,history,sendClaude,manage,task,clear:cache.clear};
+    return {invoke,history,sendClaude,manage,task,clear:cache.clear,saved,supports,forget};
 }
 
 function agentProviders(target){
@@ -247,7 +304,8 @@ function createSessionFeed(client,changed){
             if(!providers.some(([name])=>name==='codex') && target.caps.includes('agent.codex.owned.v1') && (target.local||target.connection))
                 providers.push(['codex','Codex',true]);
             for(const [provider,label,tasksOnly] of providers){
-                const identity=JSON.stringify([owner,provider]), old=sources.get(identity);
+                const identity=JSON.stringify([owner,provider]), existing=sources.get(identity);
+                const old=provider==='codex' && existing?.target.sessionScope!==target.sessionScope?null:existing;
                 reachable.add(identity);
                 if(old && old.target.connection===target.connection && old.tasksOnly===!!tasksOnly){old.target=target;old.offline=false;continue;}
                 // 重连时只保留可回看的记录。搜索、游标和未完成的读取都属于旧连接。
@@ -265,6 +323,34 @@ function createSessionFeed(client,changed){
     const codexRow=thread=>({id:thread.thread_id,title:thread.title,workspace:thread.workspace,time:millis(thread.updated_at),phase:thread.status,model:thread.model});
     const claudeRow=(session,project)=>({id:session.session_id,title:session.title||session.summary||session.first_prompt,workspace:session.cwd||project.workspace,time:millis(session.last_modified),
         phase:session.phase,managed:!!session.route_id,project:{id:project.id,workspace:project.workspace},text:[session.summary,session.first_prompt]});
+    async function restoreList(source,current){
+        if(!client.saved || source.tasksOnly || source.pages.size)return;
+        const saved=await client.saved(source,source.cc?'projects':'sessions',source.cc?{}:{query:'',archived:false});
+        if(!current() || !saved || source.pages.size)return;
+        if(!source.cc){
+            source.pages.set('threads',{rows:saved.data.sessions.map(codexRow),cached:true});
+            source.previewAt=saved.at;
+            notify();
+            return;
+        }
+        // Leave browser connections available for the open conversation and its progress.
+        const queue=saved.data.projects.values();
+        async function restoreDirectories(){
+            for(const project of queue){
+                if(!current() || !source.loading)return;
+                if(source.pages.has(project.id))continue;
+                const page=await client.saved(source,'sessions',{id:project.id});
+                if(!current() || !source.loading)return;
+                if(!page || source.pages.has(project.id) ||
+                    (source.projects&&!source.projects.some(p=>p.id===project.id)))continue;
+                source.pages.set(project.id,{cached:true,rows:page.data.sessions.map(r=>claudeRow(r,project))});
+                source.previewAt=Math.min(source.previewAt||page.at,page.at);
+                notify();
+            }
+        }
+        void restoreDirectories();
+        void restoreDirectories();
+    }
     async function readClaude(source,force,current){
         const result=await client.invoke(source,'projects',{},force);
         if(!current())return;
@@ -273,7 +359,9 @@ function createSessionFeed(client,changed){
         const ids=new Set(projects.map(p=>p.id));
         for(const key of source.pages.keys())if(!ids.has(key))source.pages.delete(key);
         source.projects=projects;
-        let failure;
+        const errors=new Set(result.warning?[result.warning]:[]);
+        source.refreshing=!!result.refreshing;
+        const failed=message=>{errors.add(message);source.error=[...errors].join('。');};
         // 每台设备同时只读两个目录，读完一个就显示一个。
         const queue=projects.values();
         await Promise.all([1,2].map(async()=>{
@@ -283,11 +371,17 @@ function createSessionFeed(client,changed){
                     const page=await client.invoke(source,'sessions',{id:project.id,refresh:force},force);
                     if(!current())return;
                     source.pages.set(project.id,{rows:page.sessions.map(row=>claudeRow(row,project))});
+                    if(page.warning)failed(page.warning);
+                    if(page.refreshing)source.refreshing=true;
                     notify();
-                }catch(error){failure??=error;}
+                }catch(error){
+                    if(!current())return;
+                    failed(error.message);
+                    notify();
+                }
             }
         }));
-        if(failure)throw failure;
+        if(errors.size)throw Error([...errors].join('。'));
     }
     const scopes=()=>archived?[false,true]:[false];
     const pageKey=(text,archive)=>(text?'search:':'')+(archive?'archived':'threads');
@@ -304,6 +398,8 @@ function createSessionFeed(client,changed){
             const result=await client.invoke(source,'sessions',{query:text,archived:archive,cursor:append?page.cursor:undefined},force);
             if(!valid())return;
             source.account=result.owner_account||source.account;
+            page.cached=false;
+            if(!append && !archive && !text && (!source.fullAt || force))source.fullAt=Date.now();
             const rows=result.sessions.map(row=>({...codexRow(row),archived:archive}));
             // 只有首页还带游标时，才保留已展开的后续页。
             const keepTail=page.expanded && !!result.next_cursor;
@@ -342,23 +438,37 @@ function createSessionFeed(client,changed){
     }
     async function read(source,force){
         const version=++source.version, current=()=>sources.get(source.identity)===source && source.version===version;
+        clearTimeout(source.catalogTimer);
+        source.error='';
+        source.refreshing=false;
         source.loading=true;
         notify();
+        if(client.supports?.() && !source.pages.size) {
+            await restoreList(source,current);
+            if(!current())return;
+        }
         const jobs=source.cc?[readClaude(source,force,current)]:[readTasks(source,force)];
         if(!source.cc && !source.tasksOnly){
-            for(const text of query?['',query]:[''])jobs.push(...readScopes(source,text,{force,current}));
+            const repair=force || !!source.fullAt && Date.now()-source.fullAt>300000;
+            for(const text of query?['',query]:[''])jobs.push(...readScopes(source,text,{force:repair,current}));
         }
         const results=await Promise.allSettled(jobs);
         if(!current())return;
         source.loading=false;
         source.at=Date.now();
         source.error=results.find(result=>result.status==='rejected')?.reason.message||'';
+        if(!source.error)source.previewAt=0;
+        if(source.refreshing && !source.error){
+            source.catalogTimer=setTimeout(()=>{if(current() && !source.offline && !document.hidden)read(source,false);},3000);
+        }
         notify();
     }
-    function refresh(force=false,device){
+    function refresh(force=false,device,provider,priority,newOnly=false){
         sync();
-        for(const source of sources.values()){
-            if(source.offline || (device && source.target.device!==device))continue;
+        const ordered=[...sources.values()];
+        if(priority?.size)ordered.sort((a,b)=>Number(priority.has(b.target.device))-Number(priority.has(a.target.device)));
+        for(const source of ordered){
+            if(source.offline || (newOnly && source.at) || (device && source.target.device!==device) || (provider && source.provider!==provider))continue;
             if(force || (!source.loading && Date.now()-source.at>(source.error?30000:15000)))read(source,force);
         }
         notify();
@@ -397,6 +507,8 @@ function createSessionFeed(client,changed){
         clearTimeout(searchTimer);
         if(query!==next)for(const source of sources.values()){
             if(source.cc)continue;
+            source.searchRead?.abort();
+            if(typeof AbortController!=='undefined')source.searchRead=new AbortController();
             source.pages.delete('search:threads');
             source.pages.delete('search:archived');
         }
@@ -409,7 +521,7 @@ function createSessionFeed(client,changed){
     }
     const rank=item=>(item.managed?2:0)+(item.project?.workspace===item.workspace?1:0);
     function matchingRows(wanted){
-        const out=new Map(), text=query.toLowerCase();
+        const out=new Map(), text=wanted?'':query.toLowerCase();
         for(const source of sources.values()){
             const {device}=source.target, prefix=device+'/'+source.provider+'/';
             if(wanted && !wanted.startsWith(prefix))continue;
@@ -465,12 +577,13 @@ function createSessionFeed(client,changed){
         for(const source of sources.values()){
             const id=source.target.device, device=deviceName(id), label=count.get(id)>1?source.label:'';
             const name=device+(label?' 的 '+label:'');
-            if(source.loading || [...source.pages.values()].some(page=>page.read))loading.push(name);
-            if(source.error&&!source.loading)failed.push({name,device,label,error:source.error});
+            if(source.loading || source.refreshing || [...source.pages.values()].some(page=>page.read))loading.push(name);
+            if(source.error)failed.push({name,device,label,error:source.error,target:id,provider:source.provider});
             if(!source.offline && !source.cc && scopes().some(archive=>source.pages.get(pageKey(query,archive))?.cursor))more=true;
             if(source.at)ready=true;
         }
-        return {loading,failed,more,any:!!sources.size,ready};
+        const at=[...sources.values()].map(s=>s.previewAt).filter(Boolean);
+        return {loading,failed,more,any:!!sources.size,ready,previewAt:at.length?Math.min(...at):0};
     }
     return {sync,refresh,refreshActive,updateClaude,search,more:()=>queryPages(true),rows,status,loadGroups,started,
         get archived(){return archived;},
@@ -617,20 +730,48 @@ function createAgentPage(request){
 
     // 只保留当前账户、连接和目录下最近翻阅的少量正文。运行状态、审批和工具从执行端重新核对。
     const reading=new Map();
-    const viewKey=p=>JSON.stringify([p.owner,p.target.connection,p.project?.id,p.dir,draftKey(p)]);
+    const viewKey=p=>JSON.stringify([p.owner,p.project?.id,draftKey(p),p.cc?null:p.target.sessionScope]);
+    const syncTime=at=>new Date(at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+    function historyHint(p){
+        if(!current(p))return;
+        const prior=p.previewAt?'已显示 '+syncTime(p.previewAt)+' 的记录。':'';
+        const message=p.historyError || (p.offline?'设备离线，恢复后自动同步。':p.previewAt?'正在同步最新内容…':p.historyWarning||'');
+        setText('agents-history-text',prior+message);
+        ui('history-note').hidden=!(prior||message);
+        ui('history-note').classList.toggle('near',!!p.historyError);
+        ui('retry-history').hidden=!p.historyError||p.offline;
+        ui('retry-history').disabled=p.reading||!!p.sending;
+    }
+    async function preview(p){
+        if(!client.supports()||!p.thread||p.cc&&!p.project)return;
+        const saved=await client.saved(p,p.cc?'messages':'history',p.cc?
+            {id:p.project.id,session:p.thread.thread_id}:{thread_id:p.thread.thread_id,limit:5});
+        if(!current(p)||p.invalidated||p.loaded||p.sending||!saved||p.receipt||p.echoes.length)return;
+        const result=saved.data;
+        if(p.cc && result.session_id && result.session_id!==p.thread.thread_id)return;
+        if(!p.cc && (result.thread?.thread_id!==p.thread.thread_id || p.dir && result.thread.workspace!==p.dir))return;
+        const turns=p.cc?[{messages:result.messages}]:result.turns;
+        if(!turns?.some(t=>t.messages?.length))return;
+        historyRows(p,{turns},false);
+        p.previewAt=saved.at;
+        p.before=null;
+        ui('log').scrollTop=ui('log').scrollHeight;
+        note('');
+        historyHint(p);
+    }
     function rememberPosition(p){
         if(!p.thread || p.invalidated || p.offline || p.sending || p.unsure || p.unconfirmed)return;
         const input=ui('prompt'), log=ui('log'), items=ui('items');
         const mark={selection:[input.selectionStart,input.selectionEnd,input.selectionDirection],top:log.scrollTop};
-        if(p.loaded && !p.task && !p.echoes.length && (p.paged || !nearEnd()) &&
+        if(p.loaded && !p.echoes.length &&
             items.childElementCount<=400 && items.textContent.length<=512000){
             mark.nodes=[...items.childNodes];
             const {latest,recent,before,tail,paged,running,lastAssistant}=p;
-            mark.history={latest,recent,before,tail,paged,running,lastAssistant};
+            mark.history={latest,recent,before,tail,paged,running,lastAssistant,checkedAt:p.checkedAt};
             mark.bottom=nearEnd();
         }
         reading.set(viewKey(p),mark);
-        if(reading.size>3)reading.delete(reading.keys().next().value);
+        if(reading.size>8)reading.delete(reading.keys().next().value);
     }
 
     /* 当前会话。一次选择对应一个对象，切换后旧对象的迟到结果都会被丢弃。 */
@@ -651,6 +792,7 @@ function createAgentPage(request){
         stashRecovery(page);
         remember();
         stopFollowing();
+        page.historyRead?.abort();
         clearTimeout(page.modelTimer);
         tools.close();
         page=null;
@@ -660,12 +802,14 @@ function createAgentPage(request){
     function enter(p,initial,keepAddress){
         restoreDraft(p,initial);
         ui('items').replaceChildren();
+        historyHint(p);
         if(!keepAddress)trail(AGENTS,address(p));
         tools.reset(p);
         layoutPage();
     }
     function open(row,{keepAddress=false}={}){
         leave();
+        wanted=null;
         note('');
         const target=agentTarget(row.device), p=page=conversation(target,row.provider);
         p.dir=row.workspace||'';
@@ -678,18 +822,25 @@ function createAgentPage(request){
         p.ready=false;
         enter(p,undefined,keepAddress);
         ui('log').scrollTop=0;
-        if(!reachable(target) || row.offline || (!target.local && deviceState(target.device).offline))return unreachable(p);
         const key=viewKey(p), saved=reading.get(key);
         reading.delete(key);
         if(saved)ui('prompt').setSelectionRange(...saved.selection);
-        if(saved?.nodes && !p.task){
-            Object.assign(p,saved.history,{loaded:true,ready:!!p.dir});
+        if(saved?.nodes){
+            Object.assign(p,saved.history,{loaded:true,ready:false,previewAt:saved.history.checkedAt||Date.now()});
             if(p.tail)delete p.tail.revision;
             ui('items').replaceChildren(...saved.nodes);
             controls();
             ui('log').scrollTop=saved.bottom?ui('log').scrollHeight:saved.top;
             markEnd();
-        }else if(p.thread)read(p);
+            historyHint(p);
+        }
+        if(!reachable(target) || row.offline || (!target.local && deviceState(target.device).offline)){
+            unreachable(p);
+            if(!saved?.nodes)preview(p);
+            return;
+        }
+        if(p.thread && !saved?.nodes && client.supports())p.restoring=preview(p);
+        if(p.thread && (!saved?.nodes||!p.cc||!p.tail||!p.enhanced||!p.thread.managed||p.task))read(p,{force:!!saved?.nodes});
         if(p.task)followTask(p,p.task);
         else if(p.thread){follow(p);if(saved?.nodes)p.watch.wake();}
         scheduleModels(p);
@@ -698,23 +849,28 @@ function createAgentPage(request){
     function unreachable(p){
         stopFollowing();
         p.offline=true;
-        note(deviceName(p.target.device)+' 现在连不上，恢复连接后才能查看和继续这个会话。',true);
+        note('');
+        historyHint(p);
         controls();
     }
     // 成员连接换了代次后，用新连接重新打开同一个会话。没发送的内容不受影响。
+    const replaced=(p,target)=>JSON.stringify(p.owner)!==JSON.stringify(agentOwner(target)) ||
+        !p.cc && !!p.thread && p.target.sessionScope!==target.sessionScope;
     function reopen(){
         const p=page;
         if(!p || p.sending)return;
         const target=agentTarget(p.target.device);
         if(!devices.has(p.target.device) && !p.target.local){leave();trail(AGENTS,[],true);return layoutPage();}
-        if(!reachable(target))return unreachable(p);
-        if(JSON.stringify(p.owner)!==JSON.stringify(agentOwner(target))){
+        if(replaced(p,target)){
+            p.invalidated=true;
             leave();
+            ui('items').replaceChildren();
             trail(AGENTS,[],true);
             layoutPage();
             WeviarUI.toast('设备或运行账户已变化，请重新选择会话。','warn');
             return;
         }
+        if(!reachable(target))return unreachable(p);
         if(p.thread || p.task){
             open({device:p.target.device,provider:p.provider,id:p.thread?.thread_id||'',title:p.title,workspace:p.dir,project:p.project,binding:p.binding,
                 managed:p.thread?.managed,task:p.task&&p.active?{id:p.task,phase:'running'}:null},{keepAddress:true});
@@ -882,16 +1038,18 @@ function createAgentPage(request){
         const ways=(tools.can.mention(p)?'@ 引用文件，':'')+'/ 选择命令';
         const placeholder=stuck||(fresh?'描述要做的事。'+ways:p.fork?'新会话会带上到这里为止的内容':p.active&&(p.cc||live)?p.pending?'可以先排队，或回答上面的问题':'可以先排队，也可以立即引导正在做的事':'继续这个会话。'+ways);
         ui('prompt').placeholder=submitting?'正在发送，可以先写下一条':drafting?'可以先写草稿，这一轮结束后再发送':placeholder;
-        ui('prompt').disabled=!!stuck;
+        ui('prompt').disabled=!!stuck && !p.offline;
         const blocked=!!stuck || !!drafting || submitting || (!live && ((fresh && !!p.projectId && !p.binding) || (!fresh && (!p.ready||p.reading)) || !p.dir || bare(p)));
-        ui('send').disabled=blocked;
+        // A validated live turn can accept input even when its log is unavailable.
+        ui('send').disabled=blocked || !!p.previewAt && !live || !!p.syncError && !!p.active;
         const how=p.bindingPending?'正在核对目录…':submitting?'正在发送…':drafting?'这一轮结束后再发送':p.active?'排队发送':'发送';
         setText('agents-send-text',how);
         ui('send').title=how;
-        ui('steer').disabled=blocked || !!p.pending;
+        ui('steer').disabled=ui('send').disabled || !!p.pending;
         ui('add').disabled=!!stuck || submitting;
         ui('file').accept=p.cc?'':'image/png,image/webp,image/jpeg';
-        ui('stop').disabled=submitting || !!p.cancelling;
+        const confirmed=p.cc?p.confirmedSession===p.thread?.thread_id:p.task && p.confirmedTask===p.task;
+        ui('stop').disabled=submitting || !!p.cancelling || p.offline || !confirmed || !!p.syncError;
         drawSend(p);
         ui('bare').hidden=!!live || !bare(p);
         for(const name of ['place','who','can'])ui(name).disabled=submitting;
@@ -919,14 +1077,15 @@ function createAgentPage(request){
         const state=p.offline?['离线','none']:p.syncError?['同步中断','warn']:p.pending?['等你确认','warn']:submitting?['正在发送','busy']:p.active||p.running?['处理中','busy']:p.outcome||null;
         updateList('agents-phase',state,()=>state?[badge(...state)]:[]);
         ui('rename').hidden=ui('console').hidden=ui('end').hidden=!p.cc;
-        ui('rename').disabled=ui('end').disabled=!p.thread || !p.project || p.offline;
+        ui('rename').disabled=ui('end').disabled=!p.thread || !p.project || p.offline || !!p.previewAt;
         ui('console').disabled=!canOpenClaude(findPeer(p.target.device),p.target.local);
-        ui('fork').disabled=submitting || !p.thread || !p.canSend || p.offline || p.fork || (!p.cc && p.active);
+        ui('fork').disabled=submitting || !!p.previewAt || !p.thread || !p.canSend || p.offline || p.fork || (!p.cc && p.active);
         ui('reload').disabled=p.reading || submitting || p.offline;
         ui('browse').disabled=ui('shell').disabled=!p.dir || p.offline;
         ui('hand').hidden=!WeviarUI.assistantReady();
         ui('older').hidden=!p.before;
-        ui('older').disabled=p.reading || submitting;
+        ui('older').disabled=p.reading || submitting || p.offline || !!p.previewAt;
+        historyHint(p);
     }
     // 正在做事又没写内容时，发送的位置换成停止。
     function drawSend(p){
@@ -1059,6 +1218,7 @@ function createAgentPage(request){
         items=next;
         WeviarUI.placeChildren(ui('list'),items.values());
         const status=feed.status(), lines=[];
+        if(status.previewAt)lines.push('已显示 '+syncTime(status.previewAt)+' 的记录。');
         if(status.loading.length)lines.push('正在读取 '+[...new Set(status.loading)].join('、')+'…');
         // 同一种 Agent 的几台设备合在一起写。
         const failed=new Map();
@@ -1068,6 +1228,10 @@ function createAgentPage(request){
         setText('agents-notice',lines.join(''));
         ui('notice').hidden=!lines.length;
         ui('notice').title=status.failed.map(row=>row.name+'：'+row.error).join('\n');
+        updateList('agents-retries',status.failed,()=>status.failed.map(row=>
+            make('div','meta',create('span',row.name+' · '+row.error.slice(0,140)),
+                btn('重试',()=>feed.refresh(true,row.target,row.provider),'plain'))));
+        ui('retries').hidden=!status.failed.length;
         ui('more').hidden=!status.more || !!view.state;
         markList();
         drawTags();
@@ -1093,6 +1257,18 @@ function createAgentPage(request){
             return make('span','tag',device?deviceTag(device):name,x);
         }));
     }
+    let cacheEnabled;
+    async function cacheSetting(enabled){
+        try{
+            const result=await request({action:'session-cache',enabled});
+            cacheEnabled=result.enabled;
+            if(enabled!==undefined){
+                client.forget();reading.clear();
+                WeviarUI.toast(enabled?'已开启会话快照':'已关闭并清除本机快照','good');
+            }
+        }catch(e){WeviarUI.toast(e.message,'warn');cacheEnabled=null;}
+        drawFilters();
+    }
     function drawFilters(){
         if(ui('filters').hidden)return;
         const check=(label,on,change)=>{
@@ -1112,10 +1288,12 @@ function createAgentPage(request){
             return item;
         }));
         const ids=[...new Set(feed.sources().map(source=>source.target.device))];
+        if(client.supports() && cacheEnabled===undefined){cacheEnabled=null;cacheSetting();}
         const reread=btn('重新读取会话列表',()=>{feed.refresh(true);feed.loadGroups(true);});
         ui('filters').replaceChildren(create('h3','分组方式'),seg,create('h3','设备'),...ids.map(id=>check(deviceTag(id),view.devices.has(id),flag(view.devices,id))),
             create('h3','Agent'),...Object.entries(names).map(([id,name])=>check(name,view.agents.has(id),flag(view.agents,id))),
-            create('h3','范围'),check('包括 Codex 已归档的会话',feed.archived,feed.setArchived),reread);
+            create('h3','范围'),check('包括 Codex 已归档的会话',feed.archived,feed.setArchived),
+            ...(typeof cacheEnabled==='boolean'?[check('保存近期快照，关闭时清除',cacheEnabled,cacheSetting)]:[]),reread);
     }
     function toggleFilters(open=ui('filters').hidden){
         ui('filters').hidden=!open;
@@ -1278,6 +1456,8 @@ function createAgentPage(request){
         const thread=p.thread;
         if(!thread || p.sending || p.reading)return;
         const ticket=++p.readSeq, valid=()=>current(p)&&p.readSeq===ticket, cursor=older?p.before:undefined;
+        p.historyRead?.abort();
+        p.historyRead=new AbortController();
         if(!background){
             p.reading=true;
             controls();
@@ -1285,18 +1465,29 @@ function createAgentPage(request){
         }
         try{
             if(p.cc && !p.project)throw Error('没有找到这个会话所在的目录，请从列表里重新打开。');
+            if(p.restoring){
+                await p.restoring;
+                p.restoring=null;
+                if(!valid())return;
+            }
             const result=await client.history(p,thread,cursor,force);
             if(suspended && current(p))await suspended;
             if(!valid())return;
             if(result.thread.thread_id!==thread.thread_id || (p.account && result.owner_account!==p.account) ||
                 (thread.workspace && result.thread.workspace!==thread.workspace))throw Error('运行账户或工作目录已经变化，请从列表里重新打开。');
             const prepend=older && !result.reset, turns=JSON.stringify(result.turns);
+            p.historyError='';
+            p.historyPermanent=false;
+            if(!prepend){
+                p.historyWarning=result.warning||'';
+                p.checkedAt=Date.now();
+            }
             // 任务回执可能快于原生索引。不要用空页或提交前的旧记录抹掉已返回的答复。
             if(!prepend && p.receipt && (turns===p.receipt.previous || !result.turns.some(t=>t.messages.length))){
                 note('任务已完成，正在等待原生会话记录。');
                 return;
             }
-            if(background && p.loaded && !result.reset && p.latest===turns && !p.echoes.length &&
+            if(background && p.loaded && !p.previewAt && !result.reset && p.latest===turns && !p.echoes.length &&
                 result.thread.status===thread.status && result.thread.title===thread.title &&
                 (!p.cc || p.tail?.source===result.tail?.source && p.tail?.after===result.tail?.after))return true;
             p.account=result.owner_account;
@@ -1305,7 +1496,11 @@ function createAgentPage(request){
             const known=p.dir;
             p.dir=p.thread.workspace||p.dir;
             const items=ui('items'), log=ui('log'), height=log.scrollHeight, top=log.scrollTop, end=nearEnd();
-            const keepPosition=background || !!p.receipt;
+            const keepPosition=background || !!p.receipt || !!p.previewAt;
+            if(!prepend){
+                if(p.previewAt && !p.loaded)p.before=result.next_cursor;
+                p.previewAt=null;
+            }
             let added=false;
             if(prepend){
                 items.prepend(...messageNodes(p,result.turns.flatMap(turn=>turn.messages)));
@@ -1330,11 +1525,16 @@ function createAgentPage(request){
             return true;
         }catch(error){
             if(!valid())return;
-            if(background)throw error;
-            if(!older)p.ready=p.loaded=false;
-            note(error.message,true);
+            p.retryHistoryAt=Date.now();
+            p.failedOlder=older;
+            p.historyPermanent=/超过显示上限|单轮消息超过|原生历史响应过大|原生响应异常或过大|运行账户或工作目录|不支持 thread/.test(error.message);
+            p.historyError=(older?'更早的记录读取失败。':'正文读取失败。')+
+                (error.name==='TimeoutError'?'等待设备超时。':error.message);
+            if(!older&&!p.loaded)p.ready=false;
+            if(!p.sendError && !background)note('');
+            if(background && !p.historyPermanent)throw error;
         }finally{
-            if(valid() && !background){p.reading=false;controls();}
+            if(valid()){if(!background)p.reading=false;controls();}
         }
     }
 
@@ -1346,7 +1546,7 @@ function createAgentPage(request){
         page.watch=null;
         page.liveRead?.abort();
     }
-    function watch(p,step,delay=0){
+    function watch(p,step,delay=0,independent=false){
         stopFollowing();
         const watcher=p.watch={wake:()=>schedule(0),resume:()=>schedule(Math.max(0,watcher.due-Date.now()))};
         p.liveRead=new AbortController();
@@ -1362,7 +1562,7 @@ function createAgentPage(request){
         }
         async function tick(){
             if(!valid() || suspended || document.hidden)return;
-            if(p.reading || p.sending)return schedule(200);
+            if((!independent && p.reading) || p.sending)return schedule(200);
             busy=true;
             let next;
             try{
@@ -1402,7 +1602,8 @@ function createAgentPage(request){
         let idle=0, previous, initial=!live && !sent && p.reading, lastHistory=0;
         if(sent){p.loaded=true;p.active=true;controls();}
         watch(p,async valid=>{
-            if(!p.loaded || !live){
+            if(!live){
+                if(p.historyPermanent)return null;
                 if(initial){
                     initial=false;
                     if(p.loaded && !p.active && !p.thread.managed)return historyDelay();
@@ -1413,6 +1614,7 @@ function createAgentPage(request){
                     const state=await client.invoke(p,'state',ref,true);
                     if(!valid())return;
                     if(state.session_id!==ref.session)throw Error('Claude Code 会话已变化，请重新打开。');
+                    p.confirmedSession=ref.session;
                     p.active=workingPhases.includes(state.phase) || waitingPhases.includes(state.phase) || state.phase==='queued';
                     feed.updateClaude(p,state.phase);
                     controls();
@@ -1423,13 +1625,22 @@ function createAgentPage(request){
                 return historyDelay();
             }
 
+            // A managed session can be asking for input while the log reader is still busy.
+            const statusOnly=!p.loaded || p.reading;
+            if(!p.loaded && !p.reading && !p.historyPermanent && Date.now()-(p.retryHistoryAt||0)>5000)
+                read(p,{force:true});
             const cursor=p.tail;
-            const result=await client.invoke(p,'live',{...ref,after:0,...cursor},true);
+            const result=await client.invoke(p,'live',statusOnly?ref:{...ref,after:0,...cursor},true);
             if(suspended && valid())await suspended;
             if(!valid())return;
             if(result.session_id!==ref.session)throw Error('Claude Code 会话已变化，请重新打开。');
-            if(p.tail!==cursor || p.reading)return 100;
-            const {tail,phase}=result, wasActive=p.active;
+            p.confirmedSession=ref.session;
+            if(!statusOnly && (p.tail!==cursor || p.reading))return 100;
+            const {phase}=result, tail=statusOnly?null:result.tail, wasActive=p.active;
+            if(p.previewAt && tail?.source){
+                p.previewAt=null;p.checkedAt=Date.now();p.ready=!!p.dir;
+                historyHint(p);
+            }
             const active=workingPhases.includes(phase) || waitingPhases.includes(phase) ||
                 phase==='queued' || !!result.pending?.length || (phase==='idle' && result.queued>0);
             p.active=active;
@@ -1445,11 +1656,14 @@ function createAgentPage(request){
             if(result.effort)p.currentEffort=result.effort;
             if(tail?.source && Number.isSafeInteger(tail.after)){
                 const more=tail.more && (!cursor || tail.after>cursor.after || tail.source!==cursor.source);
-                if(tail.reset || tail.messages?.length)append(p,tail);
+                if(tail.reset || tail.messages?.length){
+                    append(p,tail);
+                    p.tailChanged=true;
+                }
                 p.tail={source:tail.source,after:tail.after,revision:active && !more?result.revision:undefined};
                 if(more)return 0;
-            }else if((!tail && (Date.now()-lastHistory>=4000 || result.tools?.[0]?.id!==p.live?.tools?.[0]?.id)) ||
-                (!active && (wasActive || p.echoes.length))){
+            }else if(!statusOnly && ((!tail && (Date.now()-lastHistory>=4000 || result.tools?.[0]?.id!==p.live?.tools?.[0]?.id)) ||
+                (!active && (wasActive || p.echoes.length)))){
                 // 老版本可能只返回临时文字。保留已读的分页，直接核对原生记录。
                 await read(p,{force:true,background:true});
                 if(!valid())return;
@@ -1468,9 +1682,14 @@ function createAgentPage(request){
                 return result.pending?.length?1000:p.tail?.revision!=null?100:600;
             }
             if(phase==='error' && !p.sendError)note(result.error || 'Claude Code 异常停止。请先在协作台核对。',true);
+            if(p.tailChanged && client.supports() && !statusOnly){
+                // Refresh the bounded display page. The live route also carries approval details.
+                p.tailChanged=false;
+                client.invoke(p,'messages',ref).catch(()=>{p.tailChanged=true;});
+            }
             if(wasActive)feed.refresh(false,p.target.device);
             return [750,1800][idle++]||5000;
-        },sent?0:p.reading?200:live?0:historyDelay());
+        },sent?0:p.reading?150:live?0:historyDelay(),live);
     }
     function reconcile(p,message){
         if(message.role!=='user' || !p.echoes.length)return;
@@ -1511,6 +1730,9 @@ function createAgentPage(request){
                 first=false;
                 if(suspended && valid())await suspended;
                 if(!valid() || p.task!==id)return;
+                if(p.thread && !p.submission && task.codex_session_id && p.thread.thread_id!==task.codex_session_id)
+                    throw Error('任务关联的会话已变化，请重新打开。');
+                p.confirmedTask=id;
                 p.unsure=false;
                 p.dir||=task.cwd||task.workspace||'';
                 p.submission?.show(task.phase==='queued'?'已排队':task.phase==='unknown'?'待核对':'已送达',task.phase==='unknown'?'warn':task.phase==='queued'?'none':'good');
@@ -1543,10 +1765,16 @@ function createAgentPage(request){
                         return false;
                     });
                     client.clear();
-                    await read(p,{force:true,background:true});
-                    if(!valid())return;
+                    read(p,{force:true});
                 }
                 if(task.phase==='complete' && task.codex_session_id)return finish(p,task,!!initial);
+                if(p.active && !p.thread && !p.submission && task.codex_session_id)
+                    p.thread={thread_id:task.codex_session_id,workspace:p.dir,title:p.title||''};
+                if(p.active && p.thread && (!p.loaded || p.previewAt) && !p.reading && !p.historyPermanent &&
+                    Date.now()-(p.retryHistoryAt||0)>5000){
+                    p.retryHistoryAt=Date.now();
+                    read(p,{force:true});
+                }
                 const output=task.result?.content?.map(part=>part.text).filter(Boolean).join('\n\n')||task.error;
                 if(output && !p.thread){
                     ui('items').querySelectorAll('[data-output]').forEach(node=>node.remove());
@@ -1572,10 +1800,11 @@ function createAgentPage(request){
                 tools.render(p,p.live||{},false);
                 controls();
             }
-        });
+        },0,true);
     }
     // 任务做完后接到原生会话上。读取记录要走网络，先显示回执里的答复。
     function finish(p,task,submitted){
+        p.historyRead?.abort();p.readSeq++;p.reading=false;
         p.active=p.running=false;
         p.inputTurn=p.inputTarget=null;
         for(const echo of p.echoes)echo.node.remove();
@@ -1739,6 +1968,7 @@ function createAgentPage(request){
             return note('当前轮次已变化，请核对后再发送。',true);
         if(!p.cc)p.unconfirmed=null;
         p.readSeq++;
+        p.historyRead?.abort();
         p.reading=false;
         stopFollowing();
         const text=p.cc||draft.trim()?draft:'请查看所附图片。';
@@ -1874,9 +2104,20 @@ function createAgentPage(request){
         if(page.atEnd)toEnd();else markEnd();
     }).observe(ui('log'));
     ui('latest').addEventListener('click',toEnd);
+    ui('retry-history').addEventListener('click',()=>{
+        const p=page;
+        if(!p?.thread || p.reading || p.sending || p.offline)return;
+        const older=!!p.failedOlder&&!!p.before;
+        p.historyPermanent=false;
+        read(p,{older,force:true});
+        if(!p.watch)follow(p);
+    });
     ui('reload').addEventListener('click',()=>{
         const p=page;
-        if(p.task && (p.active || p.unsure || !p.thread))followTask(p,p.task);
+        if(p.task && (p.active || p.unsure || !p.thread)){
+            if(p.thread)read(p,{force:true});
+            followTask(p,p.task);
+        }
         else if(p.cc && p.enhanced && p.thread?.managed && p.tail?.source && p.loaded && !p.syncError){
             delete p.tail.revision;
             follow(p);
@@ -1953,6 +2194,8 @@ function createAgentPage(request){
         if(kind==='claude' && (device===LOCAL||devices.has(device))){
             leave();
             wanted=parts;
+            setText('agents-opening-note','正在打开这个会话…');
+            ui('retry-open').hidden=true;
             layoutPage();
             feed.refresh(false,device);
             return;
@@ -1964,8 +2207,18 @@ function createAgentPage(request){
         if(!wanted || page)return;
         const [device,kind,id]=wanted, row=feed.find([device,kind,id].join('/'));
         if(row){wanted=null;open(row,{keepAddress:true});}
-        else if(!feed.source(device,kind)?.loading && feed.source(device,kind)?.at){wanted=null;WeviarUI.toast('没有找到这个会话，它可能已经删除或移走','warn');trail(AGENTS,[],true);layoutPage();}
+        else {
+            const source=feed.source(device,kind);
+            const why=!source||source.offline?'设备离线或尚未提供 Claude Code。':
+                source.error?'目录读取失败。'+source.error:source.loading||source.refreshing||!source.at?'':'已读完目录，仍未找到这个会话。';
+            setText('agents-opening-note',why||'正在打开这个会话…');
+            ui('retry-open').hidden=!why;
+        }
     }
+    ui('retry-open').addEventListener('click',()=>{
+        if(!wanted)return;
+        feed.refresh(true,wanted[0],wanted[1]);resolveVisit();
+    });
     function suspend(){
         if(!shown)return;
         shown=false;
@@ -1980,14 +2233,15 @@ function createAgentPage(request){
             wake?.();
             suspended=wake=null;
             const away=Date.now()-leftAt, p=page;
-            feed.refresh();
+            feed.refresh(false,null,null,view.devices);
             feed.loadGroups();
             if(p && leftAt){
                 if(!p.cc && !p.active && !p.running && away<1000)p.watch?.resume();
                 else p.watch?.wake();
             }
-        }else feed.sync();
-        if(page && (page.invalidated && !page.offline || page.target.connection!==agentTarget(page.target.device).connection))reopen();
+        }else feed.refresh(false,null,null,view.devices,true);
+        if(page && (page.invalidated && !page.offline || page.target.connection!==agentTarget(page.target.device).connection ||
+            replaced(page,agentTarget(page.target.device))))reopen();
         else if(page?.offline && !deviceState(page.target.device).offline)reopen();
         drawList();
         layoutPage();
@@ -1999,10 +2253,11 @@ function createAgentPage(request){
     window.addEventListener('online',catchUp);
     window.addEventListener('pageshow',catchUp);
     document.addEventListener('wevia-connections-invalidated',event=>{
-        reading.clear();
+        for(const key of reading.keys())if(event.detail.has(JSON.parse(key)[0][0]))reading.delete(key);
         // 旧连接上的读取和跟随全部作废。页面随后用新连接重新打开。
         if(page && event.detail.has(page.target.device)){
             stopFollowing();
+            page.historyRead?.abort();
             page.invalidated=true;
             page.readSeq++;
             page.reading=false;
@@ -2010,8 +2265,8 @@ function createAgentPage(request){
     });
     setInterval(()=>{
         if(!shown || document.hidden)return;
-        feed.refreshActive();
-        if(Date.now()-listAt>60000){listAt=Date.now();feed.refresh();}
+        if(Date.now()-listAt>60000){listAt=Date.now();feed.refresh(false,null,null,view.devices);}
+        else feed.refreshActive();
     },15000);
 
     return {show,suspend,visit,start,open,

@@ -24,7 +24,7 @@ class SessionsActivity : ConsoleActivity() {
         super.onCreate(state)
         screen = ui.screen("会话", "Codex 和 Claude Code", onRefresh = {
             ConsoleHub.refresh(force = true)
-            SessionFeed.refresh(force = true)
+            SessionFeed.refresh(force = true, priority = devices)
         })
         by = store.json("sessions").text("by").ifEmpty { "time" }
         this.state = state?.getString("state").orEmpty()
@@ -61,18 +61,18 @@ class SessionsActivity : ConsoleActivity() {
         super.onSaveInstanceState(state)
     }
 
-    override fun onStart() { super.onStart(); SessionFeed.observe(feed) }
+    override fun onStart() { super.onStart(); SessionFeed.observe(feed); SessionFeed.search(searchText) }
     override fun onStop() { main.removeCallbacks(search); SessionFeed.removeObserver(feed); super.onStop() }
 
     private var active = 0
     override fun tick() {
-        SessionFeed.refresh()
+        SessionFeed.refresh(priority = devices)
         if (++active % 4 == 0) SessionFeed.refreshActive()
     }
 
     override fun consoleChanged() {
         if (!::list.isInitialized) return
-        if (visible) SessionFeed.refresh()
+        if (visible) SessionFeed.refresh(priority = devices)
         draw()
     }
 
@@ -137,13 +137,14 @@ class SessionsActivity : ConsoleActivity() {
     private fun drawNotice(empty: Boolean) {
         val loading = SessionFeed.loading
         val failed = SessionFeed.failed
-        val stamp = listOf(empty, loading, failed, ConsoleHub.ready, SessionFeed.query, state, devices, agents, SessionFeed.any)
+        val stamp = listOf(empty, loading, failed, SessionFeed.previewAt, ConsoleHub.ready, SessionFeed.query, state, devices, agents, SessionFeed.any)
         notice.redraw(stamp) {
-            if (loading.isNotEmpty() && empty) addView(ui.note("正在读取 ${loading.joinToString("、")}…"), fill(ui.dp(14)))
+            if (SessionFeed.previewAt > 0) addView(ui.note("已显示上次记录（" +
+                consoleWhen(SessionFeed.previewAt, System.currentTimeMillis()) + "）。"), fill(ui.dp(10)))
+            if (loading.isNotEmpty()) addView(ui.note("正在读取 ${loading.joinToString("、")}…"), fill(ui.dp(14)))
             if (failed.isNotEmpty()) {
-                addView(ui.note("没有读到 ${failed.joinToString("、") { it.first }}" + if (empty) "。" else "，下面是上次的结果。", "warning").apply {
-                    setOnClickListener { ui.choose("读取失败", failed.map { (name, error) -> UiChoice(name, error) {} }) }
-                }, fill(ui.dp(14)))
+                for ((name, reason) in failed) addView(ui.note("$name 同步失败。$reason", "warning"), fill(ui.dp(10)))
+                addView(ui.button("重试失败的设备") { SessionFeed.retry() }, fill(ui.dp(6)))
             }
             if (empty && loading.isEmpty() && failed.isEmpty() && ConsoleHub.ready) addView(ui.note(when {
                 SessionFeed.query.isNotEmpty() || state.isNotEmpty() || devices.isNotEmpty() || agents.isNotEmpty() -> "没有符合条件的会话。"
@@ -163,7 +164,7 @@ class SessionsActivity : ConsoleActivity() {
             body.addView(ui.chips(*listOf("time" to "时间", "device" to "设备", "folder" to "目录").map { (id, label) ->
                 ui.chip(label, by == id) { change { by = id; store.save("sessions", jsonOf("by" to id)) } }
             }.toTypedArray()))
-            val hosts = ConsoleHub.devices.filter { agentSources(it).isNotEmpty() || it.id in devices }
+            val hosts = ConsoleHub.devices.filter { agentSources(it, previews = true).isNotEmpty() || it.id in devices }
             if (hosts.isNotEmpty()) body.addView(ui.sectionTitle("设备"))
             for (row in hosts.chunked(2)) body.addView(ui.chips(*row.map { device ->
                 ui.chip(device.name, device.id in devices) {
@@ -175,6 +176,10 @@ class SessionsActivity : ConsoleActivity() {
                 ui.chip(agentName(id), id in agents) { change { agents = if (id in agents) agents - id else agents + id } }
             }.toTypedArray()))
             body.addView(ui.sectionTitle("范围"))
+            body.addView(ui.chips(ui.chip("在本机保存近期会话快照", SessionSnapshots.enabled) {
+                change { SessionSnapshots.clear(!SessionSnapshots.enabled) }
+            }), fill(ui.dp(12)))
+            body.addView(ui.note("加密保存最近一天的列表和正文。关闭后清除已保存的快照。"), fill(ui.dp(6)))
             body.addView(ui.chips(ui.chip("包括 Codex 已归档的会话", SessionFeed.archived) {
                 change { SessionFeed.includeArchived(!SessionFeed.archived) }
             }))

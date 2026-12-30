@@ -8,6 +8,16 @@ const context={deviceRows:()=>[{id:'local'}],deviceName:id=>id,WeviarUI:{prefs:{
     setTimeout:callback=>{callback();return 1},LOCAL:'local',page:null};
 const run=loadScripts(context,'agents.js');
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
+checkAsync('会话增量只接受对应版本，支持顺序变化、删除和局部更新',async()=>{
+    const base={revision:'v1',data:{turns:[{id:'gone'},{id:'last'}]}};
+    const delta={base:'v1',revision:'v2',field:'turns',data:{turns:[1,{id:'new'}]}};
+    const patch=packet=>context.applySessionPage(base,packet);
+    assert.deepEqual(patch(delta).data.turns,[base.data.turns[1],{id:'new'}]);
+    assert.equal(patch({...delta,base:'older'}),null);
+    assert.equal(patch({...delta,data:{turns:[2]}}),null);
+    assert.equal(patch({revision:'v1',base:'v1',at:1}).data,base.data);
+    assert.deepEqual(patch({...delta,data:{turns:[]}}).data.turns,[]);
+});
 checkAsync('会话分页、连接代次和项目绑定保留各自的读取结果',async()=>{
     const calls=[];
     const feed=context.feed=context.createSessionFeed({invoke:async(source,op,options)=>{

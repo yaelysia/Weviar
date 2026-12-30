@@ -16,6 +16,18 @@ struct Reader<R, W> {
     seq: u32,
 }
 
+// A CLI line includes tool output which may dwarf the visible conversation.
+// Drain the rest without allocating it before reusing this single-flight pipe.
+const LINE_LIMIT: u64 = 16 << 20;
+#[derive(Debug)]
+struct LargePage;
+impl std::fmt::Display for LargePage {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("原生历史响应过大，请在 Codex 中查看完整记录。")
+    }
+}
+impl std::error::Error for LargePage {}
+
 impl<R: BufRead, W: Write> Reader<R, W> {
     fn send(&mut self, request: Value) -> Result<()> {
         serde_json::to_writer(&mut self.input, &request)?;
@@ -28,9 +40,14 @@ impl<R: BufRead, W: Write> Reader<R, W> {
         self.send(json!({"id":self.seq,"method":method,"params":params}))?;
         loop {
             let mut line = Vec::new();
-            self.output.by_ref().take(16 << 20).read_until(b'\n', &mut line)?;
+            self.output.by_ref().take(LINE_LIMIT).read_until(b'\n', &mut line)?;
             ensure!(!line.is_empty(), "Codex 服务已退出，请检查执行账户的 CLI 版本及配置");
-            ensure!(line.ends_with(b"\n"), "原生历史响应过大，请减小每页条数");
+            if !line.ends_with(b"\n") {
+                let mut rest = self.output.by_ref().take(64 << 20);
+                let drained = rest.skip_until(b'\n')?;
+                ensure!(drained > 0 && rest.limit() > 0, "原生响应异常或过大，请在 Codex 中查看。");
+                return Err(LargePage.into());
+            }
             let mut reply: Value = serde_json::from_slice(&line)?;
             if reply.get("method").is_some() || reply["id"] != self.seq { continue; }
             if let Some(error) = reply.get("error") {
@@ -64,18 +81,41 @@ impl<R: BufRead, W: Write> Reader<R, W> {
             let id = uuid(args["thread_id"].as_str().context("缺少原生线程编号")?)?;
             let meta = self.call("thread/read", json!({"threadId":id,"includeTurns":false}))?;
             ensure!(meta["thread"]["id"] == id, "Codex 会话标识变化");
+            // A reduced page is only a hint for the same thread version. A new turn
+            // should get the normal window again, so it can overlap older messages.
+            let hint = &args["window_hint"];
+            if args.get("cursor").is_none() && !hint["updated_at"].is_null()
+                && hint["updated_at"] == meta["thread"]["updatedAt"] {
+                if let Some(size) = hint["limit"].as_u64().filter(|size| (1..limit).contains(size)) {
+                    p["limit"] = json!(size);
+                }
+            }
             p["threadId"] = json!(id);
             p["itemsView"] = json!("full");
             p["deferImages"] = json!(true);
             // Ask Codex for a smaller page so its cursor still points to
             // the first unseen turn, even when the last turn is very long.
             loop {
-                let page = self.call("thread/turns/list", p.clone())?;
-                if let Some(rows) = messages(&page)? {
-                    return Ok(json!({"thread":summary(&meta["thread"])?,"turns":rows,"next_cursor":page["nextCursor"]}));
+                match self.call("thread/turns/list", p.clone()) {
+                    Ok(page) => if let Some(rows) = messages(&page)? {
+                        let mut result = json!({"thread":summary(&meta["thread"])?,"turns":rows,"next_cursor":page["nextCursor"]});
+                        if p["itemsView"] == "summary" {
+                            result["warning"] = "这轮记录过长，仅显示摘要。完整过程请在 Codex 中查看。".into();
+                            result["partial_history"] = true.into();
+                        }
+                        return Ok(result);
+                    },
+                    Err(e) if e.is::<LargePage>() => (),
+                    Err(e) => return Err(e),
                 }
-                ensure!(p["limit"] != 1, "单轮消息超过 256 KiB，请在原生客户端打开");
-                p["limit"] = json!(1);
+                let n = p["limit"].as_u64().unwrap_or(1);
+                if n > 1 {
+                    p["limit"] = json!(n / 2);
+                } else if p["itemsView"] == "full" {
+                    p["itemsView"] = "summary".into();
+                } else {
+                    bail!("单轮消息超过显示上限，请在 Codex 中查看。");
+                }
             }
         }
         p["sourceKinds"] = json!(["cli","vscode","exec","appServer","unknown"]);
@@ -85,7 +125,17 @@ impl<R: BufRead, W: Write> Reader<R, W> {
         let q = args["query"].as_str().unwrap_or("").trim();
         let page = if q.is_empty() {
             p["modelProviders"] = json!([]);
-            self.call("thread/list", p)?
+            if args["index_only"] == true && !args["cursor"].is_string() {
+                let mut fast = p.clone();
+                fast["useStateDbOnly"] = true.into();
+                match self.call("thread/list",fast) {
+                    Ok(page) if page["data"].as_array().is_some_and(|rows| !rows.is_empty()) => page,
+                    Ok(_) => self.call("thread/list",p)?,
+                    Err(e) if e.to_string().to_ascii_lowercase().contains("usestatedbonly") ||
+                        e.to_string().to_ascii_lowercase().contains("invalid params") => self.call("thread/list",p)?,
+                    Err(e) => return Err(e),
+                }
+            } else { self.call("thread/list", p)? }
         } else {
             ensure!(q.len() <= 512, "检索词过长");
             p["searchTerm"] = json!(q);
@@ -357,12 +407,50 @@ mod tests {
         let (page, calls) = exchange(json!({"thread_id":ID,"cursor":"start"}), true, vec![
             json!({"thread":{"id":ID}}),
             json!({"data":[turn,turn],"nextCursor":"two"}),
+            json!({"data":[turn,turn],"nextCursor":"two"}),
             json!({"data":[turn],"nextCursor":"one"}),
         ]);
-        assert_eq!(calls[4]["params"]["cursor"],"start");
-        assert_eq!(calls[4]["params"]["limit"],1);
+        assert_eq!(calls[5]["params"]["cursor"],"start");
+        assert_eq!(calls[5]["params"]["limit"],1);
         assert_eq!(page["next_cursor"],"one");
         assert_eq!(page["turns"][0]["messages"][0]["text"].as_str().unwrap().len(),140000);
+    }
+
+    #[test]
+    fn reduced_window_expires_when_thread_changes() {
+        for (updated, expected) in [(100, 1), (101, 5)] {
+            let (_, calls) = exchange(json!({"thread_id":ID,"limit":5,
+                "window_hint":{"limit":1,"updated_at":100}}), true, vec![
+                json!({"thread":{"id":ID,"updatedAt":updated}}), json!({"data":[]})]);
+            assert_eq!(calls[3]["params"]["limit"], expected);
+            assert!(calls[3]["params"].get("window_hint").is_none());
+        }
+    }
+
+    #[test]
+    fn long_tool_output_does_not_poison_the_next_history_request() {
+        let huge = json!({"data":[{"items":[{"type":"commandExecution","output":"x".repeat(LINE_LIMIT as usize)}]}]});
+        let (page,calls)=exchange(json!({"thread_id":ID,"cursor":"next","limit":5}), true, vec![
+            json!({"thread":{"id":ID}}),huge,json!({"data":[{"id":"turn","items":[]}],"nextCursor":"older"})]);
+        assert_eq!(calls[4]["params"]["cursor"],"next");
+        assert_eq!(calls[4]["params"]["limit"],2);
+        assert_eq!(page["next_cursor"],"older");
+        assert_eq!(page["turns"][0]["id"],"turn");
+    }
+
+    #[test]
+    fn summary_is_explicit_and_empty_index_falls_back_to_the_catalogue() {
+        let (page,calls)=exchange(json!({"thread_id":ID,"limit":1}),true,vec![
+            json!({"thread":{"id":ID}}),
+            json!({"data":[{"items":[{"type":"agentMessage","text":"x".repeat(300_000)}]}]}),
+            json!({"data":[{"items":[{"type":"agentMessage","text":"short"}]}]})]);
+        assert_eq!(calls[4]["params"]["itemsView"],"summary");
+        assert_eq!(page["partial_history"],true);
+        let (list,requests)=exchange(json!({"index_only":true}),false,vec![
+            json!({"data":[]}),json!({"data":[{"id":ID}]})]);
+        assert_eq!(requests[2]["params"]["useStateDbOnly"],true);
+        assert!(requests[3]["params"].get("useStateDbOnly").is_none());
+        assert_eq!(list["sessions"][0]["thread_id"],ID);
     }
 
     #[test]

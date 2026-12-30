@@ -60,6 +60,9 @@
 - 项目 MCP 通过 `Node::operate` 和现有同步实现登记写入，保留离线登记。绑定 Agent 时，执行节点核对当前项目、主目录和成员代次。普通派单保留只读默认、完整参数及原 `request_id` 收据。项目新协议 `project.agent.mcp.v1` 保留项目绑定。Claude 原生 ID、会话与织域 `project_id` 分开，查询及操作保留实际 `owner_account`。
 - 通用工作进程在 `agent/`。Agent 共用节点 MCP，能力目录在 `terminal-prototype/src/capabilities/`，[业务入口](../terminal-prototype/src/node/service/operations.rs)供 MCP、面板与中控调用，按需用法在 `skills/weviar/`。任务记录归设备和 OS 账户，远端写入核对连接代次。受管 Claude 会话保留 Tasks 协商与票据。验证用合成 Agent 或协议夹具。Git 与同步沿用授权、状态和冲突语义。
 - `operations/directory.rs` 负责目录投影和短标识解析。`target.rs` 选定账户、成员和连接，`tasks.rs` 负责终端与各类任务，`agents.rs` 负责组件和项目会话。选定的目标直接交给执行层，转发前仍核对当前绑定。旧终端协议与控制连接的重试策略保留在执行目标上。面板专有操作只接受固定路由，返回到会话缓存之前去掉组件配置与内联媒体。
+- 会话页通过 [session_sync.rs](../terminal-prototype/src/node/service/session_sync.rs) 同步 Codex 列表和正文、Claude Code 目录、列表和正文。两端支持 `agent.session.sync.v1` 时，接入电脑与执行节点之间也按版本同步。旧设备继续走原有读取接口。每个版本代表一份有序的展示页。相同版本只回版本和时间，有变化时按新顺序返回原页行号或修改过的行，缺少对应版本时补取这一页。历史翻页保留提供方游标，Claude 实时输出继续用日志位置和修订号。
+- 浏览器只在内存保留近期视图。接入电脑在本机执行账户的私有状态目录保存 SQLite 快照。Android 先向接入电脑确认授权和设备目录，再用 Android Keystore 密钥读取应用私有目录里的加密快照。两种缓存均限最近 24 小时、160 页、总计 16 MiB、单页 1 MiB，超限仍可在线查看。会话筛选里可关闭并清除当前端的快照。临时搜索、旧页、附件内容、工具详情和审批请求不写入快照。
+- 切换成员代次、执行账户或 Codex 资料后，旧快照不能为新身份提供正文。快照只用于展示。进度、待确认项和正文分别读取，先核验当前状态再操作。普通读取失败时保留可读内容，更新结果不明的写入仍通过原收据核对。
 - 管理请求的精确字段集和成功时是否通知面板由 `node/manage` 的 `contract` 一起声明。通知与授权分开，刷新资源、重新探测等读取也可能触发面板更新。
 - 终端沿用 portable-pty、vt100 和独立的 `workbench-terminal`。节点重启保留持久终端。原生系统接口见 `system.rs` 和 `system/`，优先复用现有 libc 与 windows-sys。Python 专项组件按需使用 ABI 3 动态库。各功能只在首次使用时声明自己的 `ctypes` 签名。`ffi.rs` 负责复制借用的文件句柄、接收 JSON 和导出自有字符串。`wevia_native_system.py` 复制字符串后用原库的 `wevia_system_free` 释放。回调返回的缓冲区由 Python 保持到下一次调用或本次原生操作结束。回调异常先返回各接口约定的失败值，回到 Python 后再抛出。面板、索引和目录等不透明句柄只用配套的释放函数。
 - 织域 CC 在执行账户上浏览目录，用 PTY 跑交互式 Claude Code。网页与终端共用原生会话 ID。网页默认用聊天界面，从项目原生日志读正文，按需展开 CLI 的权限、模型和命令菜单。接回核对前台进程，按会话隔离后台回调和额度记录。网页辅助中文命令、附件、用量、额度恢复和重置卡浏览器。织域能力装在执行账户的用户级 MCP，保留既有会话、附件和任务收据归属。独立协作台的同步与验证流程服务原部署。
@@ -80,7 +83,7 @@
 
 - 在电脑的「设置 → 中控 AI → 手机」打开「直接操作设备」后才能调用。这项权限与「使用中控」分开，升级不会把已有的中控授权扩大。每次调用都核对名册、入域代次、原生接入和该权限，关闭后下一次调用即被拒绝。
 - 操作以电脑节点的运行账户执行，手机不能指定账户、端口或本机地址。
-- 能力目录之外，手机只能再用会话页的固定操作：`agent.claude.*` 中面板已有的路由（增量读取、模型选项、运行设置等，结果与面板一样经过裁剪），以及 `agent.codex.task_progress`、`agent.codex.task_input`、`agent.codex.task_input_status` 和 `agent.workspace.view`。`panel.local.*` 等面板本机操作仍不可调用。
+- 能力目录之外，手机只能再用会话页的固定操作：`agent.claude.*` 中面板已有的路由（增量读取、模型选项、运行设置等，结果与面板一样经过裁剪），以及 `agent.codex.task_progress`、`agent.codex.task_input`、`agent.codex.task_input_status`、`agent.workspace.view` 和只接受上述五种读取的 `agent.session.read`。`panel.local.*` 等面板本机操作仍不可调用。
 - 参数不符合说明、操作不存在或没有权限时，明确返回未执行。转到其他设备后没有收到答复时返回结果未知，手机重新读取状态，不自动重发。
 - 手机到同一台电脑的请求共用一条连接。上一个请求还没返回时，新的操作另开一条流，不排队等待。
 

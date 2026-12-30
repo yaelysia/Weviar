@@ -326,7 +326,7 @@ class CoreService : Service() {
             executor.execute {
                 if (closed.get() || stopRequested.get() || core !== current) {
                     val reply = callFailure("connection_closed", "连接已变化，请重试。")
-                    main.post { if (!closed.get()) done(reply) }
+                    main.post { if (executor === consoleWorkers || !closed.get()) done(reply) }
                     return@execute
                 }
                 val reply = try {
@@ -338,7 +338,7 @@ class CoreService : Service() {
                 } catch (error: Exception) {
                     callFailure("internal", error.message ?: error.javaClass.simpleName, "unknown")
                 }
-                main.post { if (!closed.get()) done(reply) }
+                main.post { if (executor === consoleWorkers || !closed.get()) done(reply) }
             }
         } catch (_: RejectedExecutionException) {
             val reply = callFailure("connection_closed", "连接正在停止。")
