@@ -200,6 +200,7 @@ impl RpcResponse {
 pub struct CallContext {
     pub member: MemberRef,
     pub owner_account: String,
+    pub deadline: std::time::Instant,
 }
 
 pub type CallFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send + 'static>>;
@@ -340,7 +341,8 @@ impl Dispatcher {
             return failure(RpcError::before(ErrorCode::MemberRevoked, "调用成员已撤权。"));
         }
         let budget = match request.validate() { Ok(budget) => budget, Err(error) => return failure(error) };
-        let context = CallContext { member: session.peer().clone(), owner_account: self.owner_account.clone() };
+        let context = CallContext { member: session.peer().clone(), owner_account: self.owner_account.clone(),
+            deadline: std::time::Instant::now() + budget };
         let storage_context = StorageContext { member: context.member.clone(),
             owner_account: context.owner_account.clone(), request_id: request.request_id.clone(),
             deadline_unix_ms: request.deadline_unix_ms };

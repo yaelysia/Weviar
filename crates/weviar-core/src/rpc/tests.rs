@@ -63,7 +63,8 @@ async fn capability_calls_are_bounded_and_refused_where_no_catalogue_is_served()
     assert!(parse(json!({"method":"capabilities.call","id":"system.resources.get","account":"other"})).is_err());
     assert!(parse(json!({"method":"capabilities.call","id":"system.resources.get","arguments":[]})).is_err());
     let context = CallContext { member: MemberRef { endpoint: "a".repeat(64), member: "b".repeat(64),
-        incarnation: "c".repeat(32) }, owner_account: "phone".into() };
+        incarnation: "c".repeat(32) }, owner_account: "phone".into(),
+        deadline: std::time::Instant::now() + Duration::from_secs(3) };
     let error = SnapshotHandler::new(ReadOnlySnapshot::default())
         .call(context, call("system.resources.get").operation).await.unwrap_err();
     assert_eq!((error.code, error.execution), (ErrorCode::UnsupportedCapability, ExecutionState::NotStarted));

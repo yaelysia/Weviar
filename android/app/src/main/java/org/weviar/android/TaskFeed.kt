@@ -41,7 +41,7 @@ internal object TaskFeed {
     private val kinds = listOf("command", "transfer", "management")
     private val sources = LinkedHashMap<String, Source>()
     private val listeners = LinkedHashSet<() -> Unit>()
-    private val waiting = ArrayDeque<() -> Unit>()
+    private val waiting = LinkedHashMap<Source, () -> Unit>()
     private var running = 0
     private var epoch = 0
     /** An installed update of the node itself has no task record. Its phase comes from the status. */
@@ -53,7 +53,12 @@ internal object TaskFeed {
 
     fun reset() { epoch++; waiting.clear(); running = 0; sources.clear(); updates = emptyMap() }
 
-    private fun next() { while (running < 2) (waiting.removeFirstOrNull() ?: return)() }
+    private fun next() {
+        while (running < 2) {
+            val source = waiting.keys.firstOrNull() ?: return
+            waiting.remove(source)?.invoke()
+        }
+    }
 
     fun update(device: ConsoleDevice, phase: String, message: String) {
         val value = if (jobBusy(phase)) phase to message else null
@@ -80,12 +85,15 @@ internal object TaskFeed {
             }
         }
         sources.keys.retainAll(known)
+        waiting.keys.retainAll(sources.values)
     }
 
     private fun read(source: Source, more: Boolean = false) {
-        source.loading = true
+        if (source in waiting) return
         val ticket = epoch
-        waiting.addLast {
+        waiting[source] = {
+            // Leaving the page discards the queue. Only running reads have a callback to clear this flag.
+            source.loading = true
             running++
             ConsoleHub.call("task.record.list", jsonOf("owner_device" to source.device.id, "kind" to source.kind, "limit" to 30,
                 "cursor" to if (more) source.next else null, "connection" to source.device.connection.ifEmpty { null })) { reply ->

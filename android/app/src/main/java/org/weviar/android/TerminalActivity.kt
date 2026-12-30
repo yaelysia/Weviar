@@ -106,8 +106,16 @@ class TerminalActivity : ConsoleActivity() {
     private var usable = false
     override fun consoleChanged() {
         if (!::send.isInitialized) return
-        ConsoleHub.device(deviceId)?.let { known = it }
-        val next = ConsoleHub.ready && known?.online == true
+        val current = ConsoleHub.device(deviceId)
+        if (known != null && ConsoleHub.ready && known?.sameOwner(current) != true) {
+            queue.clear()
+            ui.toast("设备或执行账户已变化，请重新打开终端")
+            finish()
+            return
+        }
+        if (known == null || known?.sameOwner(current) == true) known = current
+        val next = ConsoleHub.ready && current?.online == true
+        if (!next) queue.clear()
         if (next && !usable) schedule(0)
         usable = next
         draw()
@@ -217,6 +225,7 @@ class TerminalActivity : ConsoleActivity() {
     }
 
     private fun submit() {
+        if (closed || !usable) return ui.toast("恢复连接后再输入")
         val value = input.text.toString()
         clearing = true
         input.setText("")
@@ -226,7 +235,7 @@ class TerminalActivity : ConsoleActivity() {
     }
 
     private fun push(value: String) {
-        if (closed || !ConsoleHub.ready) return ui.toast("恢复连接后再输入")
+        if (closed || !usable) return ui.toast("恢复连接后再输入")
         queue.addAll(terminalChunks(value))
         flush()
     }
@@ -234,6 +243,10 @@ class TerminalActivity : ConsoleActivity() {
     /** One write at a time keeps the order. A lost answer stops the queue; repeating could type it twice. */
     private fun flush() {
         if (writing) return
+        if (closed || !ConsoleHub.ready || known?.sameOwner(ConsoleHub.device(deviceId)) != true) {
+            queue.clear()
+            return
+        }
         val next = queue.removeFirstOrNull() ?: return
         writing = true
         lastWrite = System.currentTimeMillis()
@@ -340,7 +353,7 @@ internal class TerminalPanel(page: DeviceActivity) : DevicePanel(page) {
     private val listBox = ui.column()
     private val tasks = ui.column()
     private lateinit var command: EditText
-    private val draftKey = "command/${page.deviceId}"
+    private val draftKey = "command/${page.device?.identity ?: page.deviceId}"
     private var shells: List<String> = emptyList()
     private var shell = ""
     private var shellsRead = false

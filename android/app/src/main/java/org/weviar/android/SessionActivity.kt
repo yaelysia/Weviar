@@ -168,7 +168,13 @@ class SessionActivity : ConsoleActivity() {
         val current = talk
         if (current != null) {
             val next = ConsoleHub.device(current.device.id)
-            if (next != null && next != current.device) {
+            if (ConsoleHub.ready && !current.device.sameOwner(next)) {
+                current.pause()
+                ui.toast("设备或执行账户已变化，请重新打开会话")
+                finish()
+                return
+            }
+            if (next != null && current.device.sameOwner(next) && next != current.device) {
                 val moved = next.connection != current.device.connection || next.online != current.device.online
                 current.device = next
                 // A new connection replaces the token that writes must carry.

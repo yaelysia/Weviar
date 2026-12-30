@@ -31,7 +31,7 @@ internal class CloudDrive(row: JSONObject, private val record: JSONObject?, entr
     val legacy = (record?.optLong("legacy_unallocated") ?: 0) > 0
 
     /** Writes and capacity reads name the account's own device and the connection they were read through. */
-    fun args(vararg extra: Pair<String, Any?>): JSONObject = jsonOf("device" to if (shared) device?.id else "local",
+    fun args(vararg extra: Pair<String, Any?>): JSONObject = jsonOf("device" to device?.id,
         "connection" to connection.takeIf { shared }, "remote" to if (shared) source else remote, *extra)
     fun location(path: String, entry: JSONObject? = null): JSONObject = jsonOf("source" to source, "path" to path,
         "connection" to connection.takeIf { shared }, "object_id" to entry?.text("object_id")?.ifEmpty { null })

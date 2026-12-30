@@ -42,8 +42,7 @@ internal object SessionFiles {
         val type = resolver.getType(uri).orEmpty().ifEmpty { "application/octet-stream" }
         name = name.substringAfterLast('/').ifEmpty { if (type.startsWith("image/")) "图片" else "文件" }
         if (type.startsWith("image/") && (type !in agentPictures || size !in 1..KEEP)) return shrink(context, uri, name)
-        val data = resolver.openInputStream(uri)?.use { it.readNBytes(AGENT_FILES_LIMIT + 1) } ?: throw IllegalStateException("读不到 $name，请重新选择。")
-        if (data.size > AGENT_FILES_LIMIT) throw IllegalStateException("$name 超过 2 MB。先在「存储」里复制到那台设备，再在消息里写明路径。")
+        val data = resolver.openInputStream(uri)?.use { it.readAgentFile(name) } ?: throw IllegalStateException("读不到 $name，请重新选择。")
         return AgentFile(name, type, data)
     }
 

@@ -7,6 +7,12 @@ private fun session(id: String, time: Long, provider: String = "codex", managed:
     AgentSession("pc", provider, id, "标题 $id", path, time, managed = managed, project = "p", projectPath = project)
 
 fun main() {
+    val original = device("entry", local = true)
+    check(original.sameOwner(original.copy(local = false, connection = "new")))
+    check(!original.sameOwner(null) && !original.sameOwner(device("another", local = true)))
+    check(!original.sameOwner(original.copy(incarnation = "rejoined")))
+    check(!original.sameOwner(original.copy(account = "other")))
+
     // Which kind of computer answered.
     check(consoleState("") == ConsoleState.Ready)
     check(consoleState("permission_denied") == ConsoleState.Denied)
@@ -29,6 +35,14 @@ fun main() {
     check(!consoleRetry("project.workspace.list", "deadline_exceeded", "unknown") && !consoleRetry("agent.claude.send", "connection_closed", "unknown"))
 
     // Attachments follow the limits of the console on the computer.
+    val exact = ByteArray(AGENT_FILES_LIMIT) { it.toByte() }
+    val shortReads = object : java.io.ByteArrayInputStream(exact) {
+        override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, minOf(len, 377))
+    }
+    check(shortReads.readAgentFile("photo").contentEquals(exact))
+    val excess = ByteArray(AGENT_FILES_LIMIT + 40).inputStream()
+    check(runCatching { excess.readAgentFile("large") }.exceptionOrNull() is IllegalStateException)
+    check(excess.available() == 39)
     val photo = "image/jpeg" to 300_000
     check(agentFilesProblem(List(6) { photo }, false).isEmpty() && agentFilesProblem(emptyList(), true).isEmpty())
     check(agentFilesProblem(listOf("application/pdf" to 10), false).startsWith("Codex") && agentFilesProblem(listOf("application/pdf" to 10), true).isEmpty())

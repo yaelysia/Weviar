@@ -22,7 +22,8 @@ class DeviceActivity : ConsoleActivity() {
         private set
     internal val deviceId: String get() = id
     internal val deviceName: String get() = device?.name ?: name
-    internal val usable: Boolean get() = ConsoleHub.ready && device?.online == true
+    internal val usable: Boolean get() = ConsoleHub.ready && device?.online == true &&
+        device?.sameOwner(ConsoleHub.device(id)) == true
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -49,7 +50,13 @@ class DeviceActivity : ConsoleActivity() {
     override fun onDestroy() { panels.values.forEach { it.close() }; super.onDestroy() }
 
     private fun draw() {
-        ConsoleHub.device(id)?.let { device = it }
+        val current = ConsoleHub.device(id)
+        if (device != null && ConsoleHub.ready && device?.sameOwner(current) != true) {
+            ui.toast("设备身份已变化，请重新打开设备")
+            finish()
+            return
+        }
+        if (device == null || device?.sameOwner(current) == true) device = current
         val known = device
         screen.title.text = deviceName
         screen.subtitle?.text = when {

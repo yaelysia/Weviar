@@ -23,6 +23,8 @@ internal data class ConsoleDevice(
     val online: Boolean get() = local || (connection.isNotEmpty() && state != "offline" && state != "unpaired")
     /** Cached content belongs to this account on this enrolment, not to the name. */
     val identity: String get() = "$id/$member/$incarnation/$account"
+    /** A reconnect may replace the connection token, never the owner of an open page. */
+    fun sameOwner(other: ConsoleDevice?): Boolean = identity == other?.identity
     fun has(capability: String): Boolean = capability in capabilities
 }
 
@@ -273,6 +275,20 @@ private val wrappedMessage = Regex("""^\s*<([a-zA-Z][\w-]*(?: [\w-]+)?)>[\s\S]*<
 /** Some agents store environment details as a user message. Name it instead of showing it as speech. */
 /** Attachments of one message, with the limits every console uses. */
 internal const val AGENT_FILES_LIMIT = 2 * 1024 * 1024
+
+/** Content providers can omit the size or return short reads. Stop at the first excess byte. */
+internal fun java.io.InputStream.readAgentFile(name: String): ByteArray {
+    val output = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    while (true) {
+        val remaining = AGENT_FILES_LIMIT - output.size()
+        val count = read(buffer, 0, minOf(buffer.size, remaining + 1))
+        if (count < 0) return output.toByteArray()
+        if (count > remaining) throw IllegalStateException("$name 超过 2 MB。先在「存储」里复制到那台设备，再在消息里写明路径。")
+        output.write(buffer, 0, count)
+    }
+}
+
 internal val agentPictures = setOf("image/jpeg", "image/png", "image/webp")
 internal fun agentFilesProblem(files: List<Pair<String, Int>>, claude: Boolean): String = when {
     !claude && files.any { it.first !in agentPictures } -> "Codex 只接受图片。其他文件先在「存储」里复制到那台设备，再在消息里写明路径。"

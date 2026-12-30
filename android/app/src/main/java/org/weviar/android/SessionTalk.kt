@@ -104,7 +104,7 @@ internal class SessionTalk(
     val fresh: Boolean get() = id.isEmpty() && task.isEmpty()
     val enhanced: Boolean get() = claude && device.has("agent.claude.panel.v1")
     val panel: Boolean get() = device.has("agent.panel.v1")
-    val draftKey: String get() = listOf(device.id, provider, when {
+    val draftKey: String get() = listOf(device.identity, provider, when {
         id.isNotEmpty() -> id
         task.isNotEmpty() -> "task/$task"
         else -> "new/$dir/" + binding?.text("project_id").orEmpty()
@@ -515,12 +515,12 @@ internal class SessionTalk(
 
     fun send(text: String, files: List<AgentFile>, steer: Boolean, allowBare: Boolean = false) {
         if (sending) return
+        val again = unconfirmed == text
         sending = true
         sendFailed = false
         error = ""
         pause()
         val key = draftKey
-        val again = unconfirmed == text
         view.changed()
         sends.launch {
             try {

@@ -69,7 +69,7 @@ internal object ConsoleHub {
     var reading = false; private set
 
     val status: Status get() = entry?.let { statuses[it.key] } ?: Status()
-    val ready: Boolean get() = entry != null && status.state == ConsoleState.Ready && service?.nodeReady == true
+    val ready: Boolean get() = entry != null && devices.isNotEmpty() && status.state == ConsoleState.Ready && service?.nodeReady == true
     /** The roster keeps the name a computer enrolled with; its own device list knows a later rename. */
     val entryName: String get() = devices.firstOrNull { it.local }?.name?.takeIf { it.isNotEmpty() } ?: entry?.name.orEmpty()
 
@@ -225,9 +225,12 @@ internal object ConsoleHub {
         val ticket = generation
         if (id in readsWithoutConnection) arguments.remove("connection")
         ask(computer, id, arguments, timeoutMs) { reply ->
-            if (ticket == generation && reply.ok && status.state == ConsoleState.Offline) refresh(force = true)
+            // Do not continue a multi-step operation through a newly selected computer.
+            if (ticket != generation) return@ask done(ConsoleReply(JSONObject(), "connection_closed",
+                "接入电脑已变化，请先在原电脑核对结果。", "unknown"))
+            if (reply.ok && status.state == ConsoleState.Offline) refresh(force = true)
             // A permission change shows up in whichever call runs first.
-            if (ticket == generation && (reply.code == "permission_denied" || reply.code == "grant_revoked")) {
+            if (reply.code == "permission_denied" || reply.code == "grant_revoked") {
                 note(computer, reply)
                 changed()
             }
@@ -242,10 +245,11 @@ internal object ConsoleHub {
             ?: return done(ConsoleReply(JSONObject(), "connection_closed", "手机的织域服务还没有启动。", "not_started"))
         val target = jsonOf("member" to jsonOf("endpoint" to computer.endpoint, "member" to computer.member,
             "incarnation" to computer.incarnation))
+        val ticket = generation
         owner.consoleCall(target, id, arguments, timeoutMs) { raw ->
             val response = raw.optJSONObject("response") ?: raw
             val error = response.optJSONObject("error")
-            if (again && consoleRetry(id, error?.text("code").orEmpty(), error?.text("execution").orEmpty()))
+            if (again && ticket == generation && consoleRetry(id, error?.text("code").orEmpty(), error?.text("execution").orEmpty()))
                 return@consoleCall ask(computer, id, arguments, timeoutMs, false, done)
             done(when {
                 response.text("status") == "ok" -> ConsoleReply(response.child("result"), "", "", "")
@@ -256,9 +260,10 @@ internal object ConsoleHub {
     }
 }
 
-/** Address one device through the chosen computer. */
+/** Keep the actual endpoint even for the entry computer. A different entry must never
+ * interpret an old page's command as a command for itself. */
 internal fun ConsoleDevice.args(vararg pairs: Pair<String, Any?>): JSONObject =
-    jsonOf(*pairs).put("device", if (local) "local" else id).apply { if (!local) put("connection", connection) }
+    jsonOf(*pairs).put("device", id).apply { if (!local) put("connection", connection) }
 
 /** Which hub conversation started an Agent task. Known while the app keeps running. */
 internal object HubOrigins {

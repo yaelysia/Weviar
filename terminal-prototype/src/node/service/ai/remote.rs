@@ -1071,12 +1071,14 @@ mod tests {
     #[test]
     fn phone_runs_catalogue_operations_only_with_its_own_grant() {
         use crate::node::service::native::call_capability;
+        use weviar_core::rpc::{CallContext, ExecutionState};
         let (temp, local, phone, both) = mesh_with_phone();
         let key = super::super::delegate::identity(&phone);
         write_settings(temp.path(), vec![key.clone()]);
         let fixture = open_node(temp);
-        let member = MemberRef::from(&phone);
-        let call = |id: &str, arguments| call_capability(&fixture.node, &member, id, arguments);
+        let context = CallContext { member: MemberRef::from(&phone), owner_account: fixture.node.owner.clone(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30) };
+        let call = |id: &str, arguments| call_capability(&fixture.node, &context, id, arguments);
         let grant = |allow: bool| fixture.node
             .ai_request(&json!({"op":"phones","access":"console","member":key,"allow":allow})).unwrap();
 
@@ -1087,14 +1089,19 @@ mod tests {
 
         let folder = fixture.node.state.join("phone-project");
         std::fs::create_dir(&folder).unwrap();
-        call("project.workspace.create", json!({"name":"Phone project","path":folder,
+        let create = json!({"name":"Phone project","path":folder,
             "request_id":"ab".repeat(16),"local_incarnation":local.incarnation,
-            "device_id":local.endpoint,"member":local.member,"incarnation":local.incarnation})).unwrap();
+            "device_id":local.endpoint,"member":local.member,"incarnation":local.incarnation});
+        let expired = CallContext { deadline: std::time::Instant::now(), ..context.clone() };
+        let error = call_capability(&fixture.node, &expired, "project.workspace.create", create.clone()).unwrap_err();
+        assert_eq!((error.code, error.execution), (ErrorCode::DeadlineExceeded, ExecutionState::NotStarted));
+        assert!(!call("project.workspace.list", json!({})).unwrap().to_string().contains("Phone project"));
+        call("project.workspace.create", create).unwrap();
         let listed = call("project.workspace.list", json!({})).unwrap();
         assert!(listed.to_string().contains("Phone project"), "{listed}");
 
         // Session pages also reach the panel's own reads, never its local controls.
-        let workspace = call("agent.workspace.view", json!({"device":"local","workspace":folder,"view":"summary"})).unwrap();
+        let workspace = call("agent.workspace.view", json!({"device":local.endpoint,"workspace":folder,"view":"summary"})).unwrap();
         assert_eq!((&workspace["git"], &workspace["device"]), (&json!(false), &json!(local.endpoint)), "{workspace}");
 
         for (id, arguments, code) in [
@@ -1107,7 +1114,8 @@ mod tests {
             let error = call(id, arguments).unwrap_err();
             assert_eq!((error.code, error.execution), (code, weviar_core::rpc::ExecutionState::NotStarted), "{id}");
         }
-        let desktop = call_capability(&fixture.node, &MemberRef::from(&both), "project.workspace.list", json!({}));
+        let desktop = call_capability(&fixture.node, &CallContext { member: MemberRef::from(&both), ..context.clone() },
+            "project.workspace.list", json!({}));
         assert_eq!(desktop.unwrap_err().code, ErrorCode::PermissionDenied);
         grant(false);
         assert_eq!(call("project.workspace.list", json!({})).unwrap_err().code, ErrorCode::PermissionDenied);

@@ -169,8 +169,12 @@ fn native_probe_result(target: &MemberRef, mut status: Value, elapsed: Duration)
 
 /// Runs one catalogue operation for an allowed phone. The answer keeps the
 /// operation's own JSON. A lost reply from a further device stays unknown.
-pub(super) fn call_capability(node: &Node, member: &MemberRef, id: &str, arguments: Value) -> std::result::Result<Value, RpcError> {
-    super::ai::authorize_console(&node.state, member)?;
+pub(super) fn call_capability(node: &Node, context: &CallContext, id: &str, arguments: Value) -> std::result::Result<Value, RpcError> {
+    super::ai::authorize_console(&node.state, &context.member)?;
+    // Timing out the RPC drops the JoinHandle but does not cancel a queued blocking call.
+    if Instant::now() >= context.deadline {
+        return Err(RpcError::before(ErrorCode::DeadlineExceeded, "请求在等待执行时已过期。"));
+    }
     let invalid = |message: String| RpcError::before(ErrorCode::InvalidRequest, message);
     // Session pages use the panel's trimmed and incremental views. The raw
     // catalogue result for the same session is too large to poll from a phone.
@@ -213,7 +217,7 @@ impl NodeHandler for MemberHandler {
                     | RpcOperation::Assistant { .. } =>
                     Err(RpcError::before(ErrorCode::UnsupportedCapability,"该能力由登记的专用平台入口处理。")),
                 RpcOperation::CallCapability { id, arguments } => tokio::task::spawn_blocking(move ||
-                    call_capability(&node, &context.member, &id, Value::Object(arguments))).await
+                    call_capability(&node, &context, &id, Value::Object(arguments))).await
                     .map_err(|_|RpcError::unknown(ErrorCode::Internal,"能力处理线程异常。"))?,
                 RpcOperation::DeviceStatus => node.local().map(|mut status| {
                     status["member"] = json!(local);
