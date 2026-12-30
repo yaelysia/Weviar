@@ -9,9 +9,9 @@ mod agents;
 mod directory;
 mod target;
 mod tasks;
-use directory::{brief_directory, devices, identity, mesh_status};
+use directory::{brief_directory, devices, mesh_status};
 pub(super) use agents::{is_session_route, panel_claude, session_route};
-pub(super) use directory::{snapshot, resolve};
+pub(super) use directory::{snapshot, resolve, identity};
 pub(super) use tasks::wait_command;
 
 fn access(node: &Node, action: &str, mut params: Value) -> Result<Value> {

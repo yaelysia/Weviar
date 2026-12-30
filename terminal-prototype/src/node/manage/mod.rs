@@ -126,6 +126,7 @@ fn contract(action: &str, params: &Value) -> Result<(&'static [&'static str], Pu
         "codex-submit" => (&["arguments"], Refresh),
         "codex-task-list" => (&["limit", "cursor"], Quiet),
         "codex-task-progress" => (&["id"], Quiet),
+        "session-read" => (&["id","arguments","base","refresh"], Quiet),
         "codex-task-input" => (&["id","thread_id","turn_id","request_id","mode","message","inline_images"], Refresh),
         "codex-task-input-status" => (&["id","thread_id","request_id"], Quiet),
         "agent-workspace" if params["view"]=="files" && params.get("query").is_some() =>
@@ -467,6 +468,14 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             }
             Ok(result)
         }
+        "session-read" => {
+            let mut args = p["arguments"].clone();
+            let fields = args.as_object_mut().context("缺少会话参数")?;
+            ensure!(["device","connection","owner_account"].iter().all(|k| !fields.contains_key(*k)), "会话只能从所属账户读取。");
+            args["device"] = "local".into();
+            args["owner_account"] = account_name()?.into();
+            h.operate(&json!({"action":"session-read","id":p["id"],"arguments":args,"base":p["base"],"refresh":p["refresh"]}))
+        }
         "codex-limits" => crate::agent::node_read(&json!({"op":"codex-limits"}), false),
         "codex-task-list" => crate::agent::owned::execute(&json!({"op":"codex-list","limit":p["limit"],"cursor":p["cursor"]}),None),
         "codex-task-get" => crate::agent::owned::execute(&json!({"op":"codex-get","id":p["id"]}),None),
@@ -704,6 +713,12 @@ mod tests {
         assert_eq!(result["arguments"]["device"],"local");
         assert_eq!(result["arguments"]["owner_account"],account_name().unwrap());
         assert_eq!(result["id"],"agent.codex.history");
+        let mut page=json!({"id":"agent.codex.history","arguments":{"thread_id":"sample"},"refresh":false,"base":null});
+        let local=execute(&host,"session-read",&page).unwrap();
+        assert_eq!(local["arguments"]["device"],"local");
+        assert_eq!(local["arguments"]["owner_account"],account_name().unwrap());
+        page["arguments"]["device"]="third-party".into();
+        assert!(execute(&host,"session-read",&page).is_err());
     }
 
     #[test]

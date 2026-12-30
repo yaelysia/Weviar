@@ -28,6 +28,7 @@ class SessionActivity : ConsoleActivity() {
     private lateinit var originBox: LinearLayout
     private lateinit var freshBox: LinearLayout
     private lateinit var older: Button
+    private lateinit var newest: Button
     private lateinit var items: LinearLayout
     private lateinit var tailBox: LinearLayout
     private lateinit var liveBox: LinearLayout
@@ -44,10 +45,35 @@ class SessionActivity : ConsoleActivity() {
     private var toolsOpen = false
     private var sheet: Dialog? = null
 
+    private fun SessionTalk.positionKey() = "$viewer/$owner/${row.key}"
+    private fun AgentMessage.anchorKey() = key.ifEmpty { "$role/${text.hashCode()}" }
+
+    private fun savePosition() {
+        val current = talk ?: return
+        if (current.messages.isEmpty() || items.height == 0) return
+        val top = screen.scroll.scrollY - items.top
+        val first = (0 until items.childCount).firstOrNull { items.getChildAt(it).bottom > top }
+        val anchor = if (first == null || !screen.scroll.canScrollVertically(1)) null else
+            current.messages.getOrNull(first)?.let { SessionFeed.Anchor(it.anchorKey(), top - items.getChildAt(first).top) }
+        SessionFeed.remember(current.positionKey(), anchor)
+    }
+
     private val view = object : TalkView {
-        override fun messages(from: Int, rows: List<AgentMessage>) = stick(from == 0) {
-            while (items.childCount > from) items.removeViewAt(items.childCount - 1)
-            rows.forEach { items.addView(message(it)) }
+        override fun messages(from: Int, rows: List<AgentMessage>) {
+            val first = items.childCount == 0
+            val current = talk ?: return
+            val anchor = if (first) SessionFeed.anchor(current.positionKey()) else null
+            stick(first) {
+                if (rows.isNotEmpty() && !first && screen.scroll.canScrollVertically(1))
+                    newest.visibility = View.VISIBLE
+                while (items.childCount > from) items.removeViewAt(items.childCount - 1)
+                rows.forEach { items.addView(message(it)) }
+            }
+            if (anchor != null) screen.scroll.post {
+                val index = current.messages.indexOfFirst { it.anchorKey() == anchor.message }
+                if (current === talk && index in 0 until items.childCount)
+                    screen.scroll.scrollTo(0, items.top + items.getChildAt(index).top + anchor.offset)
+            }
         }
 
         override fun earlier(rows: List<AgentMessage>) {
@@ -63,7 +89,7 @@ class SessionActivity : ConsoleActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        screen = ui.screen("会话", "", onRefresh = { ConsoleHub.refresh(force = true); talk?.let { it.loadModels(); it.restart() } },
+        screen = ui.screen("会话", "", onRefresh = { ConsoleHub.refresh(force = true); talk?.let { it.restart(); it.loadModels() } },
             onBack = { goBack() })
         screen.title.apply { textSize = 18f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
         (screen.root.getChildAt(0) as LinearLayout).addView(ui.iconButton("more", "更多操作") { menu() })
@@ -99,6 +125,12 @@ class SessionActivity : ConsoleActivity() {
         val device = ConsoleHub.device(wanted) ?: return
         pendingOpen = null
         val provider = source.getString("provider").orEmpty()
+        if (source.getString("viewer")?.let { it != ConsoleHub.sessionViewer } == true ||
+            source.getString("owner")?.let { it != device.sessionOwner(provider) } == true) {
+            ui.toast("接入电脑或执行账户已变化，请重新打开会话")
+            finish()
+            return
+        }
         if (provider.isEmpty()) return startFresh(device)
         val next = SessionTalk(device, provider, store, scope, view).apply {
             id = source.getString("id").orEmpty()
@@ -128,12 +160,18 @@ class SessionActivity : ConsoleActivity() {
         talk?.pause()
         talk = next
         items.removeAllViews()
+        newest.visibility = View.GONE
         listOf(tailBox, liveBox, askBox, noteBox, freshBox).forEach { it.tag = null; it.removeAllViews() }
         loadDraft()
         if (next.fresh) screen.scroll.scrollTo(0, 0)
-        next.loadModels()
-        next.inspect()
         if (visible) next.resume()
+        // onCreate can precede onResume. Reserve the first calls for progress and history.
+        main.postDelayed({
+            if (talk === next && !isDestroyed && !isFinishing) {
+                next.loadModels()
+                next.inspect()
+            }
+        }, if (next.fresh) 0L else 250L)
         if (next.fresh) ProjectCatalog.read { if (!isDestroyed && talk === next) { checkProject(next); draw() } }
         draw()
     }
@@ -158,7 +196,7 @@ class SessionActivity : ConsoleActivity() {
     }.distinctBy { listOf(it.text("device"), it.text("path"), it.text("provider"), it.child("binding").text("project_id")) }
 
     override fun onResume() { super.onResume(); talk?.resume() }
-    override fun onPause() { talk?.pause(); saveDraft(); super.onPause() }
+    override fun onPause() { savePosition(); talk?.pause(); saveDraft(); super.onPause() }
     override fun onStop() { sheet?.dismiss(); super.onStop() }
     override fun onDestroy() { scope.cancel(); super.onDestroy() }
 
@@ -168,7 +206,8 @@ class SessionActivity : ConsoleActivity() {
         val current = talk
         if (current != null) {
             val next = ConsoleHub.device(current.device.id)
-            if (ConsoleHub.ready && !current.device.sameOwner(next)) {
+            if (ConsoleHub.status.state == ConsoleState.Denied || current.viewer != ConsoleHub.sessionViewer ||
+                ConsoleHub.ready && !current.currentOwner) {
                 current.pause()
                 ui.toast("设备或执行账户已变化，请重新打开会话")
                 finish()
@@ -329,8 +368,15 @@ class SessionActivity : ConsoleActivity() {
     private fun stick(force: Boolean = false, change: () -> Unit) {
         val choosing = talk?.let { it.fresh && !it.sending && it.error.isEmpty() } == true
         val end = force || !choosing && !screen.scroll.canScrollVertically(1)
+        val previous = screen.scroll.scrollY
         change()
-        if (end) screen.scroll.post { screen.scroll.scrollTo(0, screen.body.height) }
+        if (end) {
+            val current = talk
+            screen.scroll.post {
+                if (talk === current && (force || screen.scroll.scrollY == previous))
+                    screen.scroll.scrollTo(0, screen.body.height)
+            }
+        }
     }
 
     private fun draw() {
@@ -339,7 +385,7 @@ class SessionActivity : ConsoleActivity() {
         val state = when {
             talk == null -> null
             !talk.device.online -> SessionState("离线", "muted")
-            talk.syncError.isNotEmpty() -> SessionState("同步中断", "warning")
+            talk.syncError.isNotEmpty() || talk.historyError.isNotEmpty() -> SessionState("同步中断", "warning")
             talk.pending.isNotEmpty() -> SessionState("等你确认", "warning")
             talk.sending -> SessionState("正在发送", "accent")
             talk.active || talk.running -> SessionState("处理中", "accent")
@@ -364,9 +410,9 @@ class SessionActivity : ConsoleActivity() {
     }
 
     private fun drawTail(talk: SessionTalk?) {
-        tailBox.redraw(listOf(talk?.provisional, talk?.echoes?.map { listOf(it.id, it.label) }, talk?.loaded, talk?.messages?.isEmpty(), talk?.reading)) {
+        tailBox.redraw(listOf(talk?.provisional, talk?.echoes?.map { listOf(it.id, it.label) }, talk?.loaded, talk?.messages?.isEmpty(), talk?.reading, talk?.historyError, talk?.syncError)) {
             if (talk == null || talk.fresh) return@redraw
-            if (talk.messages.isEmpty() && talk.echoes.isEmpty() && talk.provisional.isEmpty() && talk.id.isNotEmpty())
+            if (talk.messages.isEmpty() && talk.echoes.isEmpty() && talk.provisional.isEmpty() && talk.id.isNotEmpty() && talk.historyError.isEmpty() && talk.syncError.isEmpty())
                 addView(ui.note(if (talk.loaded) "这个会话还没有可以显示的内容。" else "正在读取…"), fill(ui.dp(12)))
             for (echo in talk.echoes) {
                 addView(bubble(echo.text))
@@ -584,8 +630,14 @@ class SessionActivity : ConsoleActivity() {
     }
 
     private fun drawNotes(talk: SessionTalk?) {
-        noteBox.redraw(listOf(talk?.syncError, talk?.error, talk?.unconfirmed, talk?.sending, talk?.running, talk?.active, talk?.outcome)) {
+        noteBox.redraw(listOf(talk?.historyError, talk?.historyWarning, talk?.previewAt, talk?.syncError, talk?.error, talk?.unconfirmed, talk?.sending, talk?.running, talk?.active, talk?.outcome)) {
             if (talk == null) return@redraw
+            if (talk.previewAt > 0) addView(ui.note("正在显示上次记录（" + consoleWhen(talk.previewAt, System.currentTimeMillis()) + "），联网后自动同步。"), fill(ui.dp(12)))
+            if (talk.historyWarning.isNotEmpty()) addView(ui.note(talk.historyWarning, "warning"), fill(ui.dp(8)))
+            if (talk.historyError.isNotEmpty()) {
+                addView(ui.note(talk.historyError, "warning"), fill(ui.dp(12)))
+                addView(ui.button("重新读取正文") { talk.restart() }, fill(ui.dp(6)))
+            }
             if (talk.syncError.isNotEmpty()) addView(ui.note(talk.syncError, "warning"), fill(ui.dp(12)))
             if (talk.error.isNotEmpty()) addView(ui.note(talk.error, "danger"), fill(ui.dp(12)))
             if (talk.unconfirmed.isNotEmpty()) addView(ui.card(14, ui.colors.warningSoft).apply {
@@ -612,6 +664,14 @@ class SessionActivity : ConsoleActivity() {
             }
         }
         actions = ui.row()
+        newest = ui.button("有新消息，回到底部") {
+            newest.visibility = View.GONE
+            screen.scroll.scrollTo(0, screen.body.height)
+        }.apply { visibility = View.GONE }
+        screen.scroll.setOnScrollChangeListener { _, _, _, _, _ ->
+            if (!screen.scroll.canScrollVertically(1)) newest.visibility = View.GONE
+        }
+        composer.addView(newest)
         composer.addView(options)
         composer.addView(hint, fill(ui.dp(8)))
         fileBox = ui.column()
@@ -721,6 +781,7 @@ class SessionActivity : ConsoleActivity() {
             !can -> "${talk.device.name} 上的 ${agentName(talk.provider)} 只能查看历史。"
             talk.fresh && talk.dir.isEmpty() -> "先选择工作目录。"
             !ConsoleHub.ready -> "电脑恢复连接后才能发送。"
+            !talk.canAct -> "正在核对会话状态，可以先写草稿。"
             waitTurn && typed -> "这一轮结束后再发送，草稿会保留。"
             talk.unconfirmed.isNotEmpty() && typed -> "请先核对上一条消息有没有送到。"
             else -> ""
@@ -735,12 +796,12 @@ class SessionActivity : ConsoleActivity() {
             busy && talk.guides -> "可以先排队，也可以立即引导"
             else -> "继续这个会话"
         }
-        actions.redraw(listOf(busy, typed, guide, ready, talk.sending, talk.cancelling)) {
+        actions.redraw(listOf(busy, typed, guide, ready, talk.canAct, talk.sending, talk.cancelling)) {
             orientation = if (guide) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             fun add(label: String, primary: Boolean, enabled: Boolean, run: () -> Unit) = addView(ui.button(label, primary = primary, action = run).apply {
                 isEnabled = enabled
             }, wrap(0, if (childCount > 0) ui.dp(6) else 0))
-            if (busy && !typed) add(if (talk.cancelling) "停止中" else "停止", false, !talk.cancelling) { talk.stop() }
+            if (busy && !typed) add(if (talk.cancelling) "停止中" else "停止", false, talk.canAct && !talk.cancelling) { talk.stop() }
             else {
                 add(if (talk.sending) "发送中" else if (busy) "排队" else "发送", true, ready) { submit(false) }
                 if (guide) add("引导", false, ready && talk.pending.isEmpty()) { submit(true) }
@@ -752,7 +813,7 @@ class SessionActivity : ConsoleActivity() {
         val talk = talk ?: return
         val typed = input.text.toString().trim()
         val files = SessionFiles.of(draftKey)
-        if (typed.isEmpty() && files.isEmpty() || talk.sending || readingFiles) return
+        if (typed.isEmpty() && files.isEmpty() || talk.sending || readingFiles || !talk.canAct) return
         if (talk.bare && talk.fresh && !allowBare) return ui.confirm("在没有 Git 记录的目录里工作？",
             "${talk.dir} 没有 Git 记录，Codex 改动后无法用版本记录撤回。", "继续", true) { submit(steer, true) }
         main.removeCallbacks(draftSaver)
@@ -973,6 +1034,11 @@ class SessionActivity : ConsoleActivity() {
 
         private fun bundle(row: AgentSession, talk: SessionTalk?) = Bundle().apply {
             putString("device", row.device)
+            val target = ConsoleHub.device(row.device)
+            if (talk != null || target != null) {
+                putString("viewer", talk?.viewer ?: ConsoleHub.sessionViewer)
+                putString("owner", talk?.owner ?: target?.sessionOwner(row.provider))
+            }
             putString("provider", row.provider)
             putString("id", row.id)
             putString("title", row.title)

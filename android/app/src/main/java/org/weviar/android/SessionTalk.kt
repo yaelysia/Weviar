@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
@@ -96,6 +98,18 @@ internal class SessionTalk(
     private var latest: List<AgentMessage> = emptyList()
     private var tail: Tail? = null
     private var job: Job? = null
+    private var historyJob: Job? = null
+    private var olderJob: Job? = null
+    private var lastRead = 0L
+    private var permanent = false
+    var historyError = ""; private set
+    var historyWarning = ""; private set
+    var previewAt = 0L; private set
+    var verified = false; private set
+    val viewer = ConsoleHub.sessionViewer
+    val owner = device.sessionOwner(provider)
+    val currentOwner get() = viewer == ConsoleHub.sessionViewer && owner == ConsoleHub.device(device.id)?.sessionOwner(provider)
+    val canAct get() = currentOwner && ConsoleHub.ready && (fresh || verified) && device.online
     private var idle = 0
     private var inputTurn = ""
     private var inputTarget: JSONObject? = null
@@ -120,20 +134,46 @@ internal class SessionTalk(
     /* ---- 跟随 ---- */
 
     fun resume() {
-        if (job?.isActive == true) return
+        if (job?.isActive == true || !currentOwner || sending) return
         if (fresh) return
+        verified = false
+        if (task.isNotEmpty() && (active || !loaded)) taskSeen = false
         job = scope.launch { follow() }
+        if (!device.online && id.isNotEmpty() && (!claude || project.isNotEmpty())) {
+            val pending = job
+            val args = if (claude) device.args(*ref()) else device.args("thread_id" to id, "limit" to 5)
+            ConsoleHub.preview(if (claude) "agent.claude.messages" else "agent.codex.history", args) { data, at ->
+                if (job === pending && pending?.isActive == true) preview(data, at)
+            }
+        }
     }
-    fun pause() { job?.cancel(); job = null }
-    fun restart() { pause(); idle = 0; resume() }
+    fun pause() {
+        job?.cancel(); job = null
+        historyJob?.cancel(); historyJob = null
+        olderJob?.cancel(); olderJob = null
+        reading = false
+        verified = false
+    }
+    fun restart() { pause(); idle = 0; permanent = false; lastRead = 0; resume() }
+
+    private fun syncHistory(force: Boolean = false) {
+        if (id.isEmpty() || reading || permanent || historyJob?.isActive == true) return
+        val elapsed = System.currentTimeMillis() - lastRead
+        if (!force && elapsed in 0..4_999) return
+        historyJob = scope.launch { read(background = loaded) }
+    }
 
     private suspend fun follow() {
         var failures = 0
         while (true) {
             val wait = try {
                 val next = when {
+                    !currentOwner -> return
                     !device.online -> { syncError = "${device.name} 现在连不上，恢复连接后会继续更新。"; view.changed(); 5_000L }
-                    task.isNotEmpty() && (active || unsure || id.isEmpty() || !taskSeen) -> stepTask()
+                    task.isNotEmpty() && (active || unsure || id.isEmpty() || !taskSeen) -> {
+                        syncHistory()
+                        stepTask()
+                    }
                     id.isNotEmpty() -> stepThread()
                     else -> return
                 }
@@ -143,6 +183,7 @@ internal class SessionTalk(
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
+                verified = false
                 val message = failure.message.orEmpty()
                 syncError = if (loaded || task.isNotEmpty()) "更新中断，正在重试。$message" else "没有读到会话内容。$message"
                 view.changed()
@@ -157,11 +198,16 @@ internal class SessionTalk(
     private val following: Boolean get() = claude && managed && enhanced && project.isNotEmpty()
 
     private suspend fun stepThread(): Long {
+        if (following) {
+            if (!loaded && !permanent) syncHistory()
+            return stepLive(statusOnly = !loaded || reading)
+        }
+        if (reading) return 300
+        if (permanent) return -1
         if (!loaded) {
             read()
-            return if (following && loaded) 0 else 2_000
+            return if (following && loaded) 0 else if (loaded) 2_000 else 5_000
         }
-        if (following) return stepLive()
         read(background = true)
         if (provisional.isNotEmpty()) return 1_500
         return if (running) 3_000 else if (claude) 6_000 else 12_000
@@ -172,35 +218,65 @@ internal class SessionTalk(
     private class History(val rows: List<AgentMessage>, val cursor: Any?, val reset: Boolean, val running: Boolean,
         val title: String, val path: String, val tail: Tail?)
 
+    private fun preview(data: JSONObject, at: Long) {
+        if (loaded || messages.isNotEmpty() || echoes.isNotEmpty() || provisional.isNotEmpty()) return
+        val page = runCatching { if (claude) claudePage(data) else codexPage(data) }.getOrNull() ?: return
+        if (page.rows.isEmpty() || (dir.isNotEmpty() && page.path.isNotEmpty() && page.path != dir)) return
+        previewAt = at
+        messages.addAll(page.rows)
+        view.messages(0, page.rows)
+        view.changed()
+    }
+
+    private suspend fun firstPage(op: String, args: JSONObject, cursor: Any?): JSONObject {
+        if (cursor != null) return consoleGet(op, args)
+        return suspendCancellableCoroutine<ConsoleReply> { waiting ->
+            ConsoleHub.call(op, args, preview = { data, at ->
+                if (waiting.isActive) preview(data, at)
+            }) { if (waiting.isActive) waiting.resume(it) }
+        }.let { if (it.ok) it.result else throw ConsoleError(it) }
+    }
+
     private suspend fun history(cursor: Any?): History {
         if (!claude) {
             if (account.isEmpty()) account = consoleGet("agent.codex.sessions", device.args("limit" to 1)).text("owner_account")
-            val data = consoleGet("agent.codex.history", device.args("thread_id" to id, "owner_account" to account,
-                "cursor" to cursor, "limit" to 5))
-            val thread = data.child("thread")
-            if (thread.text("thread_id") != id) throw IllegalStateException("运行账户或工作目录已经变化，请从列表里重新打开。")
-            val turns = data.rows("turns")
-            return History(turns.flatMap { turn ->
-                turn.rows("messages").mapIndexed { i, row ->
-                    AgentMessage(row.text("role"), row.text("text"), turn.text("id").let { if (it.isEmpty()) "" else "$it/$i" })
-                }
-            }, data.opt("next_cursor").takeUnless { it == null || it == JSONObject.NULL }, false,
-                turns.lastOrNull()?.text("status") == "inProgress" || agentWorking(thread.text("status")),
-                thread.text("title"), thread.text("workspace"), null)
+            val data = firstPage("agent.codex.history", device.args("thread_id" to id, "owner_account" to account,
+                "cursor" to cursor, "limit" to 5), cursor)
+            historyWarning = data.text("warning")
+            return codexPage(data)
         }
         if (project.isEmpty()) findProject()
         val from = cursor as? JSONObject
-        var data = consoleGet("agent.claude.messages", device.args(*ref(), "before" to from?.opt("before"), "source" to from?.text("source")))
+        var data = firstPage("agent.claude.messages", device.args(*ref(), "before" to from?.opt("before"), "source" to from?.text("source")), cursor)
         // A run of tool calls can fill the newest page without any text. Look a little further back.
         var tries = 0
         while (from == null && data.rows("messages").isEmpty() && data.optLong("before") > 0 && tries++ < 3) {
             val older = consoleGet("agent.claude.messages", device.args(*ref(), "before" to data.optLong("before"), "source" to data.text("source")))
             if (older.optBoolean("reset") || older.text("source") != data.text("source")) { data = older; break }
-            data.put("before", older.opt("before")).put("messages", older.opt("messages"))
+            data = jsonOf("source" to data.text("source"), "after" to data.opt("after"),
+                "session_id" to data.text("session_id")).put("before", older.opt("before")).put("messages", older.opt("messages"))
         }
         // A session started here can have messages before its log file exists.
         if (from == null && managed && data.text("source").isEmpty() && data.rows("messages").isEmpty())
             data = consoleGet("agent.claude.state", device.args(*ref()))
+        return claudePage(data)
+    }
+
+    private fun codexPage(data: JSONObject): History {
+        val thread = data.child("thread")
+        if (thread.text("thread_id") != id || (dir.isNotEmpty() && thread.text("workspace") != dir))
+            throw IllegalStateException("运行账户或工作目录已经变化，请从列表里重新打开。")
+        val turns = data.rows("turns")
+        return History(turns.flatMap { turn ->
+            turn.rows("messages").mapIndexed { i, row ->
+                AgentMessage(row.text("role"), row.text("text"), turn.text("id").let { if (it.isEmpty()) "" else "$it/$i" })
+            }
+        }, data.opt("next_cursor").takeUnless { it == null || it == JSONObject.NULL }, false,
+            turns.lastOrNull()?.text("status") == "inProgress" || agentWorking(thread.text("status")),
+            thread.text("title"), thread.text("workspace"), null)
+    }
+
+    private fun claudePage(data: JSONObject): History {
         val session = data.text("session_id")
         if (session.isNotEmpty() && session != id) throw IllegalStateException("Claude Code 会话已变化，请从列表里重新打开。")
         val source = data.text("source")
@@ -218,9 +294,38 @@ internal class SessionTalk(
             title = title.ifEmpty { row.title }
             if (project.isNotEmpty()) return
         }
-        for (item in consoleGet("agent.claude.projects", device.args()).rows("projects")) {
-            val found = consoleGet("agent.claude.sessions", device.args("id" to item.text("id"))).rows("sessions")
-                .find { it.text("session_id") == id } ?: continue
+        val projects = consoleGet("agent.claude.projects", device.args()).rows("projects")
+        val match = coroutineScope {
+            // Two readers at most. One broken directory cannot hide a session in another one.
+            val remaining = projects.iterator()
+            val results = Channel<Pair<JSONObject, ConsoleReply>>(2)
+            val workers = List(2) {
+                launch {
+                    while (remaining.hasNext()) {
+                        val item = remaining.next()
+                        results.send(item to consoleAsk("agent.claude.sessions", device.args("id" to item.text("id"))))
+                    }
+                }
+            }
+            var failure = ""
+            try {
+                repeat(projects.size) {
+                    val (item, reply) = results.receive()
+                    if (!reply.ok) failure = reply.message
+                    else {
+                        val page = reply.result
+                        if (page.text("warning").isNotEmpty()) failure = page.text("warning")
+                        if (page.optBoolean("refreshing")) failure = "正在同步目录。"
+                        val found = page.rows("sessions").find { it.text("session_id") == id }
+                        if (found != null) return@coroutineScope item to found
+                    }
+                }
+                if (failure.isNotEmpty()) throw IllegalStateException("部分目录没有读完。$failure")
+                null
+            } finally { workers.forEach { it.cancel() } }
+        }
+        if (match != null) {
+            val (item, found) = match
             project = item.text("id")
             projectPath = item.text("workspace")
             managed = found.text("route_id").isNotEmpty()
@@ -232,22 +337,39 @@ internal class SessionTalk(
     }
 
     private suspend fun read(background: Boolean = false) {
-        if (!background) { reading = true; view.changed() }
+        if (reading) return
+        reading = true
+        if (!background) view.changed()
         try {
             val page = history(null)
+            val preview = previewAt > 0
+            historyError = ""
+            previewAt = 0L
+            if (!following && (task.isEmpty() || taskSeen && !active)) verified = true
             if (page.title.isNotEmpty()) title = page.title
             if (page.path.isNotEmpty()) dir = page.path
             running = page.running
             // The native log can lag behind the task. Do not drop an answer that is already here.
-            if (provisional.isNotEmpty() && page.rows == latest && receiptReads++ < 12) return
+            if (provisional.isNotEmpty() && !showsReceipt(page.rows, provisional) &&
+                (page.running || page.rows == latest || page.rows.lastOrNull()?.role != "assistant") && receiptReads++ < 12) return
             val changed = provisional.isNotEmpty() || page.rows != latest || !loaded || page.reset
             val answered = provisional.isNotEmpty()
             provisional = ""
-            if (changed) show(page, background)
+            if (preview && !page.reset && page.rows == messages) {
+                before = page.cursor
+                tail = page.tail
+            } else if (changed) show(page, background || preview)
             if (answered) echoes.clear()
             latest = page.rows
             loaded = true
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            val reason = failure.message.orEmpty()
+            permanent = listOf("超过显示上限", "单轮消息超过", "原生历史响应过大", "原生响应异常或过大", "运行账户或工作目录", "不支持 thread").any { it in reason }
+            historyError = "正文读取失败。$reason"
         } finally {
+            lastRead = System.currentTimeMillis()
             reading = false
             view.changed()
         }
@@ -280,7 +402,7 @@ internal class SessionTalk(
         if (reading) return
         reading = true
         view.changed()
-        scope.launch {
+        olderJob = scope.launch {
             try {
                 val page = history(cursor)
                 if (page.reset) show(page, false)
@@ -306,12 +428,13 @@ internal class SessionTalk(
 
     /* ---- Claude Code ---- */
 
-    private suspend fun stepLive(): Long {
+    private suspend fun stepLive(statusOnly: Boolean = false): Long {
         val old = tail
-        val data = consoleGet("agent.claude.live", device.args(*ref(), "after" to (old?.after ?: 0L),
+        val data = consoleGet("agent.claude.live", device.args(*ref(), "after" to if (statusOnly) null else (old?.after ?: 0L),
             "source" to old?.source, "revision" to old?.revision))
         if (data.text("session_id") != id) throw IllegalStateException("Claude Code 会话已变化，请重新打开。")
-        if (tail !== old) return 200
+        if (!statusOnly && (tail !== old || reading)) return 200
+        verified = true
         val phase = data.text("phase")
         val was = active
         queued = data.optInt("queued")
@@ -328,7 +451,7 @@ internal class SessionTalk(
         data.text("model").let { if (it.isNotEmpty()) currentModel = it }
         data.text("effort").let { if (it.isNotEmpty()) currentEffort = it }
         var lastText = messages.lastOrNull()?.takeIf { it.role == "assistant" }?.text
-        val next = data.optJSONObject("tail")
+        val next = data.optJSONObject("tail")?.takeUnless { statusOnly }
         if (next != null && next.text("source").isNotEmpty() && !next.isNull("after")) {
             val rows = next.rows("messages").map { AgentMessage(it.text("role"), it.text("text"), "", it.text("input_id")) }
             val after = next.optLong("after")
@@ -349,7 +472,7 @@ internal class SessionTalk(
             tail = Tail(next.text("source"), after, if (active && !more && !data.isNull("revision")) data.optLong("revision") else null)
             if (more) return 0
             lastText = messages.lastOrNull()?.takeIf { it.role == "assistant" }?.text
-        } else if (was && !active || echoes.isNotEmpty() && !active) read(background = true)
+        } else if (!statusOnly && !active && (was || echoes.isNotEmpty())) syncHistory(true)
         if (lastText != null && lastText == data.text("partial")) data.put("partial", "")
         live = data
         error = if (phase == "error") data.text("error").ifEmpty { "Claude Code 异常停止。" } else error.takeIf { sendFailed }.orEmpty()
@@ -358,7 +481,10 @@ internal class SessionTalk(
             idle = 0
             return if (pending.isNotEmpty()) 1_200 else if (tail?.revision != null) 400 else 900
         }
-        if (was) SessionFeed.stale(device.id)
+        if (was) {
+            SessionFeed.stale(device.id)
+            if (!statusOnly && next != null) syncHistory(true)
+        }
         return listOf(1_000L, 2_500L).getOrElse(idle++) { 6_000L }
     }
 
@@ -368,7 +494,11 @@ internal class SessionTalk(
         val data = if (panel) consoleGet("agent.codex.task_progress", device.args("id" to task))
             else consoleGet("task.record.get", jsonOf("task" to taskRef)).child("record")
         if (data.text("id") != task) throw IllegalStateException("收到的任务编号对不上。")
+        val thread = data.text("codex_session_id")
+        if (thread.isNotEmpty() && id.isNotEmpty() && thread != id)
+            throw IllegalStateException("任务关联的会话已变化，请从列表重新打开。")
         taskSeen = true
+        verified = true
         unsure = false
         if (dir.isEmpty()) dir = data.text("cwd").ifEmpty { data.text("workspace") }
         val phase = data.text("phase")
@@ -396,20 +526,26 @@ internal class SessionTalk(
         val parts = data.child("result").rows("content").map { it.text("text") }
         error = if (phase == "error" || phase == "failed") taskFailure(data.text("error").ifEmpty { parts.getOrNull(1).orEmpty() })
             else error.takeIf { sendFailed }.orEmpty()
-        val thread = data.text("codex_session_id")
         // A failed or stopped task leaves a session that can go on. Without it the next message would start another one.
         val resumable = !active && runCatching { JSONObject(parts.firstOrNull() ?: "{}") }.getOrNull()?.optBoolean("resumable") == true
         if (id.isEmpty() && thread.isNotEmpty() &&
-            (input != null && turn.isNotEmpty() && turn != inputTurn || phase == "complete" || resumable)) id = thread
+            (active || phase == "complete" || resumable)) {
+            id = thread
+            syncHistory(true)
+        }
         if (input != null && turn.isNotEmpty() && turn != inputTurn) {
             // A queued message started another turn, so the previous answer is now in the history.
             echoes.removeAll { it.id !in input.strings("queued") }
-            read(background = loaded)
+            syncHistory(true)
         }
         if (!active) {
             inputTurn = ""
             inputTarget = null
-            provisional = if (phase == "complete") parts.getOrNull(1) ?: parts.firstOrNull().orEmpty() else ""
+            val answer = if (phase == "complete") parts.getOrNull(1).orEmpty() else ""
+            if (showsReceipt(latest, answer)) {
+                provisional = ""
+                echoes.clear()
+            } else provisional = answer
             receiptReads = 0
             // Keep the sent message until the history has it, or it would vanish for a moment.
             if (phase == "complete") echoes.forEach { it.label = "" }
@@ -514,7 +650,7 @@ internal class SessionTalk(
     }
 
     fun send(text: String, files: List<AgentFile>, steer: Boolean, allowBare: Boolean = false) {
-        if (sending) return
+        if (sending || !canAct) return
         val again = unconfirmed == text
         sending = true
         sendFailed = false
@@ -724,6 +860,7 @@ internal class SessionTalk(
 
     /** Run a control and read the state again. The error stays next to what caused it. */
     fun act(id: String, arguments: JSONObject, done: (String?) -> Unit) {
+        if (!canAct) return done("正在核对会话状态，请稍后再试。")
         scope.launch {
             val reply = consoleAsk(id, arguments)
             done(if (reply.ok) null else reply.message + if (reply.unknown) " 结果不确定，正在重新读取状态。" else "")
@@ -735,6 +872,7 @@ internal class SessionTalk(
     }
 
     fun stop() {
+        if (!canAct) return
         if (cancelling) return
         cancelling = true
         view.changed()
@@ -749,6 +887,7 @@ internal class SessionTalk(
     }
 
     fun respond(request: String, answer: JSONObject?, done: (String?) -> Unit) {
+        if (!canAct) return done("正在核对当前任务，请稍后再试。")
         if (claude) act("agent.claude.respond", device.args(*ref(), "request_id" to request, "response" to answer), done)
         else act("task.record.respond", jsonOf("task" to taskRef, "request_id" to request,
             "connection" to device.connection.takeIf { !device.local }).put("answers", answer ?: JSONObject.NULL), done)

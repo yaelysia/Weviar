@@ -796,7 +796,7 @@ impl Peers {
         let p = r.pairs.get(id).context("本机尚未配置此节点的访问授权。")?;
         Ok((p.generation.clone(), p.entry.clone()))
     }
-    fn verify_binding(&self, id: &str, entry: &Value) -> Result<()> {
+    pub(super) fn verify_binding(&self, id: &str, entry: &Value) -> Result<()> {
         // A roster commit precedes its in-memory projection. Do not start a
         // business operation with yesterday's generation during that window.
         if let Some(incarnation) = entry["mesh_incarnation"].as_str() {

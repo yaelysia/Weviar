@@ -29,6 +29,7 @@ use std::{
 };
 
 mod ai;
+mod session_sync;
 struct Lifecycle {
     updater: Option<(String, Child)>,
     busy: bool,
@@ -42,6 +43,7 @@ struct Lifecycle {
     generation: u64,
 }
 pub struct Node {
+    session_pages: session_sync::Pages,
     pub app: PathBuf,
     pub state: PathBuf,
     pub port: u16,
@@ -193,6 +195,7 @@ impl Node {
         let state_id = super::state_id(state)?;
         let hostname = hostname::get()?.to_string_lossy().into_owned();
         let node = Arc::new_cyclic(|weak| Self {
+            session_pages: Default::default(),
             app: app.to_owned(),
             state: state.to_owned(),
             port,
@@ -355,7 +358,7 @@ impl Node {
         caps.push("node.update-staged.v1");
         caps.push("node.update-alpha.v1");
         let agents = self.agents.value();
-        caps.extend(["terminal.command.v1","agent.codex.owned.v1","agent.codex.control.v1","agent.panel.v1"]);
+        caps.extend(["terminal.command.v1","agent.codex.owned.v1","agent.codex.control.v1","agent.panel.v1","agent.session.sync.v1"]);
         #[cfg(windows)]
         caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
@@ -405,6 +408,7 @@ impl Node {
             json!({"protocol":1,"endpoint":endpoint,"name":name,"platform":platform(),"version":self.version,"capabilities":caps,
             "mode":if self.workbench{"workbench"}else{"node"},"running":running,"ssh_enabled":ssh_enabled,"ssh_port":port,
             "mesh_gateway_port":self.gateway.port(),
+            "session_scope":crate::agent::probe::history_scope(),
             "ssh_account":self.owner,"ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
         )
     }
@@ -716,6 +720,8 @@ impl Node {
                 self.messages(op, v),
             "android-control" => self.android_control(str_field(v, "id")?, &v["arguments"]),
             "agent-claude" => operations::panel_claude(self, str_field(v,"id")?, &v["arguments"]),
+            "session-read" => self.session_read(v),
+            "session-cache" => self.session_cache(v),
             "agent-codex" => capabilities::panel_codex(&mut &*self,str_field(v,"id")?,&v["arguments"])
                 .map_err(anyhow::Error::msg),
             "project-list" => self.project_list(None),

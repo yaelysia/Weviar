@@ -12,7 +12,7 @@ fn stored_identity(node: &Node) -> String {
 }
 
 // Resolving a TaskRef needs no capability scan or SSH key read.
-pub(super) fn identity(node: &Node) -> String {
+pub(in crate::node::service) fn identity(node: &Node) -> String {
     let live = node.lifecycle.lock().unwrap().endpoint.clone();
     if live.is_empty() { stored_identity(node) } else { live }
 }
@@ -71,7 +71,7 @@ pub(in crate::node::service) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         "version":local["version"],"membership":mesh["membership"],"member":local_member["member"],"incarnation":local_member["incarnation"],
         "access_applied":local_member["applied"],"conflicts":local_conflicts,"membership_error":mesh["error"],
         "local":true,"paired":false,"connection_state":"local","reachable":true,"ssh_enabled":local["ssh_enabled"],
-        "capabilities":local["capabilities"],"capability_source":"local","ssh_account":local["ssh_account"],
+        "capabilities":local["capabilities"],"capability_source":"local","ssh_account":local["ssh_account"],"session_scope":local["session_scope"],
         "resources":node.resources.value(),"rclone_present":storage::rclone::program(&node.app).is_some()})];
     rows.extend(peer_rows(&local_id, &mesh, node.peers.panel(), directory));
     Ok(rows)
@@ -132,7 +132,7 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
             "membership":member.and_then(|m| m["status"].as_str()).unwrap_or("migration_pending"),
             "member":member.map(|m| &m["member"]),"incarnation":member.map(|m| &m["incarnation"]),
             "access_applied":member.map(|m| &m["applied"]), "local":false,"paired":true,
-            "ssh_account":peer["ssh_user"],"ssh_enabled":reported["ssh_enabled"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
+            "ssh_account":peer["ssh_user"],"session_scope":reported["session_scope"],"ssh_enabled":reported["ssh_enabled"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
             "version":reported["version"],"connection_state":state,
             "connection":peer["connection"],
             "reachable":match state { "online"|"ssh_only"=>json!(true),"offline"=>json!(false),_=>Value::Null },

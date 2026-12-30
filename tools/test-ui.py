@@ -5,7 +5,7 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BROWSER_TESTS = {'test_console_ui.cjs', 'test_storage_ui.cjs'}
+BROWSER_TESTS = {'test_console_ui.cjs', 'test_storage_ui.cjs', 'test_session_loading.cjs'}
 
 
 def main():

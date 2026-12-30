@@ -19,6 +19,25 @@ import workbench as wb
 
 
 class SessionDraftCheck(fixtures.ProjectCase):
+    def test_stale_catalog_visible_while_one_refresh_is_blocked(self):
+        path = wb.folder(self.project) / 'session-catalog.json'
+        wb.bridge.save(path, {'version': 2, 'sessions': [], 'checked_at':'2020-01-01T00:00:00+00:00'})
+        started, finish = threading.Event(), threading.Event()
+        def scan(*args, **kwargs):
+            started.set()
+            finish.wait(5)
+            return {'sessions': []}
+        with patch.object(wb, 'NODE_STATE', True), patch.object(wb, 'rpc', side_effect=scan) as rpc:
+            try:
+                self.assertTrue(sessions.catalog(self.project)['refreshing'])
+                self.assertTrue(started.wait(2))
+                self.assertTrue(sessions.catalog(self.project)['refreshing'])
+                self.assertEqual(rpc.call_count, 1)
+            finally:
+                finish.set()
+                sessions._catalog_refreshes[path][0].result(5)
+            self.assertNotIn('refreshing', sessions.catalog(self.project))
+
     def test_live_tail_follows_committed_native_text_during_tools(self):
         import agent_panel
         import cc_terminal

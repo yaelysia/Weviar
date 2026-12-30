@@ -21,7 +21,7 @@ internal fun jsonOf(vararg pairs: Pair<String, Any?>): JSONObject =
     JSONObject().apply { for ((key, value) in pairs) if (value != null) put(key, value) }
 internal fun hexId(length: Int): String = java.util.UUID.randomUUID().toString().replace("-", "").take(length)
 
-/** Small durable choices of the console pages. Session content is never stored on the phone. */
+/** Small durable choices of the console pages. Encrypted session previews are separate from these settings. */
 internal class ConsoleStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("weviar_console", Context.MODE_PRIVATE)
 
@@ -56,6 +56,7 @@ internal object ConsoleHub {
     private var generation = 0
     private var attachedAt = 0L
     private var roster = ""
+    private var viewer = ""
     private var threads: Map<String, Int> = emptyMap()
 
     var computers: List<AssistantComputer> = emptyList(); private set
@@ -68,6 +69,7 @@ internal object ConsoleHub {
     var readAt = 0L; private set
     var reading = false; private set
 
+    val sessionViewer: String get() = "$viewer|${entry?.key.orEmpty()}"
     val status: Status get() = entry?.let { statuses[it.key] } ?: Status()
     val ready: Boolean get() = entry != null && devices.isNotEmpty() && status.state == ConsoleState.Ready && service?.nodeReady == true
     /** The roster keeps the name a computer enrolled with; its own device list knows a later rename. */
@@ -75,6 +77,7 @@ internal object ConsoleHub {
 
     fun open(context: Context) {
         if (store != null) return
+        SessionSnapshots.open(context)
         val opened = ConsoleStore(context)
         store = opened
         val saved = opened.json("entry").let {
@@ -86,6 +89,11 @@ internal object ConsoleHub {
 
     fun attach(service: CoreService?) {
         if (this.service === service) return
+        SessionFeed.stop()
+        TaskFeed.reset()
+        // A newly attached node must recheck the directory and the phone grant.
+        statuses = emptyMap()
+        readAt = 0
         this.service = service
         attachedAt = System.currentTimeMillis()
         generation++
@@ -112,7 +120,16 @@ internal object ConsoleHub {
                 .takeIf { it.member.isNotEmpty() && it.incarnation.isNotEmpty() }
         }
         val active = snapshot.text("membership") == "active"
-        val signature = "$active|${snapshot.optBoolean("running")}|${snapshot.child("android_runtime").text("phase")}|$own|$listed|$next"
+        val member = snapshot.rows("members").find { it.text("endpoint") == own } ?: snapshot.child("profile")
+        val identity = if (active) listOf(own, member.text("member"), member.text("incarnation")).joinToString("/") else ""
+        if (identity != viewer) {
+            if (viewer.isNotEmpty()) {
+                select(entry)
+                SessionSnapshots.clear()
+            }
+            viewer = identity
+        }
+        val signature = "$identity|$active|${snapshot.optBoolean("running")}|${snapshot.child("android_runtime").text("phase")}|$own|$listed|$next"
         if (signature == roster) return
         roster = signature
         self = own
@@ -196,6 +213,10 @@ internal object ConsoleHub {
     }
 
     private fun note(computer: AssistantComputer, reply: ConsoleReply) {
+        if (computer.key == entry?.key && consoleState(reply.code) == ConsoleState.Denied) {
+            select(computer)
+            SessionSnapshots.clear()
+        }
         statuses = statuses + (computer.key to Status(consoleState(reply.code), reply.message))
     }
 
@@ -205,7 +226,7 @@ internal object ConsoleHub {
             ConsoleDevice(row.text("id"), row.text("name").ifEmpty { row.text("id").take(10) }, row.text("platform"),
                 row.optBoolean("local"), row.text("connection"), row.text("connection_state"),
                 row.strings("capabilities").toSet(), row.text("member"), row.text("incarnation"),
-                row.text("ssh_account"), row.text("version"), row.text("last_seen"))
+                row.text("ssh_account"), row.text("version"), row.text("last_seen"), row.text("session_scope"))
         }.sortedWith(compareByDescending<ConsoleDevice> { it.local }.thenByDescending { it.online }.thenBy { it.name.lowercase() })
         val next = consoleThreads(threads, devices.map { it.id })
         if (next != threads) {
@@ -219,7 +240,65 @@ internal object ConsoleHub {
     fun detail(id: String): JSONObject = details[id] ?: JSONObject()
     fun thread(id: String): Int = threads[id] ?: 0
 
-    fun call(id: String, arguments: JSONObject, timeoutMs: Long = 25_000, done: (ConsoleReply) -> Unit) {
+    private fun scope(id: String, args: JSONObject): String? {
+        if (viewer.isEmpty() || !ready || devices.none { it.local && it.has("agent.session.sync.v1") }) return null
+        if (id !in pageFields || args.text("query").isNotEmpty() || !args.isNull("cursor") || !args.isNull("before")) return null
+        val target = device(args.text("device")) ?: return null
+        if (target.account.isEmpty() || (!target.local && target.connection != args.text("connection"))) return null
+        if (args.text("owner_account").let { it.isNotEmpty() && it != target.account }) return null
+        val provider = id.substringAfter("agent.").substringBefore('.')
+        return JSONArray(listOf(sessionViewer, target.sessionOwner(provider), id, args.text("id"), args.text("session"),
+            args.text("thread_id"), args.text("limit"), args.optBoolean("archived"))).toString()
+    }
+
+    private val pageFields = mapOf("agent.codex.sessions" to "sessions", "agent.codex.history" to "turns",
+        "agent.claude.sessions" to "sessions", "agent.claude.projects" to "projects", "agent.claude.messages" to "messages")
+    private val pendingPages = mutableMapOf<String, Any>()
+
+    fun preview(id: String, args: JSONObject, done: (JSONObject, Long) -> Unit) {
+        val key = scope(id, args) ?: return
+        val ticket = generation
+        SessionSnapshots.read(key) { page ->
+            if (page != null && ticket == generation && scope(id, args) == key) done(page.child("data"), page.optLong("at"))
+        }
+    }
+
+    fun call(id: String, arguments: JSONObject, timeoutMs: Long = 25_000, refresh: Boolean = false,
+        preview: ((JSONObject, Long) -> Unit)? = null, done: (ConsoleReply) -> Unit) {
+        val key = scope(id, arguments) ?: return direct(id, arguments, timeoutMs, done)
+        val ticket = generation
+        val epoch = SessionSnapshots.generation
+        val serial = Any()
+        pendingPages[key] = serial
+        fun current() = generation == ticket && scope(id, arguments) == key
+        fun finish(reply: ConsoleReply) {
+            pendingPages.remove(key, serial)
+            done(reply)
+        }
+        fun expired() = finish(ConsoleReply(JSONObject(), "connection_closed", "设备或执行账户已变化，请重新读取。", "not_started"))
+        fun fetch(old: JSONObject?) {
+            val params = jsonOf("id" to id, "arguments" to arguments, "refresh" to refresh, "base" to old?.text("revision"))
+            direct("agent.session.read", params, timeoutMs) { reply ->
+                if (!reply.ok) return@direct finish(reply)
+                if (!current()) return@direct expired()
+                val data = expandSessionPage(old, reply.result, pageFields.getValue(id))
+                if (data == null && old != null) return@direct fetch(null)
+                if (data == null || data.text("owner_account") != device(arguments.text("device"))?.account ||
+                    data.text("device") != device(arguments.text("device"))?.id)
+                    return@direct finish(ConsoleReply(JSONObject(), "invalid_page", "会话版本或归属不一致，请重新读取。", "not_started"))
+                if (pendingPages[key] === serial && epoch == SessionSnapshots.generation)
+                    SessionSnapshots.save(key, reply.result.text("revision"), data)
+                finish(ConsoleReply(data, "", "", ""))
+            }
+        }
+        SessionSnapshots.read(key) { old ->
+            if (!current()) return@read expired()
+            if (old != null && pendingPages[key] === serial) preview?.invoke(old.child("data"), old.optLong("at"))
+            fetch(old)
+        }
+    }
+
+    private fun direct(id: String, arguments: JSONObject, timeoutMs: Long, done: (ConsoleReply) -> Unit) {
         val computer = entry
             ?: return done(ConsoleReply(JSONObject(), "connection_closed", "还没有选择电脑。", "not_started"))
         val ticket = generation

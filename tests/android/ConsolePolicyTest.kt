@@ -13,6 +13,41 @@ fun main() {
     check(!original.sameOwner(original.copy(incarnation = "rejoined")))
     check(!original.sameOwner(original.copy(account = "other")))
 
+    // A reconnect may reuse the page. A different generation, OS user or provider profile cannot.
+    check(original.sessionOwner("codex") == original.copy(connection = "new").sessionOwner("codex"))
+    check(original.sessionOwner("codex") != original.copy(incarnation = "again").sessionOwner("codex"))
+    check(original.sessionOwner("codex") != original.copy(account = "other").sessionOwner("codex"))
+    check(original.sessionOwner("codex") != original.copy(sessionScope = "new-profile").sessionOwner("codex"))
+    check(original.sessionOwner("claude") == original.copy(sessionScope = "new-profile").sessionOwner("claude"))
+    check(showsReceipt(listOf(AgentMessage("assistant", "完成")), "完成"))
+    check(!showsReceipt(listOf(AgentMessage("user", "完成")), "完成"))
+    check(!showsReceipt(listOf(AgentMessage("assistant", "尚在处理")), "完成"))
+    check(consoleRetry("agent.session.read", "connection_closed", "unknown"))
+    val away = device("cached", "agent.codex.history.v1", state = "offline")
+    check(agentSources(away).isEmpty() && agentSources(away, previews = true).isNotEmpty())
+    check(agentSources(away.copy(state = "unpaired"), previews = true).isEmpty())
+
+    // Stop while two calls have not replied. Reopening starts two more immediately.
+    val reads = SessionReadQueue()
+    val active = mutableListOf<() -> Unit>()
+    val order = mutableListOf<String>()
+    fun request(name: String, urgent: Boolean = false) = reads.enqueue(urgent) {
+        order.add(name)
+        active.add(it)
+    }
+    repeat(3) { request("old") }
+    reads.clear()
+    repeat(2) { request("new") }
+    request("scan")
+    request("search", true)
+    active[0]()
+    check(order == listOf("old", "old", "new", "new"))
+    active[2]()
+    active[2]()
+    check(order.last() == "search")
+    active[3]()
+    check(order.last() == "scan")
+
     // Which kind of computer answered.
     check(consoleState("") == ConsoleState.Ready)
     check(consoleState("permission_denied") == ConsoleState.Denied)

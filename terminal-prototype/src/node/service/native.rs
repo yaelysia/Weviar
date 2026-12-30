@@ -178,7 +178,11 @@ pub(super) fn call_capability(node: &Node, context: &CallContext, id: &str, argu
     let invalid = |message: String| RpcError::before(ErrorCode::InvalidRequest, message);
     // Session pages use the panel's trimmed and incremental views. The raw
     // catalogue result for the same session is too large to poll from a phone.
-    let result = if super::operations::is_session_route(id) {
+    let result = if id == "agent.session.read" {
+        let reply = node.session_read(&arguments);
+        super::ai::authorize_console(&node.state, &context.member)?;
+        reply
+    } else if super::operations::is_session_route(id) {
         if capabilities::is_panel_claude(id) {
             capabilities::panel_claude_action(id, &arguments).map_err(invalid)?;
         }

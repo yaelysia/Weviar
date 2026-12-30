@@ -289,6 +289,10 @@ impl Peers {
                 if let Some(info) = Record::parse(&value, id, 0) {
                     node = json!({"endpoint":id,"name":info.name,"platform":info.platform,"capabilities":info.capabilities,
                         "version":value["version"].as_str().unwrap_or("")});
+                    if let Some(scope) = value["session_scope"].as_str().filter(|s|
+                        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+                        node["session_scope"] = scope.into();
+                    }
                     if value["mesh_migration_version"] == 1 { node["mesh_migration_version"] = 1.into(); }
                     let windows_pipe=info.platform=="windows" && info.capabilities.iter().any(|cap|cap==WINDOWS_MANAGEMENT_PIPE||cap==WINDOWS_NATIVE_MANAGEMENT_PIPE);
                     let unix_relay=matches!(info.platform.as_str(),"linux"|"darwin")
@@ -754,7 +758,7 @@ for method, reply in [(b'GET /api/node-info ', info),
             let mut caps=vec!["node.management.v1"];
             if relay {caps.push(peer_control::UNIX_MANAGEMENT_RELAY);}
             let reply=json!({"protocol":1,"endpoint":id,"name":"fixture","platform":"linux",
-                "control_version":1,"mesh_migration_version":1,"capabilities":caps});
+                "control_version":1,"mesh_migration_version":1,"session_scope":"c".repeat(64),"capabilities":caps});
             let script=temp.path().join("cold-ssh.sh");
             // Strict relay before host discovery fails; the existing readonly
             // GET succeeds. No write transport is substituted by this fixture.
@@ -764,6 +768,7 @@ for method, reply in [(b'GET /api/node-info ', info),
             let (token,_)=peers.pairing(&id).unwrap();
             let result=peers.probe(&id,"fixture",&token).unwrap();
             assert_eq!(result["node"]["mesh_migration_version"],1);
+            assert_eq!(result["node"]["session_scope"], "c".repeat(64));
             assert_eq!(result["node"]["control_version"]==1,relay);
             assert!(result["directory"].is_null());
         }

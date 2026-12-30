@@ -49,7 +49,7 @@ fn claude_page(id:&str, mut data:Value) -> Value {
         "agent.claude.options" | "agent.claude.live" | "agent.claude.tool" | "agent.claude.configure" => data,
         "agent.claude.limits" => json!({"usage":data["usage"].take(),"checked_at":data["checked_at"]}),
         "agent.claude.projects" => json!({"projects":data["projects"].take(),"selected":data["selected"]}),
-        "agent.claude.sessions" => json!({"sessions":data["sessions"].take(),"warning":data["warning"]}),
+        "agent.claude.sessions" => json!({"sessions":data["sessions"].take(),"warning":data["warning"],"refreshing":data["refreshing"],"checked_at":data["checked_at"]}),
         "agent.claude.messages" | "agent.claude.state" => {
             let messages:Vec<_> = data["messages"].as_array().into_iter().flatten()
                 .filter(|m| matches!(m["kind"].as_str(),Some("user"|"assistant")))

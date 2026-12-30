@@ -191,7 +191,7 @@ async fn get(server: &Server, c: &Connection, req: &Parts, path: &str) -> Reply 
 
 fn refresh_panel(data: &Value) -> bool {
     match data["action"].as_str() {
-        Some("project-list" | "storage-browse" | "storage-status" | "storage-results"
+        Some("session-read" | "session-cache" | "project-list" | "storage-browse" | "storage-status" | "storage-results"
             | "storage-sources" | "storage-cloud-summary" | "storage-cloud-capacity"
             | "messages-list" | "messages-receipt" | "update-catalog" | "update-distribution-status"
             | "weviar-ai" | "route-probe") => false,

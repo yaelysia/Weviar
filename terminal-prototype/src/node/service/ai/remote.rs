@@ -1100,6 +1100,23 @@ mod tests {
         let listed = call("project.workspace.list", json!({})).unwrap();
         assert!(listed.to_string().contains("Phone project"), "{listed}");
 
+        // Cold first pages use the phone grant and the same account as direct panel reads.
+        for (id,mut args) in [
+            ("agent.codex.sessions",json!({"query":"","archived":false})),
+            ("agent.codex.history",json!({"thread_id":"thread","limit":5})),
+            ("agent.claude.projects",json!({})),
+            ("agent.claude.sessions",json!({"id":"project","refresh":false})),
+            ("agent.claude.messages",json!({"id":"project","session":"session"})),
+        ] {
+            args["device"]=json!(local.endpoint);
+            args["owner_account"]=json!(fixture.node.owner);
+            let mut request=json!({"id":id,"cached":true,"arguments":args});
+            assert_eq!(call("agent.session.read",request.clone()).unwrap(),json!({}),"{id}");
+            request["arguments"]["owner_account"]=json!("wrong");
+            assert!(call("agent.session.read",request).is_err());
+        }
+        assert!(call("agent.session.read",json!({"id":"agent.codex.submit","arguments":{}})).is_err());
+
         // Session pages also reach the panel's own reads, never its local controls.
         let workspace = call("agent.workspace.view", json!({"device":local.endpoint,"workspace":folder,"view":"summary"})).unwrap();
         assert_eq!((&workspace["git"], &workspace["device"]), (&json!(false), &json!(local.endpoint)), "{workspace}");

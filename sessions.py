@@ -1,6 +1,9 @@
 """Native session catalog and independent runtime routes inside each project."""
 import uuid
 import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 
@@ -131,26 +134,55 @@ def note_input(route, item):
     w.live.notify(project_id(route))
 
 
+_catalog_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix='session-catalog')
+_catalog_lock = threading.Lock()
+_catalog_refreshes = {}
+
+
+def _refresh_catalog(project, path):
+    w = wb()
+    with w.session_start_lock('catalog:' + project):
+        value = w.rpc(project, 'session_operation', action='list')
+        saved = {'sessions': value['sessions'], 'checked_at': w.now(), 'version': 2}
+        w.bridge.save(path, saved)
+        return saved
+
+
+def _schedule_catalog(project, path):
+    # Do not wait for the project scan lock when reading a published snapshot.
+    with _catalog_lock:
+        for key, (job, queued) in list(_catalog_refreshes.items()):
+            if job.done() and (not job.exception() or time.monotonic() - queued > 30):
+                del _catalog_refreshes[key]
+        if path not in _catalog_refreshes:
+            _catalog_refreshes[path] = (_catalog_workers.submit(_refresh_catalog, project, path), time.monotonic())
+        job, _ = _catalog_refreshes[path]
+        if job.done() and job.exception():
+            return '目录更新失败，正在显示上次的会话。可单独重试。'
+    return None
+
+
 def catalog(project, refresh=False):
     w = wb()
     with w.read_scope():
         project = project_id(project)
         path = w.folder(project) / 'session-catalog.json'
-        with w.session_start_lock('catalog:' + project):
-            saved = w.read(path, {})
-            try:age=(datetime.now(timezone.utc)-datetime.fromisoformat(saved['checked_at'])).total_seconds()
-            except (KeyError,ValueError,TypeError):age=float('inf')
-            warning = None
-            if refresh or not saved or saved.get('version')!=2 or age>=60:
-                try:
-                    value = w.rpc(project, 'session_operation', action='list')
-                except ModuleNotFoundError as error:
-                    if not w.NODE_STATE or error.name != 'claude_agent_sdk':
-                        raise
-                    warning = '节点 Python 缺少 claude-agent-sdk，当前显示织域记录和上次读取的会话。'
-                else:
-                    saved = {'sessions': value['sessions'], 'checked_at': w.now(), 'version': 2}
-                    w.bridge.save(path, saved)
+        saved = w.read(path, {})
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(saved['checked_at'])).total_seconds()
+        except (KeyError, ValueError, TypeError):
+            age = float('inf')
+        warning, refreshing = None, False
+        if not refresh and w.NODE_STATE and saved.get('version') == 2 and not 0 <= age < 60:
+            warning = _schedule_catalog(project, path)
+            refreshing = not warning
+        elif refresh or saved.get('version') != 2 or not 0 <= age < 60:
+            try:
+                saved = _refresh_catalog(project, path)
+            except ModuleNotFoundError as error:
+                if not w.NODE_STATE or error.name != 'claude_agent_sdk':
+                    raise
+                warning = '节点 Python 缺少 claude-agent-sdk，当前显示织域记录和上次读取的会话。'
         by_id = {row['session_id']: {**row, 'title': row.get('custom_title') or row.get('summary') or row.get('first_prompt') or '未命名会话'}
                  for row in saved.get('sessions', []) if row.get('has_messages') is not False}
         native={row['session_id']:row for row in saved.get('sessions', [])}
@@ -171,7 +203,7 @@ def catalog(project, refresh=False):
             if state.get('last_input_at'):
                 row['last_modified']=max(row.get('last_modified') or 0,int(datetime.fromisoformat(state['last_input_at']).timestamp()*1000))
         return {'sessions': sorted(by_id.values(), key=lambda row: row.get('last_modified') or 0, reverse=True), 'checked_at': saved.get('checked_at'),
-                **({'warning': warning} if warning else {})}
+                **({'refreshing': True} if refreshing else {}), **({'warning': warning} if warning else {})}
 
 
 def create(project, identifier=None, title=None, fresh=True, *, weviar_project=None, native_cwd=None):

@@ -160,7 +160,8 @@ def regress(release):
         if not result.wasSuccessful() or result.skipped:
             raise RuntimeError('Every selected alpha regression must run and pass.')
     if 'ui' in checks:
-        ui_regression('tests/test_console_ui.cjs', '^中控')
+        ui_regression('tests/test_console_ui.cjs', '^(中控|会话|Codex 原生)')
+        ui_regression('tests/test_session_loading.cjs', '^会话')
         ui_regression('tests/test_storage_ui.cjs', 'storage explorer uses')
 
 
