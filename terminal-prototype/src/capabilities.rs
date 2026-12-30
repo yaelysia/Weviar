@@ -16,7 +16,7 @@ pub(crate) use catalog::{
 mod media;
 pub(crate) use media::{validate_delegated_image,validate_image_url};
 pub(crate) use catalog::component_action;
-pub(crate) use catalog::{android_write, panel_claude_action, panel_codex, panel_mutates};
+pub(crate) use catalog::{android_write, is_panel_claude, panel_claude_action, panel_codex, panel_mutates};
 pub const CLAUDE: &str = "agent.claude-code.console";
 pub(crate) const PROJECT_AGENT_MCP: &str = "project.agent.mcp.v1";
 const PROTOCOL: &str = "2025-11-25";

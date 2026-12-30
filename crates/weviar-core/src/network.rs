@@ -341,7 +341,7 @@ impl NativeNode {
     }
 
     pub fn call(&self, target_json: &str, request_json: &str) -> Result<String> {
-        if target_json.len() > 16 * 1024 || request_json.len() > rpc::MAX_REQUEST_BYTES {
+        if target_json.len() > 16 * 1024 || request_json.len() > rpc::MAX_ATTACHMENT_REQUEST_BYTES {
             return failed_call("", RpcError::before(ErrorCode::PayloadTooLarge, "原生调用参数超过大小限制。"), None);
         }
         let request: RpcRequest = match serde_json::from_str(request_json) {
@@ -356,6 +356,10 @@ impl NativeNode {
                 | crate::android_control::AndroidOperation::Execute { .. }
                 | crate::android_control::AndroidOperation::Close { .. }
         });
+        // People keep acting while a slow answer is on its way. These calls open
+        // their own stream when the shared one is busy instead of queueing.
+        let interactive = matches!(&request.operation,
+            rpc::RpcOperation::CallCapability { .. } | rpc::RpcOperation::Assistant { .. });
         let budget = match request.validate() {
             Ok(budget) => budget,
             Err(error) => return failed_call(&request_id, error, None),
@@ -398,6 +402,10 @@ impl NativeNode {
                         None
                     } else { cached }
                 };
+                let busy = interactive && cached.as_ref().is_some_and(|entry| entry.client.try_lock().is_err());
+                let independent = independent || busy;
+                let cached = cached.filter(|_| !busy);
+                let gate = gate.filter(|_| !busy);
                 let connection = match cached {
                     Some(connection) => { trace.phase("rpc_reused"); connection },
                     None => {

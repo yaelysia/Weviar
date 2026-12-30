@@ -143,7 +143,11 @@ class StorageActivity : Activity() {
         val pickerRow = ui.actionRow("本机", "浏览设备", "device", action = { chooseDevice() })
         deviceName = pickerRow.title
         devicePicker = pickerRow.view
-        browseBody.addView(ui.card(0).apply { addView(devicePicker) })
+        browseBody.addView(ui.card(0).apply {
+            addView(devicePicker)
+            addView(ui.divider())
+            addView(ui.actionRow("云盘", "容量、限额和文件", "cloud") { startActivity(CloudActivity.intent(this@StorageActivity)) }.view)
+        })
         browseBody.addView(ui.row().apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, ui.dp(8), 0, ui.dp(4))

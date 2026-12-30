@@ -45,6 +45,14 @@ internal class AssistantNotifier(context: Context) {
         const val EXTRA_MEMBER = "assistant_member"
         const val EXTRA_INCARNATION = "assistant_incarnation"
         const val EXTRA_SESSION = "assistant_session"
+        /** Opens one hub conversation on one computer, reusing the hub page when it is already open. */
+        fun target(context: Context, endpoint: String, member: String, incarnation: String, session: String): Intent =
+            Intent(context, AssistantActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_ENDPOINT, endpoint)
+                .putExtra(EXTRA_MEMBER, member)
+                .putExtra(EXTRA_INCARNATION, incarnation)
+                .putExtra(EXTRA_SESSION, session)
         private const val NOTIFICATION_ID = 2101
         private const val PREFERENCES = "weviar_assistant_notices"
         private const val MAX_RECORDS = 200
@@ -213,13 +221,7 @@ internal class AssistantNotifier(context: Context) {
             }
             val title = operation.optString("title").ifBlank { "中控" }
             val summary = operation.optString("summary")
-            val intent = Intent(app, AssistantActivity::class.java)
-                .setIdentifier(noticeKey)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra(EXTRA_ENDPOINT, endpoint)
-                .putExtra(EXTRA_MEMBER, memberId)
-                .putExtra(EXTRA_INCARNATION, incarnation)
-                .putExtra(EXTRA_SESSION, session)
+            val intent = target(app, endpoint, memberId, incarnation, session).setIdentifier(noticeKey)
             val pending = PendingIntent.getActivity(app, noticeKey.hashCode(), intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val publicVersion = Notification.Builder(app, CHANNEL)

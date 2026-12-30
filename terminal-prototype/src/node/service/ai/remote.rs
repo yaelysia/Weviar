@@ -16,7 +16,7 @@ const RECENT_EVENTS: usize = 100;
 const EVENT_TEXT_LIMIT: usize = 32 * 1024;
 const PHONE_RESPONSE_LIMIT: usize = 1024 * 1024;
 
-struct Phone {
+pub(super) struct Phone {
     name: String,
     key: String,
 }
@@ -25,7 +25,19 @@ fn permission(message: &str) -> RpcError {
     RpcError::before(ErrorCode::PermissionDenied, message)
 }
 
-fn authorize(state: &std::path::Path, member: &MemberRef) -> std::result::Result<Phone, RpcError> {
+// Separate grants on this computer. Driving the assistant stays inside its own
+// tool permissions, direct operation reaches everything the local panel can do.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PhoneAccess {
+    Assistant,
+    Console,
+}
+
+pub(super) fn authorize(
+    state: &std::path::Path,
+    member: &MemberRef,
+    access: PhoneAccess,
+) -> std::result::Result<Phone, RpcError> {
     let active = crate::node::mesh::active(state)
         .map_err(|_| permission("无法核验织域成员名册。"))?;
     let profile = active
@@ -33,13 +45,17 @@ fn authorize(state: &std::path::Path, member: &MemberRef) -> std::result::Result
         .find(|profile| MemberRef::from(*profile) == *member)
         .ok_or_else(|| permission("手机不在织域名册内或入域代次已变化。"))?;
     if profile.native_access.is_none() || profile.ssh_access.is_some() {
-        return Err(permission("只有启用原生接入且没有 SSH 账户的手机可以使用中控。"));
+        return Err(permission("只有启用原生接入且没有 SSH 账户的手机可以使用本机。"));
     }
     let settings = settings::Settings::load(&state.join("ai/settings.json"))
-        .map_err(|_| permission("无法核验手机是否获准使用中控。"))?;
+        .map_err(|_| permission("无法核验手机的使用权限。"))?;
     let key = super::delegate::identity(profile);
-    if !settings.phones.iter().any(|value| value == &key) {
-        return Err(permission("此手机尚未获准使用本机中控。"));
+    let (allowed, refusal) = match access {
+        PhoneAccess::Assistant => (&settings.phones, "此手机尚未获准使用本机中控。"),
+        PhoneAccess::Console => (&settings.console_phones, "此手机尚未获准直接操作设备。"),
+    };
+    if !allowed.contains(&key) {
+        return Err(permission(refusal));
     }
     let name = profile.name.trim();
     Ok(Phone {
@@ -333,11 +349,36 @@ fn wait_is_stale(wait: &Value, current: Option<(&str, &Value)>) -> bool {
     wait["revision"].as_str() != Some(revision) || wait["authority"] != *authority
 }
 
+/// The Codex task behind a receipt or a wait, reduced to what the phone needs to open it.
+fn codex_ref(task: &Value) -> Option<Value> {
+    let (id, device) = (task["id"].as_str()?, task["owner_device"].as_str()?);
+    (task["kind"] == "codex").then(|| json!({"provider":"codex","device":device,"task":id}))
+}
+
+/// The Agent session a wait refers to. Account and authority fields stay on the computer.
+fn wait_session(condition: &Value) -> Option<Value> {
+    match condition["kind"].as_str()? {
+        "task" => codex_ref(&condition["task"]),
+        "session" => {
+            let claude = &condition["target"]["session_ref"];
+            let Some(session) = claude["session"].as_str() else {
+                return codex_ref(&condition["target"]["task"]);
+            };
+            let device = condition["device"].as_str().or(claude["device"].as_str())?;
+            Some(json!({"provider":"claude","device":device,"id":session,"project":claude["id"].as_str()?}))
+        }
+        _ => None,
+    }
+}
+
 fn clip_wait(wait: &Value, current: Option<(&str, &Value)>) -> Value {
     let mut row = json!({
         "ticket": wait["ticket"],
         "detail": wait["detail"],
     });
+    if let Some(session) = wait_session(&wait["condition"]) {
+        row["session"] = session;
+    }
     for field in ["problem", "notice"] {
         if !wait[field].is_null() {
             row[field] = wait[field].clone();
@@ -377,6 +418,9 @@ fn phone_event(event: &Value) -> Value {
                 out.insert(key.into(), value.clone());
             }
         }
+    }
+    if let Some(session) = codex_ref(&event["receipt"]["task"]) {
+        out.insert("session".into(), session);
     }
     let mut truncated = event["truncated"] == true;
     for key in ["text", "note"] {
@@ -681,7 +725,7 @@ fn handle(
     context: AssistantContext,
     operation: AssistantOperation,
 ) -> std::result::Result<Value, RpcError> {
-    let phone = authorize(&node.state, &context.member)?;
+    let phone = authorize(&node.state, &context.member, PhoneAccess::Assistant)?;
     if context.deadline_unix_ms <= weviar_core::clock::unix_ms() {
         return Err(RpcError::before(ErrorCode::DeadlineExceeded, "请求到达时已经过期。"));
     }
@@ -779,7 +823,8 @@ pub(super) fn phone_choices(node: &Node) -> Value {
                     "known": notify.is_some(),
                     "notify": notify,
                     "notice_reason": reasons.get(&key).cloned().unwrap_or(Value::Null),
-                    "allowed": settings.phones.iter().any(|allowed| allowed == &key),
+                    "allowed": settings.phones.contains(&key),
+                    "console": settings.console_phones.contains(&key),
                 })
             })
             .collect(),
@@ -1024,6 +1069,59 @@ mod tests {
     }
 
     #[test]
+    fn phone_runs_catalogue_operations_only_with_its_own_grant() {
+        use crate::node::service::native::call_capability;
+        use weviar_core::rpc::{CallContext, ExecutionState};
+        let (temp, local, phone, both) = mesh_with_phone();
+        let key = super::super::delegate::identity(&phone);
+        write_settings(temp.path(), vec![key.clone()]);
+        let fixture = open_node(temp);
+        let context = CallContext { member: MemberRef::from(&phone), owner_account: fixture.node.owner.clone(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30) };
+        let call = |id: &str, arguments| call_capability(&fixture.node, &context, id, arguments);
+        let grant = |allow: bool| fixture.node
+            .ai_request(&json!({"op":"phones","access":"console","member":key,"allow":allow})).unwrap();
+
+        let refused = call("project.workspace.list", json!({})).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::PermissionDenied, "the assistant grant is not enough");
+        let settings = grant(true);
+        assert_eq!(settings["phone_members"][0]["console"], true);
+
+        let folder = fixture.node.state.join("phone-project");
+        std::fs::create_dir(&folder).unwrap();
+        let create = json!({"name":"Phone project","path":folder,
+            "request_id":"ab".repeat(16),"local_incarnation":local.incarnation,
+            "device_id":local.endpoint,"member":local.member,"incarnation":local.incarnation});
+        let expired = CallContext { deadline: std::time::Instant::now(), ..context.clone() };
+        let error = call_capability(&fixture.node, &expired, "project.workspace.create", create.clone()).unwrap_err();
+        assert_eq!((error.code, error.execution), (ErrorCode::DeadlineExceeded, ExecutionState::NotStarted));
+        assert!(!call("project.workspace.list", json!({})).unwrap().to_string().contains("Phone project"));
+        call("project.workspace.create", create).unwrap();
+        let listed = call("project.workspace.list", json!({})).unwrap();
+        assert!(listed.to_string().contains("Phone project"), "{listed}");
+
+        // Session pages also reach the panel's own reads, never its local controls.
+        let workspace = call("agent.workspace.view", json!({"device":local.endpoint,"workspace":folder,"view":"summary"})).unwrap();
+        assert_eq!((&workspace["git"], &workspace["device"]), (&json!(false), &json!(local.endpoint)), "{workspace}");
+
+        for (id, arguments, code) in [
+            ("panel.local.mesh-leave", json!({}), ErrorCode::UnsupportedCapability),
+            ("agent.claude.live", json!({"device":"local","id":"project"}), ErrorCode::InvalidRequest),
+            ("agent.codex.task_delete", json!({"device":"local"}), ErrorCode::UnsupportedCapability),
+            ("shell.execute", json!({}), ErrorCode::UnsupportedCapability),
+            ("project.workspace.list", json!({"owner_account":"other"}), ErrorCode::InvalidRequest),
+        ] {
+            let error = call(id, arguments).unwrap_err();
+            assert_eq!((error.code, error.execution), (code, weviar_core::rpc::ExecutionState::NotStarted), "{id}");
+        }
+        let desktop = call_capability(&fixture.node, &CallContext { member: MemberRef::from(&both), ..context.clone() },
+            "project.workspace.list", json!({}));
+        assert_eq!(desktop.unwrap_err().code, ErrorCode::PermissionDenied);
+        grant(false);
+        assert_eq!(call("project.workspace.list", json!({})).unwrap_err().code, ErrorCode::PermissionDenied);
+    }
+
+    #[test]
     fn phone_choices_notify_is_unknown_until_capabilities_are_reported() {
         assert_eq!(notify_support(None), None);
         assert_eq!(
@@ -1122,6 +1220,28 @@ mod tests {
         let out = phone_view(&rows, &session, 0, current, view).unwrap();
         assert_eq!(out["approval"]["too_large"], true);
         assert!(out["approval"].get("params").is_none());
+    }
+
+    #[test]
+    fn events_and_waits_point_to_their_agent_session_without_account_fields() {
+        let (desk, peer) = ("a".repeat(64), "b".repeat(64));
+        let codex = json!({"kind":"codex","id":"codex_1","owner_device":desk,"owner_account":"demo"});
+        let event = phone_event(&json!({"seq":1,"kind":"tool","text":"已返回","receipt":{"ticket":"t","call_id":"c","task":codex}}));
+        assert_eq!(event["session"], json!({"provider":"codex","device":desk,"task":"codex_1"}));
+        assert!(event.get("receipt").is_none());
+        // Only Agent sessions can be opened. A command task has no conversation page.
+        for task in [Value::Null, json!({"kind":"terminal","id":"x","owner_device":desk})] {
+            assert!(phone_event(&json!({"seq":1,"receipt":{"task":task}})).get("session").is_none());
+        }
+
+        let view = |condition: Value| clip_wait(&json!({"ticket":"w","detail":"跟踪","condition":condition}), None);
+        assert_eq!(view(json!({"kind":"task","task":codex}))["session"], event["session"]);
+        assert_eq!(view(json!({"kind":"session","device":desk,"target":{"task":codex}}))["session"], event["session"]);
+        let claude = json!({"device":peer,"id":"native","session":"session-1","owner_account":"demo"});
+        let row = view(json!({"kind":"session","device":peer,"identity":[peer,"demo"],"target":{"session_ref":claude}}));
+        assert_eq!(row["session"], json!({"provider":"claude","device":peer,"id":"session-1","project":"native"}));
+        assert!(row.get("condition").is_none());
+        assert!(view(json!({"kind":"delay","until":1})).get("session").is_none());
     }
 
     #[test]

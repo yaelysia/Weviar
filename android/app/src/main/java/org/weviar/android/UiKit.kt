@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -136,6 +137,17 @@ internal class UiKit(val activity: Activity) {
         }
     }
 
+    /** A quiet text link with a full-size touch target. */
+    fun link(label: String, action: () -> Unit) = text(label, 14f, colors.accent, true).apply {
+        minHeight = dp(48)
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, 0, dp(16), 0)
+        isFocusable = true
+        background = RippleDrawable(ColorStateList.valueOf(withAlpha(colors.accent, 24)), null, rounded(Color.WHITE, 8))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        setOnClickListener { action() }
+    }
+
     fun divider() = View(activity).apply {
         setBackgroundColor(colors.line)
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
@@ -159,6 +171,9 @@ internal class UiKit(val activity: Activity) {
             if (subtitleView != null) addView(subtitleView)
         }
         header.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (onBack == null) header.addView(iconButton("tasks", "后台活动") {
+            activity.startActivity(Intent(activity, ActivitiesActivity::class.java))
+        })
         onRefresh?.let { header.addView(iconButton("refresh", "刷新", it)) }
         root.addView(header)
         val body = column().apply { setPadding(dp(20), dp(4), dp(20), dp(24)) }

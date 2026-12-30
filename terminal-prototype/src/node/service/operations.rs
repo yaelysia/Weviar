@@ -10,7 +10,7 @@ mod directory;
 mod target;
 mod tasks;
 use directory::{brief_directory, devices, identity, mesh_status};
-pub(super) use agents::panel_claude;
+pub(super) use agents::{is_session_route, panel_claude, session_route};
 pub(super) use directory::{snapshot, resolve};
 pub(super) use tasks::wait_command;
 

@@ -556,11 +556,20 @@ class AssistantActivity : Activity() {
                 setTextIsSelectable(true)
             })
         }
+        hubSession(event.optJSONObject("session"))?.let { row ->
+            val computer = selected
+            val session = currentSession
+            if (computer != null && session != null) row.task?.let { HubOrigins.remember(it.id, HubOrigins.Origin(computer, session)) }
+            wrapper.addView(sessionLink(row))
+        }
         val first = eventsCard.childCount == 0
         eventsCard.addView(wrapper, if (first) topMargin(0) else topMargin(if (kind == "user" || kind == "assistant") 10 else 6))
         eventsCard.visibility = View.VISIBLE
         return EventRow(wrapper)
     }
+
+    private fun sessionLink(row: AgentSession) =
+        ui.link("打开 ${agentName(row.provider)} 会话") { startActivity(SessionActivity.intent(this, row)) }
 
     private fun rebuildEventRows() {
         if (!::eventsCard.isInitialized) return
@@ -925,6 +934,7 @@ class AssistantActivity : Activity() {
             if (wait.optBoolean("truncated")) {
                 column.addView(ui.text("内容已截断", 12f, ui.colors.muted), topMargin(4))
             }
+            hubSession(wait.optJSONObject("session"))?.let { column.addView(sessionLink(it)) }
             val ticket = optionalText(wait, "ticket")
             val cancel = ui.button("取消等待") { unwait(ticket) }
             enabled(cancel, actionBusy == null && decisionPending == null && canAct && ticket.isNotBlank())

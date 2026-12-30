@@ -1,14 +1,11 @@
 package org.weviar.android
 
 import android.Manifest
-import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -17,7 +14,6 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
-import android.os.IBinder
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.text.TextUtils
@@ -28,24 +24,18 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONArray
 import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
-/** The device overview observes the existing Service; only roster changes rebuild its grid. */
-class MainActivity : Activity() {
+/** This phone first, then every device of the domain. The list comes from the chosen computer. */
+class MainActivity : ConsoleActivity() {
     private data class MetricViews(val value: TextView, val detail: TextView)
 
-    private var service: CoreService? = null
-    private var bound = false
     private var currentCode = ""
-    private var darkTheme = false
     private var snapshot = JSONObject()
-    private var rosterSignature: String? = null
     private var operationError: String? = null
-    private lateinit var ui: UiKit
     private lateinit var nodeState: TextView
     private lateinit var memberState: TextView
     private lateinit var networkState: TextView
@@ -57,7 +47,8 @@ class MainActivity : Activity() {
     private lateinit var expiry: TextView
     private lateinit var permissions: TextView
     private lateinit var controlStatus: TextView
-    private lateinit var memberGrid: LinearLayout
+    private lateinit var entryBox: LinearLayout
+    private lateinit var memberList: LinearLayout
     private lateinit var memberCount: TextView
     private lateinit var membersEmpty: TextView
     private lateinit var metrics: TextView
@@ -73,25 +64,13 @@ class MainActivity : Activity() {
     private lateinit var cancelJoin: Button
     private lateinit var copyJoin: Button
     private lateinit var refresh: Button
-    private val observer: (JSONObject) -> Unit = { render(it) }
-    private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            service = (binder as CoreService.LocalBinder).service
-            service?.observe(observer)
-        }
+    override val ownsBack: Boolean get() = false
+    override fun phoneChanged(snapshot: JSONObject) = render(snapshot)
+    override fun consoleChanged() = render(snapshot)
 
-        override fun onServiceDisconnected(name: ComponentName) {
-            service = null
-            render(snapshot)
-        }
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        UiKit.applyTheme(this)
-        super.onCreate(savedInstanceState)
-        ui = UiKit(this)
-        darkTheme = UiKit.isDark(this)
-        val screen = ui.screen("织域", "本机总览", onRefresh = { refreshState() })
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        val screen = ui.screen("织域", "本机和其他设备", onRefresh = { ConsoleHub.refresh(force = true); refreshState() })
         val content = screen.body
 
         val hero = ui.card(20, ui.colors.hero)
@@ -162,7 +141,7 @@ class MainActivity : Activity() {
         metrics = ui.text("等待采样", 13f, ui.colors.muted).apply { id = R.id.device_status; maxWidth = ui.dp(156) }
         resourceHeading.addView(metrics, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         resourceHeading.addView(ui.iconButton("refresh", "刷新资源快照") {
-            service?.submit(JSONObject().put("op", "status").put("refresh_resources", true)) {}
+            node?.submit(JSONObject().put("op", "status").put("refresh_resources", true)) {}
         })
         content.addView(resourceHeading)
         val resources = ui.card(0)
@@ -178,14 +157,16 @@ class MainActivity : Activity() {
         content.addView(resources)
 
         val rosterHeading = ui.row().apply { gravity = Gravity.CENTER_VERTICAL }
-        rosterHeading.addView(ui.sectionTitle("织域成员"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        rosterHeading.addView(ui.sectionTitle("设备"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         memberCount = ui.text(size = 13f, color = ui.colors.muted).apply { maxWidth = ui.dp(140) }
         rosterHeading.addView(memberCount, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         content.addView(rosterHeading)
-        membersEmpty = ui.text("加入织域后可查看成员名册。", 14f, ui.colors.secondary)
+        membersEmpty = ui.text("加入织域后可以查看其他设备。", 14f, ui.colors.secondary)
         content.addView(membersEmpty)
-        memberGrid = ui.column()
-        content.addView(memberGrid)
+        entryBox = ui.column()
+        content.addView(entryBox)
+        memberList = ui.column()
+        content.addView(memberList)
 
         content.addView(ui.sectionTitle("本机能力"))
         val capabilities = ui.card(0)
@@ -285,7 +266,7 @@ class MainActivity : Activity() {
     }
 
     private fun send(op: String) {
-        val owner = service ?: return
+        val owner = node ?: return
         operationError = null
         errors.visibility = View.GONE
         owner.submit(JSONObject().put("op", op)) { result ->
@@ -302,7 +283,6 @@ class MainActivity : Activity() {
     }
 
     private fun render(state: JSONObject) {
-        AndroidNavigation.unread(this, ExchangeRepository.unread(state))
         if (isFinishing || isDestroyed || !::nodeState.isInitialized) return
         snapshot = state
         val runtime = state.optJSONObject("android_runtime") ?: JSONObject()
@@ -314,7 +294,7 @@ class MainActivity : Activity() {
         val member = admission.optString("state")
         val foreground = runtime.optBoolean("foreground")
         val stopping = runtime.optString("phase") == "stopping"
-        val connected = service != null
+        val connected = node != null
         val networkLabel = when {
             network == null -> "网络状态读取中"
             !network.optBoolean("supported", true) -> "系统网络状态不可用"
@@ -393,7 +373,7 @@ class MainActivity : Activity() {
         expiry.visibility = if (expiryText.isBlank()) View.GONE else View.VISIBLE
 
         renderMetrics(platform)
-        renderMembers(state, member)
+        renderMembers(member)
         val granted = state.optJSONObject("permissions")
         val availability = state.optJSONObject("computer_use")?.optJSONObject("availability")
         val session = state.optJSONObject("computer_use")?.optJSONObject("session")
@@ -438,62 +418,84 @@ class MainActivity : Activity() {
         setText(view.detail, if (known) "共 ${Formatter.formatShortFileSize(this, value!!.optLong("total"))}" else "暂不可用")
     }
 
-    private fun renderMembers(state: JSONObject, membership: String) {
-        val roster = state.optJSONArray("members") ?: JSONArray()
-        val localEndpoint = state.optJSONObject("profile")?.optString("endpoint").orEmpty()
-        val signature = "$membership:$localEndpoint:$roster"
-        if (signature == rosterSignature) return
-        rosterSignature = signature
-        memberGrid.removeAllViews()
-        if (membership != "active") {
-            memberGrid.visibility = View.GONE
-            membersEmpty.visibility = View.VISIBLE
+    /** Devices the computer lists, then members only this phone knows about. */
+    private fun renderMembers(membership: String) {
+        val active = membership == "active"
+        membersEmpty.visibility = if (active) View.GONE else View.VISIBLE
+        memberList.visibility = if (active) View.VISIBLE else View.GONE
+        if (!active) {
+            entryBox.visibility = View.GONE
             setText(memberCount, "")
             setText(membersEmpty, when (membership) {
                 "conflicted" -> "本机身份冲突，请在其他成员设备解决后刷新。"
-                "retired" -> "原身份已退役，成员业务访问已关闭。"
-                "never_joined", "pending" -> "加入织域后可查看成员名册。"
-                else -> "正在读取成员名册…"
+                "retired" -> "原身份已退役，不能再访问其他设备。"
+                "never_joined", "pending" -> "加入织域后可以查看其他设备。"
+                else -> "正在读取设备…"
             })
             return
         }
-        memberGrid.visibility = View.VISIBLE
-        membersEmpty.visibility = View.GONE
-        setText(memberCount, "${roster.length()} 台 · 名册")
-        val members = (0 until roster.length()).mapNotNull { roster.optJSONObject(it) }
-            .filter { it.optString("endpoint") != localEndpoint }
-        val tiles = members.map { member ->
-            val name = member.optString("name").ifBlank { "未命名设备" }
-            val native = !member.isNull("native_access")
-            memberTile(name, if (native) "已登记" else "原生接入未启用", "device") {
-                if (native) {
-                    startActivity(Intent(this, StorageActivity::class.java).putExtra("member_endpoint", member.optString("endpoint")))
-                } else {
-                    ui.sheet(name, ui.text("此成员尚未开放原生存储访问。请在该设备的织域成员设置中启用手机接入。", 15f, ui.colors.secondary))
-                }
-            }
-        } + memberTile("本机", "Android · 本机信息", "phone") { showLocalDetails() }
-        tiles.chunked(2).forEachIndexed { index, pair ->
-            val row = ui.row()
-            pair.forEachIndexed { column, tile ->
-                row.addView(tile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (column > 0) marginStart = ui.dp(10)
-                })
-            }
-            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = ui.dp(10) })
-            memberGrid.addView(row, verticalParams(if (index == 0) 0 else 10))
+        drawEntry(entryBox)
+        val now = System.currentTimeMillis()
+        val listed = ConsoleHub.devices.filter { it.id != ConsoleHub.self }
+        val others = ConsoleHub.members.filter { member -> listed.none { it.id == member.endpoint } }
+        setText(memberCount, if (ConsoleHub.ready) "${listed.count { stateOf(it).label == "在线" }} 台在线，共 ${listed.size + others.size} 台"
+            else "共 ${listed.size + others.size} 台")
+        val lines = listed.map { device ->
+            val row = ConsoleHub.detail(device.id)
+            val state = if (ConsoleHub.ready) stateOf(device) else DeviceState("未确认", "muted")
+            DeviceLine(device.id, device.name, state, listOf(systemName(device.platform), when {
+                device.local -> "手机通过它操作其他设备"
+                state.label == "在线" -> usage(row.optJSONObject("resources"), now)
+                state.label == "离线" -> parseTime(row.text("last_seen")).takeIf { it > 0 }?.let { "最后连通 ${consoleWhen(it, now)}" }.orEmpty()
+                else -> ""
+            }).filter { it.isNotEmpty() }.joinToString(" · "))
+        } + others.map { member ->
+            DeviceLine(member.endpoint, member.name, DeviceState("未确认", "muted"),
+                if (!ConsoleHub.ready) "" else "${ConsoleHub.entryName} 还没有列出它")
+        }
+        memberList.redraw(lines to entryBox.visibility) {
+            addView(ui.card(4).apply {
+                addView(ui.actionRow("本机", "这部手机的电量、内存和存储", "phone") { showLocalDetails() }.view)
+                lines.forEach { addView(ui.divider()); addView(deviceLine(it)) }
+            }, fill(if (entryBox.visibility == View.VISIBLE) ui.dp(12) else 0))
         }
     }
 
-    private fun memberTile(name: String, subtitle: String, icon: String, action: () -> Unit): LinearLayout = ui.card(16).apply {
-        minimumHeight = ui.dp(126)
-        addView(ui.icon(icon, ui.colors.accent, 25))
-        addView(ui.text(name, 16f, bold = true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }, verticalParams(10))
-        addView(ui.text(subtitle, 13f, ui.colors.secondary), verticalParams(4))
+    private data class DeviceLine(val id: String, val name: String, val state: DeviceState, val detail: String)
+
+    private fun stateOf(device: ConsoleDevice) = deviceState(device,
+        ConsoleHub.detail(device.id).let { if (it.isNull("reachable")) null else it.optBoolean("reachable") })
+
+    /** A short summary of a recent sample. An old one would look like the present. */
+    private fun usage(sample: JSONObject?, now: Long): String {
+        val at = ((sample?.optDouble("sampled_at", 0.0) ?: 0.0) * 1000).toLong()
+        if (sample == null || now - at > 10 * 60_000) return ""
+        val cpu = sample.child("cpu")
+        val memory = sample.child("memory")
+        val total = memory.optLong("total")
+        val full = sample.rows("disks").filter { nearlyFull(it.optLong("available"), it.optLong("total")) }
+        return listOf(if (cpu.isNull("percent")) "" else "CPU ${cpu.optDouble("percent").toInt()}%",
+            if (total <= 0) "" else "内存 ${percent(total - memory.optLong("available"), total)}%",
+            if (full.isEmpty()) "" else "${full.first().text("path")} 快满了").filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+
+    private fun deviceLine(line: DeviceLine): View = ui.row().apply {
+        minimumHeight = ui.dp(66)
+        setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12))
+        addView(View(this@MainActivity).apply { background = ui.rounded(ui.threadColor(line.id), 2) },
+            LinearLayout.LayoutParams(ui.dp(4), ui.dp(34)).apply { marginEnd = ui.dp(12) })
+        addView(ui.column().apply {
+            addView(ui.text(line.name, 15f, if (line.state.label == "在线") ui.colors.text else ui.colors.secondary).apply {
+                maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+            })
+            if (line.detail.isNotEmpty()) addView(ui.note(line.detail).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }, fill(ui.dp(5)))
+        }, grow())
+        addView(ui.badge(line.state.label, line.state.tone), wrap(ui.dp(8)))
+        addView(ui.icon("chevron", ui.colors.muted, 18), LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)).apply { marginStart = ui.dp(4) })
         isFocusable = true
-        contentDescription = "$name，$subtitle"
-        setOnClickListener { action() }
-        foreground = RippleDrawable(ColorStateList.valueOf(UiKit.withAlpha(ui.colors.accent, 24)), null, ui.rounded(Color.WHITE, 16))
+        contentDescription = listOf(line.name, line.state.label, line.detail).filter { it.isNotEmpty() }.joinToString("，")
+        background = RippleDrawable(ColorStateList.valueOf(UiKit.withAlpha(ui.colors.accent, 24)), null, ui.rounded(Color.WHITE, 12))
+        setOnClickListener { startActivity(DeviceActivity.intent(this@MainActivity, line.id, line.name)) }
     }
 
     private fun showLocalDetails() {
@@ -549,29 +551,16 @@ class MainActivity : Activity() {
 
     private fun time(millis: Long): String = if (millis > 0) DateFormat.getTimeInstance().format(Date(millis)) else "未知"
 
-    override fun onStart() {
-        super.onStart()
-        bound = bindService(Intent(this, CoreService::class.java), connection, Context.BIND_AUTO_CREATE)
-    }
-
     override fun onResume() {
         super.onResume()
-        if (UiKit.isDark(this) != darkTheme) { recreate(); return }
+        if (!visible) return
         try { CoreService.restoreContinuous(this) }
         catch (error: Exception) { showError(error.message ?: "无法恢复持续连接。") }
-        service?.submit(JSONObject().put("op", "status")) {}
+        node?.submit(JSONObject().put("op", "status")) {}
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        service?.submit(JSONObject().put("op", "status")) {}
-    }
-
-    override fun onStop() {
-        service?.removeObserver(observer)
-        if (bound) unbindService(connection)
-        bound = false
-        service = null
-        super.onStop()
+        node?.submit(JSONObject().put("op", "status")) {}
     }
 }

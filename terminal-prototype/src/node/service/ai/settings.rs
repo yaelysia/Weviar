@@ -19,6 +19,9 @@ pub(super) struct Settings {
     // and incarnation are checked again on every remote request.
     #[serde(default)]
     pub(super) phones: Vec<String>,
+    // Phone identities allowed to run catalogue operations directly.
+    #[serde(default)]
+    pub(super) console_phones: Vec<String>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -258,7 +261,7 @@ impl Settings {
         Ok(())
     }
     pub(super) fn public(&self) -> Value {
-        json!({"active":self.active,"effective":self.selected().map(|p|p.id.as_str()),"revision":self.revision,"runtime_revision":self.runtime_revision(),"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>(),"phones":self.phones})
+        json!({"active":self.active,"effective":self.selected().map(|p|p.id.as_str()),"revision":self.revision,"runtime_revision":self.runtime_revision(),"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>(),"phones":self.phones,"console_phones":self.console_phones})
     }
     pub(super) fn draft(&self, v: &Value, models_only: bool) -> Result<Profile> {
         let form = &v["profile"];
@@ -459,7 +462,7 @@ impl Settings {
     // existing approval or durable wait in another session.
     pub(super) fn set_phone(&mut self, state: &Path, path: &Path, v: &Value) -> Result<()> {
         let member = v["member"].as_str().context("缺少手机成员标识。")?;
-        let allow = v["allow"].as_bool().context("请指定是否允许手机使用中控。")?;
+        let allow = v["allow"].as_bool().context("请指定是否允许这台手机。")?;
         ensure!(weviar_core::identity::hex_id(member, 96), "手机成员标识无效。");
         let members = crate::node::mesh::active(state)?;
         let eligible = |key: &str| {
@@ -469,18 +472,25 @@ impl Settings {
                     && p.ssh_access.is_none()
             })
         };
-        let before = self.phones.len();
+        let before = self.phones.len() + self.console_phones.len();
         self.phones.retain(|key| eligible(key));
-        let mut changed = self.phones.len() != before;
+        self.console_phones.retain(|key| eligible(key));
+        let mut changed = self.phones.len() + self.console_phones.len() != before;
+        let list = match v["access"].as_str() {
+            None if v["access"].is_null() => &mut self.phones,
+            Some("assistant") => &mut self.phones,
+            Some("console") => &mut self.console_phones,
+            _ => bail!("手机权限类型无效。"),
+        };
         if allow {
             ensure!(eligible(member), "只能授权仍在织域内、启用原生接入且没有 SSH 账户的手机。");
-            if !self.phones.iter().any(|key| key == member) {
-                ensure!(self.phones.len() < 64, "授权手机数量已达上限。");
-                self.phones.push(member.to_owned());
+            if !list.iter().any(|key| key == member) {
+                ensure!(list.len() < 64, "授权手机数量已达上限。");
+                list.push(member.to_owned());
                 changed = true;
             }
-        } else if let Some(index) = self.phones.iter().position(|key| key == member) {
-            self.phones.remove(index);
+        } else if let Some(index) = list.iter().position(|key| key == member) {
+            list.remove(index);
             changed = true;
         }
         if changed {
@@ -701,6 +711,28 @@ mod tests {
             .set_phone(state, &path, &json!({"member":key,"allow":true}))
             .unwrap();
         assert_eq!(settings.revision, revision);
+    }
+
+    #[test]
+    fn direct_operation_is_a_separate_phone_grant() {
+        let (temp, _, phone, _) = mesh_with_phone();
+        let state = temp.path();
+        let path = state.join("ai/settings.json");
+        let key = super::super::delegate::identity(&phone);
+        let mut settings = Settings { revision: "r1".into(), phones: vec![key.clone()], ..Settings::default() };
+        save_settings(state, &settings);
+        let switch = |settings: &mut Settings, access: Value, allow: bool|
+            settings.set_phone(state, &path, &json!({"member":key,"access":access,"allow":allow}));
+        assert!(settings.console_phones.is_empty(), "an assistant grant must not widen on upgrade");
+        switch(&mut settings, json!("console"), true).unwrap();
+        switch(&mut settings, json!("assistant"), false).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!((saved.phones.len(), saved.console_phones.clone()), (0, vec![key.clone()]));
+        assert_eq!(saved.public()["console_phones"], json!([key]));
+        assert!(switch(&mut settings, json!("all"), true).is_err());
+        assert!(switch(&mut settings, json!(1), true).is_err());
+        switch(&mut settings, json!("console"), false).unwrap();
+        assert!(Settings::load(&path).unwrap().console_phones.is_empty());
     }
 
     #[test]

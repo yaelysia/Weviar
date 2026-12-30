@@ -537,9 +537,20 @@ pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Resul
     find(id)?.execute(host, args)
 }
 
-// The panel can only use these fixed Claude routes. Reuse the MCP contract
-// for project/session identity. cc-messages is the existing console's tail reader.
+// The panel and approved phones share these fixed Claude routes and their
+// trimmed results. An operation outside this list has no session view.
+const PANEL_CLAUDE: &[&str] = &["agent.claude.projects","agent.claude.sessions","agent.claude.state",
+    "agent.claude.messages","agent.claude.live","agent.claude.tool","agent.claude.options","agent.claude.limits",
+    "agent.claude.register_project","agent.claude.create","agent.claude.resume","agent.claude.send","agent.claude.attach",
+    "agent.claude.configure","agent.claude.interrupt","agent.claude.respond","agent.claude.rename","agent.claude.fork",
+    "agent.claude.stop","agent.claude.extensions","agent.claude.mcp_reconnect"];
+
+pub(crate) fn is_panel_claude(id: &str) -> bool { PANEL_CLAUDE.contains(&id) }
+
+// Reuse the MCP contract for project/session identity. cc-messages is the
+// existing console's tail reader.
 pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String> {
+    if !is_panel_claude(id) { return Err("未知 Claude Code 操作".into()); }
     // The panel can neither select a URL nor forward arbitrary CLI controls.
     let extra = match id {
         "agent.claude.options" => Some(("POST","/api/agent-options")),
@@ -587,13 +598,6 @@ pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String
         return Ok(json!({"method":method,"path":path}));
     }
     let chat = id == "agent.claude.messages";
-    if !chat && !matches!(id, "agent.claude.projects" | "agent.claude.sessions" |
-        "agent.claude.state" | "agent.claude.register_project" | "agent.claude.create" |
-        "agent.claude.resume" | "agent.claude.send" | "agent.claude.interrupt" | "agent.claude.respond" |
-        "agent.claude.rename" | "agent.claude.fork" | "agent.claude.stop" |
-        "agent.claude.extensions" | "agent.claude.mcp_reconnect") {
-        return Err("未知 Claude Code 操作".into());
-    }
     let op = find(if chat { "agent.claude.state" } else { id })?;
     if chat {
         let mut schema = op.schema.clone();
@@ -675,6 +679,32 @@ mod tests {
     fn call(name:&str,args:Value)->Result<Value,String> {
         dispatch(&mut Fake, name, &args).unwrap()
     }
+    #[test]
+    fn the_phone_leaves_the_connection_out_of_exactly_the_reads_that_refuse_it() {
+        // The phone adds the current connection for every further device. Only a
+        // remote device shows a mismatch, so compare both lists here.
+        let source = include_str!("../../../android/app/src/main/java/org/weviar/android/ConsolePolicy.kt");
+        let list = source.split_once("readsWithoutConnection = setOf(").unwrap().1.split_once("\n)").unwrap().0;
+        let phone = list.split('"').skip(1).step_by(2).collect::<std::collections::BTreeSet<_>>();
+        let refused = operations().iter().filter(|op| {
+            let fields = &op.schema["properties"];
+            fields["device"].is_object() && !fields["connection"].is_object()
+        }).map(|op| op.id.as_str()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(phone, refused);
+    }
+
+    #[test]
+    fn the_phone_repeats_only_operations_that_read() {
+        // After a broken connection the phone sends these again by their last word.
+        let source = include_str!("../../../android/app/src/main/java/org/weviar/android/ConsolePolicy.kt");
+        let list = source.split_once("readWords = setOf(").unwrap().1.split_once("\n)").unwrap().0;
+        let words = list.split('"').skip(1).step_by(2).collect::<Vec<_>>();
+        assert!(words.len() > 10);
+        let writes = operations().iter().map(|op| op.id.as_str()).chain(PANEL_CLAUDE.iter().copied())
+            .filter(|id| words.contains(&id.rsplit('.').next().unwrap()) && panel_mutates(id)).collect::<Vec<_>>();
+        assert!(writes.is_empty(), "{writes:?}");
+    }
+
     #[test]
     fn codex_panel_and_mcp_accept_same_account_bound_queries() {
         for (id, args) in [

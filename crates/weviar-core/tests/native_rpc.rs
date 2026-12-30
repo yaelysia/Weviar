@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::Notify, time::timeout};
 use weviar_core::{identity::{MemberRef, NativeAccess, Profile, SigningIdentity},
     ledger::{Change, Instance}, rpc::{self, Dispatcher, ErrorCode, ExecutionState,
-        ReadContext, ReadFuture, ReadOnlyHandler, ReadOnlySnapshot, RpcClient, RpcOperation,
+        CallContext, CallFuture, NodeHandler, ReadOnlySnapshot, RpcClient, RpcOperation,
         RpcRequest, RpcResponse, SnapshotHandler},
     tls::{NativeCredentials, NativeTls, NativeTrust, validate_native_access},
     tunnel::{self, NativeTunnel, RelayChallenge, RelayRoute}};
@@ -212,8 +212,8 @@ async fn retirement_closes_existing_idle_rpc_and_rejects_the_old_identity() {
 }
 
 struct CountingHandler { calls: Arc<AtomicUsize>, started: Arc<Notify>, block: bool }
-impl ReadOnlyHandler for CountingHandler {
-    fn call(&self, context: ReadContext, _: RpcOperation) -> ReadFuture {
+impl NodeHandler for CountingHandler {
+    fn call(&self, context: CallContext, _: RpcOperation) -> CallFuture {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         if self.block { Box::pin(std::future::pending()) }
@@ -221,7 +221,11 @@ impl ReadOnlyHandler for CountingHandler {
     }
 }
 
-async fn raw_request(fixture: &Fixture, handler: Arc<dyn ReadOnlyHandler>, path: &str, body: Vec<u8>) -> RpcResponse {
+async fn raw_request(fixture: &Fixture, handler: Arc<dyn NodeHandler>, path: &str, body: Vec<u8>) -> RpcResponse {
+    raw_request_with(fixture, handler, path, body, "x-fixture").await
+}
+
+async fn raw_request_with(fixture: &Fixture, handler: Arc<dyn NodeHandler>, path: &str, body: Vec<u8>, header: &str) -> RpcResponse {
     let trust = fixture.trust();
     let (client, server) = fixture.pair(trust.clone()).await;
     let dispatcher = Arc::new(Dispatcher::new("fixed-account".into(), handler).unwrap());
@@ -230,7 +234,7 @@ async fn raw_request(fixture: &Fixture, handler: Arc<dyn ReadOnlyHandler>, path:
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
     let driver = tokio::spawn(connection);
     let request = Request::builder().method(Method::POST).uri(path).header("Host", "weviar.native")
-        .header("Content-Type", "application/json").body(Full::new(Bytes::from(body))).unwrap();
+        .header("Content-Type", "application/json").header(header, "1").body(Full::new(Bytes::from(body))).unwrap();
     let response = sender.send_request(request).await.unwrap().into_body().collect().await.unwrap().to_bytes();
     let response = serde_json::from_slice(&response).unwrap();
     driver.abort();
@@ -242,7 +246,7 @@ async fn raw_request(fixture: &Fixture, handler: Arc<dyn ReadOnlyHandler>, path:
 async fn rpc_rejects_account_injection_arbitrary_routes_deadlines_and_oversized_requests() {
     let fixture = Fixture::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    let handler: Arc<dyn ReadOnlyHandler> = Arc::new(CountingHandler {
+    let handler: Arc<dyn NodeHandler> = Arc::new(CountingHandler {
         calls: calls.clone(), started: Arc::new(Notify::new()), block: false });
     let request = RpcRequest::new("boundaries".into(), RpcOperation::DeviceStatus, Duration::from_secs(10));
     let mut injected = serde_json::to_value(&request).unwrap();
@@ -268,6 +272,45 @@ async fn rpc_rejects_account_injection_arbitrary_routes_deadlines_and_oversized_
     let response = raw_request(&fixture, handler, rpc::RPC_PATH, vec![b' '; rpc::MAX_REQUEST_BYTES + 1]).await;
     assert!(matches!(response, RpcResponse::Error { error: rpc::RpcError {code:ErrorCode::PayloadTooLarge,..}, .. }));
     assert_eq!(calls.load(Ordering::SeqCst), 0, "invalid calls must never enter the platform handler");
+}
+
+#[tokio::test]
+async fn only_capability_calls_carry_attachments() {
+    struct Measure;
+    impl NodeHandler for Measure {
+        fn call(&self, _: CallContext, operation: RpcOperation) -> CallFuture {
+            let RpcOperation::CallCapability { arguments, .. } = operation else { panic!("unexpected operation") };
+            Box::pin(async move { Ok(json!({"bytes":arguments["data"].as_str().unwrap().len()})) })
+        }
+    }
+    let send = |bytes: usize| RpcRequest::new("picture".into(), RpcOperation::CallCapability {
+        id: "agent.claude.attach".into(),
+        arguments: json!({"data":"x".repeat(bytes)}).as_object().unwrap().clone(),
+    }, Duration::from_secs(20));
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let (client, server) = fixture.pair(trust.clone()).await;
+    let dispatcher = Arc::new(Dispatcher::new("fixture-account".into(), Arc::new(Measure)).unwrap());
+    let service = tokio::spawn(rpc::serve(server, dispatcher, trust.clone()));
+    let mut client = RpcClient::connect(client, trust).await.unwrap();
+    // Small and large requests share one connection.
+    for bytes in [1, 3_000_000, 1] {
+        let RpcResponse::Ok { result, .. } = client.call(send(bytes)).await.unwrap() else { panic!("attachment refused") };
+        assert_eq!(result["bytes"], bytes);
+    }
+    let error = client.call(send(rpc::MAX_ATTACHMENT_REQUEST_BYTES)).await.unwrap_err();
+    assert_eq!((error.code, error.execution), (ErrorCode::PayloadTooLarge, ExecutionState::NotStarted));
+    service.abort();
+
+    // Neither the header nor the operation raises the limit by itself.
+    let mut status = serde_json::to_vec(&RpcRequest::new("padded".into(), RpcOperation::DeviceStatus, Duration::from_secs(10))).unwrap();
+    status.resize(rpc::MAX_REQUEST_BYTES + 1, b' ');
+    let unannounced = serde_json::to_vec(&send(rpc::MAX_REQUEST_BYTES)).unwrap();
+    for (body, header) in [(status, "x-weviar-attachments"), (unannounced, "x-fixture")] {
+        let response = raw_request_with(&fixture, Arc::new(Measure), rpc::RPC_PATH, body, header).await;
+        assert!(matches!(response, RpcResponse::Error { error: rpc::RpcError { code: ErrorCode::PayloadTooLarge,
+            execution: ExecutionState::NotStarted, .. }, .. }), "{header}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
